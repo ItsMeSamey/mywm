@@ -1,22 +1,67 @@
 use smithay::utils::{Logical, Rectangle};
-pub fn tiles(area: Rectangle<i32, Logical>, count: usize) -> Vec<Rectangle<i32, Logical>> {
-    if count == 0 {
-        return vec![];
+
+#[derive(Default, Clone)]
+pub struct Splits {
+    master: Option<f64>,
+    edges: Vec<f64>,
+}
+impl Splits {
+    fn tiles(
+        &mut self,
+        area: Rectangle<i32, Logical>,
+        count: usize,
+    ) -> Vec<Rectangle<i32, Logical>> {
+        if count < 2 {
+            return if count == 1 { vec![area] } else { vec![] };
+        }
+        let n = count - 1;
+        if self.edges.len() != n + 1 {
+            self.edges = (0..=n).map(|i| i as f64 / n as f64).collect();
+        }
+        let left = (area.size.w as f64 * self.master.unwrap_or(0.5)).floor() as i32;
+        let mut result = vec![Rectangle::new(area.loc, (left, area.size.h).into())];
+        for pair in self.edges.windows(2) {
+            let y = (area.size.h as f64 * pair[0]).round() as i32;
+            let end = (area.size.h as f64 * pair[1]).round() as i32;
+            result.push(Rectangle::new(
+                (area.loc.x + left, area.loc.y + y).into(),
+                (area.size.w - left, end - y).into(),
+            ));
+        }
+        result
     }
-    if count == 1 {
-        return vec![area];
+    fn adjust(
+        &mut self,
+        area: Rectangle<i32, Logical>,
+        rect: Rectangle<i32, Logical>,
+        start: Point<f64, Logical>,
+        delta: Point<i32, Logical>,
+    ) {
+        let x = rect.loc.x - area.loc.x;
+        let split = if x == 0 { rect.size.w } else { x };
+        let width = area.size.w.max(1) as f64;
+        let min = (120. / width).min(0.4);
+        self.master = Some(((split + delta.x) as f64 / width).clamp(min, 1. - min));
+        if x == 0 || self.edges.len() < 3 {
+            return;
+        }
+        let y = rect.loc.y - area.loc.y;
+        let end = y + rect.size.h;
+        let top = end >= area.size.h
+            || (y > 0 && start.y < (rect.loc.y as f64 + rect.size.h as f64 / 2.));
+        let edge = if top { y } else { end };
+        let height = area.size.h.max(1) as f64;
+        let Some(i) = (1..self.edges.len() - 1)
+            .min_by_key(|&i| ((self.edges[i] * height).round() as i32 - edge).abs())
+        else {
+            return;
+        };
+        let lo = self.edges[i - 1] + 64. / height;
+        let hi = self.edges[i + 1] - 64. / height;
+        if lo <= hi {
+            self.edges[i] = ((edge + delta.y) as f64 / height).clamp(lo, hi);
+        }
     }
-    let left = area.size.w / 2;
-    let mut result = vec![Rectangle::new(area.loc, (left, area.size.h).into())];
-    for i in 0..count - 1 {
-        let y = (area.size.h as i64 * i as i64 / (count - 1) as i64) as i32;
-        let end = (area.size.h as i64 * (i + 1) as i64 / (count - 1) as i64) as i32;
-        result.push(Rectangle::new(
-            (area.loc.x + left, area.loc.y + y).into(),
-            (area.size.w - left, end - y).into(),
-        ));
-    }
-    result
 }
 impl crate::MyWm {
     pub fn retile(&mut self) {
@@ -59,12 +104,15 @@ impl crate::MyWm {
                 slots.push(vec![w]);
             }
         }
-        for (slot, r) in slots.iter().zip(tiles(area, slots.len())) {
+        for (slot, r) in slots
+            .iter()
+            .zip(self.splits[self.active_workspace].tiles(area, slots.len()))
+        {
             for w in slot {
                 if self
                     .drag
                     .as_ref()
-                    .is_some_and(|d| d.moved && &d.window == w)
+                    .is_some_and(|d| d.moved && !d.resize && &d.window == w)
                 {
                     continue;
                 }
@@ -102,11 +150,25 @@ impl crate::MyWm {
 mod tests {
     use super::*;
     #[test]
+    fn divider_resize() {
+        let mut splits = Splits::default();
+        let area = Rectangle::from_size((1920, 1080).into());
+        let rect = splits.tiles(area, 3)[1];
+        splits.adjust(area, rect, (1040., 380.).into(), (-130, 50).into());
+        let t = splits.tiles(area, 3);
+        assert_eq!(
+            (t[0].size.w, t[1].loc.x, t[1].size.h, t[2].loc.y),
+            (830, 830, 590, 590)
+        );
+        assert_eq!(t[1].size.h + t[2].size.h, 1080);
+    }
+    #[test]
     fn exact_coverage() {
         let area = Rectangle::from_size((1919, 1079).into());
-        assert_eq!(tiles(area, 1), vec![area]);
+        let mut splits = Splits::default();
+        assert_eq!(splits.tiles(area, 1), vec![area]);
         for n in 2..10 {
-            let t = tiles(area, n);
+            let t = splits.tiles(area, n);
             assert_eq!(
                 t.iter().map(|r| r.size.w * r.size.h).sum::<i32>(),
                 1919 * 1079
@@ -124,6 +186,7 @@ pub struct Drag {
     pub start: Point<f64, Logical>,
     pub rect: Rectangle<i32, Logical>,
     pub moved: bool,
+    pub initial_splits: Splits,
 }
 
 impl crate::MyWm {
@@ -163,6 +226,31 @@ impl crate::MyWm {
         if d.resize {
             let size = d.rect.size;
             let first = !self.floating.contains(&w);
+            if first {
+                let area = self
+                    .space
+                    .outputs()
+                    .next()
+                    .and_then(|o| self.space.output_geometry(o));
+                if let Some(area) = area {
+                    if size.w < area.size.w
+                        && self.space.elements().any(|v| {
+                            v != &w
+                                && !self.floating.contains(v)
+                                && self.space.element_location(v) != Some(d.rect.loc)
+                        })
+                    {
+                        let split = &mut self.splits[self.active_workspace];
+                        split.clone_from(&d.initial_splits);
+                        split.adjust(area, d.rect, d.start, delta);
+                        t.with_pending_state(|s| {
+                            s.states.set(State::Resizing);
+                        });
+                        self.retile();
+                        return;
+                    }
+                }
+            }
             t.with_pending_state(|s| {
                 s.size = Some(((size.w + delta.x).max(96), (size.h + delta.y).max(64)).into());
                 s.states.set(State::Resizing);
@@ -214,7 +302,27 @@ impl crate::MyWm {
             })
             .cloned();
         if let Some(target) = target {
-            self.join(d.window, target);
+            let rect = self.space.element_geometry(&target).unwrap();
+            let offset = p - rect.loc;
+            let edge = (rect.size.w.min(rect.size.h) / 6).clamp(8, 80);
+            let before = offset.x < edge || offset.y < edge;
+            let after = offset.x >= rect.size.w - edge || offset.y >= rect.size.h - edge;
+            if before || after {
+                self.detach(&d.window);
+                self.floating.retain(|v| v != &d.window);
+                self.window_order.retain(|v| v != &d.window);
+                let index = self
+                    .window_order
+                    .iter()
+                    .position(|v| v == &target)
+                    .map(|i| i + usize::from(!before))
+                    .unwrap_or(self.window_order.len());
+                self.window_order.insert(index, d.window.clone());
+                self.retile();
+                self.space.raise_element(&d.window, true);
+            } else {
+                self.join(d.window, target);
+            }
         } else {
             self.detach(&d.window);
             if !self.floating.contains(&d.window) {

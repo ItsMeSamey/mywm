@@ -55,6 +55,7 @@ pub struct MyWm {
     pub workspaces: Vec<Vec<(Window, Point<i32, Logical>)>>,
     pub native_wakeup: Option<Box<dyn FnMut(&mut crate::CalloopData)>>,
     pub swipe: crate::gesture::Swipe,
+    pub splits: Vec<crate::layout::Splits>,
     pub active_workspace: usize,
     pub children: Vec<(std::ffi::OsString, std::process::Child)>,
     pub groups: Vec<Vec<Window>>,
@@ -556,6 +557,7 @@ impl MyWm {
             workspaces: vec![Vec::new(); my_wm::policy::WORKSPACES + 1],
             native_wakeup: None,
             swipe: Default::default(),
+            splits: vec![Default::default(); my_wm::policy::WORKSPACES + 1],
             active_workspace: 0,
             children: vec![],
             groups: vec![],
@@ -670,11 +672,20 @@ impl MyWm {
             return;
         }
         self.drag = None;
-        let windows: Vec<_> = self
+        let focus = self.seat.get_keyboard().unwrap().current_focus();
+        let mut windows: Vec<_> = self
             .space
             .elements()
             .filter_map(|w| self.space.element_location(w).map(|p| (w.clone(), p)))
             .collect();
+        // Keep the focused tile last so returning to a workspace restores it.
+        if let Some(i) = windows.iter().position(|(w, _)| {
+            w.toplevel()
+                .is_some_and(|t| Some(t.wl_surface()) == focus.as_ref())
+        }) {
+            let item = windows.remove(i);
+            windows.push(item);
+        }
         for (window, _) in &windows {
             self.space.unmap_elem(window);
         }
@@ -701,6 +712,12 @@ impl MyWm {
             .last()
             .and_then(|w| w.toplevel())
             .map(|t| t.wl_surface().clone());
+        for w in self.space.elements() {
+            if let Some(t) = w.toplevel() {
+                w.set_activated(focus.as_ref() == Some(t.wl_surface()));
+                t.send_pending_configure();
+            }
+        }
         self.seat.get_keyboard().unwrap().set_focus(
             self,
             focus,

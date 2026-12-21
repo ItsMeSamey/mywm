@@ -887,6 +887,7 @@ impl MyWm {
                                 rect: self.space.element_geometry(&window).unwrap(),
                                 button,
                                 resize: button == 273 || mods.shift,
+                                initial_splits: self.splits[self.active_workspace].clone(),
                                 start: pointer.current_location(),
                                 moved: false,
                             });
