@@ -729,17 +729,10 @@ impl MyWm {
                     }
                     match shortcut {
                         Some(0x74) => self.type_pending = true,
-                        Some(0x20000004) => {
-                            let index = if self.active_workspace == 10 {
-                                self.previous_workspace
-                            } else {
-                                10
-                            };
-                            self.move_workspace(index, true);
-                        }
+                        Some(0x20000004) => self.move_workspace(10, true),
                         Some(0x73) => {
                             let index = if self.active_workspace == 10 {
-                                self.previous_workspace
+                                self.special_return_workspace
                             } else {
                                 10
                             };
@@ -799,8 +792,8 @@ impl MyWm {
                             let _ = self.refresh_apps.try_send(());
                             self.refresh_panel_controls();
                         }
-                        Some(0x30) => self.switch_workspace(9),
-                        Some(n @ 0x31..=0x39) => self.switch_workspace((n - 0x31) as usize),
+                        Some(0x30) => self.select_workspace(9),
+                        Some(n @ 0x31..=0x39) => self.select_workspace((n - 0x31) as usize),
                         Some(0x63) => {
                             if let Some(w) = self.focused_window() {
                                 if let Some(t) = w.toplevel() {
@@ -884,6 +877,9 @@ impl MyWm {
                 } else {
                     self.surface_under(pos)
                 };
+                if under.is_some() && !pointer.is_grabbed() {
+                    self.focus_hovered_window(pos);
+                }
                 pointer.motion(
                     self,
                     under,
@@ -927,6 +923,9 @@ impl MyWm {
                     self.surface_under(pos)
                 };
 
+                if under.is_some() && !pointer.is_grabbed() {
+                    self.focus_hovered_window(pos);
+                }
                 pointer.motion(
                     self,
                     under,
@@ -1410,6 +1409,31 @@ impl MyWm {
             }
         }
     }
+    fn select_workspace(&mut self, index: usize) {
+        let target = if index == self.active_workspace {
+            self.previous_workspace
+        } else {
+            index
+        };
+        self.switch_workspace(target);
+    }
+
+    fn focus_hovered_window(&mut self, pos: smithay::utils::Point<f64, smithay::utils::Logical>) {
+        let Some(window) = self.space.element_under(pos).map(|(w, _)| w.clone()) else {
+            return;
+        };
+        let keyboard = self.seat.get_keyboard().unwrap();
+        let focus = window.toplevel().map(|t| t.wl_surface().clone());
+        if keyboard.is_grabbed() || keyboard.current_focus() == focus {
+            return;
+        }
+        self.space.elements().for_each(|w| {
+            w.set_activated(w == &window);
+            w.toplevel().unwrap().send_pending_configure();
+        });
+        keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
+    }
+
     fn move_workspace(&mut self, index: usize, follow: bool) {
         if index == self.active_workspace {
             return;

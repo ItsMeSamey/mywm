@@ -27,6 +27,7 @@ use crate::CalloopData;
 pub struct MyWm {
     pub type_pending: bool,
     pub previous_workspace: usize,
+    pub special_return_workspace: usize,
     pub settings_menu: Option<usize>,
     pub quick_panel: Option<usize>,
     pub wireless_menu: Option<crate::wireless::Menu>,
@@ -505,6 +506,7 @@ impl MyWm {
         Self {
             type_pending: false,
             previous_workspace: 0,
+            special_return_workspace: 0,
             input_config,
             settings_menu: None,
             quick_panel: None,
@@ -662,7 +664,13 @@ impl MyWm {
         }
         self.workspaces[self.active_workspace] = windows;
         if self.active_workspace < 10 {
-            self.previous_workspace = self.active_workspace;
+            if index == 10 {
+                self.special_return_workspace = self.active_workspace;
+            } else {
+                self.previous_workspace = self.active_workspace;
+            }
+        } else if index < 10 && index != self.special_return_workspace {
+            self.previous_workspace = self.special_return_workspace;
         }
         self.active_workspace = index;
         for (window, location) in std::mem::take(&mut self.workspaces[index]) {
