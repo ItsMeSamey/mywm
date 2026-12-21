@@ -747,6 +747,37 @@ impl MyWm {
                         return;
                     }
                 }
+                if button == 272
+                    && button_state == ButtonState::Pressed
+                    && crate::render::drawer_open(self)
+                    && self.history_action(0)
+                {
+                    return;
+                }
+                if self.submenu_open()
+                    && (self.timer_menu.is_some()
+                        || self.wireless_menu.is_some()
+                        || self.logout_confirm)
+                    && button == 272
+                    && button_state == ButtonState::Pressed
+                {
+                    let g = self
+                        .space
+                        .outputs()
+                        .next()
+                        .and_then(|o| self.space.output_geometry(o));
+                    if let Some(g) = g {
+                        let p = pointer.current_location() - g.loc.to_f64();
+                        let d = crate::panel::Drawer::new(g.size.w, g.size.h);
+                        if p.x >= d.right && p.y < 456. * d.fit {
+                            self.timer_menu = None;
+                            self.wireless_menu = None;
+                            self.logout_confirm = false;
+                            self.menu = Some((String::new(), 0));
+                            self.quick_panel = Some(0);
+                        }
+                    }
+                }
                 if self.submenu_open() {
                     if button_state == ButtonState::Pressed && button == 272 {
                         self.submenu_click();
@@ -771,6 +802,30 @@ impl MyWm {
                     let p = pointer.current_location();
                     let drawer = crate::panel::Drawer::new(g.size.w, g.size.h);
                     let px = p.x - g.loc.x as f64;
+                    let py = p.y - g.loc.y as f64;
+                    if self.settings_menu.is_none() && py < 64. * drawer.fit {
+                        if (px - g.size.w as f64 / 2.).abs() < 140. * drawer.fit {
+                            self.open_alarm();
+                            return;
+                        }
+                        if px < 400. * drawer.fit {
+                            let idx = (px / (130. * drawer.fit)) as usize;
+                            if let Some((w, _)) = self.running_windows().get(idx).cloned() {
+                                self.space.raise_element(&w, true);
+                                keyboard.set_focus(
+                                    self,
+                                    w.toplevel().map(|t| t.wl_surface().clone()),
+                                    serial,
+                                );
+                                self.menu = None;
+                                self.quick_panel = None;
+                                for v in self.space.elements() {
+                                    v.toplevel().unwrap().send_pending_configure();
+                                }
+                            }
+                            return;
+                        }
+                    }
                     let y = (p.y - g.loc.y as f64 - drawer.top) / drawer.fit;
                     let x = (px - drawer.right) / drawer.fit;
                     if self.quick_panel.is_some()
@@ -793,16 +848,16 @@ impl MyWm {
                         self.panel_click(x, y);
                         return;
                     }
-                    let x = (px - drawer.settings_x) / drawer.fit;
-                    let y = (p.y - g.loc.y as f64 - drawer.settings_y) / drawer.fit;
+                    let x = (px - drawer.settings_x) / drawer.settings_fit;
+                    let y = (p.y - g.loc.y as f64 - drawer.settings_y) / drawer.settings_fit;
                     if self.settings_menu.is_some()
-                        && (!(0.0..640.).contains(&x) || !(0.0..456.).contains(&y))
+                        && (!(0.0..960.).contains(&x) || !(0.0..620.).contains(&y))
                     {
                         self.revert_display();
                         self.settings_menu = None;
                         self.quick_panel = Some(0);
                     } else if self.settings_menu.is_some() {
-                        if x < 100. && y < 40. {
+                        if x < 120. && y < 58. {
                             self.revert_display();
                             self.settings_menu = None;
                             self.quick_panel = Some(0);
@@ -924,6 +979,15 @@ impl MyWm {
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {
+                if crate::render::drawer_open(self) {
+                    let dy = event
+                        .amount_v120(Axis::Vertical)
+                        .or_else(|| event.amount(Axis::Vertical))
+                        .unwrap_or_default();
+                    if dy != 0. && self.history_action(if dy > 0. { 1 } else { -1 }) {
+                        return;
+                    }
+                }
                 if self.submenu_open() {
                     let dy = event
                         .amount_v120(Axis::Vertical)
@@ -1272,6 +1336,8 @@ impl MyWm {
                             if crate::panel::save_timers(&next).is_ok() {
                                 self.timers = next;
                                 self.timer_menu = None;
+                                self.menu = Some((String::new(), 0));
+                                self.quick_panel = Some(0);
                             }
                         }
                     }
@@ -1323,9 +1389,7 @@ impl MyWm {
             return;
         }
         if self.timer_menu.is_some() {
-            if (67.0..102.).contains(&y) && x >= 512. {
-                self.submenu_input(Some(0xff0d));
-            }
+            self.alarm_click(x, y);
             return;
         }
         if let Some(m) = self.wireless_menu.as_ref() {
@@ -1362,6 +1426,24 @@ impl MyWm {
                 return;
             }
             m.selected = i;
+            if x >= 525. {
+                if let Some(crate::wireless::Entry::Bluetooth(d)) = m.rows.get(i) {
+                    m.busy = self
+                        .wireless_jobs
+                        .try_send(crate::wireless::Job::Trust(d.clone()))
+                        .is_ok();
+                    return;
+                }
+            }
+            if let Some(crate::wireless::Entry::Wifi(w)) = m.rows.get(i) {
+                if w.connected {
+                    m.busy = self
+                        .wireless_jobs
+                        .try_send(crate::wireless::Job::DisconnectWifi(w.ssid.clone()))
+                        .is_ok();
+                    return;
+                }
+            }
         } else if let Some(selected) = self.clipboard_menu.as_mut() {
             let i = selected.saturating_sub(9) + row;
             if i >= self.clipboard.matching(&self.history_query).len() {
@@ -1746,6 +1828,7 @@ impl MyWm {
         }
     }
     pub fn refresh_panel_controls(&self) {
+        let _ = self.radio_refresh.try_send(());
         let output = self
             .space
             .outputs()
@@ -1805,6 +1888,25 @@ impl MyWm {
     }
     fn panel_click(&mut self, x: f64, y: f64) {
         if let Some((i, d)) = crate::panel::hit(x, y) {
+            if matches!(i, 3 | 4) && x - (my_wm::ui::tile_x(i) as f64) < 145. {
+                let j = i - 3;
+                if !self.radio_pending[j] {
+                    if let Some(on) = self.radios[j].on {
+                        self.radio_pending[j] = self
+                            .wireless_jobs
+                            .try_send(crate::wireless::Job::Power(j == 1, !on))
+                            .is_ok();
+                    } else {
+                        let _ = self.radio_refresh.try_send(());
+                    }
+                }
+                return;
+            }
+            if matches!(i, 6 | 7) {
+                self.history_notifications = i == 7;
+                self.history_offset = 0;
+                return;
+            }
             self.quick_panel = Some(i);
             if i < 3 && (46. ..=232.).contains(&x) {
                 self.panel_drag = Some(i);
@@ -1840,7 +1942,11 @@ impl MyWm {
                 let bluetooth = i == 4;
                 let busy = self
                     .wireless_jobs
-                    .try_send(crate::wireless::Job::Scan(bluetooth))
+                    .try_send(if bluetooth {
+                        crate::wireless::Job::KnownDevices
+                    } else {
+                        crate::wireless::Job::Scan(false)
+                    })
                     .is_ok();
                 self.wireless_menu = Some(crate::wireless::Menu {
                     bluetooth,
@@ -1880,10 +1986,7 @@ impl MyWm {
                 self.quick_panel = None;
                 self.logout_confirm = true;
             }
-            8 => {
-                self.quick_panel = None;
-                self.timer_menu = Some(String::new());
-            }
+            8 => self.open_alarm(),
             7 => {
                 self.quick_panel = None;
                 self.history_query.clear();
@@ -1892,5 +1995,145 @@ impl MyWm {
             }
             _ => {}
         }
+    }
+}
+
+impl MyWm {
+    pub fn running_windows(&self) -> Vec<(smithay::desktop::Window, String)> {
+        use smithay::wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData};
+        self.space
+            .elements()
+            .rev()
+            .take(3)
+            .filter_map(|w| {
+                let t = w.toplevel()?;
+                let name = with_states(t.wl_surface(), |s| {
+                    let attr = s.data_map.get::<XdgToplevelSurfaceData>()?.lock().ok()?;
+                    attr.app_id.clone().or_else(|| attr.title.clone())
+                })
+                .unwrap_or_else(|| "Window".into());
+                Some((
+                    w.clone(),
+                    name.rsplit('.').next().unwrap_or(&name).to_owned(),
+                ))
+            })
+            .collect()
+    }
+    fn history_action(&mut self, scroll: i32) -> bool {
+        if self.quick_panel.is_none()
+            && self.wireless_menu.is_none()
+            && self.timer_menu.is_none()
+            && !self.logout_confirm
+        {
+            return false;
+        }
+        let Some(g) = self
+            .space
+            .outputs()
+            .next()
+            .and_then(|o| self.space.output_geometry(o))
+        else {
+            return false;
+        };
+        let d = crate::panel::Drawer::new(g.size.w, g.size.h);
+        let p = self.seat.get_pointer().unwrap().current_location() - g.loc.to_f64();
+        let x = (p.x - d.right) / d.fit;
+        let y = p.y / d.fit - 456.;
+        if x < 0. || y < 0. {
+            return false;
+        }
+        if scroll != 0 {
+            let count = if self.history_notifications {
+                self.notices
+                    .as_ref()
+                    .map_or(0, |n| n.search_visible(0, 0, true, "").0)
+            } else {
+                self.clipboard.history.len()
+            };
+            self.history_offset = self
+                .history_offset
+                .saturating_add_signed(scroll as isize)
+                .min(count.saturating_sub(((d.history_height - 54) / 54) as usize));
+        } else if y < 54. {
+            self.history_notifications = x >= 200.;
+            self.history_offset = 0;
+        } else {
+            let i = self.history_offset + ((y - 54.) / 54.) as usize;
+            if self.history_notifications {
+                if x >= 350. {
+                    if let Some(n) = &self.notices {
+                        if let Some((id, _, _, true)) = n.search_visible(i, 1, true, "").1.first() {
+                            let _ = n.dismiss(*id);
+                        }
+                    }
+                }
+            } else if i < self.clipboard.history.len() {
+                self.history_query.clear();
+                self.clipboard_menu = Some(i);
+                self.submenu_input(Some(0xff0d));
+            }
+        }
+        true
+    }
+    fn open_alarm(&mut self) {
+        self.menu = None;
+        self.quick_panel = None;
+        self.alarm_minutes = false;
+        self.timer_menu = Some("@07:00".into());
+    }
+    fn alarm_click(&mut self, x: f64, y: f64) {
+        if y < 55. && x >= 355. {
+            self.alarm_minutes = false;
+            self.timer_menu = Some(if x < 481. {
+                "@07:00".into()
+            } else {
+                String::new()
+            });
+            return;
+        }
+        if (350.0..608.).contains(&x) && (221.0..269.).contains(&y) {
+            self.submenu_input(Some(0xff0d));
+            return;
+        }
+        if x >= 564. && (282.0..418.).contains(&y) {
+            let i = ((y - 282.) / 34.) as usize;
+            if i < self.timers.len() {
+                let mut next = self.timers.clone();
+                next.remove(i);
+                if crate::panel::save_timers(&next).is_ok() {
+                    self.timers = next;
+                }
+            }
+            return;
+        }
+        let Some(q) = self.timer_menu.as_mut().filter(|q| q.starts_with('@')) else {
+            return;
+        };
+        let (mut h, mut m) = q[1..]
+            .split_once(':')
+            .map(|(h, m)| {
+                (
+                    h.parse::<u32>().unwrap_or(7) % 24,
+                    m.parse::<u32>().unwrap_or(0) % 60,
+                )
+            })
+            .unwrap_or((7, 0));
+        let (dx, dy) = (x - 176., y - 233.);
+        if (14.0..=150.).contains(&dx.hypot(dy)) {
+            let v = my_wm::ui::dial_value(dx, dy, self.alarm_minutes);
+            if self.alarm_minutes {
+                m = v;
+            } else {
+                h = h / 12 * 12 + v;
+                self.alarm_minutes = true;
+            }
+        } else if (80.0..162.).contains(&y) && x >= 350. {
+            if x >= 526. {
+                h = h % 12 + if y >= 120. { 12 } else { 0 };
+            } else {
+                self.alarm_minutes = x >= 425.;
+            }
+        }
+        *q = format!("@{h:02}:{m:02}");
     }
 }

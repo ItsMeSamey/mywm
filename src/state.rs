@@ -30,6 +30,13 @@ pub struct MyWm {
     pub special_return_workspace: usize,
     pub settings_menu: Option<usize>,
     pub quick_panel: Option<usize>,
+    pub radios: [crate::wireless::Radio; 2],
+    pub radio_refresh: std::sync::mpsc::SyncSender<()>,
+    pub radio_checked: std::time::Instant,
+    pub radio_pending: [bool; 2],
+    pub history_notifications: bool,
+    pub history_offset: usize,
+    pub alarm_minutes: bool,
     pub wireless_menu: Option<crate::wireless::Menu>,
     pub wireless_jobs: std::sync::mpsc::SyncSender<crate::wireless::Job>,
     pub logout_confirm: bool,
@@ -344,25 +351,62 @@ impl MyWm {
                 }
             })
             .unwrap();
-        let (wireless_jobs, rx) = std::sync::mpsc::sync_channel(1);
+        let (radio_refresh, requests) = std::sync::mpsc::sync_channel::<()>(1);
+        let (updates, receiver) = smithay::reexports::calloop::channel::channel();
+        std::thread::spawn(move || {
+            while requests.recv().is_ok() {
+                if updates.send(crate::wireless::radios()).is_err() {
+                    break;
+                }
+            }
+        });
+        event_loop
+            .handle()
+            .insert_source(receiver, |event, _, data| {
+                if let smithay::reexports::calloop::channel::Event::Msg(radios) = event {
+                    data.state.radios = radios;
+                }
+            })
+            .unwrap();
+        let _ = radio_refresh.try_send(());
+        let (wireless_jobs, rx) = std::sync::mpsc::sync_channel::<crate::wireless::Job>(4);
         let (tx, replies) =
-            smithay::reexports::calloop::channel::channel::<crate::wireless::Reply>();
+            smithay::reexports::calloop::channel::channel::<(bool, bool, crate::wireless::Reply)>();
         std::thread::spawn(move || {
             while let Ok(job) = rx.recv() {
-                let _ = tx.send(crate::wireless::run(job));
+                let _ = tx.send((
+                    job.bluetooth(),
+                    matches!(job, crate::wireless::Job::Power(..)),
+                    crate::wireless::run(job),
+                ));
             }
         });
         event_loop
             .handle()
             .insert_source(replies, |event, _, data| {
-                if let smithay::reexports::calloop::channel::Event::Msg(result) = event {
-                    if let Some(m) = data.state.wireless_menu.as_mut() {
+                if let smithay::reexports::calloop::channel::Event::Msg((bt, power, result)) = event
+                {
+                    if power {
+                        data.state.radio_pending[bt as usize] = false;
+                    }
+                    let _ = data.state.radio_refresh.try_send(());
+                    if let Some(m) = data
+                        .state
+                        .wireless_menu
+                        .as_mut()
+                        .filter(|m| m.bluetooth == bt)
+                    {
                         m.busy = false;
                         match result {
                             Ok(rows) => {
                                 m.rows = rows;
                                 m.selected = 0;
-                                m.status = "Select a network or device".into();
+                                m.status = if bt {
+                                    "Select a device or pair new"
+                                } else {
+                                    "Choose a network"
+                                }
+                                .into();
                             }
                             Err(e) => m.status = e.chars().take(150).collect(),
                         }
@@ -526,6 +570,13 @@ impl MyWm {
             input_config,
             settings_menu: None,
             quick_panel: None,
+            radios: Default::default(),
+            radio_refresh,
+            radio_checked: std::time::Instant::now(),
+            radio_pending: [false; 2],
+            history_notifications: false,
+            history_offset: 0,
+            alarm_minutes: false,
             wireless_menu: None,
             wireless_jobs,
             logout_confirm: false,

@@ -13,6 +13,7 @@ use smithay::{
 };
 #[derive(PartialEq)]
 struct PanelKey {
+    radios: [(bool, String); 2],
     raster: u32,
     selected: usize,
     status: String,
@@ -76,7 +77,7 @@ fn panel_status() -> String {
                 return s.clone();
             }
         }
-        let s = format!("{}  |  {}", crate::panel::clock(), crate::panel::battery());
+        let s = crate::panel::battery();
         *c = Some((std::time::Instant::now(), s.clone()));
         s
     })
@@ -133,7 +134,7 @@ pub fn overlays(
     let submenu_size = Some(((640. * sfit).round() as i32, (456. * sfit).round() as i32).into());
     let submenu_src = Some(Rectangle::from_size((640., 456.).into()));
     if let (Some(m), Some(font)) = (&state.wireless_menu, font) {
-        let fit = crate::panel::launcher_fit(size.w, size.h);
+        let fit = sfit;
         let title = if m.bluetooth { "Bluetooth" } else { "Wi-Fi" };
         let query = if let Some(p) = &m.password {
             format!(
@@ -160,10 +161,7 @@ pub fn overlays(
         let b = menu_buffer((query, rows, m.selected, raster, 0), font, |_| {});
         if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
             renderer,
-            (
-                (size.w as f64 - 12. - 640. * fit).max(0.) * scale,
-                12. * scale,
-            ),
+            (sx * scale, sy * scale),
             &b,
             None,
             Some(Rectangle::from_size((640., 456.).into())),
@@ -179,7 +177,11 @@ pub fn overlays(
             let title = if state.logout_confirm {
                 "Log off? Enter to confirm, Esc to cancel"
             } else {
-                "Timer: MM:SS / @HH:MM · Del cancels next"
+                if state.alarm_minutes {
+                    "Timer:minutes"
+                } else {
+                    "Timer:hours"
+                }
             };
             let mut rows = vec![format!("Input: {q}")];
             if !state.logout_confirm {
@@ -213,9 +215,24 @@ pub fn overlays(
     }
     let drawer = crate::panel::Drawer::new(size.w, size.h);
     let fit = drawer.fit;
-    if let (Some(i), Some(font)) = (state.quick_panel, font) {
+    let shell = state.quick_panel.is_some()
+        || state.wireless_menu.is_some()
+        || state.timer_menu.is_some()
+        || state.logout_confirm;
+    if let (true, Some(font)) = (shell, font) {
+        let i = state.quick_panel.unwrap_or(99);
         let status = panel_status();
         let key = PanelKey {
+            radios: std::array::from_fn(|j| {
+                (
+                    state.radios[j].on == Some(true),
+                    if state.radio_pending[j] {
+                        "Updating…".into()
+                    } else {
+                        state.radios[j].label.clone()
+                    },
+                )
+            }),
             raster,
             selected: i,
             status: status.clone(),
@@ -242,6 +259,7 @@ pub fn overlays(
             let pix = my_wm::ui::quick_panel(
                 &crate::panel::ROWS,
                 &status,
+                &key.radios,
                 state.panel_values,
                 i,
                 font,
@@ -281,7 +299,90 @@ pub fn overlays(
         }
     }
 
+    if !shell {
+        REGIONS.with(|c| *c.borrow_mut() = Default::default());
+    }
+    if let (true, Some(font)) = (shell, font) {
+        let h = drawer.history_height;
+        let n = ((h - 54) / 54) as usize;
+        let offset = state.history_offset;
+        let rows: Vec<(String, String)> = if state.history_notifications {
+            state
+                .notices
+                .as_ref()
+                .map(|svc| {
+                    svc.search_visible(offset, n, true, "")
+                        .1
+                        .into_iter()
+                        .map(|(_, a, b, _)| (a, b))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            state
+                .clipboard
+                .history
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(n)
+                .map(|(i, b)| {
+                    if state.clipboard.is_image(i) {
+                        (
+                            format!("Image   ·   {} KB", b.len() / 1024),
+                            "Click to copy image".into(),
+                        )
+                    } else {
+                        (
+                            String::from_utf8_lossy(&b[..b.len().min(256)]).into_owned(),
+                            "Text".into(),
+                        )
+                    }
+                })
+                .collect()
+        };
+        let notifications = state.history_notifications;
+        let history = region(0, (rows, notifications, raster, h), |k| {
+            my_wm::ui::history_panel(font, raster, h, notifications, &k.0)
+        });
+        let mut regions = vec![(history, drawer.right, 456. * fit, h as f64)];
+        if state.settings_menu.is_none() && !state.submenu_open() {
+            let time = crate::panel::clock();
+            let clock = region(1, (vec![(time, String::new())], false, raster, 64), |k| {
+                my_wm::ui::header(font, raster, &[k.0[0].0.clone()], true)
+            });
+            regions.push((clock, size.w as f64 / 2. - 200. * fit, 0., 64.));
+            let names = state
+                .running_windows()
+                .into_iter()
+                .map(|(_, label)| (label, String::new()))
+                .collect();
+            let running = region(2, (names, false, raster, 64), |k| {
+                my_wm::ui::header(
+                    font,
+                    raster,
+                    &k.0.iter().map(|v| v.0.clone()).collect::<Vec<_>>(),
+                    false,
+                )
+            });
+            regions.push((running, 0., 0., 64.));
+        }
+        for (buf, x, y, height) in regions {
+            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (x * scale, y * scale),
+                &buf,
+                None,
+                Some(Rectangle::from_size((400., height).into())),
+                Some(((400. * fit).round() as i32, (height * fit).ceil() as i32).into()),
+                Kind::Unspecified,
+            ) {
+                overlays.push(e);
+            }
+        }
+    }
     if let (Some(i), Some(font)) = (state.settings_menu, font) {
+        let fit = drawer.settings_fit;
         let rows = state.settings_rows();
         let buffer = SETTINGS_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
@@ -307,14 +408,34 @@ pub fn overlays(
             (drawer.settings_x * scale, drawer.settings_y * scale),
             &buffer,
             None,
-            Some(Rectangle::from_size((640., 456.).into())),
-            Some(((640. * fit).round() as i32, (456. * fit).round() as i32).into()),
+            Some(Rectangle::from_size((960., 620.).into())),
+            Some(((960. * fit).round() as i32, (620. * fit).round() as i32).into()),
             Kind::Unspecified,
         ) {
             overlays.push(e);
         }
+        thread_local! {static PAGE:MemoryRenderBuffer=MemoryRenderBuffer::from_slice(&[20,22,27,255],smithay::backend::allocator::Fourcc::Abgr8888,(1,1),1,Transform::Normal,None);}
+        PAGE.with(|b| {
+            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (0., 0.),
+                b,
+                None,
+                Some(Rectangle::from_size((1., 1.).into())),
+                Some((drawer.right.ceil() as i32, size.h).into()),
+                Kind::Unspecified,
+            ) {
+                overlays.push(e);
+            }
+        });
     }
-    if let (Some((query, selected)), Some(font)) = (&state.menu, &font) {
+    if let (Some((query, selected)), Some(font)) = (
+        state
+            .menu
+            .as_ref()
+            .filter(|_| state.settings_menu.is_none() && !state.submenu_open()),
+        &font,
+    ) {
         let cells = LAUNCHER_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
             let key = (
@@ -397,7 +518,14 @@ pub fn overlays(
         });
         for (i, b) in cells.iter().enumerate() {
             let ((x, y), w, h) = if i == 0 {
-                (((drawer.right - 640. * fit) / 2., drawer.top), 640., 64.)
+                (
+                    (
+                        ((size.w as f64 - 640. * fit) / 2.).min(drawer.right - 652. * fit),
+                        drawer.bottom,
+                    ),
+                    640.,
+                    64.,
+                )
             } else {
                 (drawer.cell(i - 1), 136., 110.)
             };
@@ -942,6 +1070,7 @@ pub fn lock_overlay(
         return elements;
     };
     SUBMENU.with(|c| *c.borrow_mut() = None);
+    REGIONS.with(|c| *c.borrow_mut() = Default::default());
     let buffer = LOCK_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         let count = state
@@ -1029,4 +1158,24 @@ pub fn drawer_open(state: &MyWm) -> bool {
         || state.notice_history
         || state.timer_menu.is_some()
         || state.logout_confirm
+}
+
+type RegionKey = (Vec<(String, String)>, bool, u32, u32);
+thread_local! {static REGIONS:std::cell::RefCell<[Option<(RegionKey,MemoryRenderBuffer)>;3]>=Default::default();}
+fn region(
+    index: usize,
+    key: RegionKey,
+    draw: impl FnOnce(&RegionKey) -> tiny_skia::Pixmap,
+) -> MemoryRenderBuffer {
+    REGIONS.with(|c| {
+        let mut slots = c.borrow_mut();
+        if let Some((prev, b)) = &slots[index] {
+            if *prev == key {
+                return b.clone();
+            }
+        }
+        let buf = pixels(draw(&key), key.2);
+        slots[index] = Some((key, buf.clone()));
+        buf
+    })
 }

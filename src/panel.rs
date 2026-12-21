@@ -207,14 +207,11 @@ fn timer_restart_and_expiry() {
     assert!(my_wm::storage::load::<Vec<u64>>(&path).unwrap().is_empty());
 }
 
-pub fn launcher_fit(w: i32, h: i32) -> f64 {
-    ((w - 24).max(1) as f64 / 640.)
-        .min((h - 24).max(1) as f64 / 456.)
-        .min(1.)
-}
-
 #[derive(Clone, Copy, PartialEq)]
 pub struct Drawer {
+    pub bottom: f64,
+    pub history_height: u32,
+    pub settings_fit: f64,
     pub settings_x: f64,
     pub settings_y: f64,
     pub top: f64,
@@ -226,20 +223,21 @@ pub struct Drawer {
 }
 impl Drawer {
     pub fn new(w: i32, h: i32) -> Self {
-        let fit = (((w - 36).max(1) as f64 / 1040.).min((h - 24).max(1) as f64 / 456.)).min(1.);
-        let right = w as f64 - 12. - 400. * fit;
+        let fit = ((w as f64 / 1090.).min(h as f64 / 790.)).min(1.);
+        let right = w as f64 - 400. * fit;
         let width = (right - 24.) / fit;
         let cols = ((width / 138.) as usize).max(1);
-        let rows = ((((h - 24) as f64 / fit - 76.) / 110.) as usize).max(1);
-        let below = h as f64 >= 36. + 912. * fit;
+        let rows = (((h as f64 / fit - 166.) / 110.) as usize).max(1);
+        let settings_fit = ((right - 24.) / 960.)
+            .min((h as f64 - 32.) / 620.)
+            .min(1.35);
         Self {
-            settings_x: if below {
-                right - 240. * fit
-            } else {
-                right - 12. - 640. * fit
-            },
-            settings_y: if below { 24. + 456. * fit } else { 12. },
-            top: 12.,
+            bottom: h as f64 - 76. * fit,
+            history_height: ((h as f64 / fit).ceil() as u32 - 456).min(1400),
+            settings_fit,
+            settings_x: (right - 960. * settings_fit) / 2.,
+            settings_y: (h as f64 - 620. * settings_fit) / 2.,
+            top: 0.,
             right,
             fit,
             cols,
@@ -287,7 +285,7 @@ fn grid_clicks() {
 fn drawer_geometry() {
     for (w, h) in [(800, 600), (1920, 1080), (3840, 2160)] {
         let d = Drawer::new(w, h);
-        assert!(d.settings_x >= 11. && d.right + 400. * d.fit <= w as f64 - 11.);
+        assert!(d.settings_x >= 11. && d.right + 400. * d.fit <= w as f64 + 0.1);
         for i in 0..12 {
             assert_eq!(
                 hit(
@@ -307,11 +305,11 @@ fn drawer_geometry() {
 }
 
 #[test]
-fn settings_dropdown_fits() {
+fn settings_page_fits() {
     for (w, h) in [(800, 600), (1366, 768), (1920, 1080), (3840, 2160)] {
         let d = Drawer::new(w, h);
-        assert!(d.settings_y + 456. * d.fit <= h as f64 - 11.);
-        assert!(d.settings_x + 640. * d.fit <= d.right || d.settings_y >= d.top + 456. * d.fit);
+        assert!(d.settings_y + 620. * d.settings_fit <= h as f64 - 11.);
+        assert!(d.settings_x + 960. * d.settings_fit <= d.right);
     }
 }
 pub fn slider_target(i: usize, x: f64) -> u8 {
@@ -330,6 +328,10 @@ fn continuous_slider_range() {
 }
 
 pub fn submenu_geometry(w: i32, h: i32) -> (f64, f64, f64) {
-    let fit = launcher_fit(w, h);
-    ((w as f64 - 12. - 640. * fit).max(0.), 12., fit)
+    let d = Drawer::new(w, h);
+    (
+        (d.right - 640. * d.fit) / 2.,
+        (h as f64 - 456. * d.fit) / 2.,
+        d.fit,
+    )
 }

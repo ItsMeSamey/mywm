@@ -689,6 +689,12 @@ pub fn init(
             smithay::reexports::calloop::timer::Timer::from_duration(Duration::from_millis(100)),
             move |_, _, data| {
                 data.state.repeat_control();
+                if crate::render::drawer_open(&data.state)
+                    && data.state.radio_checked.elapsed() >= Duration::from_secs(4)
+                {
+                    data.state.radio_checked = std::time::Instant::now();
+                    let _ = data.state.radio_refresh.try_send(());
+                }
                 let mut n = native.borrow_mut();
                 if let Err(e) = n.draw(data) {
                     eprintln!("DRM timer: {e}");

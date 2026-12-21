@@ -43,6 +43,12 @@ fn paint(c: [u8; 4]) -> Paint<'static> {
     p
 }
 fn logical_width(p: &Pixmap) -> f32 {
+    if p.width() * 620 == p.height() * 960 {
+        return 960.;
+    }
+    if p.width() % 400 == 0 {
+        return 400.;
+    }
     if p.width() * 110 == p.height() * 136 {
         return 136.;
     }
@@ -275,6 +281,20 @@ pub fn menu(
     let notices = query.starts_with("Notifications");
     let logout = query.starts_with("Log off?");
     let timer = query.starts_with("Timer:");
+    if timer {
+        alarm_face(
+            &mut p,
+            font,
+            items
+                .first()
+                .copied()
+                .unwrap_or("")
+                .trim_start_matches("Input: "),
+            query == "Timer:minutes",
+            items,
+        );
+        return p;
+    }
     let label = if wifi {
         "Wi-Fi"
     } else if wireless {
@@ -345,7 +365,9 @@ pub fn menu(
             symbol(&mut p, label, 32., y as f32 + 16., c.accent);
         }
         let mut width = 0.;
-        let max = if notices {
+        let max = if wireless && !wifi {
+            445.
+        } else if notices {
             550.
         } else if timer {
             470.
@@ -362,6 +384,15 @@ pub fn menu(
             line.push(if ch.is_control() { ' ' } else { ch });
         }
         text(&mut p, font, &line, x, y + 22, 15., c.text);
+        if wireless && !wifi && !pass {
+            let trust = if item.ends_with("  ·  Trusted") {
+                "Untrust"
+            } else {
+                "Trust"
+            };
+            round(&mut p, 525., y as f32 + 2., 96., 29., 5., tile);
+            text(&mut p, font, trust, 545, y + 21, 14., c.accent);
+        }
         if notices {
             text(&mut p, font, "×", 597, y + 23, 20., c.muted);
         }
@@ -384,7 +415,7 @@ pub fn menu(
     }
     if wireless && !pass {
         for (x, w, label) in [
-            (12, 132, "Scan"),
+            (12, 132, if wifi { "Scan" } else { "Pair new" }),
             (150, 134, "Turn on"),
             (290, 134, "Turn off"),
             (430, 198, "Disconnect"),
@@ -551,24 +582,22 @@ pub fn settings_page(i: usize) -> usize {
     }
 }
 pub fn settings_hit(x: f64, y: f64, selected: usize) -> Option<(usize, i32)> {
-    if (264.0..630.).contains(&x) && (9.0..41.).contains(&y) {
-        return Some((SETTINGS_PAGES[((x - 264.) / 122.) as usize], 0));
+    if (12.0..246.).contains(&x) && (122.0..278.).contains(&y) {
+        return Some((SETTINGS_PAGES[((y - 122.) / 52.) as usize], 0));
     }
-    if !(12.0..628.).contains(&x) || y < 58. {
+    if !(272.0..912.).contains(&x) || y < 122. {
         return None;
     }
     let page = settings_page(selected);
-    let row = SETTINGS_PAGES[page] + ((y - 58.) / 45.) as usize;
+    let row = SETTINGS_PAGES[page] + ((y - 122.) / 54.) as usize;
     if row >= SETTINGS_PAGES[page + 1] {
         return None;
     }
     Some((
         row,
-        if (4..=6).contains(&row) {
+        if (4..=6).contains(&row) || x >= 852. {
             1
-        } else if x >= 580. {
-            1
-        } else if x >= 532. {
+        } else if x >= 804. {
             -1
         } else {
             0
@@ -578,42 +607,43 @@ pub fn settings_hit(x: f64, y: f64, selected: usize) -> Option<(usize, i32)> {
 #[test]
 fn page_hits() {
     for i in 0..21 {
-        let y = 78. + 45. * (i - SETTINGS_PAGES[settings_page(i)]) as f64;
-        assert_eq!(settings_hit(600., y, i), Some((i, 1)));
+        let y = 144. + 54. * (i - SETTINGS_PAGES[settings_page(i)]) as f64;
+        assert_eq!(settings_hit(870., y, i), Some((i, 1)));
     }
-    assert_eq!(settings_hit(540., 23., 0), Some((15, 0)));
-    assert_eq!(settings_hit(100., 407., 0), None);
+    assert_eq!(settings_hit(80., 240., 0), Some((15, 0)));
 }
 pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u32) -> Pixmap {
-    let mut p = Pixmap::new(640 * scale, 456 * scale).unwrap();
-    let bg = [23, 25, 30, 255];
-    let fg = [231, 234, 240, 255];
-    let muted = [151, 160, 176, 255];
-    let accent = [132, 169, 255, 255];
-    let border = [53, 59, 70, 255];
-    round(&mut p, 0., 0., 640., 456., 18., border);
-    round(&mut p, 1., 1., 638., 454., 17., bg);
-    symbol(&mut p, "back", 22., 25., accent);
-    text(&mut p, font, "Apps", 38, 30, 15., accent);
-    text(&mut p, font, "Settings", 104, 30, 20., fg);
+    let mut p = Pixmap::new(960 * scale, 620 * scale).unwrap();
+    let c = Palette::new(Theme::Dark);
+    let (bg, fg, muted, accent, border) = (c.panel, c.text, c.muted, c.accent, [59, 64, 76, 255]);
+    round(&mut p, 0., 0., 960., 620., 0., bg);
+    round(&mut p, 250., 0., 1., 620., 0., border);
+    symbol(&mut p, "back", 27., 33., accent);
+    text(&mut p, font, "Apps", 46, 38, 15., accent);
+    text(&mut p, font, "Settings", 24, 94, 29., fg);
     let page = settings_page(selected);
-    for (i, label) in ["Input", "System", "Advanced"].iter().enumerate() {
-        let x = 264 + i as i32 * 122;
-        if i == page {
-            round(&mut p, x as f32, 9., 116., 32., 16., [53, 76, 115, 255]);
+    for (j, (label, detail)) in [
+        ("Input", "Mouse and touchpad"),
+        ("System", "Keyboard, session and media"),
+        ("Advanced", "Automation and display"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let y = 122 + j as i32 * 52;
+        if j == page {
+            round(&mut p, 12., y as f32, 226., 48., 6., [44, 62, 90, 255]);
+            text(&mut p, font, label, 286, 60, 27., fg);
+            text(&mut p, font, detail, 286, 90, 16., muted);
         }
-        let width: f32 = label
-            .chars()
-            .map(|c| font.metrics(c, 14.).advance_width)
-            .sum();
         text(
             &mut p,
             font,
             label,
-            x + 58 - (width / 2.) as i32,
-            30,
-            14.,
-            if i == page { fg } else { muted },
+            28,
+            y + 30,
+            17.,
+            if j == page { accent } else { fg },
         );
     }
     let offset = SETTINGS_PAGES[page];
@@ -645,27 +675,27 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
             "display_confirm" => "Keep display changes",
             _ => key,
         };
-        let y = 58 + i as i32 * 45;
+        let y = 122 + i as i32 * 54;
         let active = i + offset == selected;
         round(
             &mut p,
-            12.,
+            284.,
             y as f32,
             616.,
-            42.,
-            9.,
+            50.,
+            3.,
             if active {
                 [42, 59, 85, 255]
             } else {
                 [36, 39, 47, 255]
             },
         );
-        let y = y + 5;
+        let y = y + 9;
         text(
             &mut p,
             font,
             label,
-            26,
+            298,
             y + 22,
             15.,
             if active { accent } else { fg },
@@ -674,7 +704,7 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
             let on = value == "true";
             round(
                 &mut p,
-                550.,
+                822.,
                 y as f32 + 7.,
                 48.,
                 20.,
@@ -683,7 +713,7 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
             );
             round(
                 &mut p,
-                if on { 580. } else { 553. },
+                if on { 852. } else { 825. },
                 y as f32 + 10.,
                 14.,
                 14.,
@@ -694,7 +724,7 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
                 &mut p,
                 font,
                 if on { "On" } else { "Off" },
-                478,
+                750,
                 y + 22,
                 14.,
                 muted,
@@ -717,7 +747,7 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
                 &mut p,
                 font,
                 &value,
-                512 - value
+                784 - value
                     .chars()
                     .map(|c| font.metrics(c, 15.).advance_width)
                     .sum::<f32>()
@@ -726,42 +756,39 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
                 15.,
                 fg,
             );
-            for (x, s) in [(532., "less"), (580., "add")] {
+            for (x, s) in [(804., "less"), (852., "add")] {
                 round(&mut p, x, y as f32 + 3., 42., 27., 4., [48, 54, 66, 255]);
                 symbol(&mut p, s, x + 21., y as f32 + 16., fg);
             }
         }
     }
-    round(&mut p, 20., 423., 600., 1., 0., border);
     text(
         &mut p,
         font,
-        "Up / Down  Select     Left / Right  Adjust     Esc  Apps",
-        20,
-        444,
-        13.,
+        "Changes save automatically",
+        286,
+        594,
+        14.,
         muted,
     );
-    text(
-        &mut p,
-        font,
-        if rows.iter().any(|r| r.starts_with("display_confirm")) {
-            "Confirm display"
-        } else {
-            "Auto-save"
-        },
-        500,
-        444,
-        13.,
-        accent,
-    );
+    if rows.len() > 20 {
+        text(
+            &mut p,
+            font,
+            "Confirm display changes",
+            677,
+            594,
+            14.,
+            accent,
+        );
+    }
     p
 }
-
 // Local 20px paths keep controls independent of font and icon theme coverage.
 fn symbol(p: &mut Pixmap, id: &str, x: f32, y: f32, c: [u8; 4]) {
     let mut b = PathBuilder::new();
     let paths: &[&[(i8, i8)]] = match id {
+        "chevron" => &[&[(7, 4), (13, 10), (7, 16)]],
         "Wi-Fi" => {
             b.move_to(1., 7.);
             b.quad_to(10., -1., 19., 7.);
@@ -865,6 +892,7 @@ pub fn tile_x(i: usize) -> usize {
 pub fn quick_panel(
     rows: &[&str],
     battery: &str,
+    radios: &[(bool, String); 2],
     values: [Option<u8>; 3],
     selected: usize,
     font: &fontdue::Font,
@@ -873,8 +901,8 @@ pub fn quick_panel(
 ) -> Pixmap {
     let mut p = Pixmap::new(400 * scale, 456 * scale).unwrap();
     let c = Palette::new(Theme::Dark);
-    round(&mut p, 0., 0., 400., 456., 18., [55, 59, 68, 255]);
-    round(&mut p, 1., 1., 398., 454., 17., c.panel);
+    round(&mut p, 0., 0., 400., 456., 0., c.panel);
+    round(&mut p, 0., 0., 1., 456., 0., c.track);
     text(&mut p, font, "Controls", 16, 27, 18., c.text);
     text(&mut p, font, battery, 110, 26, 12., c.muted);
     for (i, label) in rows.iter().enumerate() {
@@ -904,6 +932,37 @@ pub fn quick_panel(
             }
         } else if i < 11 {
             let x = tile_x(i) as f32;
+            if i == 3 || i == 4 {
+                let (on, detail) = &radios[i - 3];
+                let bg = if *on {
+                    [52, 80, 122, 255]
+                } else {
+                    [40, 44, 53, 255]
+                };
+                round(&mut p, x, y, 185., 45., 6., bg);
+                symbol(&mut p, label, x + 20., y + 22., c.text);
+                text(
+                    &mut p,
+                    font,
+                    label,
+                    x as i32 + 38,
+                    y as i32 + 18,
+                    14.,
+                    c.text,
+                );
+                text(
+                    &mut p,
+                    font,
+                    &short(font, detail, 12., 103.),
+                    x as i32 + 38,
+                    y as i32 + 35,
+                    12.,
+                    if *on { [205, 224, 255, 255] } else { c.muted },
+                );
+                round(&mut p, x + 145., y + 7., 1., 31., 0., [100, 115, 137, 255]);
+                symbol(&mut p, "chevron", x + 165., y + 22., c.text);
+                continue;
+            }
             let active = i == selected;
             round(
                 &mut p,
@@ -911,7 +970,7 @@ pub fn quick_panel(
                 y,
                 185.,
                 45.,
-                22.5,
+                5.,
                 if active {
                     [56, 84, 130, 255]
                 } else {
@@ -1140,4 +1199,265 @@ pub fn app_cell(
         text(&mut p, font, label, x, 85 + i as i32 * 16, 13., c.text);
     }
     p
+}
+
+fn short(font: &fontdue::Font, s: &str, size: f32, limit: f32) -> String {
+    let mut out = String::new();
+    let mut width = 0.;
+    for ch in s.chars() {
+        width += font.metrics(ch, size).advance_width;
+        if width > limit {
+            out.push('…');
+            break;
+        }
+        out.push(if ch.is_control() { ' ' } else { ch });
+    }
+    out
+}
+pub fn history_panel(
+    font: &fontdue::Font,
+    scale: u32,
+    h: u32,
+    notifications: bool,
+    rows: &[(String, String)],
+) -> Pixmap {
+    let mut p = Pixmap::new(400 * scale, h * scale).unwrap();
+    let c = Palette::new(Theme::Dark);
+    round(&mut p, 0., 0., 400., h as f32, 0., c.panel);
+    round(&mut p, 0., 0., 400., 1., 0., c.track);
+    for (j, name) in ["Clipboard", "Notifications"].iter().enumerate() {
+        let x = j as i32 * 200;
+        let active = (j == 1) == notifications;
+        text(
+            &mut p,
+            font,
+            name,
+            x + 44,
+            31,
+            16.,
+            if active { c.accent } else { c.muted },
+        );
+        if active {
+            round(&mut p, x as f32 + 15., 44., 170., 2., 1., c.accent);
+        }
+    }
+    if rows.is_empty() {
+        text(
+            &mut p,
+            font,
+            if notifications {
+                "No notifications"
+            } else {
+                "Clipboard empty"
+            },
+            22,
+            90,
+            15.,
+            c.muted,
+        );
+    }
+    for (j, (label, body)) in rows.iter().enumerate() {
+        let y = 54 + 54 * j as i32;
+        text(
+            &mut p,
+            font,
+            &short(font, label, 15., 342.),
+            20,
+            y + 21,
+            15.,
+            c.text,
+        );
+        text(
+            &mut p,
+            font,
+            &short(font, body, 13., 340.),
+            20,
+            y + 41,
+            13.,
+            c.muted,
+        );
+        if notifications {
+            text(&mut p, font, "×", 370, y + 30, 19., c.muted);
+        }
+        round(&mut p, 18., y as f32 + 53., 364., 1., 0., c.track);
+    }
+    p
+}
+pub fn header(font: &fontdue::Font, scale: u32, items: &[String], clock: bool) -> Pixmap {
+    let mut p = Pixmap::new(400 * scale, 64 * scale).unwrap();
+    let c = Palette::new(Theme::Dark);
+    if clock {
+        let label = &items[0];
+        let w = label
+            .chars()
+            .map(|ch| font.metrics(ch, 19.).advance_width)
+            .sum::<f32>();
+        text(&mut p, font, label, 200 - (w / 2.) as i32, 38, 19., c.text);
+    } else {
+        for (i, label) in items.iter().take(3).enumerate() {
+            let x = 12 + i as i32 * 130;
+            text(
+                &mut p,
+                font,
+                &short(font, label, 15., 110.),
+                x,
+                37,
+                15.,
+                c.text,
+            );
+            round(&mut p, x as f32, 49., 24., 2., 1., c.accent);
+        }
+    }
+    p
+}
+pub fn dial_value(dx: f64, dy: f64, minute: bool) -> u32 {
+    let n = if minute { 60 } else { 12 };
+    ((dx.atan2(-dy) / std::f64::consts::TAU * n as f64).round() as i32).rem_euclid(n) as u32
+}
+#[test]
+fn clock_points() {
+    assert_eq!(dial_value(0., -140., false), 0);
+    assert_eq!(dial_value(100., 0., false), 3);
+    assert_eq!(dial_value(-100., 0., true), 45);
+}
+fn alarm_face(p: &mut Pixmap, font: &fontdue::Font, q: &str, minutes: bool, timers: &[&str]) {
+    let c = Palette::new(Theme::Dark);
+    symbol(p, "back", 24., 30., c.accent);
+    text(p, font, "Clock", 45, 36, 19., c.text);
+    let alarm = q.starts_with('@');
+    for (i, name) in ["Alarm", "Timer"].iter().enumerate() {
+        let x = 355 + 126 * i as i32;
+        if (i == 0) == alarm {
+            round(p, x as f32, 12., 118., 36., 6., [49, 71, 107, 255]);
+        }
+        text(p, font, name, x + 31, 36, 16., c.text);
+    }
+    if alarm {
+        let (h, m) = q
+            .trim_start_matches('@')
+            .split_once(':')
+            .unwrap_or(("07", "00"));
+        let h = h.parse::<u32>().unwrap_or(7) % 24;
+        let m = m.parse::<u32>().unwrap_or(0) % 60;
+        let v = if minutes { m } else { h % 12 * 5 };
+        round(p, 26., 83., 300., 300., 150., [33, 38, 48, 255]);
+        for i in 0..60 {
+            let a = i as f32 * std::f32::consts::TAU / 60.;
+            let (dx, dy) = (a.sin(), -a.cos());
+            let r = if i % 5 == 0 { 2. } else { 1. };
+            round(
+                p,
+                176. + dx * 140. - r,
+                233. + dy * 140. - r,
+                r * 2.,
+                r * 2.,
+                r,
+                c.muted,
+            );
+            if i == v {
+                for j in 0..100 {
+                    round(
+                        p,
+                        175. + dx * j as f32,
+                        232. + dy * j as f32,
+                        3.,
+                        3.,
+                        1.,
+                        c.accent,
+                    );
+                }
+                round(
+                    p,
+                    157. + dx * 114.,
+                    214. + dy * 114.,
+                    38.,
+                    38.,
+                    19.,
+                    [51, 96, 155, 255],
+                );
+            }
+            if i % 5 == 0 {
+                let label = if minutes {
+                    format!("{i:02}")
+                } else {
+                    format!("{}", if i == 0 { 12 } else { i / 5 })
+                };
+                text(
+                    p,
+                    font,
+                    &label,
+                    (176. + dx * 114.) as i32 - 5 * label.len() as i32,
+                    (239. + dy * 114.) as i32,
+                    17.,
+                    c.text,
+                );
+            }
+        }
+        round(p, 171., 228., 10., 10., 5., c.accent);
+        text(
+            p,
+            font,
+            &format!("{:02}", (h + 11) % 12 + 1),
+            352,
+            143,
+            46.,
+            if minutes { c.text } else { c.accent },
+        );
+        text(p, font, ":", 412, 143, 43., c.muted);
+        text(
+            p,
+            font,
+            &format!("{m:02}"),
+            434,
+            143,
+            46.,
+            if minutes { c.accent } else { c.text },
+        );
+        for (i, label) in ["AM", "PM"].iter().enumerate() {
+            let y = 82 + i as i32 * 39;
+            if (h >= 12) == (i == 1) {
+                round(p, 526., y as f32, 80., 34., 5., [49, 71, 107, 255]);
+            }
+            text(p, font, label, 550, y + 23, 15., c.text);
+        }
+        text(
+            p,
+            font,
+            if minutes {
+                "Choose minutes"
+            } else {
+                "Choose the hour"
+            },
+            355,
+            193,
+            16.,
+            c.muted,
+        );
+    } else {
+        text(p, font, "Minutes or MM:SS", 40, 135, 17., c.muted);
+        text(
+            p,
+            font,
+            if q.is_empty() { "00:00" } else { q },
+            40,
+            203,
+            42.,
+            c.text,
+        );
+    }
+    round(p, 350., 221., 258., 48., 7., [57, 92, 148, 255]);
+    text(
+        p,
+        font,
+        if alarm { "Set alarm" } else { "Start timer" },
+        428,
+        252,
+        18.,
+        c.text,
+    );
+    for (i, row) in timers.iter().skip(1).take(4).enumerate() {
+        let y = 306 + i as i32 * 34;
+        text(p, font, row, 350, y, 15., c.muted);
+        text(p, font, "×", 582, y, 19., c.text);
+    }
 }

@@ -8,6 +8,7 @@ pub struct Device {
     pub adapter: OwnedObjectPath,
     pub connected: bool,
     pub paired: bool,
+    pub trusted: bool,
 }
 pub fn bluetooth() -> zbus::Result<Vec<Device>> {
     let c = Connection::system()?;
@@ -38,11 +39,12 @@ pub fn bluetooth() -> zbus::Result<Vec<Device>> {
                     adapter,
                     connected: get("Connected"),
                     paired: get("Paired"),
+                    trusted: get("Trusted"),
                 });
             }
         }
     }
-    out.sort_by_key(|d| d.label.to_lowercase());
+    out.sort_by_key(|d| (!d.connected, !d.paired, d.label.to_lowercase()));
     Ok(out)
 }
 pub fn bluetooth_action(d: &Device, pin: String) -> zbus::Result<()> {
@@ -394,7 +396,7 @@ impl Entry {
                 }
             ),
             Self::Bluetooth(d) => format!(
-                "{}  ·  {}",
+                "{}  ·  {}{}",
                 d.label,
                 if d.connected {
                     "Connected"
@@ -402,7 +404,8 @@ impl Entry {
                     "Paired"
                 } else {
                     "New device"
-                }
+                },
+                if d.trusted { "  ·  Trusted" } else { "" }
             ),
         }
     }
@@ -416,6 +419,8 @@ pub struct Menu {
     pub busy: bool,
 }
 pub enum Job {
+    KnownDevices,
+    Trust(Device),
     Scan(bool),
     Power(bool, bool),
     Forget(Entry),
@@ -425,6 +430,19 @@ pub enum Job {
 pub type Reply = Result<Vec<Entry>, String>;
 pub fn run(job: Job) -> Reply {
     match job {
+        Job::KnownDevices => bluetooth()
+            .map(|v| v.into_iter().map(Entry::Bluetooth).collect())
+            .map_err(|e| e.to_string()),
+        Job::Trust(d) => {
+            let c = Connection::system().map_err(|e| e.to_string())?;
+            Proxy::new(&c, "org.bluez", d.path.as_str(), "org.bluez.Device1")
+                .map_err(|e| e.to_string())?
+                .set_property("Trusted", !d.trusted)
+                .map_err(|e| e.to_string())?;
+            bluetooth()
+                .map(|v| v.into_iter().map(Entry::Bluetooth).collect())
+                .map_err(|e| e.to_string())
+        }
         Job::Power(bt, on) => {
             if bt {
                 bluetooth_power(on).map_err(|e| e.to_string())?;
@@ -435,7 +453,11 @@ pub fn run(job: Job) -> Reply {
                     .map_err(|e| e.to_string())?;
             }
             if on {
-                run(Job::Scan(bt))
+                run(if bt {
+                    Job::KnownDevices
+                } else {
+                    Job::Scan(false)
+                })
             } else {
                 Ok(vec![])
             }
@@ -807,4 +829,116 @@ fn host_wireless_read_only() {
         let profiles = saved_profiles(&c, &row.ssid).unwrap();
         eprintln!("Connected network saved profiles: {}", profiles.len());
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Radio {
+    pub on: Option<bool>,
+    pub label: String,
+}
+impl Radio {
+    fn from_names(on: bool, names: Vec<String>) -> Self {
+        let label = if !on {
+            "Off".into()
+        } else {
+            match names.len() {
+                0 => "Not connected".into(),
+                1 => names[0].clone(),
+                n => format!("{n} connected"),
+            }
+        };
+        Self {
+            on: Some(on),
+            label,
+        }
+    }
+}
+pub fn radios() -> [Radio; 2] {
+    let unavailable = || Radio {
+        on: None,
+        label: "Unavailable".into(),
+    };
+    let Ok(c) = Connection::system() else {
+        return [unavailable(), unavailable()];
+    };
+    let wifi = (|| -> zbus::Result<Radio> {
+        let on = Proxy::new(&c, NM, NM_PATH, NM)?.get_property::<bool>("WirelessEnabled")?;
+        let mut names = vec![];
+        if on {
+            for dev in wifi_devices(&c)? {
+                let ap: OwnedObjectPath = Proxy::new(
+                    &c,
+                    NM,
+                    dev.as_str(),
+                    "org.freedesktop.NetworkManager.Device.Wireless",
+                )?
+                .get_property("ActiveAccessPoint")?;
+                if ap.as_str() != "/" {
+                    let ssid: Vec<u8> = Proxy::new(
+                        &c,
+                        NM,
+                        ap.as_str(),
+                        "org.freedesktop.NetworkManager.AccessPoint",
+                    )?
+                    .get_property("Ssid")?;
+                    names.push(String::from_utf8_lossy(&ssid).into_owned());
+                }
+            }
+        }
+        Ok(Radio::from_names(on, names))
+    })()
+    .unwrap_or_else(|_| unavailable());
+    let bt = (|| -> zbus::Result<Radio> {
+        let objects: HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>> =
+            Proxy::new(&c, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager")?
+                .call("GetManagedObjects", &())?;
+        let mut on = None;
+        let mut names = vec![];
+        for obj in objects.values() {
+            if let Some(a) = obj.get("org.bluez.Adapter1") {
+                on = Some(
+                    on.unwrap_or(false)
+                        || a.get("Powered")
+                            .and_then(|v| bool::try_from(v).ok())
+                            .unwrap_or(false),
+                );
+            }
+            if let Some(d) = obj.get("org.bluez.Device1") {
+                if d.get("Connected").and_then(|v| bool::try_from(v).ok()) == Some(true) {
+                    names.push(
+                        d.get("Alias")
+                            .and_then(|v| <&str>::try_from(v).ok())
+                            .unwrap_or("Connected")
+                            .into(),
+                    );
+                }
+            }
+        }
+        Ok(on
+            .map(|on| Radio::from_names(on, names))
+            .unwrap_or_else(unavailable))
+    })()
+    .unwrap_or_else(|_| unavailable());
+    [wifi, bt]
+}
+impl Job {
+    pub fn bluetooth(&self) -> bool {
+        match self {
+            Self::Scan(b) | Self::Power(b, _) => *b,
+            Self::KnownDevices
+            | Self::Trust(_)
+            | Self::Connect(Entry::Bluetooth(_), _)
+            | Self::Forget(Entry::Bluetooth(_)) => true,
+            _ => false,
+        }
+    }
+}
+#[test]
+fn radio_summary() {
+    assert_eq!(Radio::from_names(true, vec!["Buds".into()]).label, "Buds");
+    assert_eq!(
+        Radio::from_names(true, vec!["A".into(), "B".into()]).label,
+        "2 connected"
+    );
+    assert_eq!(Radio::from_names(false, vec![]).label, "Off");
 }
