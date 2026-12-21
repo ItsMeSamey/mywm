@@ -289,32 +289,6 @@ mod tests {
     }
 }
 
-pub fn hit(x: f64, y: f64) -> Option<(usize, i32)> {
-    if !(12.0..628.0).contains(&x) || !(67.0..417.0).contains(&y) {
-        return None;
-    }
-    let i = ((y - 67.) / 35.) as usize;
-    Some((
-        i,
-        if x >= 580. {
-            1
-        } else if x >= 532. {
-            -1
-        } else {
-            0
-        },
-    ))
-}
-#[cfg(test)]
-#[test]
-fn settings_hit() {
-    assert_eq!(hit(600., 68.), Some((0, 1)));
-    assert_eq!(hit(550., 350.), Some((8, -1)));
-    assert_eq!(hit(100., 68.), Some((0, 0)));
-    assert_eq!(hit(600., 400.), Some((9, 1)));
-    assert_eq!(hit(600., 420.), None);
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DisplayConfig {
     pub width: i32,

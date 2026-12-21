@@ -731,6 +731,9 @@ impl MyWm {
                         Some(0x74) => self.type_pending = true,
                         Some(0x20000004) => self.move_workspace(10, true),
                         Some(0x73) => {
+                            if self.active_workspace != 10 && self.workspaces[10].is_empty() {
+                                return;
+                            }
                             let index = if self.active_workspace == 10 {
                                 self.special_return_workspace
                             } else {
@@ -1027,8 +1030,9 @@ impl MyWm {
                             self.menu.get_or_insert((String::new(), 0));
                             return;
                         }
-                        if let Some((i, d)) = crate::config::hit(x, y) {
-                            let i = i + self.settings_menu.unwrap_or(0).saturating_sub(9);
+                        if let Some((i, d)) =
+                            my_wm::ui::settings_hit(x, y, self.settings_menu.unwrap_or(0))
+                        {
                             if i >= self.settings_rows().len() {
                                 return;
                             }
@@ -1450,6 +1454,8 @@ impl MyWm {
                 .set_focus(self, None, SERIAL_COUNTER.next_serial());
             if follow {
                 self.switch_workspace(index);
+            } else if self.active_workspace == 10 && self.space.elements().next().is_none() {
+                self.switch_workspace(self.special_return_workspace);
             } else {
                 self.cycle_window();
             }
@@ -1537,16 +1543,14 @@ impl MyWm {
         }
         let mut cfg = self.input_config.clone();
         cfg.adjust(i, d);
-        match cfg.save() {
-            Ok(()) => {
-                self.input_config = cfg;
-                self.seat.get_keyboard().unwrap().change_repeat_info(
-                    self.input_config.repeat_rate,
-                    self.input_config.repeat_delay,
-                );
-            }
-            Err(e) => eprintln!("settings: {e}"),
+        self.input_config = cfg;
+        if matches!(i, 7 | 8) {
+            self.seat.get_keyboard().unwrap().change_repeat_info(
+                self.input_config.repeat_rate,
+                self.input_config.repeat_delay,
+            );
         }
+        let _ = self.config_writer.send(self.input_config.clone());
     }
 }
 

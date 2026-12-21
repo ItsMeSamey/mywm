@@ -61,6 +61,10 @@ impl XdgShellHandler for MyWm {
         }
         self.space.unmap_elem(&w);
         self.retile();
+        if !self.locked && self.active_workspace == 10 && self.space.elements().next().is_none() {
+            self.switch_workspace(self.special_return_workspace);
+            return;
+        }
         if focused && !self.locked {
             let next = self.space.elements().next_back().cloned();
             if let Some(next) = &next {

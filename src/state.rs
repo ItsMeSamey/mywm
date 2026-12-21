@@ -45,6 +45,7 @@ pub struct MyWm {
     pub display_request: Option<smithay::output::Mode>,
     pub display_scale_request: Option<f64>,
     pub display_rollback: Option<(smithay::output::Mode, f64, std::time::Instant)>,
+    pub config_writer: std::sync::mpsc::Sender<crate::config::InputConfig>,
     pub input_config: crate::config::InputConfig,
     pub start_time: std::time::Instant,
     pub socket_name: OsString,
@@ -165,6 +166,17 @@ impl MyWm {
 
         // Notify clients that we have a keyboard, for the sake of the example we assume that keyboard is always present.
         // You may want to track keyboard hot-plug in real compositor.
+        let (config_writer, pending) = std::sync::mpsc::channel::<crate::config::InputConfig>();
+        std::thread::spawn(move || {
+            while let Ok(mut cfg) = pending.recv() {
+                for newer in pending.try_iter() {
+                    cfg = newer;
+                }
+                if let Err(e) = cfg.save() {
+                    eprintln!("save input settings: {e}");
+                }
+            }
+        });
         let input_config = crate::config::InputConfig::load().unwrap_or_else(|e| {
             eprintln!("input config: {e}");
             Default::default()
@@ -509,6 +521,7 @@ impl MyWm {
             type_pending: false,
             previous_workspace: 0,
             special_return_workspace: 0,
+            config_writer,
             input_config,
             settings_menu: None,
             quick_panel: None,

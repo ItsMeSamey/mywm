@@ -154,6 +154,28 @@ pub fn font() -> Option<fontdue::Font> {
         fontdue::Font::from_bytes(std::fs::read(path).ok()?, fontdue::FontSettings::default()).ok()
     })
 }
+// Reuse grayscale glyphs across redraws. Bound the cache for large character sets.
+fn glyph(font: &fontdue::Font, ch: char, size: f32) -> (fontdue::Metrics, std::rc::Rc<[u8]>) {
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+    type Glyphs = HashMap<(usize, char, u32), (fontdue::Metrics, Rc<[u8]>)>;
+    thread_local! {static CACHE:RefCell<Glyphs>=RefCell::new(HashMap::new());}
+    CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        let key = (font.file_hash(), ch, size.to_bits());
+        if let Some(g) = map.get(&key) {
+            return g.clone();
+        }
+        let (m, mask) = font.rasterize(ch, size);
+        let g = (m, Rc::<[u8]>::from(mask));
+        if map.len() >= 768 {
+            map.clear();
+        }
+        if g.1.len() <= 4096 {
+            map.insert(key, g.clone());
+        }
+        g
+    })
+}
 fn text(
     p: &mut Pixmap,
     font: &fontdue::Font,
@@ -170,7 +192,10 @@ fn text(
     let width = p.width() as i32;
     let height = p.height() as i32;
     for ch in s.chars() {
-        let (m, mask) = font.rasterize(ch, size);
+        if pen >= width as f32 {
+            break;
+        }
+        let (m, mask) = glyph(font, ch, size);
         for y in 0..m.height {
             for x in 0..m.width {
                 let px = pen.round() as i32 + m.xmin + x as i32;
@@ -482,6 +507,48 @@ pub fn lock_panel(
 }
 
 /// Compact settings panel with separate labels, values and controls.
+pub const SETTINGS_PAGES: [usize; 4] = [0, 7, 15, 21];
+pub fn settings_page(i: usize) -> usize {
+    match i {
+        0..=6 => 0,
+        7..=14 => 1,
+        _ => 2,
+    }
+}
+pub fn settings_hit(x: f64, y: f64, selected: usize) -> Option<(usize, i32)> {
+    if (264.0..630.).contains(&x) && (9.0..41.).contains(&y) {
+        return Some((SETTINGS_PAGES[((x - 264.) / 122.) as usize], 0));
+    }
+    if !(12.0..628.).contains(&x) || y < 58. {
+        return None;
+    }
+    let page = settings_page(selected);
+    let row = SETTINGS_PAGES[page] + ((y - 58.) / 45.) as usize;
+    if row >= SETTINGS_PAGES[page + 1] {
+        return None;
+    }
+    Some((
+        row,
+        if (4..=6).contains(&row) {
+            1
+        } else if x >= 580. {
+            1
+        } else if x >= 532. {
+            -1
+        } else {
+            0
+        },
+    ))
+}
+#[test]
+fn page_hits() {
+    for i in 0..21 {
+        let y = 78. + 45. * (i - SETTINGS_PAGES[settings_page(i)]) as f64;
+        assert_eq!(settings_hit(600., y, i), Some((i, 1)));
+    }
+    assert_eq!(settings_hit(540., 23., 0), Some((15, 0)));
+    assert_eq!(settings_hit(100., 407., 0), None);
+}
 pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u32) -> Pixmap {
     let mut p = Pixmap::new(640 * scale, 456 * scale).unwrap();
     let bg = [23, 25, 30, 255];
@@ -494,28 +561,30 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
     symbol(&mut p, "back", 22., 25., accent);
     text(&mut p, font, "Apps", 38, 30, 15., accent);
     text(&mut p, font, "Settings", 104, 30, 20., fg);
-    let section = match selected {
-        0..=3 => "Pointer",
-        4..=6 => "Touchpad",
-        7..=8 => "Keyboard",
-        9..=11 => "Session",
-        12..=14 => "Media controls",
-        15..=17 => "Automation",
-        _ => "Display",
-    };
-    text(&mut p, font, section, 20, 50, 13., accent);
-    text(
-        &mut p,
-        font,
-        &format!("{:02} / {:02}", selected + 1, rows.len()),
-        552,
-        30,
-        14.,
-        muted,
-    );
-    round(&mut p, 20., 60., 600., 1., 0., border);
-    let offset = selected.saturating_sub(9);
-    for (i, row) in rows.iter().skip(offset).take(10).enumerate() {
+    let page = settings_page(selected);
+    for (i, label) in ["Input", "System", "Advanced"].iter().enumerate() {
+        let x = 264 + i as i32 * 122;
+        if i == page {
+            round(&mut p, x as f32, 9., 116., 32., 16., [53, 76, 115, 255]);
+        }
+        let width: f32 = label
+            .chars()
+            .map(|c| font.metrics(c, 14.).advance_width)
+            .sum();
+        text(
+            &mut p,
+            font,
+            label,
+            x + 58 - (width / 2.) as i32,
+            30,
+            14.,
+            if i == page { fg } else { muted },
+        );
+    }
+    let offset = SETTINGS_PAGES[page];
+    let end = SETTINGS_PAGES[page + 1].min(rows.len());
+    for (i, row) in rows.iter().enumerate().take(end).skip(offset) {
+        let i = i - offset;
         let (key, value) = row.split_once(" = ").unwrap_or((row, ""));
         let label = match key {
             "mouse_sensitivity" => "Mouse sensitivity",
@@ -538,16 +607,34 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
             "swipe_threshold" => "Swipe threshold",
             "display_mode" => "Resolution / refresh rate",
             "display_scale" => "Display scale",
-            "display_confirm" => "Keep display changes (Enter)",
+            "display_confirm" => "Keep display changes",
             _ => key,
         };
-        let y = 67 + i as i32 * 35;
+        let y = 58 + i as i32 * 45;
         let active = i + offset == selected;
-        if active {
-            round(&mut p, 12., y as f32, 616., 33., 4., [38, 47, 63, 255]);
-            round(&mut p, 12., y as f32 + 4., 3., 25., 1., accent);
-        }
-        text(&mut p, font, label, 24, y + 22, 15., fg);
+        round(
+            &mut p,
+            12.,
+            y as f32,
+            616.,
+            42.,
+            9.,
+            if active {
+                [42, 59, 85, 255]
+            } else {
+                [36, 39, 47, 255]
+            },
+        );
+        let y = y + 5;
+        text(
+            &mut p,
+            font,
+            label,
+            26,
+            y + 22,
+            15.,
+            if active { accent } else { fg },
+        );
         if value == "true" || value == "false" {
             let on = value == "true";
             round(
@@ -595,7 +682,11 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
                 &mut p,
                 font,
                 &value,
-                if key == "display_mode" { 340 } else { 430 },
+                512 - value
+                    .chars()
+                    .map(|c| font.metrics(c, 15.).advance_width)
+                    .sum::<f32>()
+                    .ceil() as i32,
                 y + 22,
                 15.,
                 fg,
@@ -622,7 +713,7 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
         if rows.iter().any(|r| r.starts_with("display_confirm")) {
             "Confirm display"
         } else {
-            "Input auto-saved"
+            "Auto-save"
         },
         500,
         444,
