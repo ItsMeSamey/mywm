@@ -30,6 +30,8 @@ impl Theme {
 pub struct Notice {
     #[serde(default)]
     pub app: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<std::sync::Arc<Vec<u8>>>,
     pub id: u64,
     pub title: String,
     pub body: String,
@@ -45,6 +47,7 @@ impl Notifications {
         self.next = self.next.checked_add(1).expect("notification ID exhausted");
         self.active.push(Notice {
             app: String::new(),
+            image: None,
             id: self.next,
             title,
             body,
@@ -57,7 +60,9 @@ impl Notifications {
             .active
             .iter()
             .chain(&self.history)
-            .map(|n| n.title.len() + n.body.len())
+            .map(|n| {
+                n.title.len() + n.body.len() + n.app.len() + n.image.as_ref().map_or(0, |v| v.len())
+            })
             .sum();
         while self.active.len() + self.history.len() > HISTORY_COUNT || bytes > HISTORY_BYTES {
             let n = if !self.history.is_empty() {
@@ -65,7 +70,10 @@ impl Notifications {
             } else {
                 self.active.remove(0)
             };
-            bytes -= n.title.len() + n.body.len();
+            bytes -= n.title.len()
+                + n.body.len()
+                + n.app.len()
+                + n.image.as_ref().map_or(0, |v| v.len());
         }
     }
     pub fn dismiss(&mut self, id: u64) -> bool {
@@ -237,6 +245,7 @@ mod retention_tests {
         n.active = (0..HISTORY_COUNT + 1)
             .map(|i| Notice {
                 app: String::new(),
+                image: None,
                 id: i as u64,
                 title: "a".into(),
                 body: "b".into(),

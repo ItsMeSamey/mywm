@@ -97,6 +97,7 @@ pub struct MyWm {
     pub cursor_activity: Option<std::time::Instant>,
     pub last_activity: std::time::Instant,
     pub screenshot: bool,
+    pub full_shots: usize,
     pub selecting: bool,
     pub frozen: Option<(
         Vec<u8>,
@@ -107,7 +108,8 @@ pub struct MyWm {
     pub selection_pointer: Option<Point<f64, Logical>>,
     pub selection_drag: Option<my_wm::capture::Drag>,
     pub capture_flash: Option<std::time::Instant>,
-    pub capture_jobs: std::sync::mpsc::SyncSender<(Vec<u8>, u32, u32)>,
+    pub pending_frame: Option<my_wm::capture::Frame>,
+    pub capture_jobs: std::sync::mpsc::SyncSender<my_wm::capture::Frame>,
     pub selection_start: Option<Point<f64, Logical>>,
     pub selection_end: Option<Point<f64, Logical>>,
     pub capture_region: Option<(Point<f64, Logical>, Point<f64, Logical>)>,
@@ -263,15 +265,19 @@ impl MyWm {
         let writer = my_wm::storage::state_path("clipboard-blobs")
             .ok()
             .map(my_wm::storage::ClipboardWriter::new);
-        let (capture_jobs, jobs) = std::sync::mpsc::sync_channel::<(Vec<u8>, u32, u32)>(2);
+        // Group key presses that land on the same frame. Keep raw 4K frames bounded.
+        let (capture_jobs, jobs) = std::sync::mpsc::sync_channel::<my_wm::capture::Frame>(2);
         std::thread::spawn(move || {
-            while let Ok((rgb, w, h)) = jobs.recv() {
-                match my_wm::capture::encode_rgb(&rgb, w, h).and_then(|png| {
-                    let p = my_wm::capture::save_png(&png)?;
-                    eprintln!("Screenshot: {}", p.display());
-                    Ok(png)
-                }) {
+            while let Ok(frame) = jobs.recv() {
+                let count = frame.copies;
+                match frame.encode() {
                     Ok(png) => {
+                        for _ in 0..count {
+                            match my_wm::capture::save_png(&png) {
+                                Ok(p) => eprintln!("Screenshot: {}", p.display()),
+                                Err(e) => eprintln!("Screenshot save: {e}"),
+                            }
+                        }
                         let _ = screenshot_tx.send(png);
                     }
                     Err(e) => eprintln!("Screenshot: {e}"),
@@ -646,11 +652,13 @@ impl MyWm {
             cursor_activity: Some(std::time::Instant::now()),
             last_activity: std::time::Instant::now(),
             screenshot: false,
+            full_shots: 0,
             selecting: false,
             frozen: None,
             selection_pointer: None,
             selection_drag: None,
             capture_flash: None,
+            pending_frame: None,
             capture_jobs,
             selection_start: None,
             selection_end: None,

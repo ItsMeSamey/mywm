@@ -25,7 +25,11 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let mut file = tempfile::Builder::new()
         .prefix(".history-")
         .tempfile_in(parent)?;
-    serde_json::to_writer(&mut file, value).map_err(io::Error::other)?;
+    {
+        let mut buffer = io::BufWriter::new(&mut file);
+        serde_json::to_writer(&mut buffer, value).map_err(io::Error::other)?;
+        buffer.flush()?;
+    }
     file.flush()?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
@@ -241,28 +245,33 @@ pub fn load_clipboard_blobs(path: &Path) -> io::Result<crate::policy::Clipboard>
     Ok(c)
 }
 /// One writer with at most one pending snapshot; shutdown drains the queue.
-pub struct ClipboardWriter {
-    pending: std::sync::Arc<(
-        std::sync::Mutex<(Option<crate::policy::Clipboard>, bool)>,
-        std::sync::Condvar,
-    )>,
+pub struct SnapshotWriter<T> {
+    pending: std::sync::Arc<(std::sync::Mutex<(Option<T>, bool)>, std::sync::Condvar)>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
+pub type ClipboardWriter = SnapshotWriter<crate::policy::Clipboard>;
 impl ClipboardWriter {
     pub fn new(path: std::path::PathBuf) -> Self {
+        Self::start(move || {
+            let mut store = BlobStore::open(&path);
+            move |c: &crate::policy::Clipboard| match &mut store {
+                Ok(s) => s.commit(&path, c),
+                Err(e) => Err(io::Error::other(e.to_string())),
+            }
+        })
+    }
+}
+impl<T: Clone + Send + 'static> SnapshotWriter<T> {
+    pub fn start<F: FnMut(&T) -> io::Result<()>>(
+        init: impl FnOnce() -> F + Send + 'static,
+    ) -> Self {
         let pending = std::sync::Arc::new((
-            std::sync::Mutex::new((None::<crate::policy::Clipboard>, false)),
+            std::sync::Mutex::new((None::<T>, false)),
             std::sync::Condvar::new(),
         ));
         let shared = pending.clone();
         let worker = std::thread::spawn(move || {
-            let mut store = match BlobStore::open(&path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("clipboard store unavailable: {e}");
-                    return;
-                }
-            };
+            let mut write = init();
             loop {
                 let (lock, cv) = &*shared;
                 let mut slot = lock.lock().unwrap();
@@ -273,8 +282,8 @@ impl ClipboardWriter {
                     break;
                 };
                 drop(slot);
-                if let Err(e) = store.commit(&path, &c) {
-                    eprintln!("clipboard save: {e}");
+                if let Err(e) = write(&c) {
+                    eprintln!("snapshot save: {e}");
                 }
             }
         });
@@ -283,13 +292,13 @@ impl ClipboardWriter {
             worker: Some(worker),
         }
     }
-    pub fn submit(&self, c: &crate::policy::Clipboard) {
+    pub fn submit(&self, c: &T) {
         let (lock, cv) = &*self.pending;
         lock.lock().unwrap().0 = Some(c.clone());
         cv.notify_one();
     }
 }
-impl Drop for ClipboardWriter {
+impl<T> Drop for SnapshotWriter<T> {
     fn drop(&mut self) {
         let (lock, cv) = &*self.pending;
         lock.lock().unwrap().1 = true;

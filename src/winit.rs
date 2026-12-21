@@ -79,6 +79,7 @@ pub fn init_winit(
                         state.frozen = None;
                         state.selecting = false;
                         state.screenshot = false;
+                        state.full_shots = 0;
                     }
                     output.change_current_state(
                         Some(Mode {

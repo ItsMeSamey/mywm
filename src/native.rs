@@ -222,6 +222,7 @@ impl Native {
                 state.selecting = false;
                 state.frozen = None;
                 state.screenshot = false;
+                state.full_shots = 0;
                 for w in state.space.elements() {
                     if let Some(t) = w.toplevel() {
                         state.update_surface_scale(t.wl_surface());
@@ -252,7 +253,7 @@ impl Native {
                 .is_some_and(|(_, _, until)| until > std::time::Instant::now())
             {
                 regions.push(smithay::utils::Rectangle::new(
-                    ((size.w - 240) / 2, size.h - 48).into(),
+                    ((size.w - 240) / 2, 12).into(),
                     (240, 36).into(),
                 ));
             }

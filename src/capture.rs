@@ -59,7 +59,7 @@ pub fn encode_rgb(rgb: &[u8], w: u32, h: u32) -> io::Result<Vec<u8>> {
         let mut enc = png::Encoder::new(&mut out, w, h);
         enc.set_color(png::ColorType::Rgb);
         enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Balanced);
+        enc.set_compression(png::Compression::Fast);
         let mut writer = enc.write_header().map_err(io::Error::other)?;
         writer.write_image_data(rgb).map_err(io::Error::other)?;
         writer.finish().map_err(io::Error::other)?;
@@ -239,5 +239,22 @@ mod frozen_tests {
             crop_rgb(&snapshot, 2, 2, false, (1, 0, 1, 2)).unwrap(),
             vec![0, 255, 0, 255, 255, 255]
         );
+    }
+}
+
+pub struct Frame {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub flipped: bool,
+    pub crop: (u32, u32, u32, u32),
+    pub copies: usize,
+}
+impl Frame {
+    pub fn encode(self) -> io::Result<Vec<u8>> {
+        let (_, _, w, h) = self.crop;
+        let rgb = crop_rgb(&self.rgba, self.width, self.height, self.flipped, self.crop)?;
+        drop(self.rgba);
+        encode_rgb(&rgb, w, h)
     }
 }

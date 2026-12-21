@@ -34,6 +34,8 @@ impl SessionLockHandler for MyWm {
         self.selecting = false;
         self.frozen = None;
         self.screenshot = false;
+        self.full_shots = 0;
+        self.pending_frame = None;
         self.capture_flash = None;
         self.selection_drag = None;
         self.capture_region = None;
@@ -107,6 +109,8 @@ impl MyWm {
         self.selecting = false;
         self.frozen = None;
         self.screenshot = false;
+        self.full_shots = 0;
+        self.pending_frame = None;
         self.capture_flash = None;
         self.selection_drag = None;
         self.capture_region = None;

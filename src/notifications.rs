@@ -8,7 +8,7 @@ use zbus::{blocking::Connection, fdo, zvariant::OwnedValue};
 #[derive(Clone)]
 pub struct NotificationService {
     state: Arc<Mutex<Notifications>>,
-    path: PathBuf,
+    writer: Arc<storage::SnapshotWriter<Notifications>>,
 }
 impl NotificationService {
     pub fn new(path: PathBuf) -> std::io::Result<Self> {
@@ -16,7 +16,9 @@ impl NotificationService {
         state.prune();
         Ok(Self {
             state: Arc::new(Mutex::new(state)),
-            path,
+            writer: Arc::new(storage::SnapshotWriter::start(move || {
+                move |n: &Notifications| storage::save(&path, n)
+            })),
         })
     }
     pub fn visible(
@@ -77,9 +79,18 @@ impl NotificationService {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = state.clone();
         next.push(title.into(), body.into());
-        crate::storage::save(&self.path, &next)?;
+        self.writer.submit(&next);
         *state = next;
         Ok(())
+    }
+    pub fn image(&self, id: u64) -> Option<Arc<Vec<u8>>> {
+        let s = self.state.try_lock().ok()?;
+        s.active
+            .iter()
+            .chain(&s.history)
+            .find(|n| n.id == id)?
+            .image
+            .clone()
     }
     pub fn active_count(&self) -> usize {
         self.state.try_lock().map_or(0, |s| s.active.len())
@@ -109,7 +120,7 @@ impl NotificationService {
         if !next.dismiss(id) {
             return Ok(false);
         }
-        storage::save(&self.path, &next)?;
+        self.writer.submit(&next);
         *state = next;
         Ok(true)
     }
@@ -123,7 +134,7 @@ impl NotificationService {
 #[zbus::interface(name = "org.freedesktop.Notifications")]
 impl NotificationService {
     fn get_capabilities(&self) -> Vec<&str> {
-        vec!["body", "persistence"]
+        vec!["body", "persistence", "icon-static"]
     }
     fn get_server_information(&self) -> (&str, &str, &str, &str) {
         ("my-wm", "my-wm", env!("CARGO_PKG_VERSION"), "1.2")
@@ -140,7 +151,8 @@ impl NotificationService {
         hints: std::collections::HashMap<String, OwnedValue>,
         expire_timeout: i32,
     ) -> fdo::Result<u32> {
-        let _ = (replaces_id, app_icon, actions, hints, expire_timeout);
+        let _ = (actions, expire_timeout);
+        let image = notification_image(&app_icon, &hints).map(Arc::new);
         let mut state = self
             .state
             .lock()
@@ -156,6 +168,7 @@ impl NotificationService {
             .iter_mut()
             .find(|n| n.id == u64::from(replaces_id) && n.app == app)
         {
+            n.image = image;
             n.title = summary;
             n.body = body;
             replaces_id
@@ -164,11 +177,12 @@ impl NotificationService {
                 .map_err(|_| fdo::Error::Failed("ID exhausted".into()))?;
             if let Some(n) = next.active.last_mut().filter(|n| n.id == u64::from(id)) {
                 n.app = app;
+                n.image = image;
             }
             id
         };
         next.prune();
-        storage::save(&self.path, &next).map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        self.writer.submit(&next);
         *state = next;
         Ok(id)
     }
@@ -199,7 +213,84 @@ fn lock_senders_exclude_contents_and_closed_notifications() {
     let id = post(0);
     assert_eq!(post(id), id);
     assert_eq!(service.active_count(), 1);
-    assert_eq!(NotificationService::new(path).unwrap().senders(), ["Mail"]);
+    drop(service);
+    let service = NotificationService::new(path).unwrap();
+    assert_eq!(service.senders(), ["Mail"]);
     service.close_notification(id);
     assert!(service.senders().is_empty());
+}
+
+type ImageData = (i32, i32, i32, bool, i32, i32, Vec<u8>);
+fn inline_png((w, h, stride, alpha, bits, channels, data): ImageData) -> Option<Vec<u8>> {
+    if !(1..=4096).contains(&w)
+        || !(1..=4096).contains(&h)
+        || bits != 8
+        || channels != if alpha { 4 } else { 3 }
+        || stride < w * channels
+    {
+        return None;
+    }
+    let row = (w * channels) as usize;
+    let stride = stride as usize;
+    if (h as usize - 1).checked_mul(stride)?.checked_add(row)? > data.len() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut bytes, w as u32, h as u32);
+        enc.set_color(if alpha {
+            png::ColorType::Rgba
+        } else {
+            png::ColorType::Rgb
+        });
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header().ok()?;
+        let packed = data
+            .chunks(stride)
+            .take(h as usize)
+            .flat_map(|r| r[..row].iter().copied())
+            .collect::<Vec<_>>();
+        writer.write_image_data(&packed).ok()?;
+        writer.finish().ok()?;
+    }
+    Some(bytes)
+}
+fn notification_image(
+    icon: &str,
+    hints: &std::collections::HashMap<String, OwnedValue>,
+) -> Option<Vec<u8>> {
+    for name in ["image-data", "image_data", "icon_data"] {
+        if let Some(data) = hints
+            .get(name)
+            .and_then(|v| v.try_clone().ok())
+            .and_then(|v| ImageData::try_from(v).ok())
+        {
+            if let Some(bytes) = inline_png(data) {
+                return Some(bytes);
+            }
+        }
+    }
+    let name = ["image-path", "image_path"]
+        .iter()
+        .find_map(|k| hints.get(*k).and_then(|v| <&str>::try_from(v).ok()))
+        .unwrap_or(icon);
+    let name = name.strip_prefix("file://").unwrap_or(name);
+    if name.is_empty() {
+        return None;
+    }
+    if name.starts_with('/') {
+        let meta = std::fs::metadata(name).ok()?;
+        if !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
+            return None;
+        }
+    }
+    let pix = crate::launcher::cached_icon(name, 128)?;
+    pix.encode_png().ok()
+}
+#[test]
+fn notification_image_stride() {
+    let png = inline_png((1, 2, 4, false, 8, 3, vec![255, 0, 0, 9, 0, 255, 0])).unwrap();
+    let pix = tiny_skia::Pixmap::decode_png(&png).unwrap();
+    assert_eq!(pix.data(), [255, 0, 0, 255, 0, 255, 0, 255]);
+    assert!(inline_png((2, 2, 4, true, 8, 4, vec![0; 8])).is_none());
 }

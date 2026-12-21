@@ -149,6 +149,9 @@ impl MyWm {
                     serial,
                     time,
                     |state, modifiers, key| {
+                        if state.type_pending && modifiers.logo {
+                            return FilterResult::Intercept(0);
+                        }
                         // XKB inet maps F13/F14 to Tools and Launch5 on this layout.
                         let sym = if mapped == 191 {
                             0xffca
@@ -249,6 +252,9 @@ impl MyWm {
                     return;
                 }
                 if event.state() == smithay::backend::input::KeyState::Pressed {
+                    if self.type_pending {
+                        return;
+                    }
                     if shortcut == Some(0x20000005) {
                         self.panel_drag = None;
                         if self.settings_menu.is_some() {
@@ -272,6 +278,10 @@ impl MyWm {
                         self.logout_confirm = false;
                         if !open {
                             self.running_offset = 0;
+                            if self.notices.as_ref().is_some_and(|s| s.active_count() > 0) {
+                                self.history_notifications = true;
+                                self.history_offset = 0;
+                            }
                             self.menu.get_or_insert((String::new(), 0));
                             self.quick_panel = Some(0);
                             let _ = self.refresh_apps.try_send(());
@@ -290,6 +300,9 @@ impl MyWm {
                     }
                     if matches!(shortcut, Some(0x20000001 | 0x20000002)) {
                         self.frozen = None;
+                        if shortcut == Some(0x20000002) {
+                            self.full_shots = self.full_shots.saturating_add(1);
+                        }
                         let region = if shortcut == Some(0x20000001) {
                             self.space
                                 .elements()
@@ -318,6 +331,9 @@ impl MyWm {
                         return;
                     }
                     if shortcut == Some(0xff61) {
+                        if self.screenshot {
+                            return;
+                        }
                         self.frozen = None;
                         self.selecting = true;
                         self.selection_start = None;

@@ -77,6 +77,14 @@ pub fn overlays(
     cursor: bool,
     tint: bool,
 ) -> Vec<MemoryRenderBufferRenderElement<GlesRenderer>> {
+    if let Some(frame) = state.pending_frame.take() {
+        if let Err(std::sync::mpsc::TrySendError::Full(frame)) = state.capture_jobs.try_send(frame)
+        {
+            state.pending_frame = Some(frame);
+        } else {
+            state.capture_flash = Some(std::time::Instant::now());
+        }
+    }
     LOCK_CACHE.with(|c| *c.borrow_mut() = None);
     if !state.submenu_open() {
         SUBMENU.with(|c| *c.borrow_mut() = None);
@@ -302,7 +310,13 @@ pub fn overlays(
                     svc.search_visible(offset, n, true, "")
                         .1
                         .into_iter()
-                        .map(|(_, a, b, _)| (a, b))
+                        .enumerate()
+                        .map(|(i, (id, a, b, _))| {
+                            if let Some(slot) = svc.image(id).and_then(|v| preview(&v)) {
+                                images.push((i, slot));
+                            }
+                            (a, b)
+                        })
                         .collect()
                 })
                 .unwrap_or_default()
@@ -358,7 +372,7 @@ pub fn overlays(
                             ..Default::default()
                         },
                         tiny_skia::Transform::from_scale(f, f).post_translate(
-                            330. * raster as f32,
+                            (if notifications { 304. } else { 330. }) * raster as f32,
                             (57 + 54 * i) as f32 * raster as f32,
                         ),
                         None,
@@ -373,7 +387,12 @@ pub fn overlays(
             let clock = region(1, (vec![(time, String::new())], false, raster, 64), |k| {
                 my_wm::ui::header(font, raster, &[k.0[0].0.clone()], true)
             });
-            regions.push((clock, size.w as f64 / 2. - 200. * fit, 0., 64.));
+            if !state
+                .osd
+                .is_some_and(|(_, _, until)| until > std::time::Instant::now())
+            {
+                regions.push((clock, size.w as f64 / 2. - 200. * fit, 0., 64.));
+            }
             let names = state
                 .running_windows()
                 .into_iter()
@@ -650,16 +669,20 @@ pub fn overlays(
                 ),
                 (sx.round() as i32, sy.round() as i32),
             )]
+        } else if drawer_open(state) {
+            vec![]
         } else {
             service
                 .visible(0, ((size.h - 8).max(0) / 72) as usize, false)
                 .1
                 .into_iter()
                 .enumerate()
-                .map(|(i, (_, title, body, _))| {
+                .map(|(i, (id, title, body, _))| {
+                    let slot = service.image(id).and_then(|v| preview(&v));
+                    let img = slot.as_ref().and_then(|s| s.get()).and_then(|v| v.as_ref());
                     (
                         pixels(
-                            my_wm::ui::notice(theme, &title, &body, font, raster),
+                            my_wm::ui::notice(theme, &title, &body, font, raster, img),
                             raster,
                         ),
                         (size.w - 328, 8 + i as i32 * 72),
@@ -713,17 +736,14 @@ pub fn overlays(
             });
             if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
-                (
-                    ((size.w - 240) / 2) as f64 * scale,
-                    (size.h - 48) as f64 * scale,
-                ),
+                (((size.w - 240) / 2) as f64 * scale, 12. * scale),
                 &buffer,
                 None,
                 None,
                 None,
                 Kind::Unspecified,
             ) {
-                overlays.push(element);
+                overlays.insert(0, element);
             }
         } else {
             state.osd = None;
@@ -854,8 +874,9 @@ pub fn overlays(
         if t >= 1. {
             state.capture_flash = None;
         } else {
-            let a = ((1. - t) * 100.) as u8;
-            let color = [a, a, a, a];
+            // A short, fading shutter mark keeps dark screens dark.
+            let a = ((1. - t).powi(2) * 164.) as u8;
+            let color = [a / 2, a - a / 4, a, a];
             let buffer = MemoryRenderBuffer::from_slice(
                 &color,
                 smithay::backend::allocator::Fourcc::Abgr8888,
@@ -864,13 +885,14 @@ pub fn overlays(
                 Transform::Normal,
                 None,
             );
+            let width = 96 + (t * 64.) as i32;
             if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
-                (0., 0.),
+                (((size.w - width) / 2) as f64 * scale, 6. * scale),
                 &buffer,
                 None,
                 Some(Rectangle::from_size((1., 1.).into())),
-                Some(size),
+                Some((width, 3).into()),
                 Kind::Unspecified,
             ) {
                 overlays.insert(0, e);
@@ -961,7 +983,7 @@ pub fn capture(
         }
         return;
     }
-    if std::mem::take(&mut state.screenshot) {
+    if state.pending_frame.is_none() && std::mem::take(&mut state.screenshot) {
         let physical = backend_size_for_capture;
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             let crop = state.capture_region.take().and_then(|(a, b)| {
@@ -975,14 +997,19 @@ pub fn capture(
                     physical.h as u32,
                 )
             });
-            if let Some((rgba, fw, fh, _)) = state.frozen.take() {
-                if let Some((x, y, w, h)) = crop {
-                    let rgb = my_wm::capture::crop_rgb(&rgba, fw, fh, false, (x, y, w, h))?;
-                    state.capture_jobs.try_send((rgb, w, h))?;
-                }
+            let Some((x, y, w, h)) = crop else {
                 return Ok(());
-            }
-            if let Some((x, y, w, h)) = crop {
+            };
+            let frame = if let Some((rgba, fw, fh, _)) = state.frozen.take() {
+                my_wm::capture::Frame {
+                    rgba,
+                    width: fw,
+                    height: fh,
+                    flipped: false,
+                    crop: (x, y, w, h),
+                    copies: 1,
+                }
+            } else {
                 let mapping = renderer.copy_framebuffer(
                     framebuffer,
                     Rectangle::new(
@@ -1000,12 +1027,26 @@ pub fn capture(
                     smithay::backend::allocator::Fourcc::Abgr8888,
                 )?;
                 let flipped = mapping.flipped() ^ native;
-                let bytes = renderer.map_texture(&mapping)?;
-                let rgb = my_wm::capture::crop_rgb(bytes, w, h, flipped, (0, 0, w, h))?;
-                state.capture_jobs.try_send((rgb, w, h))?;
-                if w == physical.w as u32 && h == physical.h as u32 {
+                let rgba = renderer.map_texture(&mapping)?.to_vec();
+                my_wm::capture::Frame {
+                    rgba,
+                    width: w,
+                    height: h,
+                    flipped,
+                    crop: (0, 0, w, h),
+                    copies: state.full_shots.max(1),
+                }
+            };
+            match state.capture_jobs.try_send(frame) {
+                Ok(()) => {
+                    state.full_shots = 0;
                     state.capture_flash = Some(std::time::Instant::now());
                 }
+                Err(std::sync::mpsc::TrySendError::Full(frame)) => {
+                    state.full_shots = 0;
+                    state.pending_frame = Some(frame);
+                }
+                Err(e) => return Err(e.into()),
             }
             Ok(())
         })();

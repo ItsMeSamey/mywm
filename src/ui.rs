@@ -467,15 +467,39 @@ mod tests {
     }
 }
 
-pub fn notice(theme: Theme, title: &str, body: &str, font: &fontdue::Font, scale: u32) -> Pixmap {
+pub fn notice(
+    theme: Theme,
+    title: &str,
+    body: &str,
+    font: &fontdue::Font,
+    scale: u32,
+    img: Option<&Pixmap>,
+) -> Pixmap {
     let mut p = Pixmap::new(320 * scale, 64 * scale).unwrap();
     let c = Palette::new(theme);
     round(&mut p, 0., 0., 320., 64., 8., c.panel);
     round(&mut p, 8., 10., 3., 44., 1.5, c.accent);
+    let width = if let Some(img) = img {
+        let f = 48. * scale as f32 / img.width() as f32;
+        p.draw_pixmap(
+            0,
+            0,
+            img.as_ref(),
+            &tiny_skia::PixmapPaint {
+                quality: tiny_skia::FilterQuality::Bilinear,
+                ..Default::default()
+            },
+            Transform::from_scale(f, f).post_translate(262. * scale as f32, 8. * scale as f32),
+            None,
+        );
+        232.
+    } else {
+        288.
+    };
     text(
         &mut p,
         font,
-        &title.chars().take(35).collect::<String>(),
+        &short(font, title, 16., width),
         19,
         25,
         16.,
@@ -484,7 +508,7 @@ pub fn notice(theme: Theme, title: &str, body: &str, font: &fontdue::Font, scale
     text(
         &mut p,
         font,
-        &body.chars().take(42).collect::<String>(),
+        &short(font, body, 13., width),
         19,
         45,
         13.,
@@ -1305,7 +1329,7 @@ pub fn history_panel(
         text(
             &mut p,
             font,
-            &short(font, label, 15., 342.),
+            &short(font, label, 15., if notifications { 276. } else { 302. }),
             20,
             y + 21,
             15.,
@@ -1314,7 +1338,7 @@ pub fn history_panel(
         text(
             &mut p,
             font,
-            &short(font, body, 13., 340.),
+            &short(font, body, 13., if notifications { 276. } else { 302. }),
             20,
             y + 41,
             13.,
