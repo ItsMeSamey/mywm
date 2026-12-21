@@ -367,235 +367,8 @@ impl MyWm {
                         }
                         return;
                     }
-                    if let Some(selected) = self.clipboard_menu.as_mut() {
-                        match shortcut {
-                            Some(0xff1b) => self.clipboard_menu = None,
-                            Some(0xff52) => *selected = selected.saturating_sub(1),
-                            Some(0xff54) => {
-                                *selected = (*selected + 1).min(
-                                    self.clipboard
-                                        .matching(&self.history_query)
-                                        .len()
-                                        .saturating_sub(1),
-                                )
-                            }
-                            Some(0xff0d) => {
-                                if let Some(index) = self
-                                    .clipboard
-                                    .matching(&self.history_query)
-                                    .get(*selected)
-                                    .copied()
-                                {
-                                    if let Some(bytes) = self.clipboard.history.get(index).cloned()
-                                    {
-                                        self.clipboard_generation =
-                                            self.clipboard_generation.wrapping_add(1);
-                                        self.current_clipboard =
-                                            Some((bytes.clone(), self.clipboard.is_image(index)));
-                                        smithay::wayland::selection::data_device::set_data_device_selection(&self.display_handle, &self.seat, if self.clipboard.is_image(index){vec!["image/png".into()]}else{vec!["text/plain;charset=utf-8".into(), "text/plain".into()]}, bytes.as_ref().clone());
-                                    }
-                                }
-                                self.clipboard_menu = None;
-                            }
-                            Some(0xff08) => {
-                                self.history_query.pop();
-                                *selected = 0;
-                            }
-                            Some(n @ 32..=126) => {
-                                if self.history_query.len() < 128 {
-                                    self.history_query.push(char::from_u32(n).unwrap());
-                                    *selected = 0;
-                                }
-                            }
-                            _ => {}
-                        }
-                        return;
-                    }
-                    if self.notice_history {
-                        match shortcut {
-                            Some(0xff1b) => self.notice_history = false,
-                            Some(0xff52) => {
-                                self.notice_selected = self.notice_selected.saturating_sub(1)
-                            }
-                            Some(0xff54) => {
-                                if let Some(service) = &self.notices {
-                                    self.notice_selected = (self.notice_selected + 1).min(
-                                        service
-                                            .search_visible(0, 0, true, &self.history_query)
-                                            .0
-                                            .saturating_sub(1),
-                                    );
-                                }
-                            }
-                            Some(0xff0d) => {
-                                if let Some(service) = &self.notices {
-                                    if let Some((id, _, _, true)) = service
-                                        .search_visible(
-                                            self.notice_selected,
-                                            1,
-                                            true,
-                                            &self.history_query,
-                                        )
-                                        .1
-                                        .first()
-                                    {
-                                        if let Err(e) = service.dismiss(*id) {
-                                            eprintln!("{e}");
-                                        }
-                                    }
-                                }
-                            }
-                            Some(0xff08) => {
-                                self.history_query.pop();
-                                self.notice_selected = 0;
-                            }
-                            Some(n @ 32..=126) => {
-                                if self.history_query.len() < 128 {
-                                    self.history_query.push(char::from_u32(n).unwrap());
-                                    self.notice_selected = 0;
-                                }
-                            }
-                            _ => {}
-                        }
-                        return;
-                    }
-                    if let Some(m) = self.wireless_menu.as_mut() {
-                        if m.busy && shortcut != Some(0xff1b) {
-                            return;
-                        }
-                        match shortcut {
-                            Some(0xff1b) => {
-                                if m.password.take().is_none() {
-                                    self.wireless_menu = None;
-                                }
-                            }
-                            Some(0xffc3) | Some(0xffc4) if m.password.is_none() => {
-                                m.busy = self
-                                    .wireless_jobs
-                                    .try_send(crate::wireless::Job::Power(
-                                        m.bluetooth,
-                                        shortcut == Some(0xffc3),
-                                    ))
-                                    .is_ok();
-                            }
-                            Some(0xffff) if m.password.is_none() => {
-                                if let Some(e) = m.rows.get(m.selected).cloned() {
-                                    m.busy = self
-                                        .wireless_jobs
-                                        .try_send(crate::wireless::Job::Forget(e))
-                                        .is_ok();
-                                }
-                            }
-                            Some(0xffc5) if m.password.is_none() => {
-                                if let Some(crate::wireless::Entry::Wifi(s)) =
-                                    m.rows.get(m.selected).cloned()
-                                {
-                                    m.busy = self
-                                        .wireless_jobs
-                                        .try_send(crate::wireless::Job::DisconnectWifi(s.ssid))
-                                        .is_ok();
-                                }
-                            }
-                            Some(0xffc2) if m.password.is_none() => {
-                                m.busy = self
-                                    .wireless_jobs
-                                    .try_send(crate::wireless::Job::Scan(m.bluetooth))
-                                    .is_ok();
-                            }
-                            Some(0xff52) if m.password.is_none() => {
-                                m.selected = m.selected.saturating_sub(1)
-                            }
-                            Some(0xff54) if m.password.is_none() => {
-                                m.selected = (m.selected + 1).min(m.rows.len().saturating_sub(1))
-                            }
-                            Some(0xff0d) => {
-                                if let Some(e) = m.rows.get(m.selected).cloned() {
-                                    if (matches!(&e, crate::wireless::Entry::Wifi(w) if w.secured && !w.connected)
-                                        || matches!(&e,crate::wireless::Entry::Bluetooth(d) if !d.paired))
-                                        && m.password.is_none()
-                                    {
-                                        m.password = Some(String::new());
-                                    } else {
-                                        m.busy = self
-                                            .wireless_jobs
-                                            .try_send(crate::wireless::Job::Connect(
-                                                e,
-                                                m.password.take().unwrap_or_default(),
-                                            ))
-                                            .is_ok();
-                                    }
-                                }
-                            }
-                            Some(0xff08) => {
-                                if let Some(p) = m.password.as_mut() {
-                                    p.pop();
-                                }
-                            }
-                            Some(n) => {
-                                if let Some(p) = m.password.as_mut() {
-                                    if let Some(ch) = char::from_u32(
-                                        smithay::input::keyboard::xkb::keysym_to_utf32(n.into()),
-                                    )
-                                    .filter(|c| !c.is_control())
-                                    {
-                                        if p.len() + ch.len_utf8() <= 128 {
-                                            p.push(ch);
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                        return;
-                    }
-                    if self.logout_confirm {
-                        match shortcut {
-                            Some(0xff0d) => {
-                                self.logout_confirm = false;
-                                self.loop_signal.stop();
-                            }
-                            Some(0xff1b) => self.logout_confirm = false,
-                            _ => {}
-                        }
-                        return;
-                    }
-                    if let Some(q) = self.timer_menu.as_mut() {
-                        match shortcut {
-                            Some(0xff1b) => self.timer_menu = None,
-                            Some(0xff08) => {
-                                q.pop();
-                            }
-                            Some(0xff0d) => {
-                                if let Some(d) = crate::panel::schedule(q) {
-                                    if self.timers.len() < 100 {
-                                        let mut next = self.timers.clone();
-                                        next.push(
-                                            crate::panel::epoch().saturating_add(d.as_secs()),
-                                        );
-                                        next.sort_unstable();
-                                        if crate::panel::save_timers(&next).is_ok() {
-                                            self.timers = next;
-                                            self.timer_menu = None;
-                                        }
-                                    }
-                                }
-                            }
-                            Some(0xffff) => {
-                                let mut next = self.timers.clone();
-                                if !next.is_empty() {
-                                    next.remove(0);
-                                    if crate::panel::save_timers(&next).is_ok() {
-                                        self.timers = next;
-                                    }
-                                }
-                            }
-                            Some(n @ 48..=57) | Some(n @ 58) | Some(n @ 64) => {
-                                if q.len() < 9 {
-                                    q.push(char::from_u32(n).unwrap());
-                                }
-                            }
-                            _ => {}
-                        }
+                    if self.submenu_open() {
+                        self.submenu_input(shortcut);
                         return;
                     }
                     if let Some(i) = self
@@ -868,7 +641,8 @@ impl MyWm {
                     self.drag_panel_at(pos);
                 }
                 self.move_drag(pos);
-                let under = if self.drag.is_some()
+                let under = if self.submenu_open()
+                    || self.drag.is_some()
                     || self.menu.is_some()
                     || self.settings_menu.is_some()
                     || self.quick_panel.is_some()
@@ -913,7 +687,8 @@ impl MyWm {
                     self.drag_panel_at(pos);
                 }
                 self.move_drag(pos);
-                let under = if self.drag.is_some()
+                let under = if self.submenu_open()
+                    || self.drag.is_some()
                     || self.menu.is_some()
                     || self.settings_menu.is_some()
                     || self.quick_panel.is_some()
@@ -972,8 +747,12 @@ impl MyWm {
                         return;
                     }
                 }
-                if self.wireless_menu.is_some() || self.timer_menu.is_some() || self.logout_confirm
-                {
+                if self.submenu_open() {
+                    if button_state == ButtonState::Pressed && button == 272 {
+                        self.submenu_click();
+                    } else if button_state == ButtonState::Pressed && button == 273 {
+                        self.submenu_input(Some(0xff1b));
+                    }
                     return;
                 }
                 if self.menu.is_some() || self.settings_menu.is_some() || self.quick_panel.is_some()
@@ -1144,6 +923,16 @@ impl MyWm {
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {
+                if self.submenu_open() {
+                    let dy = event
+                        .amount_v120(Axis::Vertical)
+                        .or_else(|| event.amount(Axis::Vertical))
+                        .unwrap_or_default();
+                    if dy != 0. {
+                        self.submenu_input(Some(if dy > 0. { 0xff54 } else { 0xff52 }));
+                    }
+                    return;
+                }
                 if self.quick_panel.is_some() && self.panel_drag.is_none() {
                     let dy = event
                         .amount_v120(Axis::Vertical)
@@ -1257,6 +1046,343 @@ impl MyWm {
 }
 
 impl MyWm {
+    pub fn submenu_open(&self) -> bool {
+        self.clipboard_menu.is_some()
+            || self.notice_history
+            || self.wireless_menu.is_some()
+            || self.timer_menu.is_some()
+            || self.logout_confirm
+    }
+    fn submenu_input(&mut self, shortcut: Option<u32>) {
+        if shortcut == Some(0xff1b)
+            && !self
+                .wireless_menu
+                .as_ref()
+                .is_some_and(|m| m.password.is_some())
+        {
+            self.clipboard_menu = None;
+            self.notice_history = false;
+            self.wireless_menu = None;
+            self.timer_menu = None;
+            self.logout_confirm = false;
+            self.menu = Some((String::new(), 0));
+            self.quick_panel = Some(0);
+            return;
+        }
+        if let Some(selected) = self.clipboard_menu.as_mut() {
+            match shortcut {
+                Some(0xff1b) => self.clipboard_menu = None,
+                Some(0xff52) => *selected = selected.saturating_sub(1),
+                Some(0xff54) => {
+                    *selected = (*selected + 1).min(
+                        self.clipboard
+                            .matching(&self.history_query)
+                            .len()
+                            .saturating_sub(1),
+                    )
+                }
+                Some(0xff0d) => {
+                    if let Some(index) = self
+                        .clipboard
+                        .matching(&self.history_query)
+                        .get(*selected)
+                        .copied()
+                    {
+                        if let Some(bytes) = self.clipboard.history.get(index).cloned() {
+                            self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
+                            self.current_clipboard =
+                                Some((bytes.clone(), self.clipboard.is_image(index)));
+                            smithay::wayland::selection::data_device::set_data_device_selection(
+                                &self.display_handle,
+                                &self.seat,
+                                if self.clipboard.is_image(index) {
+                                    vec!["image/png".into()]
+                                } else {
+                                    vec!["text/plain;charset=utf-8".into(), "text/plain".into()]
+                                },
+                                bytes.as_ref().clone(),
+                            );
+                        }
+                    }
+                    self.clipboard_menu = None;
+                }
+                Some(0xff08) => {
+                    self.history_query.pop();
+                    *selected = 0;
+                }
+                Some(n @ 32..=126) => {
+                    if self.history_query.len() < 128 {
+                        self.history_query.push(char::from_u32(n).unwrap());
+                        *selected = 0;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.notice_history {
+            match shortcut {
+                Some(0xff1b) => self.notice_history = false,
+                Some(0xff52) => self.notice_selected = self.notice_selected.saturating_sub(1),
+                Some(0xff54) => {
+                    if let Some(service) = &self.notices {
+                        self.notice_selected = (self.notice_selected + 1).min(
+                            service
+                                .search_visible(0, 0, true, &self.history_query)
+                                .0
+                                .saturating_sub(1),
+                        );
+                    }
+                }
+                Some(0xff0d) => {
+                    if let Some(service) = &self.notices {
+                        if let Some((id, _, _, true)) = service
+                            .search_visible(self.notice_selected, 1, true, &self.history_query)
+                            .1
+                            .first()
+                        {
+                            if let Err(e) = service.dismiss(*id) {
+                                eprintln!("{e}");
+                            }
+                        }
+                    }
+                }
+                Some(0xff08) => {
+                    self.history_query.pop();
+                    self.notice_selected = 0;
+                }
+                Some(n @ 32..=126) => {
+                    if self.history_query.len() < 128 {
+                        self.history_query.push(char::from_u32(n).unwrap());
+                        self.notice_selected = 0;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some(m) = self.wireless_menu.as_mut() {
+            if m.busy && shortcut != Some(0xff1b) {
+                return;
+            }
+            match shortcut {
+                Some(0xff1b) => {
+                    if m.password.take().is_none() {
+                        self.wireless_menu = None;
+                    }
+                }
+                Some(0xffc3) | Some(0xffc4) if m.password.is_none() => {
+                    m.busy = self
+                        .wireless_jobs
+                        .try_send(crate::wireless::Job::Power(
+                            m.bluetooth,
+                            shortcut == Some(0xffc3),
+                        ))
+                        .is_ok();
+                }
+                Some(0xffff) if m.password.is_none() => {
+                    if let Some(e) = m.rows.get(m.selected).cloned() {
+                        m.busy = self
+                            .wireless_jobs
+                            .try_send(crate::wireless::Job::Forget(e))
+                            .is_ok();
+                    }
+                }
+                Some(0xffc5) if m.password.is_none() => {
+                    if let Some(crate::wireless::Entry::Wifi(s)) = m.rows.get(m.selected).cloned() {
+                        m.busy = self
+                            .wireless_jobs
+                            .try_send(crate::wireless::Job::DisconnectWifi(s.ssid))
+                            .is_ok();
+                    }
+                }
+                Some(0xffc2) if m.password.is_none() => {
+                    m.busy = self
+                        .wireless_jobs
+                        .try_send(crate::wireless::Job::Scan(m.bluetooth))
+                        .is_ok();
+                }
+                Some(0xff52) if m.password.is_none() => m.selected = m.selected.saturating_sub(1),
+                Some(0xff54) if m.password.is_none() => {
+                    m.selected = (m.selected + 1).min(m.rows.len().saturating_sub(1))
+                }
+                Some(0xff0d) => {
+                    if let Some(e) = m.rows.get(m.selected).cloned() {
+                        if (matches!(&e, crate::wireless::Entry::Wifi(w) if w.secured && !w.connected)
+                            || matches!(&e,crate::wireless::Entry::Bluetooth(d) if !d.paired))
+                            && m.password.is_none()
+                        {
+                            m.password = Some(String::new());
+                        } else {
+                            m.busy = self
+                                .wireless_jobs
+                                .try_send(crate::wireless::Job::Connect(
+                                    e,
+                                    m.password.take().unwrap_or_default(),
+                                ))
+                                .is_ok();
+                        }
+                    }
+                }
+                Some(0xff08) => {
+                    if let Some(p) = m.password.as_mut() {
+                        p.pop();
+                    }
+                }
+                Some(n) => {
+                    if let Some(p) = m.password.as_mut() {
+                        if let Some(ch) =
+                            char::from_u32(smithay::input::keyboard::xkb::keysym_to_utf32(n.into()))
+                                .filter(|c| !c.is_control())
+                        {
+                            if p.len() + ch.len_utf8() <= 128 {
+                                p.push(ch);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.logout_confirm {
+            match shortcut {
+                Some(0xff0d) => {
+                    self.logout_confirm = false;
+                    self.loop_signal.stop();
+                }
+                Some(0xff1b) => self.logout_confirm = false,
+                _ => {}
+            }
+            return;
+        }
+        if let Some(q) = self.timer_menu.as_mut() {
+            match shortcut {
+                Some(0xff1b) => self.timer_menu = None,
+                Some(0xff08) => {
+                    q.pop();
+                }
+                Some(0xff0d) => {
+                    if let Some(d) = crate::panel::schedule(q) {
+                        if self.timers.len() < 100 {
+                            let mut next = self.timers.clone();
+                            next.push(crate::panel::epoch().saturating_add(d.as_secs()));
+                            next.sort_unstable();
+                            if crate::panel::save_timers(&next).is_ok() {
+                                self.timers = next;
+                                self.timer_menu = None;
+                            }
+                        }
+                    }
+                }
+                Some(0xffff) => {
+                    let mut next = self.timers.clone();
+                    if !next.is_empty() {
+                        next.remove(0);
+                        if crate::panel::save_timers(&next).is_ok() {
+                            self.timers = next;
+                        }
+                    }
+                }
+                Some(n @ 48..=57) | Some(n @ 58) | Some(n @ 64) => {
+                    if q.len() < 9 {
+                        q.push(char::from_u32(n).unwrap());
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+    }
+    fn submenu_click(&mut self) {
+        let Some(g) = self
+            .space
+            .outputs()
+            .next()
+            .and_then(|o| self.space.output_geometry(o))
+        else {
+            return;
+        };
+        let p = self.seat.get_pointer().unwrap().current_location() - g.loc.to_f64();
+        let (ox, oy, fit) = crate::panel::submenu_geometry(g.size.w, g.size.h);
+        let x = (p.x - ox) / fit;
+        let y = (p.y - oy) / fit;
+        if (self.logout_confirm && y >= 122.)
+            || !(0.0..640.).contains(&x)
+            || !(0.0..456.).contains(&y)
+            || (x < 150. && y < 55.)
+        {
+            self.submenu_input(Some(0xff1b));
+            return;
+        }
+        if self.logout_confirm {
+            if (68.0..109.).contains(&y) && (12.0..628.).contains(&x) {
+                self.submenu_input(Some(if x < 320. { 0xff1b } else { 0xff0d }));
+            }
+            return;
+        }
+        if self.timer_menu.is_some() {
+            if (67.0..102.).contains(&y) && x >= 512. {
+                self.submenu_input(Some(0xff0d));
+            }
+            return;
+        }
+        if let Some(m) = self.wireless_menu.as_ref() {
+            if m.busy {
+                return;
+            }
+            if y >= 420. && m.password.is_none() {
+                let key = if x < 150. {
+                    0xffc2
+                } else if x < 290. {
+                    0xffc3
+                } else if x < 430. {
+                    0xffc4
+                } else {
+                    0xffc5
+                };
+                self.submenu_input(Some(key));
+                return;
+            }
+            if m.password.is_some() {
+                if y < 56. && x > 540. {
+                    self.submenu_input(Some(0xff0d));
+                }
+                return;
+            }
+        }
+        if !(67.0..417.).contains(&y) || !(12.0..628.).contains(&x) {
+            return;
+        }
+        let row = ((y - 67.) / 35.) as usize;
+        if let Some(m) = self.wireless_menu.as_mut() {
+            let i = m.selected.saturating_sub(9) + row;
+            if i >= m.rows.len() {
+                return;
+            }
+            m.selected = i;
+        } else if let Some(selected) = self.clipboard_menu.as_mut() {
+            let i = selected.saturating_sub(9) + row;
+            if i >= self.clipboard.matching(&self.history_query).len() {
+                return;
+            }
+            *selected = i;
+        } else if self.notice_history {
+            let i = self.notice_selected.saturating_sub(9) + row;
+            if !self
+                .notices
+                .as_ref()
+                .is_some_and(|n| n.search_visible(i, 1, true, &self.history_query).1.len() == 1)
+            {
+                return;
+            }
+            self.notice_selected = i;
+            if x < 582. {
+                return;
+            }
+        }
+        self.submenu_input(Some(0xff0d));
+    }
     fn activate_launcher(&mut self) {
         let Some((query, selected)) = self.menu.clone() else {
             return;

@@ -259,120 +259,155 @@ pub fn menu(
     scale: u32,
 ) -> Pixmap {
     let mut p = Pixmap::new(640 * scale, 456 * scale).unwrap();
-    let bg = [25, 27, 33, 255];
-    let border = [65, 70, 83, 255];
-    let fg = [229, 233, 240, 255];
-    let muted = [145, 153, 170, 255];
-    let accent = [137, 180, 250, 255];
-    let _ = theme;
-    round(&mut p, 0., 0., 640., 456., 10., border);
-    round(&mut p, 1., 1., 638., 454., 9., bg);
-    let wireless = query.starts_with("Wi-Fi ·") || query.starts_with("Bluetooth ·");
-    let history = query.starts_with("Clipboard history") || query.starts_with("Notifications •");
-    let settings = query == "Input settings";
-    let label = if wireless {
-        if query.starts_with("Wi-Fi") {
-            "Wi-Fi"
-        } else {
-            "Bluetooth"
-        }
-    } else if settings {
-        "settings"
-    } else if history {
-        if query.starts_with("Clipboard history") {
-            "clipboard"
-        } else {
-            "notifications"
-        }
+    let c = Palette::new(theme);
+    let tile = [43, 47, 57, 255];
+    let active = [49, 71, 107, 255];
+    let height = if query.starts_with("Log off?") {
+        122.
     } else {
-        "Apps"
+        456.
     };
-    round(&mut p, 12., 12., 110., 38., 12., [43, 47, 58, 255]);
-    text(&mut p, font, label, 23, 37, 16., accent);
-    round(&mut p, 130., 12., 498., 38., 12., [35, 38, 47, 255]);
-    text(
-        &mut p,
-        font,
-        if wireless {
-            query.split_once(" · ").map(|(_, q)| q).unwrap_or("")
-        } else if history {
-            query
-                .split_once(": ")
-                .or_else(|| query.split_once(" • "))
-                .map(|(_, q)| {
-                    if q.is_empty() {
-                        "Type to search history"
-                    } else {
-                        q
-                    }
-                })
-                .unwrap_or("Type to search history")
-        } else if query.is_empty() {
-            "Type to search"
-        } else {
-            query
-        },
-        143,
-        37,
-        17.,
-        if query.is_empty() || history {
-            muted
-        } else {
-            fg
-        },
-    );
-    round(&mut p, 12., 60., 616., 1., 0., border);
-    for (i, item) in items.iter().take(10).enumerate() {
-        let y = 67 + i as i32 * 35;
-        if i == selected {
-            round(&mut p, 12., y as f32, 616., 33., 10., [47, 60, 82, 255]);
-        } else if i % 2 == 1 {
-            round(&mut p, 12., y as f32, 616., 33., 10., [30, 33, 41, 255]);
-        }
+    round(&mut p, 0., 0., 640., height, 18., [65, 70, 83, 255]);
+    round(&mut p, 1., 1., 638., height - 2., 17., c.panel);
+    let wifi = query.starts_with("Wi-Fi");
+    let wireless = wifi || query.starts_with("Bluetooth");
+    let clipboard = query.starts_with("Clipboard history");
+    let notices = query.starts_with("Notifications");
+    let logout = query.starts_with("Log off?");
+    let timer = query.starts_with("Timer:");
+    let label = if wifi {
+        "Wi-Fi"
+    } else if wireless {
+        "Bluetooth"
+    } else if clipboard {
+        "Clipboard"
+    } else if notices {
+        "Notifications"
+    } else if timer {
+        "Timers"
+    } else {
+        "Log off"
+    };
+    symbol(&mut p, "back", 22., 31., c.accent);
+    text(&mut p, font, label, 41, 36, 16., c.text);
+    if logout {
         text(
             &mut p,
             font,
-            item,
-            if !wireless && (!history || query.starts_with("Clipboard history")) {
-                54
-            } else {
-                24
-            },
-            y + 23,
-            17.,
-            if i == selected { accent } else { fg },
+            "Close all windows and end this session?",
+            185,
+            36,
+            16.,
+            c.text,
         );
-    }
-    if settings {
-        for i in 0..items.len().min(10) {
-            let y = 67 + i as i32 * 35;
-            let color = if i == selected { accent } else { fg };
-            text(&mut p, font, "−", 550, y + 23, 19., color);
-            text(&mut p, font, "+", 600, y + 23, 19., color);
+        for (x, label, bg) in [(12, "Cancel", tile), (326, "Log off", [143, 54, 62, 255])] {
+            round(&mut p, x as f32, 68., 302., 41., 12., bg);
+            text(&mut p, font, label, x + 123, 94, 16., c.text);
         }
+        return p;
     }
-    if items.is_empty() {
-        text(&mut p, font, "No matches", 24, 93, 17., muted);
-    }
-    round(&mut p, 12., 423., 616., 1., 0., border);
+    let prompt = if timer {
+        "Minutes, MM:SS or @HH:MM"
+    } else if wireless {
+        query.split_once(" · ").map_or("", |v| v.1)
+    } else {
+        query
+            .split_once(if clipboard { ": " } else { " • " })
+            .map_or("", |v| v.1)
+    };
+    let pass = wireless && (prompt.starts_with("Password") || prompt.starts_with("PIN"));
+    round(&mut p, 162., 12., 466., 38., 12., tile);
     text(
         &mut p,
         font,
-        if wireless {
-            "Enter Connect  ·  F5 Scan  ·  F6/F7 On/Off  ·  F8 Disconnect  ·  Del Forget"
-        } else if settings {
-            "← → Adjust     Esc Close"
-        } else if history {
-            "Enter  Select     Esc  Close"
+        if prompt.is_empty() {
+            "Search history"
         } else {
-            "Enter  Run     Tab  Settings     Esc  Close"
+            prompt
         },
-        16,
-        444,
-        13.,
-        muted,
+        177,
+        36,
+        15.,
+        c.muted,
     );
-    text(&mut p, font, "Up / Down", 514, 444, 13., muted);
+    if pass {
+        round(&mut p, 540., 12., 88., 38., 12., active);
+        text(&mut p, font, "Connect", 552, 36, 14., c.text);
+    }
+    for (i, item) in items.iter().take(10).enumerate() {
+        let y = 67 + i as i32 * 35;
+        let on = i == selected;
+        if on {
+            round(&mut p, 12., y as f32, 616., 33., 9., active);
+        }
+        let x = if clipboard || wireless { 54 } else { 24 };
+        if wireless {
+            symbol(&mut p, label, 32., y as f32 + 16., c.accent);
+        }
+        let mut width = 0.;
+        let max = if notices {
+            550.
+        } else if timer {
+            470.
+        } else {
+            555.
+        };
+        let mut line = String::new();
+        for ch in item.chars() {
+            width += font.metrics(ch, 15.).advance_width;
+            if width > max {
+                line.push('…');
+                break;
+            }
+            line.push(if ch.is_control() { ' ' } else { ch });
+        }
+        text(&mut p, font, &line, x, y + 22, 15., c.text);
+        if notices {
+            text(&mut p, font, "×", 597, y + 23, 20., c.muted);
+        }
+        if timer && i == 0 {
+            round(&mut p, 512., y as f32 + 1., 110., 31., 9., tile);
+            text(&mut p, font, "Start", 549, y + 22, 15., c.accent);
+        }
+    }
+    if items.is_empty() {
+        let empty = if wireless {
+            "No devices found"
+        } else if !prompt.is_empty() {
+            "No matches"
+        } else if clipboard {
+            "Clipboard empty"
+        } else {
+            "No notifications"
+        };
+        text(&mut p, font, empty, 24, 94, 15., c.muted);
+    }
+    if wireless && !pass {
+        for (x, w, label) in [
+            (12, 132, "Scan"),
+            (150, 134, "Turn on"),
+            (290, 134, "Turn off"),
+            (430, 198, "Disconnect"),
+        ] {
+            if !wifi && x == 430 {
+                continue;
+            }
+            round(&mut p, x as f32, 420., w as f32, 30., 10., tile);
+            text(&mut p, font, label, x + 16, 440, 14., c.text);
+        }
+    } else {
+        let hint = if notices {
+            "Click × to dismiss"
+        } else if timer {
+            "Enter to start    Delete to cancel the next timer"
+        } else if pass {
+            "Enter to connect"
+        } else {
+            "Click an item to copy"
+        };
+        text(&mut p, font, hint, 20, 441, 13., c.muted);
+        text(&mut p, font, "Esc   Back", 541, 441, 13., c.accent);
+    }
     p
 }
 #[cfg(test)]

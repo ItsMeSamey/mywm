@@ -27,6 +27,47 @@ thread_local! {
  static PANEL_CACHE:std::cell::RefCell<Option<(PanelKey,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
  static PANEL_STATUS:std::cell::RefCell<Option<(std::time::Instant,String)>>=const{std::cell::RefCell::new(None)};
 }
+type MenuKey = (String, Vec<String>, usize, u32, u64);
+thread_local! {
+ static SUBMENU:std::cell::RefCell<Option<(MenuKey,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
+}
+fn pixels(pix: tiny_skia::Pixmap, raster: u32) -> MemoryRenderBuffer {
+    MemoryRenderBuffer::from_slice(
+        pix.data(),
+        smithay::backend::allocator::Fourcc::Abgr8888,
+        (pix.width() as i32, pix.height() as i32),
+        raster as i32,
+        Transform::Normal,
+        None,
+    )
+}
+fn menu_buffer(
+    key: MenuKey,
+    font: &fontdue::Font,
+    decorate: impl FnOnce(&mut tiny_skia::Pixmap),
+) -> MemoryRenderBuffer {
+    SUBMENU.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((old, b)) = cache.as_ref() {
+            if *old == key {
+                return b.clone();
+            }
+        }
+        let rows: Vec<_> = key.1.iter().map(String::as_str).collect();
+        let mut pix = my_wm::ui::menu(
+            my_wm::theme::system_theme(),
+            &key.0,
+            &rows,
+            key.2.min(9),
+            font,
+            key.3,
+        );
+        decorate(&mut pix);
+        let buffer = pixels(pix, key.3);
+        *cache = Some((key, buffer.clone()));
+        buffer
+    })
+}
 fn panel_status() -> String {
     PANEL_STATUS.with(|c| {
         let mut c = c.borrow_mut();
@@ -50,6 +91,9 @@ pub fn overlays(
     tint: bool,
 ) -> Vec<MemoryRenderBufferRenderElement<GlesRenderer>> {
     LOCK_CACHE.with(|c| *c.borrow_mut() = None);
+    if !state.submenu_open() {
+        SUBMENU.with(|c| *c.borrow_mut() = None);
+    }
     if state.settings_menu.is_none() || state.locked {
         SETTINGS_CACHE.with(|c| *c.borrow_mut() = None);
     }
@@ -85,6 +129,9 @@ pub fn overlays(
     let raster = scale.ceil() as u32;
     let size = state.space.output_geometry(output).unwrap().size;
     let mut overlays = Vec::new();
+    let (sx, sy, sfit) = crate::panel::submenu_geometry(size.w, size.h);
+    let submenu_size = Some(((640. * sfit).round() as i32, (456. * sfit).round() as i32).into());
+    let submenu_src = Some(Rectangle::from_size((640., 456.).into()));
     if let (Some(m), Some(font)) = (&state.wireless_menu, font) {
         let fit = crate::panel::launcher_fit(size.w, size.h);
         let title = if m.bluetooth { "Bluetooth" } else { "Wi-Fi" };
@@ -110,16 +157,7 @@ pub fn overlays(
             .take(10)
             .map(|e| e.label())
             .collect();
-        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
-        let pix = my_wm::ui::menu(theme, &query, &refs, m.selected.min(9), font, raster);
-        let b = MemoryRenderBuffer::from_slice(
-            pix.data(),
-            smithay::backend::allocator::Fourcc::Abgr8888,
-            (pix.width() as i32, pix.height() as i32),
-            raster as i32,
-            Transform::Normal,
-            None,
-        );
+        let b = menu_buffer((query, rows, m.selected, raster, 0), font, |_| {});
         if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
             renderer,
             (
@@ -155,26 +193,18 @@ pub fn overlays(
                     ));
                 }
             }
-            let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
-            let pix = my_wm::ui::menu(theme, title, &refs, 0, font, raster);
-            let b = MemoryRenderBuffer::from_slice(
-                pix.data(),
-                smithay::backend::allocator::Fourcc::Abgr8888,
-                (pix.width() as i32, pix.height() as i32),
-                raster as i32,
-                Transform::Normal,
-                None,
-            );
+            let b = menu_buffer((title.into(), rows, 0, raster, 0), font, |_| {});
+            let h = if state.logout_confirm { 122. } else { 456. };
+            let submenu_src = Some(Rectangle::from_size((640., h).into()));
+            let submenu_size =
+                Some(((640. * sfit).round() as i32, (h * sfit).round() as i32).into());
             if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
-                (
-                    ((size.w - 640) / 2) as f64 * scale,
-                    ((size.h - 456) / 2) as f64 * scale,
-                ),
+                (sx * scale, sy * scale),
                 &b,
                 None,
-                None,
-                None,
+                submenu_src,
+                submenu_size,
                 Kind::Unspecified,
             ) {
                 overlays.push(e);
@@ -403,48 +433,40 @@ pub fn overlays(
                     .collect()
             })
             .collect();
-        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
-        let mut pix = my_wm::ui::menu(
-            theme,
-            &format!("Clipboard history: {}", state.history_query),
-            &refs,
-            selected.min(9),
+        let buffer = menu_buffer(
+            (
+                format!("Clipboard history: {}", state.history_query),
+                rows,
+                selected,
+                raster,
+                state.clipboard_generation,
+            ),
             font,
-            raster,
-        );
-        let icons: Vec<_> = state
-            .clipboard
-            .matching(&state.history_query)
-            .into_iter()
-            .skip(selected.saturating_sub(9))
-            .take(10)
-            .map(|i| {
-                if state.clipboard.is_image(i) {
-                    my_wm::ui::cached_thumbnail(&state.clipboard.history[i], 26 * raster)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        my_wm::ui::menu_icons(&mut pix, &icons, raster);
-        let buffer = MemoryRenderBuffer::from_slice(
-            pix.data(),
-            smithay::backend::allocator::Fourcc::Abgr8888,
-            (pix.width() as i32, pix.height() as i32),
-            raster as i32,
-            Transform::Normal,
-            None,
+            |pix| {
+                let icons: Vec<_> = state
+                    .clipboard
+                    .matching(&state.history_query)
+                    .into_iter()
+                    .skip(selected.saturating_sub(9))
+                    .take(10)
+                    .map(|i| {
+                        if state.clipboard.is_image(i) {
+                            my_wm::ui::cached_thumbnail(&state.clipboard.history[i], 26 * raster)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                my_wm::ui::menu_icons(pix, &icons, raster);
+            },
         );
         if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
             renderer,
-            (
-                ((size.w - 640) / 2) as f64 * scale,
-                ((size.h - 456) / 2) as f64 * scale,
-            ),
+            (sx * scale, sy * scale),
             &buffer,
             None,
-            None,
-            None,
+            submenu_src,
+            submenu_size,
             Kind::Unspecified,
         ) {
             overlays.push(element);
@@ -464,17 +486,19 @@ pub fn overlays(
                     format!("{}{} — {}", if active { "• " } else { "" }, title, body)
                 })
                 .collect();
-            let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
             vec![(
-                my_wm::ui::menu(
-                    theme,
-                    &format!("Notifications • {}", state.history_query),
-                    &refs,
-                    state.notice_selected.min(9),
+                menu_buffer(
+                    (
+                        format!("Notifications • {}", state.history_query),
+                        rows,
+                        state.notice_selected,
+                        raster,
+                        0,
+                    ),
                     font,
-                    raster,
+                    |_| {},
                 ),
-                ((size.w - 640) / 2, (size.h - 456) / 2),
+                (sx.round() as i32, sy.round() as i32),
             )]
         } else {
             service
@@ -484,28 +508,31 @@ pub fn overlays(
                 .enumerate()
                 .map(|(i, (_, title, body, _))| {
                     (
-                        my_wm::ui::notice(theme, &title, &body, font, raster),
+                        pixels(
+                            my_wm::ui::notice(theme, &title, &body, font, raster),
+                            raster,
+                        ),
                         (size.w - 328, 8 + i as i32 * 72),
                     )
                 })
                 .collect()
         };
-        for (pix, (x, y)) in panels {
-            let buffer = MemoryRenderBuffer::from_slice(
-                pix.data(),
-                smithay::backend::allocator::Fourcc::Abgr8888,
-                (pix.width() as i32, pix.height() as i32),
-                raster as i32,
-                Transform::Normal,
-                None,
-            );
+        for (buffer, (x, y)) in panels {
             if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 (x as f64 * scale, y as f64 * scale),
                 &buffer,
                 None,
-                None,
-                None,
+                if state.notice_history {
+                    submenu_src
+                } else {
+                    None
+                },
+                if state.notice_history {
+                    submenu_size
+                } else {
+                    None
+                },
                 Kind::Unspecified,
             ) {
                 overlays.push(element);
@@ -914,6 +941,7 @@ pub fn lock_overlay(
     let Some(font) = font else {
         return elements;
     };
+    SUBMENU.with(|c| *c.borrow_mut() = None);
     let buffer = LOCK_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         let count = state

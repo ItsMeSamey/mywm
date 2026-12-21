@@ -328,3 +328,8 @@ fn continuous_slider_range() {
         assert_eq!(slider_target(i, 800.), limit);
     }
 }
+
+pub fn submenu_geometry(w: i32, h: i32) -> (f64, f64, f64) {
+    let fit = launcher_fit(w, h);
+    ((w as f64 - 12. - 640. * fit).max(0.), 12., fit)
+}
