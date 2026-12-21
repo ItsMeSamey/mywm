@@ -119,6 +119,7 @@ pub struct MyWm {
     // Smithay State
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
+    pub kde_decoration: smithay::wayland::shell::kde::decoration::KdeDecorationState,
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
     pub seat_state: SeatState<MyWm>,
@@ -141,6 +142,7 @@ impl MyWm {
             smithay::wayland::session_lock::SessionLockManagerState::new::<Self, _>(&dh, |_| true);
 
         let compositor_state = CompositorState::new::<Self>(&dh);
+        let kde_decoration = smithay::wayland::shell::kde::decoration::KdeDecorationState::new::<Self>(&dh, smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode::Server);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
@@ -594,6 +596,7 @@ impl MyWm {
 
             compositor_state,
             xdg_shell_state,
+            kde_decoration,
             shm_state,
             output_manager_state,
             seat_state,

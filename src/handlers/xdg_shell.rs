@@ -268,10 +268,28 @@ impl XdgDecorationHandler for MyWm {
         toplevel.send_configure();
     }
     fn request_mode(&mut self, toplevel: ToplevelSurface, _: Mode) {
-        self.new_decoration(toplevel);
+        XdgDecorationHandler::new_decoration(self, toplevel);
     }
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        self.new_decoration(toplevel);
+        XdgDecorationHandler::new_decoration(self, toplevel);
     }
 }
 smithay::delegate_xdg_decoration!(MyWm);
+
+// GTK 3 uses the legacy KDE protocol to decide whether to draw a title bar.
+use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration as kde;
+use smithay::wayland::shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState};
+impl KdeDecorationHandler for MyWm {
+    fn kde_decoration_state(&self) -> &KdeDecorationState {
+        &self.kde_decoration
+    }
+    fn request_mode(
+        &mut self,
+        _: &WlSurface,
+        decoration: &kde::OrgKdeKwinServerDecoration,
+        _: smithay::reexports::wayland_server::WEnum<kde::Mode>,
+    ) {
+        decoration.mode(kde::Mode::Server);
+    }
+}
+smithay::delegate_kde_decoration!(MyWm);

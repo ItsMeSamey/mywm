@@ -104,6 +104,18 @@ impl InputConfig {
             }
         }
         c.validate()?;
+        // Repair noise from old repeated float steps without rounding custom speeds.
+        for v in [
+            &mut c.mouse_sensitivity,
+            &mut c.touchpad_sensitivity,
+            &mut c.mouse_scroll_multiplier,
+            &mut c.touchpad_scroll_multiplier,
+        ] {
+            let rounded = (*v * 100.).round() / 100.;
+            if (*v - rounded).abs() < 1e-10 {
+                *v = rounded;
+            }
+        }
         Ok(c)
     }
     fn validate(&self) -> io::Result<()> {
@@ -229,6 +241,18 @@ impl InputConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_steps() {
+        let c=InputConfig::parse("mouse_scroll_multiplier = 2.5000000000000013\ntouchpad_scroll_multiplier = 0.9999999999999997\nmouse_sensitivity = 0.1234").unwrap();
+        assert_eq!(
+            (
+                c.mouse_scroll_multiplier,
+                c.touchpad_scroll_multiplier,
+                c.mouse_sensitivity
+            ),
+            (2.5, 1., 0.1234)
+        );
+    }
     #[test]
     fn partial_config() {
         let c = InputConfig::parse("# comment\nmouse_scroll_multiplier = 2.5").unwrap();
