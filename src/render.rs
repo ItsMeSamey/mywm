@@ -128,7 +128,7 @@ pub fn overlays(
             ),
             &b,
             None,
-            None,
+            Some(Rectangle::from_size((640., 456.).into())),
             Some(((640. * fit).round() as i32, (456. * fit).round() as i32).into()),
             Kind::Unspecified,
         ) {
@@ -243,7 +243,7 @@ pub fn overlays(
             (drawer.right * scale, drawer.top * scale),
             &buffer,
             None,
-            None,
+            Some(Rectangle::from_size((400., 456.).into())),
             Some(((400. * fit).round() as i32, (456. * fit).round() as i32).into()),
             Kind::Unspecified,
         ) {
@@ -277,7 +277,7 @@ pub fn overlays(
             (drawer.settings_x * scale, drawer.settings_y * scale),
             &buffer,
             None,
-            None,
+            Some(Rectangle::from_size((640., 456.).into())),
             Some(((640. * fit).round() as i32, (456. * fit).round() as i32).into()),
             Kind::Unspecified,
         ) {
@@ -376,7 +376,7 @@ pub fn overlays(
                 (x * scale, y * scale),
                 b,
                 None,
-                None,
+                Some(Rectangle::from_size((w, h).into())),
                 Some(((w * fit).round() as i32, (h * fit).round() as i32).into()),
                 Kind::Unspecified,
             ) {
@@ -657,7 +657,7 @@ pub fn overlays(
                 (x as f64 * scale, y as f64 * scale),
                 &buffer,
                 None,
-                None,
+                Some(Rectangle::from_size((1., 1.).into())),
                 Some((w, h).into()),
                 Kind::Unspecified,
             ) {
@@ -692,7 +692,7 @@ pub fn overlays(
                 (0., 0.),
                 &buffer,
                 None,
-                None,
+                Some(Rectangle::from_size((1., 1.).into())),
                 Some(size),
                 Kind::Unspecified,
             ) {
@@ -734,7 +734,7 @@ pub fn overlays(
                 (0., 0.),
                 b,
                 None,
-                None,
+                Some(Rectangle::from_size((1., 1.).into())),
                 Some(size),
                 Kind::Unspecified,
             ) {
@@ -964,7 +964,7 @@ pub fn lock_overlay(
         ),
         &buffer,
         None,
-        None,
+        Some(Rectangle::from_size((640., 456.).into())),
         Some((w, h).into()),
         Kind::Unspecified,
     ));
@@ -976,14 +976,16 @@ pub fn frozen_element(
     renderer: &mut GlesRenderer,
     output: &Output,
 ) -> Option<MemoryRenderBufferRenderElement<GlesRenderer>> {
-    let (_, _, _, buffer) = state.frozen.as_ref()?;
+    let (_, width, height, buffer) = state.frozen.as_ref()?;
     let size = state.space.output_geometry(output)?.size;
     MemoryRenderBufferRenderElement::from_buffer(
         renderer,
         (0., 0.),
         buffer,
         None,
-        None,
+        // The snapshot has buffer scale 1. A missing source uses the logical
+        // destination size, cropping high-DPI previews to the upper left.
+        Some(Rectangle::from_size((*width as f64, *height as f64).into())),
         Some(size),
         Kind::Unspecified,
     )
