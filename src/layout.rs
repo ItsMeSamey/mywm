@@ -162,8 +162,10 @@ impl crate::MyWm {
         }
         if d.resize {
             let size = d.rect.size;
+            let first = !self.floating.contains(&w);
             t.with_pending_state(|s| {
                 s.size = Some(((size.w + delta.x).max(96), (size.h + delta.y).max(64)).into());
+                s.states.set(State::Resizing);
                 for f in [
                     State::TiledLeft,
                     State::TiledRight,
@@ -174,9 +176,10 @@ impl crate::MyWm {
                 }
             });
             t.send_pending_configure();
-            if !self.floating.contains(&w) {
+            if first {
                 self.detach(&w);
                 self.floating.push(w);
+                self.retile();
             }
         } else {
             self.space.map_element(w, d.rect.loc + delta, true);
@@ -184,7 +187,16 @@ impl crate::MyWm {
     }
     pub fn finish_drag(&mut self, pos: Point<f64, Logical>) {
         let Some(d) = self.drag.take() else { return };
-        if !d.moved || d.resize || self.space.element_location(&d.window).is_none() {
+        if d.resize && d.moved {
+            if let Some(t) = d.window.toplevel().filter(|t| t.alive()) {
+                t.with_pending_state(|s| {
+                    s.states.unset(State::Resizing);
+                });
+                t.send_pending_configure();
+            }
+            return;
+        }
+        if !d.moved || self.space.element_location(&d.window).is_none() {
             return;
         }
         let p = pos.to_i32_floor();
