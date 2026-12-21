@@ -160,18 +160,25 @@ impl InputConfig {
     pub fn adjust(&mut self, i: usize, d: i32) {
         let d = d.signum();
         match i {
-            0 => self.mouse_sensitivity = (self.mouse_sensitivity + d as f64 * 0.05).clamp(-1., 1.),
+            0 => {
+                self.mouse_sensitivity = (((self.mouse_sensitivity * 100.).round() + d as f64 * 5.)
+                    / 100.)
+                    .clamp(-1., 1.)
+            }
             1 => {
                 self.touchpad_sensitivity =
-                    (self.touchpad_sensitivity + d as f64 * 0.05).clamp(-1., 1.)
+                    (((self.touchpad_sensitivity * 100.).round() + d as f64 * 5.) / 100.)
+                        .clamp(-1., 1.)
             }
             2 => {
                 self.mouse_scroll_multiplier =
-                    (self.mouse_scroll_multiplier + d as f64 * 0.1).clamp(0.01, 20.)
+                    (((self.mouse_scroll_multiplier * 100.).round() + d as f64 * 10.) / 100.)
+                        .clamp(0.01, 20.)
             }
             3 => {
                 self.touchpad_scroll_multiplier =
-                    (self.touchpad_scroll_multiplier + d as f64 * 0.1).clamp(0.01, 20.)
+                    (((self.touchpad_scroll_multiplier * 100.).round() + d as f64 * 10.) / 100.)
+                        .clamp(0.01, 20.)
             }
             4 => self.natural_scroll = !self.natural_scroll,
             5 => self.drag_lock = !self.drag_lock,
@@ -228,6 +235,20 @@ mod tests {
         assert_eq!(c.mouse_scroll_multiplier, 2.5);
         assert_eq!(c.touchpad_scroll_multiplier, 1.5);
         assert_eq!(InputConfig::parse(&c.rows().join("\n")).unwrap(), c);
+    }
+    #[test]
+    fn decimal_steps_round_trip() {
+        let mut c = InputConfig::default();
+        for i in 0..4 {
+            let before = c.clone();
+            for _ in 0..5 {
+                c.adjust(i, 1);
+            }
+            for _ in 0..5 {
+                c.adjust(i, -1);
+            }
+            assert_eq!(c, before);
+        }
     }
     #[test]
     fn invalid_config() {

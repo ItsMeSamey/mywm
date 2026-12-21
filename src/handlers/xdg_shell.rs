@@ -258,3 +258,20 @@ impl MyWm {
         });
     }
 }
+
+use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
+use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
+
+impl XdgDecorationHandler for MyWm {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|state| state.decoration_mode = Some(Mode::ServerSide));
+        toplevel.send_configure();
+    }
+    fn request_mode(&mut self, toplevel: ToplevelSurface, _: Mode) {
+        self.new_decoration(toplevel);
+    }
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        self.new_decoration(toplevel);
+    }
+}
+smithay::delegate_xdg_decoration!(MyWm);

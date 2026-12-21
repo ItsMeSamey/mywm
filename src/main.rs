@@ -67,6 +67,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--native") {
         std::env::set_var("XDG_CURRENT_DESKTOP", "my-wm");
         std::env::set_var("XDG_SESSION_TYPE", "wayland");
+        for (key, value) in SESSION_THEME {
+            std::env::set_var(key, value);
+        }
     }
     let mut event_loop: EventLoop<CalloopData> = EventLoop::try_new()?;
 
@@ -106,12 +109,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--native") {
         native::init(&mut event_loop, &mut data)?;
         if let Err(e) = data.state.spawn_client(
-            std::process::Command::new("dbus-update-activation-environment").args([
-                "--systemd",
-                "WAYLAND_DISPLAY",
-                "XDG_CURRENT_DESKTOP",
-                "XDG_SESSION_TYPE",
-            ]),
+            std::process::Command::new("dbus-update-activation-environment")
+                .env("WAYLAND_DISPLAY", &data.state.socket_name)
+                .args([
+                    "--systemd",
+                    "WAYLAND_DISPLAY",
+                    "XDG_CURRENT_DESKTOP",
+                    "XDG_SESSION_TYPE",
+                ])
+                .args(SESSION_THEME.iter().map(|(key, _)| key)),
         ) {
             eprintln!("session environment: {e}");
         }
@@ -186,3 +192,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
+
+const SESSION_THEME: &[(&str, &str)] = &[
+    ("XCURSOR_SIZE", "24"),
+    ("SDL_VIDEODRIVER", "wayland"),
+    ("CLUTTER_BACKEND", "wayland"),
+    ("XDG_SESSION_DESKTOP", "my-wm"),
+    ("QT_QPA_PLATFORM", "wayland"),
+    ("QT_WAYLAND_DISABLE_WINDOWDECORATION", "1"),
+    ("QT_QPA_PLATFORMTHEME", "gtk3"),
+    ("QT_STYLE_OVERRIDE", "Breeze"),
+    ("KDE_SESSION_VERSION", "6"),
+    ("GDK_BACKEND", "wayland"),
+    ("GTK_THEME", "Breeze-Dark"),
+];
