@@ -69,6 +69,8 @@ pub struct MyWm {
     pub children: Vec<(std::ffi::OsString, std::process::Child)>,
     pub groups: Vec<Vec<Window>>,
     pub drag: Option<crate::layout::Drag>,
+    pub minimized: Vec<(Window, usize, Point<i32, Logical>)>,
+    pub restore_rects: Vec<(Window, smithay::utils::Rectangle<i32, Logical>)>,
     pub floating: Vec<Window>,
     pub window_order: Vec<Window>,
     pub notices: Option<my_wm::notifications::NotificationService>,
@@ -131,6 +133,7 @@ pub struct MyWm {
 
     // Smithay State
     pub compositor_state: CompositorState,
+    pub activation: smithay::wayland::xdg_activation::XdgActivationState,
     pub xdg_shell_state: XdgShellState,
     pub kde_decoration: smithay::wayland::shell::kde::decoration::KdeDecorationState,
     pub shm_state: ShmState,
@@ -156,7 +159,16 @@ impl MyWm {
 
         let compositor_state = CompositorState::new::<Self>(&dh);
         let kde_decoration = smithay::wayland::shell::kde::decoration::KdeDecorationState::new::<Self>(&dh, smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode::Server);
-        let xdg_shell_state = XdgShellState::new::<Self>(&dh);
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities;
+        let activation = smithay::wayland::xdg_activation::XdgActivationState::new::<Self>(&dh);
+        let xdg_shell_state = XdgShellState::new_with_capabilities::<Self>(
+            &dh,
+            [
+                WmCapabilities::Fullscreen,
+                WmCapabilities::Maximize,
+                WmCapabilities::Minimize,
+            ],
+        );
         smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
@@ -627,6 +639,8 @@ impl MyWm {
             children: vec![],
             groups: vec![],
             drag: None,
+            minimized: vec![],
+            restore_rects: vec![],
             floating: Vec::new(),
             window_order: Vec::new(),
             notices: None,
@@ -677,6 +691,7 @@ impl MyWm {
             socket_name,
 
             compositor_state,
+            activation,
             xdg_shell_state,
             kde_decoration,
             shm_state,

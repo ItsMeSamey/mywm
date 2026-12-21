@@ -53,6 +53,8 @@ impl XdgShellHandler for MyWm {
         }
         let keyboard = self.seat.get_keyboard().unwrap();
         let focused = keyboard.current_focus().as_ref() == Some(surface.wl_surface());
+        self.minimized.retain(|(v, _, _)| v != &w);
+        self.restore_rects.retain(|(v, _)| v != &w);
         self.detach(&w);
         self.window_order.retain(|v| v != &w);
         self.floating.retain(|v| v != &w);
@@ -78,6 +80,66 @@ impl XdgShellHandler for MyWm {
         }
     }
 
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+    ) {
+        surface.with_pending_state(|s| s.fullscreen_output = output);
+        self.set_window_mode(&surface, xdg_toplevel::State::Fullscreen, true);
+    }
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        self.set_window_mode(&surface, xdg_toplevel::State::Fullscreen, false);
+    }
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        self.set_window_mode(&surface, xdg_toplevel::State::Maximized, true);
+    }
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        self.set_window_mode(&surface, xdg_toplevel::State::Maximized, false);
+    }
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        if self.locked {
+            return;
+        }
+        let Some(w) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel() == Some(&surface))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(loc) = self.space.element_location(&w) else {
+            return;
+        };
+        let keyboard = self.seat.get_keyboard().unwrap();
+        let focused = keyboard.current_focus().as_ref() == Some(surface.wl_surface());
+        if self.drag.as_ref().is_some_and(|d| d.window == w) {
+            self.drag = None;
+        }
+        w.set_activated(false);
+        self.space.unmap_elem(&w);
+        self.minimized.push((w, self.active_workspace, loc));
+        surface.send_pending_configure();
+        self.retile();
+        if focused {
+            let next = self.space.elements().next_back().cloned();
+            if let Some(v) = &next {
+                self.space.raise_element(v, true);
+            }
+            keyboard.set_focus(
+                self,
+                next.and_then(|v| v.toplevel().map(|t| t.wl_surface().clone())),
+                smithay::utils::SERIAL_COUNTER.next_serial(),
+            );
+            for v in self.space.elements() {
+                if let Some(t) = v.toplevel() {
+                    t.send_pending_configure();
+                }
+            }
+        }
+    }
+
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
         self.unconstrain_popup(&surface);
         let _ = self.popups.track_popup(PopupKind::Xdg(surface));
@@ -99,20 +161,35 @@ impl XdgShellHandler for MyWm {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
-        let seat = Seat::from_resource(&seat).unwrap();
+        if self.locked || surface.with_pending_state(|s| expanded(&s.states)) {
+            return;
+        }
+        let Some(seat) = Seat::<MyWm>::from_resource(&seat) else {
+            return;
+        };
 
         let wl_surface = surface.wl_surface();
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
             let pointer = seat.get_pointer().unwrap();
 
-            let window = self
+            let Some(window) = self
                 .space
                 .elements()
                 .find(|w| w.toplevel().unwrap().wl_surface() == wl_surface)
-                .unwrap()
-                .clone();
-            let initial_window_location = self.space.element_location(&window).unwrap();
+                .cloned()
+            else {
+                return;
+            };
+            let Some(initial_window_location) = self.space.element_location(&window) else {
+                return;
+            };
+            if !self.floating.contains(&window) {
+                self.detach(&window);
+                self.floating.push(window.clone());
+                surface.with_pending_state(|s| clear_tiles(&mut s.states));
+                surface.send_pending_configure();
+            }
 
             let grab = MoveSurfaceGrab {
                 start_data,
@@ -131,20 +208,35 @@ impl XdgShellHandler for MyWm {
         serial: Serial,
         edges: xdg_toplevel::ResizeEdge,
     ) {
-        let seat = Seat::from_resource(&seat).unwrap();
+        if self.locked || surface.with_pending_state(|s| expanded(&s.states)) {
+            return;
+        }
+        let Some(seat) = Seat::<MyWm>::from_resource(&seat) else {
+            return;
+        };
 
         let wl_surface = surface.wl_surface();
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
             let pointer = seat.get_pointer().unwrap();
 
-            let window = self
+            let Some(window) = self
                 .space
                 .elements()
                 .find(|w| w.toplevel().unwrap().wl_surface() == wl_surface)
-                .unwrap()
-                .clone();
-            let initial_window_location = self.space.element_location(&window).unwrap();
+                .cloned()
+            else {
+                return;
+            };
+            let Some(initial_window_location) = self.space.element_location(&window) else {
+                return;
+            };
+            if !self.floating.contains(&window) {
+                self.detach(&window);
+                self.floating.push(window.clone());
+                surface.with_pending_state(|s| clear_tiles(&mut s.states));
+                surface.send_pending_configure();
+            }
             let initial_window_size = window.geometry().size;
 
             surface.with_pending_state(|state| {
@@ -164,8 +256,43 @@ impl XdgShellHandler for MyWm {
         }
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
-        // TODO popup grabs
+    fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        use smithay::desktop::{PopupKeyboardGrab, PopupPointerGrab, PopupUngrabStrategy};
+        if self.locked {
+            surface.send_popup_done();
+            return;
+        }
+        let Some(seat) = Seat::<MyWm>::from_resource(&seat) else {
+            return;
+        };
+        let popup = PopupKind::Xdg(surface.clone());
+        let Ok(root) = find_popup_root_surface(&popup) else {
+            return;
+        };
+        let (Some(k), Some(p)) = (seat.get_keyboard(), seat.get_pointer()) else {
+            return;
+        };
+        if !k
+            .current_focus()
+            .is_some_and(|f| f.id().same_client_as(&root.id()))
+            && check_grab(&seat, &root, serial).is_none()
+        {
+            surface.send_popup_done();
+            return;
+        }
+        let Ok(mut grab) = self.popups.grab_popup(root, popup, &seat, serial) else {
+            return;
+        };
+        let previous = grab.previous_serial().unwrap_or(serial);
+        if (k.is_grabbed() && !k.has_grab(serial) && !k.has_grab(previous))
+            || (p.is_grabbed() && !p.has_grab(serial) && !p.has_grab(previous))
+        {
+            grab.ungrab(PopupUngrabStrategy::All);
+            return;
+        }
+        k.set_focus(self, grab.current_grab(), serial);
+        k.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+        p.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
     }
 }
 
@@ -297,3 +424,234 @@ impl KdeDecorationHandler for MyWm {
     }
 }
 smithay::delegate_kde_decoration!(MyWm);
+
+use smithay::wayland::shell::xdg::ToplevelStateSet;
+use xdg_toplevel::State;
+fn expanded(states: &ToplevelStateSet) -> bool {
+    states.contains(State::Fullscreen) || states.contains(State::Maximized)
+}
+fn clear_tiles(states: &mut ToplevelStateSet) {
+    for flag in [
+        State::TiledLeft,
+        State::TiledRight,
+        State::TiledTop,
+        State::TiledBottom,
+    ] {
+        states.unset(flag);
+    }
+}
+impl MyWm {
+    pub fn set_window_mode(&mut self, t: &ToplevelSurface, mode: State, on: bool) {
+        let Some(w) = self
+            .window_order
+            .iter()
+            .find(|w| w.toplevel() == Some(t))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(area) = self
+            .space
+            .outputs()
+            .next()
+            .and_then(|o| self.space.output_geometry(o))
+        else {
+            return;
+        };
+        let visible = self.space.element_location(&w).is_some();
+        let (was, now) = t.with_pending_state(|s| {
+            let result = change_mode(&mut s.states, mode, on);
+            if !s.states.contains(State::Fullscreen) {
+                s.fullscreen_output = None;
+            }
+            if result.1 {
+                s.size = Some(area.size);
+            }
+            result
+        });
+        if now {
+            if !was && self.floating.contains(&w) {
+                if let Some(rect) = self.space.element_geometry(&w) {
+                    self.restore_rects.push((w.clone(), rect));
+                }
+            }
+            if visible && !self.locked {
+                let k = self.seat.get_keyboard().unwrap();
+                let may_raise = k.current_focus().is_none_or(|f| f == *t.wl_surface())
+                    || !t.is_initial_configure_sent();
+                if self.space.element_location(&w) != Some(area.loc) {
+                    self.space.map_element(w.clone(), area.loc, false);
+                }
+                if may_raise
+                    && !crate::render::drawer_open(self)
+                    && !self.seat.get_keyboard().unwrap().is_grabbed()
+                {
+                    self.space.raise_element(&w, true);
+                    self.seat.get_keyboard().unwrap().set_focus(
+                        self,
+                        Some(t.wl_surface().clone()),
+                        smithay::utils::SERIAL_COUNTER.next_serial(),
+                    );
+                }
+            }
+        } else if was {
+            if let Some(i) = self.restore_rects.iter().position(|(v, _)| v == &w) {
+                let (_, rect) = self.restore_rects.swap_remove(i);
+                t.with_pending_state(|s| s.size = Some(rect.size));
+                if visible {
+                    self.space.map_element(w.clone(), rect.loc, false);
+                }
+                for (v, _, loc) in &mut self.minimized {
+                    if *v == w {
+                        *loc = rect.loc;
+                    }
+                }
+                for (v, loc) in self.workspaces.iter_mut().flatten() {
+                    if *v == w {
+                        *loc = rect.loc;
+                    }
+                }
+            } else {
+                t.with_pending_state(|s| s.size = None);
+            }
+            self.retile();
+        }
+        // Even a repeated request requires a configure. Initial state is sent on first commit.
+        if t.is_initial_configure_sent() {
+            t.send_configure();
+        }
+    }
+}
+
+use smithay::wayland::xdg_activation::{
+    XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
+};
+impl XdgActivationHandler for MyWm {
+    fn activation_state(&mut self) -> &mut XdgActivationState {
+        &mut self.activation
+    }
+    fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
+        self.activation
+            .retain_tokens(|_, t| t.timestamp.elapsed().as_secs() < 5);
+        if self.locked || self.selecting {
+            return false;
+        }
+        let Some(k) = self.seat.get_keyboard() else {
+            return false;
+        };
+        let Some(focus) = k.current_focus() else {
+            return false;
+        };
+        if focus.client().map(|c| c.id()) != data.client_id || data.client_id.is_none() {
+            return false;
+        }
+        if let Some((serial, seat)) = data.serial {
+            if Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat)
+                || k.last_enter().is_some_and(|e| !serial.is_no_older_than(&e))
+            {
+                return false;
+            }
+        }
+        data.surface
+            .is_none_or(|s| s.id().same_client_as(&focus.id()))
+    }
+    fn request_activation(
+        &mut self,
+        token: XdgActivationToken,
+        data: XdgActivationTokenData,
+        surface: WlSurface,
+    ) {
+        if !self.activation.remove_token(&token)
+            || self.locked
+            || self.selecting
+            || crate::render::drawer_open(self)
+            || data.timestamp.elapsed().as_secs() >= 5
+        {
+            return;
+        }
+        let Some(w) = self
+            .window_order
+            .iter()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &surface))
+            .cloned()
+        else {
+            return;
+        };
+        self.activate_window(&w, smithay::utils::SERIAL_COUNTER.next_serial());
+    }
+}
+smithay::delegate_xdg_activation!(MyWm);
+
+impl MyWm {
+    pub fn activate_window(&mut self, w: &Window, serial: Serial) {
+        let Some(k) = self.seat.get_keyboard() else {
+            return;
+        };
+        if self.locked || k.is_grabbed() {
+            return;
+        }
+        if let Some(i) = self.minimized.iter().position(|(v, _, _)| v == w) {
+            let (_, ws, loc) = self.minimized.remove(i);
+            self.switch_workspace(ws);
+            self.space.map_element(w.clone(), loc, false);
+            self.retile();
+        } else if let Some(ws) = self
+            .workspaces
+            .iter()
+            .position(|list| list.iter().any(|(v, _)| v == w))
+        {
+            self.switch_workspace(ws);
+        }
+        if self.space.element_location(w).is_none() {
+            return;
+        }
+        self.space.raise_element(w, true);
+        k.set_focus(self, w.toplevel().map(|t| t.wl_surface().clone()), serial);
+        for v in self.space.elements() {
+            if let Some(t) = v.toplevel() {
+                t.send_pending_configure();
+            }
+        }
+    }
+}
+
+fn change_mode(states: &mut ToplevelStateSet, mode: State, on: bool) -> (bool, bool) {
+    let was = expanded(states);
+    if on {
+        states.set(mode);
+    } else {
+        states.unset(mode);
+    }
+    let now = expanded(states);
+    if now {
+        clear_tiles(states);
+    }
+    (was, now)
+}
+#[test]
+fn fullscreen_over_maximized_restores_in_order() {
+    let mut states = ToplevelStateSet::default();
+    states.set(State::TiledLeft);
+    states.set(State::Activated);
+    assert_eq!(
+        change_mode(&mut states, State::Maximized, true),
+        (false, true)
+    );
+    assert!(!states.contains(State::TiledLeft));
+    for _ in 0..2 {
+        assert_eq!(
+            change_mode(&mut states, State::Fullscreen, true),
+            (true, true)
+        );
+    }
+    assert_eq!(
+        change_mode(&mut states, State::Fullscreen, false),
+        (true, true)
+    );
+    assert!(states.contains(State::Maximized));
+    assert_eq!(
+        change_mode(&mut states, State::Maximized, false),
+        (true, false)
+    );
+    assert!(states.contains(State::Activated));
+}

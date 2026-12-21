@@ -78,6 +78,28 @@ impl crate::MyWm {
             .retain(|w| w.toplevel().is_some_and(|t| t.alive()));
         self.window_order
             .retain(|w| w.toplevel().is_some_and(|t| t.alive()));
+        // Keep fullscreen and maximized floating windows sized across output changes too.
+        for w in &self.window_order {
+            let Some(loc) = self.space.element_location(w) else {
+                continue;
+            };
+            let Some(t) = w.toplevel() else { continue };
+            if t.with_pending_state(|s| {
+                let expanded =
+                    s.states.contains(State::Fullscreen) || s.states.contains(State::Maximized);
+                if expanded {
+                    s.size = Some(area.size);
+                }
+                expanded
+            }) {
+                if loc != area.loc {
+                    self.space.map_element(w.clone(), area.loc, false);
+                }
+                if t.is_initial_configure_sent() {
+                    t.send_pending_configure();
+                }
+            }
+        }
         let windows: Vec<_> = self
             .window_order
             .iter()
@@ -117,7 +139,9 @@ impl crate::MyWm {
                     continue;
                 }
                 let t = w.toplevel().unwrap();
-                if t.with_pending_state(|s| s.states.contains(State::Fullscreen)) {
+                if t.with_pending_state(|s| {
+                    s.states.contains(State::Fullscreen) || s.states.contains(State::Maximized)
+                }) {
                     continue;
                 }
                 t.with_pending_state(|s| {

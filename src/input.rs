@@ -840,18 +840,13 @@ impl MyWm {
                         }
                         if px < 400. * drawer.fit {
                             let idx = (px / (130. * drawer.fit)) as usize;
+                            if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
+                                eprintln!("Window selection {idx} at {px:.0},{py:.0}");
+                            }
                             if let Some((w, _)) = self.running_windows().get(idx).cloned() {
-                                self.space.raise_element(&w, true);
-                                keyboard.set_focus(
-                                    self,
-                                    w.toplevel().map(|t| t.wl_surface().clone()),
-                                    serial,
-                                );
                                 self.menu = None;
                                 self.quick_panel = None;
-                                for v in self.space.elements() {
-                                    v.toplevel().unwrap().send_pending_configure();
-                                }
+                                self.activate_window(&w, serial);
                             }
                             return;
                         }
@@ -962,10 +957,10 @@ impl MyWm {
                         self.space.raise_element(&window, true);
                         let mods = keyboard.modifier_state();
                         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
-                        let fullscreen = window
-                            .toplevel()
-                            .unwrap()
-                            .with_pending_state(|s| s.states.contains(State::Fullscreen));
+                        let fullscreen = window.toplevel().unwrap().with_pending_state(|s| {
+                            s.states.contains(State::Fullscreen)
+                                || s.states.contains(State::Maximized)
+                        });
                         if mods.logo && matches!(button, 272 | 273) && !fullscreen {
                             self.drag = Some(crate::layout::Drag {
                                 window: window.clone(),
@@ -1708,31 +1703,8 @@ impl MyWm {
         let Some(t) = w.toplevel() else {
             return;
         };
-        let Some(geo) = self
-            .space
-            .outputs()
-            .next()
-            .and_then(|o| self.space.output_geometry(o))
-        else {
-            return;
-        };
-        let fullscreen = t.with_pending_state(|s| s.states.contains(State::Fullscreen));
-        t.with_pending_state(|s| {
-            if fullscreen {
-                s.states.unset(State::Fullscreen);
-                s.size = None;
-            } else {
-                s.states.set(State::Fullscreen);
-                s.size = Some(geo.size);
-            }
-        });
-        if !fullscreen {
-            self.space.map_element(w.clone(), geo.loc, true);
-        }
-        t.send_pending_configure();
-        if fullscreen {
-            self.retile();
-        }
+        let on = t.with_pending_state(|s| !s.states.contains(State::Fullscreen));
+        self.set_window_mode(t, State::Fullscreen, on);
     }
 }
 
@@ -1746,7 +1718,9 @@ impl MyWm {
             return;
         };
         let Some(t) = w.toplevel() else { return };
-        if t.with_pending_state(|s| s.states.contains(State::Fullscreen)) {
+        if t.with_pending_state(|s| {
+            s.states.contains(State::Fullscreen) || s.states.contains(State::Maximized)
+        }) {
             return;
         }
         let Some(rect) = self.space.element_geometry(&w) else {
@@ -2069,14 +2043,25 @@ impl MyWm {
 }
 
 impl MyWm {
+    fn running_count(&self) -> usize {
+        self.space.elements().count()
+            + self
+                .minimized
+                .iter()
+                .filter(|(_, ws, _)| *ws == self.active_workspace)
+                .count()
+    }
     pub fn running_windows(&self) -> Vec<(smithay::desktop::Window, String)> {
         use smithay::wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData};
-        self.space
-            .elements()
+        self.minimized
+            .iter()
             .rev()
+            .filter(|(_, ws, _)| *ws == self.active_workspace)
+            .map(|(w, _, _)| w)
+            .chain(self.space.elements().rev())
             .skip(
                 self.running_offset
-                    .min(self.space.elements().count().saturating_sub(3)),
+                    .min(self.running_count().saturating_sub(3)),
             )
             .take(3)
             .filter_map(|w| {
@@ -2089,7 +2074,15 @@ impl MyWm {
                         .or_else(|| attr.app_id.clone())
                 })
                 .unwrap_or_else(|| "Window".into());
-                Some((w.clone(), name.chars().take(96).collect()))
+                let prefix = if self.space.element_location(w).is_none() {
+                    "Min · "
+                } else {
+                    ""
+                };
+                Some((
+                    w.clone(),
+                    format!("{prefix}{}", name.chars().take(96).collect::<String>()),
+                ))
             })
             .collect()
     }
@@ -2120,7 +2113,7 @@ impl MyWm {
             self.running_offset = self
                 .running_offset
                 .saturating_add_signed(scroll as isize)
-                .min(self.space.elements().count().saturating_sub(3));
+                .min(self.running_count().saturating_sub(3));
             return true;
         }
         let x = (p.x - d.right) / d.fit;

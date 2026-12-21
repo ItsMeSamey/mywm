@@ -16,6 +16,7 @@ impl SessionLockHandler for MyWm {
         }
         self.prelock_focus = self.seat.get_keyboard().and_then(|k| k.current_focus());
         self.swipe = Default::default();
+        self.activation.retain_tokens(|_, _| false);
         self.type_pending = false;
         self.held_control = None;
         self.locked = true;
@@ -89,6 +90,7 @@ impl MyWm {
         }
         self.prelock_focus = self.seat.get_keyboard().and_then(|k| k.current_focus());
         self.swipe = Default::default();
+        self.activation.retain_tokens(|_, _| false);
         self.type_pending = false;
         self.held_control = None;
         self.locked = true;
