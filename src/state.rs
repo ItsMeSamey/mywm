@@ -1,0 +1,899 @@
+use std::{ffi::OsString, sync::Arc};
+
+use smithay::{
+    desktop::{PopupManager, Space, Window, WindowSurfaceType},
+    input::{Seat, SeatState},
+    reexports::{
+        calloop::{generic::Generic, EventLoop, Interest, LoopSignal, Mode, PostAction},
+        wayland_server::{
+            backend::{ClientData, ClientId, DisconnectReason},
+            protocol::wl_surface::WlSurface,
+            Display, DisplayHandle,
+        },
+    },
+    utils::{Logical, Point},
+    wayland::{
+        compositor::{CompositorClientState, CompositorState},
+        output::OutputManagerState,
+        selection::data_device::DataDeviceState,
+        shell::xdg::XdgShellState,
+        shm::ShmState,
+        socket::ListeningSocketSource,
+    },
+};
+
+use crate::CalloopData;
+
+pub struct MyWm {
+    pub type_pending: bool,
+    pub previous_workspace: usize,
+    pub settings_menu: Option<usize>,
+    pub quick_panel: Option<usize>,
+    pub wireless_menu: Option<crate::wireless::Menu>,
+    pub wireless_jobs: std::sync::mpsc::SyncSender<crate::wireless::Job>,
+    pub logout_confirm: bool,
+    pub timer_menu: Option<String>,
+    pub timers: Vec<u64>,
+    pub history_query: String,
+    pub media: Option<crate::media::Media>,
+    pub media_players: Vec<crate::media::Media>,
+    pub media_selected: Option<String>,
+    pub media_jobs: std::sync::mpsc::SyncSender<(String, String)>,
+    pub panel_values: [Option<u8>; 3],
+    pub panel_drag: Option<usize>,
+    pub display_request: Option<smithay::output::Mode>,
+    pub display_scale_request: Option<f64>,
+    pub display_rollback: Option<(smithay::output::Mode, f64, std::time::Instant)>,
+    pub input_config: crate::config::InputConfig,
+    pub start_time: std::time::Instant,
+    pub socket_name: OsString,
+    pub display_handle: DisplayHandle,
+
+    pub space: Space<Window>,
+    pub workspaces: Vec<Vec<(Window, Point<i32, Logical>)>>,
+    pub native_wakeup: Option<Box<dyn FnMut(&mut crate::CalloopData)>>,
+    pub swipe: crate::gesture::Swipe,
+    pub active_workspace: usize,
+    pub children: Vec<(std::ffi::OsString, std::process::Child)>,
+    pub groups: Vec<Vec<Window>>,
+    pub drag: Option<crate::layout::Drag>,
+    pub floating: Vec<Window>,
+    pub window_order: Vec<Window>,
+    pub notices: Option<my_wm::notifications::NotificationService>,
+    pub notice_history: bool,
+    pub notice_selected: usize,
+    pub dmabuf_state: smithay::wayland::dmabuf::DmabufState,
+    pub dmabuf_imports: Vec<(
+        smithay::backend::allocator::dmabuf::Dmabuf,
+        smithay::wayland::dmabuf::ImportNotifier,
+    )>,
+    pub locked: bool,
+    pub prelock_focus: Option<WlSurface>,
+    pub internal_lock: bool,
+    pub lock_pointer: Point<f64, Logical>,
+    pub lock_password: Vec<u8>,
+    pub auth_pending: bool,
+    pub auth_failed: bool,
+    pub click_busy: Arc<std::sync::atomic::AtomicBool>,
+    pub click_jobs: smithay::reexports::calloop::channel::Sender<()>,
+    pub held_control: Option<(u32, my_wm::ui::Control, i8, std::time::Instant)>,
+    pub control_jobs: crate::control_queue::Queue,
+    pub auth_tx: smithay::reexports::calloop::channel::Sender<bool>,
+    pub lock_manager: smithay::wayland::session_lock::SessionLockManagerState,
+    pub lock_confirmation: Option<smithay::wayland::session_lock::SessionLocker>,
+    pub lock_surface: Option<smithay::wayland::session_lock::LockSurface>,
+    pub cursor_activity: Option<std::time::Instant>,
+    pub last_activity: std::time::Instant,
+    pub screenshot: bool,
+    pub selecting: bool,
+    pub frozen: Option<(
+        Vec<u8>,
+        u32,
+        u32,
+        smithay::backend::renderer::element::memory::MemoryRenderBuffer,
+    )>,
+    pub selection_pointer: Option<Point<f64, Logical>>,
+    pub selection_drag: Option<my_wm::capture::Drag>,
+    pub capture_flash: Option<std::time::Instant>,
+    pub capture_jobs: std::sync::mpsc::SyncSender<(Vec<u8>, u32, u32)>,
+    pub selection_start: Option<Point<f64, Logical>>,
+    pub selection_end: Option<Point<f64, Logical>>,
+    pub capture_region: Option<(Point<f64, Logical>, Point<f64, Logical>)>,
+    pub clipboard: my_wm::policy::Clipboard,
+    pub clipboard_menu: Option<usize>,
+    pub pending_clipboard: Option<(Seat<Self>, String, std::os::fd::OwnedFd)>,
+    pub clipboard_tx: smithay::reexports::calloop::channel::Sender<(Vec<u8>, bool, u64)>,
+    pub clipboard_generation: u64,
+    pub current_clipboard: Option<(std::sync::Arc<Vec<u8>>, bool)>,
+    pub menu: Option<(String, usize)>,
+    pub osd: Option<(my_wm::ui::Control, u8, std::time::Instant)>,
+    pub commands: Vec<String>,
+    pub app_icons: std::collections::HashMap<String, tiny_skia::Pixmap>,
+    pub refresh_apps: std::sync::mpsc::SyncSender<()>,
+    pub app_revision: usize,
+    pub apps: Vec<my_wm::launcher::App>,
+    pub launcher_usage: my_wm::launcher::Usage,
+    pub loop_signal: LoopSignal,
+
+    // Smithay State
+    pub compositor_state: CompositorState,
+    pub xdg_shell_state: XdgShellState,
+    pub shm_state: ShmState,
+    pub output_manager_state: OutputManagerState,
+    pub seat_state: SeatState<MyWm>,
+    pub data_device_state: DataDeviceState,
+    pub data_control_state: smithay::wayland::selection::wlr_data_control::DataControlState,
+    pub popups: PopupManager,
+
+    pub seat: Seat<Self>,
+}
+
+impl MyWm {
+    pub fn new(event_loop: &mut EventLoop<CalloopData>, display: Display<Self>) -> Self {
+        let start_time = std::time::Instant::now();
+
+        let dh = display.handle();
+
+        smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<Self>(&dh);
+        smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh);
+        let lock_manager =
+            smithay::wayland::session_lock::SessionLockManagerState::new::<Self, _>(&dh, |_| true);
+
+        let compositor_state = CompositorState::new::<Self>(&dh);
+        let xdg_shell_state = XdgShellState::new::<Self>(&dh);
+        let shm_state = ShmState::new::<Self>(&dh, vec![]);
+        let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
+        let mut seat_state = SeatState::new();
+        let data_device_state = DataDeviceState::new::<Self>(&dh);
+        let test_control = std::env::args().any(|a| a == "--test-data-control")
+            && !std::env::args().any(|a| a == "--native");
+        let data_control_state =
+            smithay::wayland::selection::wlr_data_control::DataControlState::new::<Self, _>(
+                &dh,
+                None,
+                move |_| test_control,
+            );
+        let popups = PopupManager::default();
+
+        // A seat is a group of keyboards, pointer and touch devices.
+        // A seat typically has a pointer and maintains a keyboard focus and a pointer focus.
+        let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "winit");
+
+        // Notify clients that we have a keyboard, for the sake of the example we assume that keyboard is always present.
+        // You may want to track keyboard hot-plug in real compositor.
+        let input_config = crate::config::InputConfig::load().unwrap_or_else(|e| {
+            eprintln!("input config: {e}");
+            Default::default()
+        });
+        seat.add_keyboard(
+            Default::default(),
+            input_config.repeat_delay,
+            input_config.repeat_rate,
+        )
+        .unwrap();
+
+        // Notify clients that we have a pointer (mouse)
+        // Here we assume that there is always pointer plugged in
+        seat.add_pointer();
+
+        // A space represents a two-dimensional plane. Windows and Outputs can be mapped onto it.
+        //
+        // Windows get a position and stacking order through mapping.
+        // Outputs become views of a part of the Space and can be rendered via Space::render_output.
+        let space = Space::default();
+
+        let socket_name = Self::init_wayland_listener(display, event_loop);
+
+        // Get the loop signal, used to stop the event loop
+        let loop_signal = event_loop.get_signal();
+
+        let (screenshot_tx, screenshot_rx) =
+            smithay::reexports::calloop::channel::channel::<Vec<u8>>();
+        event_loop
+            .handle()
+            .insert_source(screenshot_rx, |event, _, data| {
+                if let smithay::reexports::calloop::channel::Event::Msg(png) = event {
+                    if !data.state.locked {
+                        smithay::wayland::selection::data_device::set_data_device_selection(
+                            &data.state.display_handle,
+                            &data.state.seat,
+                            vec!["image/png".into()],
+                            png.clone(),
+                        );
+                    }
+                    data.state.clipboard_generation =
+                        data.state.clipboard_generation.wrapping_add(1);
+                    let _ =
+                        data.state
+                            .clipboard_tx
+                            .send((png, true, data.state.clipboard_generation));
+                }
+            })
+            .unwrap();
+        let mut clipboard: my_wm::policy::Clipboard = my_wm::storage::state_path("clipboard-blobs")
+            .and_then(|p| {
+                if p.join("index.json").exists() {
+                    my_wm::storage::load_clipboard_blobs(&p)
+                } else {
+                    let old = p.with_file_name("clipboard.bin");
+                    match my_wm::storage::load_clipboard(&old) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            my_wm::storage::load(&old.with_extension("json"))
+                        }
+                        other => other,
+                    }
+                }
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("clipboard load: {e}");
+                Default::default()
+            });
+        if let Ok(p) = my_wm::storage::state_path("clipboard-blobs") {
+            if !p.join("index.json").exists() {
+                let writer = my_wm::storage::ClipboardWriter::new(p);
+                writer.submit(&clipboard);
+            }
+        }
+        let writer = my_wm::storage::state_path("clipboard-blobs")
+            .ok()
+            .map(my_wm::storage::ClipboardWriter::new);
+        let (capture_jobs, jobs) = std::sync::mpsc::sync_channel::<(Vec<u8>, u32, u32)>(2);
+        std::thread::spawn(move || {
+            while let Ok((rgb, w, h)) = jobs.recv() {
+                match my_wm::capture::encode_rgb(&rgb, w, h).and_then(|png| {
+                    let p = my_wm::capture::save_png(&png)?;
+                    eprintln!("Screenshot: {}", p.display());
+                    Ok(png)
+                }) {
+                    Ok(png) => {
+                        let _ = screenshot_tx.send(png);
+                    }
+                    Err(e) => eprintln!("Screenshot: {e}"),
+                }
+            }
+        });
+        let (clipboard_tx, clipboard_rx) =
+            smithay::reexports::calloop::channel::channel::<(Vec<u8>, bool, u64)>();
+        event_loop
+            .handle()
+            .insert_source(clipboard_rx, move |event, _, data| {
+                if let smithay::reexports::calloop::channel::Event::Msg((
+                    bytes,
+                    image,
+                    generation,
+                )) = event
+                {
+                    if generation == data.state.clipboard_generation {
+                        data.state.current_clipboard =
+                            Some((std::sync::Arc::new(bytes.clone()), image));
+                    }
+                    data.state.clipboard.copy_typed(bytes, image);
+                    if let Some(writer) = &writer {
+                        writer.submit(&data.state.clipboard);
+                    }
+                }
+            })
+            .unwrap();
+        let (click_jobs, click_rx) = smithay::reexports::calloop::channel::channel::<()>();
+        event_loop
+            .handle()
+            .insert_source(click_rx, |event, _, data| {
+                if let smithay::reexports::calloop::channel::Event::Msg(()) = event {
+                    let state = &mut data.state;
+                    if state.locked || state.selecting {
+                        return;
+                    }
+                    let pointer = state.seat.get_pointer().unwrap();
+                    for key in [
+                        smithay::backend::input::ButtonState::Pressed,
+                        smithay::backend::input::ButtonState::Released,
+                    ] {
+                        pointer.button(
+                            state,
+                            &smithay::input::pointer::ButtonEvent {
+                                button: 0x110,
+                                state: key,
+                                serial: smithay::utils::SERIAL_COUNTER.next_serial(),
+                                time: state.start_time.elapsed().as_millis() as u32,
+                            },
+                        );
+                        pointer.frame(state);
+                    }
+                }
+            })
+            .unwrap();
+        let (media_jobs, media_rx) = std::sync::mpsc::sync_channel::<(String, String)>(4);
+        let (media_tx, media_results) = smithay::reexports::calloop::channel::channel();
+        std::thread::spawn(move || loop {
+            match media_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok((bus, method)) => crate::media::action(&bus, &method),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                _ => {}
+            }
+            if media_tx.send(crate::media::players()).is_err() {
+                break;
+            }
+        });
+        event_loop
+            .handle()
+            .insert_source(media_results, |event, _, data| {
+                if let smithay::reexports::calloop::channel::Event::Msg(m) = event {
+                    data.state.media = m
+                        .iter()
+                        .find(|p| Some(&p.bus) == data.state.media_selected.as_ref())
+                        .or_else(|| m.first())
+                        .cloned();
+                    data.state.media_players = m;
+                }
+            })
+            .unwrap();
+        let (wireless_jobs, rx) = std::sync::mpsc::sync_channel(1);
+        let (tx, replies) =
+            smithay::reexports::calloop::channel::channel::<crate::wireless::Reply>();
+        std::thread::spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let _ = tx.send(crate::wireless::run(job));
+            }
+        });
+        event_loop
+            .handle()
+            .insert_source(replies, |event, _, data| {
+                if let smithay::reexports::calloop::channel::Event::Msg(result) = event {
+                    if let Some(m) = data.state.wireless_menu.as_mut() {
+                        m.busy = false;
+                        match result {
+                            Ok(rows) => {
+                                m.rows = rows;
+                                m.selected = 0;
+                                m.status = "Select a network or device".into();
+                            }
+                            Err(e) => m.status = e.chars().take(150).collect(),
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        let control_jobs = crate::control_queue::Queue::new();
+
+        let revisions = control_jobs.clone();
+        let (control_tx, control_rx) = smithay::reexports::calloop::channel::channel();
+        for audio in [false, true] {
+            let jobs = control_jobs.clone();
+            let control_tx = control_tx.clone();
+            std::thread::spawn(move || loop {
+                let job = jobs.recv(audio);
+                let (kind, output, read_only) = (job.kind, job.output.clone(), job.read_only);
+                use my_wm::ui::Control;
+                let mut remaining = job.delta;
+                let result = loop {
+                    if job.target.is_some() && !jobs.current(kind, job.revision) {
+                        break Err(std::io::Error::other("superseded control request"));
+                    }
+                    let delta = remaining.clamp(-127, 127) as i8;
+                    let result = match kind {
+                        Control::Brightness | Control::Contrast if output == "winit" => {
+                            Err(std::io::Error::other(
+                                "hardware display control disabled in nested session",
+                            ))
+                        }
+                        Control::Brightness
+                            if output.starts_with("HDMI") || output.starts_with("DP") =>
+                        {
+                            crate::ddc::device(&output)
+                                .and_then(|p| crate::ddc::adjust(&p, 0x10, delta, job.target))
+                        }
+                        Control::Contrast => crate::ddc::device(&output)
+                            .and_then(|p| crate::ddc::adjust(&p, 0x12, delta, job.target)),
+                        _ if job.target.is_some() => {
+                            my_wm::controls::set_value(kind, job.target.unwrap())
+                        }
+                        Control::Volume if read_only => my_wm::controls::current_volume(),
+                        Control::Volume if delta == 0 => my_wm::controls::mute(),
+                        _ => my_wm::controls::adjust(kind, delta),
+                    };
+                    remaining -= delta as i32;
+                    if remaining == 0 || result.is_err() || delta == 0 {
+                        break result;
+                    }
+                };
+                let _ = control_tx.send((kind, result, read_only, job.revision));
+            });
+        }
+        event_loop
+            .handle()
+            .insert_source(control_rx, move |event, _, data| {
+                if let smithay::reexports::calloop::channel::Event::Msg((
+                    kind,
+                    result,
+                    read_only,
+                    revision,
+                )) = event
+                {
+                    if !revisions.current(kind, revision) {
+                        return;
+                    }
+                    match result {
+                        Ok(value) if !data.state.locked => {
+                            data.state.panel_values[match kind {
+                                my_wm::ui::Control::Brightness => 0,
+                                my_wm::ui::Control::Contrast => 1,
+                                my_wm::ui::Control::Volume => 2,
+                            }] = Some(value);
+                            if !read_only {
+                                if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
+                                    eprintln!(
+                                        "OSD hardware confirmed {:?}",
+                                        std::time::SystemTime::now()
+                                    );
+                                }
+                                if let Some((shown, level, _)) = &mut data.state.osd {
+                                    if *shown == kind {
+                                        *level = value;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => eprintln!("control: {e}"),
+                        _ => {}
+                    }
+                }
+            })
+            .unwrap();
+        let (auth_tx, auth_rx) = smithay::reexports::calloop::channel::channel::<bool>();
+        event_loop
+            .handle()
+            .insert_source(auth_rx, |event, _, data| {
+                if let smithay::reexports::calloop::channel::Event::Msg(ok) = event {
+                    data.state.auth_pending = false;
+                    data.state.auth_failed = !ok;
+                    if ok && data.state.internal_lock {
+                        data.state.internal_lock = false;
+                        data.state.locked = false;
+                        data.state.restore_lock_focus();
+                        data.state.last_activity = std::time::Instant::now();
+                    }
+                }
+            })
+            .unwrap();
+        let apps = my_wm::launcher::apps();
+        let (refresh_apps, requests) = std::sync::mpsc::sync_channel(1);
+        let (tx, rx) = smithay::reexports::calloop::channel::channel();
+        event_loop
+            .handle()
+            .insert_source(rx, |event, _, data| {
+                if let smithay::reexports::calloop::channel::Event::Msg((apps, icons)) = event {
+                    let state = &mut data.state;
+                    if state.apps != apps {
+                        if let Some((_, selected)) = &mut state.menu {
+                            *selected = 0;
+                        }
+                    }
+                    state.apps = apps;
+                    state.app_icons = icons;
+                    state.app_revision = state.app_revision.wrapping_add(1);
+                }
+            })
+            .unwrap();
+        std::thread::spawn(move || {
+            let mut last = None;
+            loop {
+                let apps = my_wm::launcher::apps();
+                if last.as_ref() != Some(&apps) {
+                    let mut batch = std::collections::HashMap::new();
+                    for app in &apps {
+                        let name = &app.icon;
+                        if !name.is_empty() && !batch.contains_key(name) {
+                            if let Some(icon) = my_wm::launcher::cached_icon(name, 96) {
+                                batch.insert(name.clone(), icon);
+                            }
+                        }
+                        if batch.len() >= 256 {
+                            break;
+                        }
+                    }
+                    last = Some(apps.clone());
+                    if tx.send((apps, batch)).is_err() {
+                        break;
+                    }
+                }
+                if requests.recv().is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            type_pending: false,
+            previous_workspace: 0,
+            input_config,
+            settings_menu: None,
+            quick_panel: None,
+            wireless_menu: None,
+            wireless_jobs,
+            logout_confirm: false,
+            timer_menu: None,
+            timers: crate::panel::load_timers(),
+            history_query: String::new(),
+            media: None,
+            media_players: vec![],
+            media_selected: None,
+            media_jobs,
+            panel_values: [None; 3],
+            panel_drag: None,
+            display_request: None,
+            display_scale_request: None,
+            display_rollback: None,
+            clipboard: {
+                clipboard.prune();
+                clipboard
+            },
+            clipboard_tx,
+            clipboard_generation: 0,
+            current_clipboard: None,
+            clipboard_menu: None,
+            pending_clipboard: None,
+            start_time,
+            display_handle: dh,
+
+            space,
+            workspaces: vec![Vec::new(); my_wm::policy::WORKSPACES + 1],
+            native_wakeup: None,
+            swipe: Default::default(),
+            active_workspace: 0,
+            children: vec![],
+            groups: vec![],
+            drag: None,
+            floating: Vec::new(),
+            window_order: Vec::new(),
+            notices: None,
+            notice_history: false,
+            notice_selected: 0,
+            dmabuf_state: smithay::wayland::dmabuf::DmabufState::new(),
+            dmabuf_imports: Vec::new(),
+            locked: false,
+            prelock_focus: None,
+            internal_lock: false,
+            lock_pointer: (0., 0.).into(),
+            lock_password: Vec::new(),
+            auth_pending: false,
+            auth_failed: false,
+            click_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            click_jobs,
+            held_control: None,
+            control_jobs,
+            auth_tx,
+            lock_manager,
+            lock_confirmation: None,
+            lock_surface: None,
+            cursor_activity: Some(std::time::Instant::now()),
+            last_activity: std::time::Instant::now(),
+            screenshot: false,
+            selecting: false,
+            frozen: None,
+            selection_pointer: None,
+            selection_drag: None,
+            capture_flash: None,
+            capture_jobs,
+            selection_start: None,
+            selection_end: None,
+            capture_region: None,
+            menu: None,
+            osd: None,
+            launcher_usage: my_wm::storage::state_path("launcher-usage.json")
+                .and_then(|p| my_wm::storage::load(&p))
+                .unwrap_or_default(),
+            apps,
+            refresh_apps,
+            app_revision: 0,
+            app_icons: Default::default(),
+            commands: my_wm::launcher::commands(&std::env::var_os("PATH").unwrap_or_default()),
+            loop_signal,
+            socket_name,
+
+            compositor_state,
+            xdg_shell_state,
+            shm_state,
+            output_manager_state,
+            seat_state,
+            data_device_state,
+            data_control_state,
+            popups,
+            seat,
+        }
+    }
+
+    fn init_wayland_listener(
+        display: Display<MyWm>,
+        event_loop: &mut EventLoop<CalloopData>,
+    ) -> OsString {
+        // Creates a new listening socket, automatically choosing the next available `wayland` socket name.
+        let listening_socket = ListeningSocketSource::new_auto().unwrap();
+
+        // Get the name of the listening socket.
+        // Clients will connect to this socket.
+        let socket_name = listening_socket.socket_name().to_os_string();
+
+        let loop_handle = event_loop.handle();
+
+        loop_handle
+            .insert_source(listening_socket, move |client_stream, _, state| {
+                // Inside the callback, you should insert the client into the display.
+                //
+                // You may also associate some data with the client when inserting the client.
+                state
+                    .display_handle
+                    .insert_client(client_stream, Arc::new(ClientState::default()))
+                    .unwrap();
+            })
+            .expect("Failed to init the wayland event source.");
+
+        // You also need to add the display itself to the event loop, so that client events will be processed by wayland-server.
+        loop_handle
+            .insert_source(
+                Generic::new(display, Interest::READ, Mode::Level),
+                |_, display, state| {
+                    // Safety: we don't drop the display
+                    unsafe {
+                        display
+                            .get_mut()
+                            .dispatch_clients(&mut state.state)
+                            .unwrap();
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )
+            .unwrap();
+
+        socket_name
+    }
+
+    pub fn switch_workspace(&mut self, index: usize) {
+        if index == self.active_workspace || index >= self.workspaces.len() {
+            return;
+        }
+        self.drag = None;
+        let windows: Vec<_> = self
+            .space
+            .elements()
+            .filter_map(|w| self.space.element_location(w).map(|p| (w.clone(), p)))
+            .collect();
+        for (window, _) in &windows {
+            self.space.unmap_elem(window);
+        }
+        self.workspaces[self.active_workspace] = windows;
+        if self.active_workspace < 10 {
+            self.previous_workspace = self.active_workspace;
+        }
+        self.active_workspace = index;
+        for (window, location) in std::mem::take(&mut self.workspaces[index]) {
+            if window.toplevel().is_some_and(|t| t.alive()) {
+                self.space.map_element(window, location, false);
+            }
+        }
+        self.retile();
+        let focus = self
+            .space
+            .elements()
+            .last()
+            .and_then(|w| w.toplevel())
+            .map(|t| t.wl_surface().clone());
+        self.seat.get_keyboard().unwrap().set_focus(
+            self,
+            focus,
+            smithay::utils::SERIAL_COUNTER.next_serial(),
+        );
+    }
+
+    pub fn surface_under(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        self.space
+            .element_under(pos)
+            .and_then(|(window, location)| {
+                window
+                    .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
+                    .map(|(s, p)| (s, (p + location).to_f64()))
+            })
+    }
+}
+
+#[derive(Default)]
+pub struct ClientState {
+    pub compositor_state: CompositorClientState,
+}
+
+impl ClientData for ClientState {
+    fn initialized(&self, _client_id: ClientId) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+impl MyWm {
+    pub fn click_burst(&self) {
+        use std::sync::atomic::Ordering;
+        if self.click_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let busy = self.click_busy.clone();
+        let tx = self.click_jobs.clone();
+        let count = self.input_config.click_count;
+        let delay = self.input_config.click_delay_ms;
+        std::thread::spawn(move || {
+            for _ in 0..count {
+                if tx.send(()).is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            busy.store(false, Ordering::Release);
+        });
+    }
+}
+
+impl MyWm {
+    pub fn type_clipboard(&mut self) {
+        if self.locked || self.selecting || self.menu.is_some() {
+            return;
+        }
+        let Some((bytes, false)) = self.current_clipboard.as_ref() else {
+            return;
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return;
+        };
+        // Bound work and XKB keycode range; do not truncate silently.
+        if text.len() > 8192 || text.chars().collect::<std::collections::HashSet<_>>().len() > 248 {
+            return;
+        }
+        let (map, codes) = crate::typing::keymap(text);
+        let keyboard = self.seat.get_keyboard().unwrap();
+        if keyboard.current_focus().is_none() || !keyboard.pressed_keys().is_empty() {
+            return;
+        }
+        let original = keyboard.with_xkb_state(self, |ctx| unsafe {
+            ctx.xkb()
+                .lock()
+                .unwrap()
+                .keymap()
+                .get_as_string(smithay::input::keyboard::xkb::KEYMAP_FORMAT_TEXT_V1)
+        });
+        if keyboard.set_keymap_from_string(self, map).is_err() {
+            return;
+        }
+        for code in codes {
+            for key in [
+                smithay::backend::input::KeyState::Pressed,
+                smithay::backend::input::KeyState::Released,
+            ] {
+                keyboard.input::<(), _>(
+                    self,
+                    code.into(),
+                    key,
+                    smithay::utils::SERIAL_COUNTER.next_serial(),
+                    self.start_time.elapsed().as_millis() as u32,
+                    |_, _, _| smithay::input::keyboard::FilterResult::Forward,
+                );
+            }
+        }
+        if let Err(e) = keyboard.set_keymap_from_string(self, original) {
+            eprintln!("restore keyboard: {e}");
+        }
+    }
+}
+
+impl MyWm {
+    pub fn settings_rows(&self) -> Vec<String> {
+        let mut rows = self.input_config.rows();
+        if let Some(o) = self.space.outputs().next() {
+            if let Some(m) = o.current_mode() {
+                rows.push(format!(
+                    "display_mode = {}x{} @ {:.2} Hz",
+                    m.size.w,
+                    m.size.h,
+                    m.refresh as f64 / 1000.
+                ));
+            } else {
+                rows.push("display_mode = Unavailable".into());
+            }
+            rows.push(format!(
+                "display_scale = {:.2}",
+                o.current_scale().fractional_scale()
+            ));
+        }
+        if let Some((_, _, deadline)) = self.display_rollback {
+            rows.push(format!(
+                "display_confirm = Keep? {} s",
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_secs()
+            ));
+        }
+        rows
+    }
+    pub fn adjust_display(&mut self, i: usize, d: i32) {
+        let Some(o) = self.space.outputs().next() else {
+            return;
+        };
+        if i == 2 {
+            if o.name() != "winit" {
+                if let Some(m) = o.current_mode() {
+                    if let Err(e) = (crate::config::DisplayConfig {
+                        width: m.size.w,
+                        height: m.size.h,
+                        refresh: m.refresh,
+                        scale: o.current_scale().fractional_scale(),
+                    })
+                    .save(&o.name())
+                    {
+                        eprintln!("display save: {e}");
+                        return;
+                    }
+                }
+            }
+            self.display_rollback = None;
+            return;
+        }
+        if i == 0 && o.modes().len() < 2 {
+            return;
+        }
+        if self.display_rollback.is_none() {
+            if let Some(m) = o.current_mode() {
+                self.display_rollback = Some((
+                    m,
+                    o.current_scale().fractional_scale(),
+                    std::time::Instant::now() + std::time::Duration::from_secs(15),
+                ));
+            }
+        }
+        if i == 0 {
+            let modes = o.modes();
+            if let Some(index) = modes.iter().position(|m| Some(*m) == o.current_mode()) {
+                let next = (index as i32 + d).rem_euclid(modes.len() as i32) as usize;
+                self.display_request = Some(modes[next]);
+            }
+        } else if i == 1 {
+            self.display_scale_request =
+                Some((o.current_scale().fractional_scale() + d as f64 * 0.25).clamp(1., 3.));
+        }
+    }
+}
+
+impl MyWm {
+    pub fn revert_display(&mut self) {
+        if let Some((m, s, _)) = self.display_rollback.take() {
+            self.display_request = Some(m);
+            self.display_scale_request = Some(s);
+        }
+    }
+    pub fn check_display_timeout(&mut self) {
+        if self
+            .display_rollback
+            .is_some_and(|(_, _, t)| t <= std::time::Instant::now())
+        {
+            self.revert_display();
+        }
+    }
+}
+
+impl MyWm {
+    pub fn spawn_client(&mut self, cmd: &mut std::process::Command) -> std::io::Result<()> {
+        let child = cmd.spawn()?;
+        self.children.push((cmd.get_program().into(), child));
+        Ok(())
+    }
+    pub fn reap(&mut self) {
+        self.children
+            .retain_mut(|(name, child)| match child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        eprintln!("{name:?} exited with {status}");
+                    }
+                    false
+                }
+                Err(e) => {
+                    eprintln!("wait {name:?}: {e}");
+                    false
+                }
+            });
+    }
+}

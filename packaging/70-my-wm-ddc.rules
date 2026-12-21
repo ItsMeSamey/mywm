@@ -1,0 +1,3 @@
+# Permit the active local desktop session to access display DDC adapters.
+SUBSYSTEM=="i2c-dev", KERNEL=="i2c-[0-9]*", ATTR{name}=="*DDC*", TAG+="uaccess"
+SUBSYSTEM=="i2c-dev", KERNEL=="i2c-[0-9]*", ATTR{name}=="*NVIDIA i2c adapter*", TAG+="uaccess"

@@ -1,0 +1,731 @@
+//! Single-output DRM/GBM backend. Session ownership is managed by libseat.
+use crate::{CalloopData, MyWm};
+use smithay::{
+    backend::{
+        allocator::{
+            gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+            Fourcc,
+        },
+        drm::{
+            compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement},
+            exporter::gbm::GbmFramebufferExporter,
+            DrmDevice, DrmDeviceFd, DrmEvent,
+        },
+        egl::{EGLContext, EGLDisplay},
+        libinput::{LibinputInputBackend, LibinputSessionInterface},
+        renderer::{
+            element::surface::WaylandSurfaceRenderElement, gles::GlesRenderer, Bind, ImportDma,
+        },
+        session::{libseat::LibSeatSession, Event as SessionEvent, Session},
+    },
+    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
+    reexports::{
+        calloop::EventLoop,
+        drm::control::{connector, Device, ModeTypeFlags},
+        input::Libinput,
+        rustix::fs::OFlags,
+    },
+    utils::{DeviceFd, Transform},
+};
+use std::{cell::RefCell, rc::Rc, time::Duration};
+smithay::backend::renderer::element::render_elements! {
+ NativeElement<='a,GlesRenderer>;
+ LockBlur=&'a TextureShaderElement,
+ Frost=smithay::backend::renderer::element::texture::TextureRenderElement<smithay::backend::renderer::gles::GlesTexture>,
+ Surface=WaylandSurfaceRenderElement<GlesRenderer>,
+ Memory=smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement<GlesRenderer>,
+ Space=smithay::desktop::space::SpaceRenderElements<GlesRenderer,WaylandSurfaceRenderElement<GlesRenderer>>,
+}
+use smithay::backend::renderer::{
+    element::texture::{TextureBuffer, TextureRenderElement},
+    gles::{
+        element::TextureShaderElement, GlesTexProgram, GlesTexture, Uniform, UniformName,
+        UniformType,
+    },
+};
+struct Backdrop {
+    texture: TextureBuffer<GlesTexture>,
+    source: smithay::utils::Rectangle<f64, smithay::utils::Logical>,
+}
+
+// Render clients at 1/24 resolution and fuse blur, tint and reduction into one pass.
+// All passes stay on the same GLES context. Only the last texture survives.
+fn backdrop_size(w: i32, h: i32) -> (i32, i32) {
+    (((w + 47) / 48).max(3), ((h + 47) / 48).max(3))
+}
+fn backdrop_source(w: i32, h: i32) -> smithay::utils::Rectangle<f64, smithay::utils::Logical> {
+    smithay::utils::Rectangle::new((0.5, 0.5).into(), ((w - 1) as f64, (h - 1) as f64).into())
+}
+#[test]
+fn backdrop_samples_stay_inside_edge_texels() {
+    assert_eq!(backdrop_size(3840, 2160), (80, 45));
+    for (width, height) in [(1, 1), (1366, 768), (3840, 2160), (2160, 3840)] {
+        let (w, h) = backdrop_size(width, height);
+        let r = backdrop_source(w, h);
+        assert!(r.size.w > 0. && r.size.h > 0.);
+        assert_eq!(r.loc.x, 0.5);
+        assert_eq!(r.loc.y, 0.5);
+        assert_eq!(r.loc.x + r.size.w, w as f64 - 0.5);
+        assert_eq!(r.loc.y + r.size.h, h as f64 - 0.5);
+    }
+}
+fn backdrop(
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    scene: &[NativeElement],
+    program: &GlesTexProgram,
+    lock: bool,
+) -> Result<Backdrop, Box<dyn std::error::Error>> {
+    use smithay::{
+        backend::renderer::{
+            element::utils::RescaleRenderElement, utils::draw_render_elements, Frame, Offscreen,
+            Renderer,
+        },
+        utils::Rectangle,
+    };
+    let scale = output.current_scale().fractional_scale();
+    let size = output.current_mode().unwrap().size;
+    let (w, h) = backdrop_size(size.w, size.h);
+    let (mut w, mut h) = if lock {
+        (2 * (w / 2).max(3), 2 * (h / 2).max(3))
+    } else {
+        (2 * w, 2 * h)
+    };
+    let mut tex: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (w, h).into())?;
+    {
+        let mut target = renderer.bind(&mut tex)?;
+        let mut frame = renderer.render(&mut target, (w, h).into(), Transform::Normal)?;
+        let damage = [Rectangle::from_size((w, h).into())];
+        frame.clear([0.045, 0.055, 0.08, 1.].into(), &damage)?;
+        let small: Vec<_> = scene
+            .iter()
+            .map(|e| {
+                RescaleRenderElement::from_element(
+                    e,
+                    (0, 0).into(),
+                    (w as f64 / size.w as f64, h as f64 / size.h as f64),
+                )
+            })
+            .collect();
+        draw_render_elements::<GlesRenderer, _, _>(&mut frame, scale, &small, &damage)?;
+        let _ = frame.finish()?;
+    }
+    {
+        let step = [1. / w as f32, 1. / h as f32];
+        let src = Rectangle::from_size((w as f64, h as f64).into());
+        w /= 2;
+        h /= 2;
+        let mut next: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (w, h).into())?;
+        {
+            let mut target = renderer.bind(&mut next)?;
+            let mut frame = renderer.render(&mut target, (w, h).into(), Transform::Normal)?;
+            let dst = Rectangle::from_size((w, h).into());
+            frame.render_texture_from_to(
+                &tex,
+                src,
+                dst,
+                &[dst],
+                &[dst],
+                Transform::Normal,
+                1.,
+                Some(program),
+                &[
+                    Uniform::new("step_uv", step),
+                    Uniform::new("locked", if lock { 1.0f32 } else { 0.0f32 }),
+                ],
+            )?;
+            let _ = frame.finish()?;
+        }
+        tex = next;
+    }
+    Ok(Backdrop {
+        // The final magnification uses the renderer's sampler. Inset by
+        // half a texel to prevent linear filtering across opposite edges.
+        source: backdrop_source(w, h),
+        texture: TextureBuffer::from_texture(
+            renderer,
+            tex,
+            1,
+            Transform::Normal,
+            Some(vec![Rectangle::from_size((w, h).into())]),
+        ),
+    })
+}
+impl Backdrop {
+    fn element(&self, state: &MyWm, output: &Output) -> TextureRenderElement<GlesTexture> {
+        let size = state.space.output_geometry(output).unwrap().size;
+        TextureRenderElement::from_texture_buffer(
+            (0., 0.),
+            &self.texture,
+            None,
+            Some(self.source),
+            Some(size),
+            smithay::backend::renderer::element::Kind::Unspecified,
+        )
+    }
+}
+struct Native {
+    blur: Option<GlesTexProgram>,
+    backdrop: Option<Backdrop>,
+    lock_image: Option<TextureShaderElement>,
+    lock_finish: Option<GlesTexProgram>,
+    lock_attempted: bool,
+
+    drm: DrmDevice,
+    surface: DrmCompositor<
+        GbmAllocator<DrmDeviceFd>,
+        GbmFramebufferExporter<DrmDeviceFd>,
+        bool,
+        DrmDeviceFd,
+    >,
+    renderer: GlesRenderer,
+    output: Output,
+    modes: Vec<smithay::reexports::drm::control::Mode>,
+    direct: bool,
+    pending: bool,
+    active: bool,
+    font: Option<fontdue::Font>,
+}
+impl Native {
+    fn draw(&mut self, data: &mut CalloopData) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.active || self.pending {
+            return Ok(());
+        }
+        let state = &mut data.state;
+        state.check_display_timeout();
+        {
+            let mut changed = false;
+            if let Some(mode) = state.display_request.take() {
+                if let Some(raw) = self.modes.iter().find(|m| Mode::from(**m) == mode) {
+                    match self.surface.use_mode(*raw) {
+                        Ok(()) => {
+                            self.output
+                                .change_current_state(Some(mode), None, None, None);
+                            changed = true;
+                        }
+                        Err(e) => eprintln!("display mode: {e}"),
+                    }
+                }
+            }
+            if let Some(scale) = state.display_scale_request.take() {
+                self.output
+                    .change_current_state(None, None, Some(Scale::Fractional(scale)), None);
+                changed = true;
+            }
+            if changed {
+                self.backdrop = None;
+                state.selecting = false;
+                state.frozen = None;
+                state.screenshot = false;
+                for w in state.space.elements() {
+                    if let Some(t) = w.toplevel() {
+                        state.update_surface_scale(t.wl_surface());
+                    }
+                }
+            }
+        }
+
+        state.space.refresh();
+        state.retile();
+        state.check_idle();
+        for (buffer, notifier) in state.dmabuf_imports.drain(..) {
+            if self.renderer.import_dmabuf(&buffer, None).is_ok() {
+                let _ = notifier.successful::<MyWm>();
+            } else {
+                notifier.failed();
+            }
+        }
+        let scale = self.output.current_scale().fractional_scale();
+        let drawer = crate::render::drawer_open(state) && !state.locked && !state.selecting;
+        if !drawer
+            && self.backdrop.take().is_some()
+            && std::env::var_os("MY_WM_TRACE_LATENCY").is_some()
+        {
+            eprintln!("drawer backdrop released");
+        }
+        let opening = (drawer
+            && self.backdrop.is_none()
+            && std::env::var_os("MY_WM_TRACE_LATENCY").is_some())
+        .then(std::time::Instant::now);
+        let mut elements: Vec<NativeElement> = Vec::new();
+        if !state.locked || !state.internal_lock {
+            self.lock_image = None;
+            self.lock_attempted = false;
+        }
+        if state.locked {
+            if state.internal_lock {
+                // Sample once. Never present client surfaces on the lock path,
+                // including on import failure, VT resume or an empty desktop.
+                if !self.lock_attempted {
+                    self.lock_attempted = true;
+                    if let (Some(program), Some(finish)) =
+                        (self.blur.as_ref(), self.lock_finish.as_ref())
+                    {
+                        let snapshot =
+                            (|| -> Result<Option<Backdrop>, Box<dyn std::error::Error>> {
+                                let scene: Vec<_> = smithay::desktop::space::space_render_elements(
+                                    &mut self.renderer,
+                                    [&state.space],
+                                    &self.output,
+                                    1.,
+                                )?
+                                .into_iter()
+                                .map(NativeElement::Space)
+                                .collect();
+                                if scene.is_empty() {
+                                    return Ok(None);
+                                }
+                                backdrop(&mut self.renderer, &self.output, &scene, program, true)
+                                    .map(Some)
+                            })();
+                        match snapshot {
+                            Ok(image) => {
+                                self.lock_image = image.map(|b| {
+                                    TextureShaderElement::new(
+                                        b.element(state, &self.output),
+                                        finish.clone(),
+                                        vec![],
+                                    )
+                                })
+                            }
+                            Err(e) => eprintln!("lock background: {e}"),
+                        }
+                        if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
+                            eprintln!("lock backdrop ready {}", self.lock_image.is_some());
+                        }
+                    }
+                }
+
+                elements.extend(
+                    crate::render::lock_overlay(
+                        state,
+                        &mut self.renderer,
+                        &self.output,
+                        &self.font,
+                    )
+                    .into_iter()
+                    .map(NativeElement::Memory),
+                );
+                if let Some(bg) = &self.lock_image {
+                    elements.push(NativeElement::LockBlur(bg));
+                }
+            }
+            if let Some(surface) = state.lock_surface.as_ref().filter(|s| s.alive()) {
+                elements.extend(smithay::backend::renderer::element::surface::render_elements_from_surface_tree::<GlesRenderer,WaylandSurfaceRenderElement<GlesRenderer>>(&mut self.renderer,surface.wl_surface(),(0,0),scale,1.,smithay::backend::renderer::element::Kind::Unspecified).into_iter().map(NativeElement::Surface));
+            }
+        } else {
+            if let Some(f) = crate::render::frozen_element(state, &mut self.renderer, &self.output)
+            {
+                elements.push(NativeElement::Memory(f));
+            } else {
+                if self.backdrop.is_none() {
+                    let scene: Vec<_> = smithay::desktop::space::space_render_elements(
+                        &mut self.renderer,
+                        [&state.space],
+                        &self.output,
+                        1.,
+                    )?
+                    .into_iter()
+                    .map(NativeElement::Space)
+                    .collect();
+                    if let Some(program) =
+                        self.blur.as_ref().filter(|_| drawer && !scene.is_empty())
+                    {
+                        let start = std::time::Instant::now();
+                        match backdrop(&mut self.renderer, &self.output, &scene, program, false) {
+                            Ok(b) => {
+                                self.backdrop = Some(b);
+                                if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
+                                    eprintln!("drawer backdrop submission {:?}", start.elapsed());
+                                }
+                            }
+                            Err(e) => eprintln!("drawer backdrop: {e}"),
+                        }
+                    }
+                    if self.backdrop.is_none() {
+                        elements.extend(scene);
+                    }
+                }
+                if let Some(bg) = &self.backdrop {
+                    elements.push(NativeElement::Frost(bg.element(state, &self.output)));
+                }
+            }
+            let ui = crate::render::overlays(
+                state,
+                &mut self.renderer,
+                &self.output,
+                &self.font,
+                true,
+                self.backdrop.is_none(),
+            );
+            elements.splice(0..0, ui.into_iter().map(NativeElement::Memory));
+        }
+        let flags = if state.screenshot || (state.selecting && state.frozen.is_none()) {
+            FrameFlags::empty()
+        } else {
+            FrameFlags::DEFAULT
+        };
+        let result =
+            self.surface
+                .render_frame(&mut self.renderer, &elements, [0., 0., 0., 1.], flags)?;
+        if result.needs_sync() || state.screenshot || (state.selecting && state.frozen.is_none()) {
+            if let PrimaryPlaneElement::Swapchain(ref primary) = result.primary_element {
+                primary.sync.wait()?;
+            }
+        }
+        let direct = matches!(result.primary_element, PrimaryPlaneElement::Element(_));
+        if direct != self.direct {
+            eprintln!("Direct scanout: {direct}");
+            self.direct = direct;
+        }
+        if !state.locked && (state.screenshot || (state.selecting && state.frozen.is_none())) {
+            if let PrimaryPlaneElement::Swapchain(ref primary) = result.primary_element {
+                use smithay::backend::allocator::dmabuf::AsDmabuf;
+                let mut buffer = primary.buffer().export()?;
+                let target = self.renderer.bind(&mut buffer)?;
+                crate::render::capture(
+                    state,
+                    &mut self.renderer,
+                    &target,
+                    self.output.current_mode().unwrap().size,
+                    scale,
+                    true,
+                );
+            }
+        }
+        if result.is_empty {
+            if state.locked {
+                if let Some(surface) = state.lock_surface.as_ref() {
+                    smithay::desktop::utils::send_frames_surface_tree(
+                        surface.wl_surface(),
+                        &self.output,
+                        state.start_time.elapsed(),
+                        Some(Duration::from_millis(16)),
+                        |_, _| Some(self.output.clone()),
+                    );
+                }
+            } else {
+                for w in state.space.elements() {
+                    w.send_frame(
+                        &self.output,
+                        state.start_time.elapsed(),
+                        Some(Duration::from_millis(16)),
+                        |_, _| Some(self.output.clone()),
+                    );
+                }
+            }
+        } else {
+            self.surface.queue_frame(state.locked)?;
+            if let Some(t) = opening {
+                eprintln!("drawer composition to queue {:?}", t.elapsed());
+            }
+            if state.osd.is_some() && std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
+                eprintln!("OSD queued {:?}", std::time::SystemTime::now());
+            }
+            self.pending = true;
+        }
+        Ok(())
+    }
+}
+pub fn init(
+    event_loop: &mut EventLoop<CalloopData>,
+    data: &mut CalloopData,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let profile = std::env::var("GPU_PRIMARY").unwrap_or_else(|_| "nvidia".into());
+    let cards = my_wm::gpu::discover(std::path::Path::new("/sys/class/drm"))?;
+    let card = my_wm::gpu::choose(&cards, &profile).ok_or("no connected GPU")?;
+    let (mut session, session_notifier) = LibSeatSession::new()?;
+    let fd = session.open(
+        &card.path,
+        OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY,
+    )?;
+    let fd = DrmDeviceFd::new(DeviceFd::from(fd));
+    let (mut drm, notifier) = DrmDevice::new(fd.clone(), false)?;
+    let resources = drm.resource_handles()?;
+    let connector = resources
+        .connectors()
+        .iter()
+        .filter_map(|c| drm.get_connector(*c, true).ok())
+        .find(|c| c.state() == connector::State::Connected && !c.modes().is_empty())
+        .ok_or("no connected DRM connector")?;
+    let mode = *connector
+        .modes()
+        .iter()
+        .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+        .unwrap_or(&connector.modes()[0]);
+    let crtc = connector
+        .encoders()
+        .iter()
+        .filter_map(|e| drm.get_encoder(*e).ok())
+        .flat_map(|e| resources.filter_crtcs(e.possible_crtcs()))
+        .next()
+        .ok_or("no compatible CRTC")?;
+    let gbm = GbmDevice::new(fd)?;
+    // SAFETY: GBM device remains alive through the allocator and EGL display.
+    let display = unsafe { EGLDisplay::new(gbm.clone())? };
+    let context = EGLContext::new(&display)?;
+    // SAFETY: renderer and context are used only on this event-loop thread.
+    let mut renderer = unsafe { GlesRenderer::new(context)? };
+    let lock_finish = renderer
+        .compile_custom_texture_shader(include_str!("lock_finish.frag"), &[])
+        .map_err(|e| eprintln!("lock shader: {e}"))
+        .ok();
+    let blur = renderer
+        .compile_custom_texture_shader(
+            include_str!("backdrop.frag"),
+            &[
+                UniformName::new("step_uv", UniformType::_2f),
+                UniformName::new("locked", UniformType::_1f),
+            ],
+        )
+        .map_err(|e| eprintln!("drawer shader: {e}"))
+        .ok();
+    let formats = display
+        .dmabuf_render_formats()
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
+    let output = Output::new(
+        format!(
+            "{}-{}",
+            connector.interface().as_str(),
+            connector.interface_id()
+        ),
+        PhysicalProperties {
+            size: connector
+                .size()
+                .map(|(w, h)| (w as i32, h as i32))
+                .unwrap_or((0, 0))
+                .into(),
+            subpixel: Subpixel::Unknown,
+            make: profile.clone(),
+            model: "DRM".into(),
+        },
+    );
+    let saved = crate::config::DisplayConfig::load(&output.name()).ok();
+    let mode = saved
+        .and_then(|c| {
+            connector
+                .modes()
+                .iter()
+                .find(|m| {
+                    let m = Mode::from(**m);
+                    m.size.w == c.width && m.size.h == c.height && m.refresh == c.refresh
+                })
+                .copied()
+        })
+        .unwrap_or(mode);
+    let drm_mode = mode;
+    let mode = Mode::from(mode);
+    output.create_global::<MyWm>(&data.display_handle);
+    output.change_current_state(
+        Some(mode),
+        Some(Transform::Normal),
+        Some(Scale::Fractional(
+            saved
+                .map(|c| c.scale)
+                .unwrap_or(if profile == "nvidia" { 2. } else { 1. }),
+        )),
+        Some((0, 0).into()),
+    );
+    output.set_preferred(mode);
+    for m in connector.modes() {
+        output.add_mode(Mode::from(*m));
+    }
+    data.state.space.map_output(&output, (0, 0));
+    data.state.dmabuf_state.create_global::<MyWm>(
+        &data.display_handle,
+        renderer.dmabuf_formats().iter().copied(),
+    );
+    let cursor_size = drm.cursor_size();
+    let surface = DrmCompositor::new(
+        &output,
+        drm.create_surface(crtc, drm_mode, &[connector.handle()])?,
+        None,
+        GbmAllocator::new(
+            gbm.clone(),
+            GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+        ),
+        GbmFramebufferExporter::new(gbm.clone(), None),
+        [Fourcc::Argb8888, Fourcc::Abgr8888],
+        formats,
+        cursor_size,
+        Some(gbm),
+    )?;
+    let native = Rc::new(RefCell::new(Native {
+        backdrop: None,
+        lock_image: None,
+        lock_finish,
+        lock_attempted: false,
+        blur,
+        drm,
+        surface,
+        renderer,
+        output,
+        modes: connector.modes().to_vec(),
+        direct: false,
+        pending: false,
+        active: true,
+        font: my_wm::ui::font(),
+    }));
+    let n = native.clone();
+    event_loop
+        .handle()
+        .insert_source(notifier, move |event, _, data| match event {
+            DrmEvent::VBlank(_) => {
+                let mut n = n.borrow_mut();
+                n.pending = false;
+                if let Ok(Some(protected)) = n.surface.frame_submitted() {
+                    if protected {
+                        if let Some(c) = data.state.lock_confirmation.take() {
+                            c.lock();
+                        }
+                    }
+                    if data.state.locked {
+                        if let Some(surface) = data.state.lock_surface.as_ref() {
+                            smithay::desktop::utils::send_frames_surface_tree(
+                                surface.wl_surface(),
+                                &n.output,
+                                data.state.start_time.elapsed(),
+                                Some(Duration::ZERO),
+                                |_, _| Some(n.output.clone()),
+                            );
+                        }
+                    } else {
+                        for w in data.state.space.elements() {
+                            w.send_frame(
+                                &n.output,
+                                data.state.start_time.elapsed(),
+                                Some(Duration::ZERO),
+                                |_, _| Some(n.output.clone()),
+                            );
+                        }
+                    }
+                    if let Err(e) = n.draw(data) {
+                        eprintln!("DRM draw: {e}");
+                    }
+                }
+            }
+            DrmEvent::Error(e) => eprintln!("DRM event: {e}"),
+        })
+        .map_err(|e| e.error)?;
+    let mut input =
+        Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.clone().into());
+    input
+        .udev_assign_seat(&session.seat())
+        .map_err(|_| "libinput seat assignment failed")?;
+    event_loop
+        .handle()
+        .insert_source(LibinputInputBackend::new(input.clone()), {
+            let n = native.clone();
+            let mut devices: Vec<smithay::reexports::input::Device> = Vec::new();
+            let mut applied = None;
+            move |event, _, data| {
+                use smithay::backend::input::InputEvent;
+                match &event {
+                    InputEvent::DeviceAdded { device } => {
+                        devices.push(device.clone());
+                        applied = None;
+                    }
+                    InputEvent::DeviceRemoved { device } => devices.retain(|d| d != device),
+                    _ => {}
+                }
+                data.state.process_input_event(event);
+                let cfg = &data.state.input_config;
+                if applied.as_ref() != Some(cfg) {
+                    for device in &mut devices {
+                        apply_input_config(device, cfg);
+                    }
+                    applied = Some(cfg.clone());
+                }
+                if let Err(e) = n.borrow_mut().draw(data) {
+                    eprintln!("DRM input: {e}");
+                }
+            }
+        })
+        .map_err(|e| e.error)?;
+    let n = native.clone();
+    event_loop
+        .handle()
+        .insert_source(session_notifier, move |event, _, data| {
+            let mut n = n.borrow_mut();
+            match event {
+                SessionEvent::PauseSession => {
+                    data.state.held_control = None;
+                    data.state.drag = None;
+                    data.state.panel_drag = None;
+                    n.backdrop = None;
+                    n.lock_image = None;
+                    n.active = false;
+                    n.pending = false;
+                    input.suspend();
+                    n.drm.pause();
+                }
+                SessionEvent::ActivateSession => {
+                    if n.drm.activate(false).is_ok() {
+                        let _ = input.resume();
+                        let _ = n.surface.reset_state();
+                        n.surface.reset_buffers();
+                        n.active = true;
+                        if let Err(e) = n.draw(data) {
+                            eprintln!("DRM resume: {e}");
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|e| e.error)?;
+    std::env::set_var("WAYLAND_DISPLAY", &data.state.socket_name);
+    native.borrow_mut().draw(data)?;
+    let n = native.clone();
+    data.state.native_wakeup = Some(Box::new(move |data| {
+        if let Err(e) = n.borrow_mut().draw(data) {
+            eprintln!("DRM dispatch: {e}");
+        }
+    }));
+    event_loop
+        .handle()
+        .insert_source(
+            smithay::reexports::calloop::timer::Timer::from_duration(Duration::from_millis(100)),
+            move |_, _, data| {
+                data.state.repeat_control();
+                let mut n = native.borrow_mut();
+                if let Err(e) = n.draw(data) {
+                    eprintln!("DRM timer: {e}");
+                }
+                smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
+                    if let Some((_, _, _, deadline)) = data.state.held_control {
+                        deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .clamp(Duration::from_millis(1), Duration::from_millis(25))
+                    } else if data.state.capture_flash.is_some() {
+                        Duration::from_millis(16)
+                    } else {
+                        Duration::from_millis(100)
+                    },
+                )
+            },
+        )
+        .map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn apply_input_config(
+    device: &mut smithay::reexports::input::Device,
+    cfg: &crate::config::InputConfig,
+) {
+    let touchpad = device.config_tap_finger_count() > 0;
+    if device.config_accel_is_available() {
+        let _ = device.config_accel_set_speed(if touchpad {
+            cfg.touchpad_sensitivity
+        } else {
+            cfg.mouse_sensitivity
+        });
+    }
+    if touchpad {
+        let _ = device.config_scroll_set_natural_scroll_enabled(cfg.natural_scroll);
+        let _ = device.config_scroll_set_method(smithay::reexports::input::ScrollMethod::TwoFinger);
+        let _ = device.config_tap_set_drag_lock_enabled(cfg.drag_lock);
+        let _ = device.config_dwt_set_enabled(cfg.disable_while_typing);
+    }
+}

@@ -1,0 +1,1002 @@
+use crate::MyWm;
+use smithay::{
+    backend::renderer::{
+        element::{
+            memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+            Kind,
+        },
+        gles::{GlesRenderer, GlesTarget},
+        ExportMem, TextureMapping,
+    },
+    output::Output,
+    utils::{Physical, Rectangle, Size, Transform},
+};
+#[derive(PartialEq)]
+struct PanelKey {
+    raster: u32,
+    selected: usize,
+    status: String,
+    values: [Option<u8>; 3],
+    media: Option<(String, String, String, bool, i64, i64, u64)>,
+}
+thread_local! {
+ static OSD_CACHE:std::cell::RefCell<Option<((my_wm::ui::Control,u8,u32),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
+ static LAUNCHER_CACHE:std::cell::RefCell<Option<((String,usize,u32,usize,usize,usize),Vec<MemoryRenderBuffer>)>>=const{std::cell::RefCell::new(None)};
+ static LOCK_CACHE:std::cell::RefCell<Option<((String,usize,bool,bool,u32),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
+ static SETTINGS_CACHE:std::cell::RefCell<Option<((Vec<String>,usize,u32),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
+ static PANEL_CACHE:std::cell::RefCell<Option<(PanelKey,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
+ static PANEL_STATUS:std::cell::RefCell<Option<(std::time::Instant,String)>>=const{std::cell::RefCell::new(None)};
+}
+fn panel_status() -> String {
+    PANEL_STATUS.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((t, s)) = c.as_ref() {
+            if t.elapsed().as_secs() < 1 {
+                return s.clone();
+            }
+        }
+        let s = format!("{}  |  {}", crate::panel::clock(), crate::panel::battery());
+        *c = Some((std::time::Instant::now(), s.clone()));
+        s
+    })
+}
+
+pub fn overlays(
+    state: &mut MyWm,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    font: &Option<fontdue::Font>,
+    cursor: bool,
+    tint: bool,
+) -> Vec<MemoryRenderBufferRenderElement<GlesRenderer>> {
+    LOCK_CACHE.with(|c| *c.borrow_mut() = None);
+    if state.settings_menu.is_none() || state.locked {
+        SETTINGS_CACHE.with(|c| *c.borrow_mut() = None);
+    }
+    if state.menu.is_none() || state.locked {
+        // Reuse only the default app page. Never keep a search, desktop
+        // snapshot or a large grid alive for the next opening.
+        LAUNCHER_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            if state.locked
+                || cache
+                    .as_ref()
+                    .is_some_and(|((query, index, raster, _, _, _), cells)| {
+                        !query.is_empty()
+                            || *index != 0
+                            || (cells.len().saturating_sub(1) * 136 * 110 + 640 * 64)
+                                * 4
+                                * (*raster as usize).pow(2)
+                                > 5 * 1024 * 1024
+                    })
+            {
+                *cache = None;
+            }
+        });
+    }
+    if state.quick_panel.is_none() || state.locked {
+        PANEL_CACHE.with(|c| *c.borrow_mut() = None);
+    }
+    if state.selecting && state.frozen.is_none() {
+        return vec![];
+    }
+    let theme = my_wm::theme::system_theme();
+    let scale = output.current_scale().fractional_scale();
+    let raster = scale.ceil() as u32;
+    let size = state.space.output_geometry(output).unwrap().size;
+    let mut overlays = Vec::new();
+    if let (Some(m), Some(font)) = (&state.wireless_menu, font) {
+        let fit = crate::panel::launcher_fit(size.w, size.h);
+        let title = if m.bluetooth { "Bluetooth" } else { "Wi-Fi" };
+        let query = if let Some(p) = &m.password {
+            format!(
+                "{title} · {}: {}",
+                if m.bluetooth {
+                    "PIN/passkey (optional)"
+                } else {
+                    "Password"
+                },
+                "•".repeat(p.chars().count())
+            )
+        } else if m.busy {
+            format!("{title} · Working…")
+        } else {
+            format!("{title} · {}", m.status)
+        };
+        let rows: Vec<String> = m
+            .rows
+            .iter()
+            .skip(m.selected.saturating_sub(9))
+            .take(10)
+            .map(|e| e.label())
+            .collect();
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let pix = my_wm::ui::menu(theme, &query, &refs, m.selected.min(9), font, raster);
+        let b = MemoryRenderBuffer::from_slice(
+            pix.data(),
+            smithay::backend::allocator::Fourcc::Abgr8888,
+            (pix.width() as i32, pix.height() as i32),
+            raster as i32,
+            Transform::Normal,
+            None,
+        );
+        if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            (
+                (size.w as f64 - 12. - 640. * fit).max(0.) * scale,
+                12. * scale,
+            ),
+            &b,
+            None,
+            None,
+            Some(((640. * fit).round() as i32, (456. * fit).round() as i32).into()),
+            Kind::Unspecified,
+        ) {
+            overlays.push(e);
+        }
+    }
+    if let Some(font) = font {
+        if state.logout_confirm || state.timer_menu.is_some() {
+            let q = state.timer_menu.as_deref().unwrap_or("");
+            let title = if state.logout_confirm {
+                "Log off? Enter to confirm, Esc to cancel"
+            } else {
+                "Timer: MM:SS / @HH:MM · Del cancels next"
+            };
+            let mut rows = vec![format!("Input: {q}")];
+            if !state.logout_confirm {
+                for t in &state.timers {
+                    let secs = t.saturating_sub(crate::panel::epoch());
+                    rows.push(format!(
+                        "Remaining: {:02}:{:02}:{:02}",
+                        secs / 3600,
+                        secs / 60 % 60,
+                        secs % 60
+                    ));
+                }
+            }
+            let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+            let pix = my_wm::ui::menu(theme, title, &refs, 0, font, raster);
+            let b = MemoryRenderBuffer::from_slice(
+                pix.data(),
+                smithay::backend::allocator::Fourcc::Abgr8888,
+                (pix.width() as i32, pix.height() as i32),
+                raster as i32,
+                Transform::Normal,
+                None,
+            );
+            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (
+                    ((size.w - 640) / 2) as f64 * scale,
+                    ((size.h - 456) / 2) as f64 * scale,
+                ),
+                &b,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                overlays.push(e);
+            }
+        }
+    }
+    let drawer = crate::panel::Drawer::new(size.w, size.h);
+    let fit = drawer.fit;
+    if let (Some(i), Some(font)) = (state.quick_panel, font) {
+        let status = panel_status();
+        let key = PanelKey {
+            raster,
+            selected: i,
+            status: status.clone(),
+            values: state.panel_values,
+            media: state.media.as_ref().map(|m| {
+                (
+                    m.bus.clone(),
+                    m.title.clone(),
+                    m.artist.clone(),
+                    m.playing,
+                    m.position,
+                    m.duration,
+                    m.artwork_key,
+                )
+            }),
+        };
+        let buffer = PANEL_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some((k, b)) = cache.as_ref() {
+                if *k == key {
+                    return b.clone();
+                }
+            }
+            let pix = my_wm::ui::quick_panel(
+                &crate::panel::ROWS,
+                &status,
+                state.panel_values,
+                i,
+                font,
+                raster,
+                state.media.as_ref().map(|m| {
+                    (
+                        m.title.as_str(),
+                        m.artist.as_str(),
+                        m.playing,
+                        m.position,
+                        m.duration,
+                        m.artwork.as_ref(),
+                    )
+                }),
+            );
+            let buffer = MemoryRenderBuffer::from_slice(
+                pix.data(),
+                smithay::backend::allocator::Fourcc::Abgr8888,
+                (pix.width() as i32, pix.height() as i32),
+                raster as i32,
+                Transform::Normal,
+                None,
+            );
+            *cache = Some((key, buffer.clone()));
+            buffer
+        });
+        if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            (drawer.right * scale, drawer.top * scale),
+            &buffer,
+            None,
+            None,
+            Some(((400. * fit).round() as i32, (456. * fit).round() as i32).into()),
+            Kind::Unspecified,
+        ) {
+            overlays.push(e);
+        }
+    }
+
+    if let (Some(i), Some(font)) = (state.settings_menu, font) {
+        let rows = state.settings_rows();
+        let buffer = SETTINGS_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if let Some(((prev, j, r), buf)) = cache.as_ref() {
+                if *prev == rows && *j == i && *r == raster {
+                    return buf.clone();
+                }
+            }
+            let pix = my_wm::ui::settings(&rows, i, font, raster);
+            let buffer = MemoryRenderBuffer::from_slice(
+                pix.data(),
+                smithay::backend::allocator::Fourcc::Abgr8888,
+                (pix.width() as i32, pix.height() as i32),
+                raster as i32,
+                Transform::Normal,
+                None,
+            );
+            *cache = Some(((rows, i, raster), buffer.clone()));
+            buffer
+        });
+        if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            (drawer.settings_x * scale, drawer.settings_y * scale),
+            &buffer,
+            None,
+            None,
+            Some(((640. * fit).round() as i32, (456. * fit).round() as i32).into()),
+            Kind::Unspecified,
+        ) {
+            overlays.push(e);
+        }
+    }
+    if let (Some((query, selected)), Some(font)) = (&state.menu, &font) {
+        let cells = LAUNCHER_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let key = (
+                query.clone(),
+                *selected,
+                raster,
+                drawer.cols,
+                drawer.rows,
+                state.app_revision,
+            );
+            if let Some((old, b)) = cache.as_ref() {
+                if *old == key {
+                    return b.clone();
+                }
+            }
+            let needle = query.to_lowercase();
+            let mut items: Vec<_> = state
+                .apps
+                .iter()
+                .filter(|a| needle.is_empty() || a.name.to_lowercase().contains(&needle))
+                .map(|a| (a.name.as_str(), state.app_icons.get(&a.icon)))
+                .collect();
+            if !query.is_empty() {
+                items.extend(
+                    state
+                        .launcher_usage
+                        .search(&state.commands, query)
+                        .into_iter()
+                        .map(|name| (name, None)),
+                );
+            }
+            let buffer = |pix: tiny_skia::Pixmap| {
+                MemoryRenderBuffer::from_slice(
+                    pix.data(),
+                    smithay::backend::allocator::Fourcc::Abgr8888,
+                    (pix.width() as i32, pix.height() as i32),
+                    raster as i32,
+                    Transform::Normal,
+                    None,
+                )
+            };
+            let mut cells = vec![buffer(my_wm::ui::app_search(
+                query,
+                items.len(),
+                font,
+                raster,
+            ))];
+            for (i, (name, icon)) in items
+                .into_iter()
+                .enumerate()
+                .skip(drawer.offset(*selected))
+                .take(drawer.cols * drawer.rows)
+            {
+                if let Some(((q, prev, r, cols, rows, count), buffers)) = cache.as_ref() {
+                    if q == query
+                        && *prev != i
+                        && i != *selected
+                        && *r == raster
+                        && *cols == drawer.cols
+                        && *rows == drawer.rows
+                        && *count == state.app_revision
+                        && drawer.offset(*prev) == drawer.offset(*selected)
+                    {
+                        if let Some(cell) = buffers.get(cells.len()) {
+                            cells.push(cell.clone());
+                            continue;
+                        }
+                    }
+                }
+                cells.push(buffer(my_wm::ui::app_cell(
+                    name,
+                    icon,
+                    i == *selected,
+                    font,
+                    raster,
+                )));
+            }
+            *cache = Some((key, cells.clone()));
+            cells
+        });
+        for (i, b) in cells.iter().enumerate() {
+            let ((x, y), w, h) = if i == 0 {
+                (((drawer.right - 640. * fit) / 2., drawer.top), 640., 64.)
+            } else {
+                (drawer.cell(i - 1), 136., 110.)
+            };
+            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (x * scale, y * scale),
+                b,
+                None,
+                None,
+                Some(((w * fit).round() as i32, (h * fit).round() as i32).into()),
+                Kind::Unspecified,
+            ) {
+                overlays.push(e);
+            }
+        }
+    }
+    if let (Some(selected), Some(font)) = (state.clipboard_menu, &font) {
+        let rows: Vec<String> = state
+            .clipboard
+            .matching(&state.history_query)
+            .into_iter()
+            .skip(selected.saturating_sub(9))
+            .take(10)
+            .map(|i| {
+                let b = &state.clipboard.history[i];
+                if state.clipboard.is_image(i) {
+                    return format!("Image • {} KB", b.len() / 1024);
+                }
+                String::from_utf8_lossy(b)
+                    .chars()
+                    .take(80)
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let mut pix = my_wm::ui::menu(
+            theme,
+            &format!("Clipboard history: {}", state.history_query),
+            &refs,
+            selected.min(9),
+            font,
+            raster,
+        );
+        let icons: Vec<_> = state
+            .clipboard
+            .matching(&state.history_query)
+            .into_iter()
+            .skip(selected.saturating_sub(9))
+            .take(10)
+            .map(|i| {
+                if state.clipboard.is_image(i) {
+                    my_wm::ui::cached_thumbnail(&state.clipboard.history[i], 26 * raster)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        my_wm::ui::menu_icons(&mut pix, &icons, raster);
+        let buffer = MemoryRenderBuffer::from_slice(
+            pix.data(),
+            smithay::backend::allocator::Fourcc::Abgr8888,
+            (pix.width() as i32, pix.height() as i32),
+            raster as i32,
+            Transform::Normal,
+            None,
+        );
+        if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            (
+                ((size.w - 640) / 2) as f64 * scale,
+                ((size.h - 456) / 2) as f64 * scale,
+            ),
+            &buffer,
+            None,
+            None,
+            None,
+            Kind::Unspecified,
+        ) {
+            overlays.push(element);
+        }
+    }
+    if let (Some(service), Some(font)) = (&state.notices, &font) {
+        let panels = if state.notice_history {
+            let (_, entries) = service.search_visible(
+                state.notice_selected.saturating_sub(9),
+                10,
+                true,
+                &state.history_query,
+            );
+            let rows: Vec<String> = entries
+                .into_iter()
+                .map(|(_, title, body, active)| {
+                    format!("{}{} — {}", if active { "• " } else { "" }, title, body)
+                })
+                .collect();
+            let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+            vec![(
+                my_wm::ui::menu(
+                    theme,
+                    &format!("Notifications • {}", state.history_query),
+                    &refs,
+                    state.notice_selected.min(9),
+                    font,
+                    raster,
+                ),
+                ((size.w - 640) / 2, (size.h - 456) / 2),
+            )]
+        } else {
+            service
+                .visible(0, ((size.h - 8).max(0) / 72) as usize, false)
+                .1
+                .into_iter()
+                .enumerate()
+                .map(|(i, (_, title, body, _))| {
+                    (
+                        my_wm::ui::notice(theme, &title, &body, font, raster),
+                        (size.w - 328, 8 + i as i32 * 72),
+                    )
+                })
+                .collect()
+        };
+        for (pix, (x, y)) in panels {
+            let buffer = MemoryRenderBuffer::from_slice(
+                pix.data(),
+                smithay::backend::allocator::Fourcc::Abgr8888,
+                (pix.width() as i32, pix.height() as i32),
+                raster as i32,
+                Transform::Normal,
+                None,
+            );
+            if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (x as f64 * scale, y as f64 * scale),
+                &buffer,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                overlays.push(element);
+            }
+        }
+    }
+    if let Some((kind, value, until)) = state.osd {
+        if std::time::Instant::now() < until {
+            let buffer = OSD_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                let key = (kind, value, raster);
+                if let Some((k, b)) = cache.as_ref() {
+                    if *k == key {
+                        return b.clone();
+                    }
+                }
+                let pix = my_wm::ui::slider(theme, kind, value, font.as_ref(), raster);
+                let buffer = MemoryRenderBuffer::from_slice(
+                    pix.data(),
+                    smithay::backend::allocator::Fourcc::Abgr8888,
+                    (240 * raster as i32, 36 * raster as i32),
+                    raster as i32,
+                    Transform::Normal,
+                    None,
+                );
+                *cache = Some((key, buffer.clone()));
+                buffer
+            });
+            if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (
+                    ((size.w - 240) / 2) as f64 * scale,
+                    (size.h - 48) as f64 * scale,
+                ),
+                &buffer,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                overlays.push(element);
+            }
+        } else {
+            state.osd = None;
+            OSD_CACHE.with(|c| *c.borrow_mut() = None);
+        }
+    }
+    if state.selecting {
+        let rect = state
+            .selection_start
+            .zip(state.selection_end)
+            .map(|(a, b)| {
+                (
+                    a.x.min(b.x) as i32,
+                    a.y.min(b.y) as i32,
+                    a.x.max(b.x) as i32,
+                    a.y.max(b.y) as i32,
+                )
+            });
+        let mut label = None;
+        if let (Some((l, t, r, b)), Some(font)) = (rect, font.as_ref()) {
+            let (w, h) = state
+                .selection_start
+                .zip(state.selection_end)
+                .and_then(|(a, b)| {
+                    my_wm::capture::region(
+                        a.x,
+                        a.y,
+                        b.x,
+                        b.y,
+                        scale,
+                        output.current_mode()?.size.w as u32,
+                        output.current_mode()?.size.h as u32,
+                    )
+                })
+                .map(|(_, _, w, h)| (w, h))
+                .unwrap_or_default();
+            let pix = my_wm::ui::capture_label(font, w, h, raster);
+            let buffer = MemoryRenderBuffer::from_slice(
+                pix.data(),
+                smithay::backend::allocator::Fourcc::Abgr8888,
+                (pix.width() as i32, pix.height() as i32),
+                raster as i32,
+                Transform::Normal,
+                None,
+            );
+            let x = ((l + r) / 2 - 120).clamp(0, (size.w - 240).max(0));
+            let y = if b + 48 <= size.h {
+                b + 8
+            } else {
+                (t - 48).max(0)
+            };
+            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (x as f64 * scale, y as f64 * scale),
+                &buffer,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                label = Some(e);
+            }
+        }
+        let mut boxes = Vec::new();
+        if let Some((l, t, r, b)) = rect {
+            boxes.extend(
+                [
+                    (0, 0, size.w, t),
+                    (0, b, size.w, size.h - b),
+                    (0, t, l, b - t),
+                    (r, t, size.w - r, b - t),
+                ]
+                .map(|r| (r, [0, 0, 0, 110])),
+            );
+            boxes.extend(
+                [
+                    (l, t, r - l, 2),
+                    (l, b - 2, r - l, 2),
+                    (l, t, 2, b - t),
+                    (r - 2, t, 2, b - t),
+                ]
+                .map(|r| (r, [137, 180, 250, 255])),
+            );
+            for x in [l, (l + r) / 2, r] {
+                for y in [t, (t + b) / 2, b] {
+                    if x != (l + r) / 2 || y != (t + b) / 2 {
+                        boxes.push(((x - 3, y - 3, 7, 7), [240, 240, 240, 255]));
+                    }
+                }
+            }
+        } else {
+            boxes.push(((0, 0, size.w, size.h), [0, 0, 0, 110]));
+        }
+        for ((x, y, w, h), color) in boxes {
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            let buffer = MemoryRenderBuffer::from_slice(
+                &color,
+                smithay::backend::allocator::Fourcc::Abgr8888,
+                (1, 1),
+                1,
+                Transform::Normal,
+                None,
+            );
+            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (x as f64 * scale, y as f64 * scale),
+                &buffer,
+                None,
+                None,
+                Some((w, h).into()),
+                Kind::Unspecified,
+            ) {
+                overlays.insert(0, e);
+            }
+        }
+        if let Some(e) = label {
+            overlays.insert(0, e);
+        }
+    }
+
+    if state.screenshot {
+        state.capture_flash = None;
+    }
+    if let Some(start) = state.capture_flash {
+        let t = start.elapsed().as_secs_f32() / 0.16;
+        if t >= 1. {
+            state.capture_flash = None;
+        } else {
+            let a = ((1. - t) * 100.) as u8;
+            let color = [a, a, a, a];
+            let buffer = MemoryRenderBuffer::from_slice(
+                &color,
+                smithay::backend::allocator::Fourcc::Abgr8888,
+                (1, 1),
+                1,
+                Transform::Normal,
+                None,
+            );
+            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (0., 0.),
+                &buffer,
+                None,
+                None,
+                Some(size),
+                Kind::Unspecified,
+            ) {
+                overlays.insert(0, e);
+            }
+        }
+    }
+    if cursor
+        && !state.screenshot
+        && (state.selecting
+            || state.cursor_activity.is_some_and(|t| {
+                state.input_config.cursor_hide_seconds == 0
+                    || t.elapsed()
+                        < std::time::Duration::from_secs(state.input_config.cursor_hide_seconds)
+            }))
+    {
+        let buffer = cursor_buffer(raster);
+        let pos = state
+            .selection_pointer
+            .filter(|_| state.selecting)
+            .unwrap_or_else(|| state.seat.get_pointer().unwrap().current_location());
+        if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            (pos.x * scale, pos.y * scale),
+            &buffer,
+            None,
+            None,
+            None,
+            Kind::Cursor,
+        ) {
+            overlays.insert(0, element);
+        }
+    }
+    if tint && drawer_open(state) {
+        thread_local! {static DRAWER_BG:MemoryRenderBuffer=MemoryRenderBuffer::from_slice(&[13,16,25,156],smithay::backend::allocator::Fourcc::Abgr8888,(1,1),1,Transform::Normal,None);}
+        DRAWER_BG.with(|b| {
+            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (0., 0.),
+                b,
+                None,
+                None,
+                Some(size),
+                Kind::Unspecified,
+            ) {
+                overlays.push(e);
+            }
+        });
+    }
+    overlays
+}
+pub fn capture(
+    state: &mut MyWm,
+    renderer: &mut GlesRenderer,
+    framebuffer: &GlesTarget<'_>,
+    backend_size_for_capture: Size<i32, Physical>,
+    scale: f64,
+    native: bool,
+) {
+    if state.selecting && state.frozen.is_none() {
+        let result = (|| -> Result<_, Box<dyn std::error::Error>> {
+            let size = backend_size_for_capture;
+            let mapping = renderer.copy_framebuffer(
+                framebuffer,
+                Rectangle::from_size((size.w, size.h).into()),
+                smithay::backend::allocator::Fourcc::Abgr8888,
+            )?;
+            let flipped = mapping.flipped() ^ native;
+            let bytes = renderer.map_texture(&mapping)?;
+            let rgba =
+                my_wm::capture::normalize_rgba(bytes, size.w as u32, size.h as u32, flipped)?;
+            eprintln!("Frozen screenshot: {}x{}", size.w, size.h);
+            let buffer = MemoryRenderBuffer::from_slice(
+                &rgba,
+                smithay::backend::allocator::Fourcc::Abgr8888,
+                (size.w, size.h),
+                1,
+                Transform::Normal,
+                None,
+            );
+            Ok((rgba, size.w as u32, size.h as u32, buffer))
+        })();
+        match result {
+            Ok(f) => state.frozen = Some(f),
+            Err(e) => {
+                eprintln!("Snapshot: {e}");
+                state.selecting = false;
+            }
+        }
+        return;
+    }
+    if std::mem::take(&mut state.screenshot) {
+        let physical = backend_size_for_capture;
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let crop = state.capture_region.take().and_then(|(a, b)| {
+                my_wm::capture::region(
+                    a.x,
+                    a.y,
+                    b.x,
+                    b.y,
+                    scale,
+                    physical.w as u32,
+                    physical.h as u32,
+                )
+            });
+            if let Some((rgba, fw, fh, _)) = state.frozen.take() {
+                if let Some((x, y, w, h)) = crop {
+                    let rgb = my_wm::capture::crop_rgb(&rgba, fw, fh, false, (x, y, w, h))?;
+                    state.capture_jobs.try_send((rgb, w, h))?;
+                }
+                return Ok(());
+            }
+            if let Some((x, y, w, h)) = crop {
+                let mapping = renderer.copy_framebuffer(
+                    framebuffer,
+                    Rectangle::new(
+                        (
+                            x as i32,
+                            if native {
+                                y as i32
+                            } else {
+                                physical.h - y as i32 - h as i32
+                            },
+                        )
+                            .into(),
+                        (w as i32, h as i32).into(),
+                    ),
+                    smithay::backend::allocator::Fourcc::Abgr8888,
+                )?;
+                let flipped = mapping.flipped() ^ native;
+                let bytes = renderer.map_texture(&mapping)?;
+                let rgb = my_wm::capture::crop_rgb(bytes, w, h, flipped, (0, 0, w, h))?;
+                state.capture_jobs.try_send((rgb, w, h))?;
+                if w == physical.w as u32 && h == physical.h as u32 {
+                    state.capture_flash = Some(std::time::Instant::now());
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            eprintln!("Screenshot: {e}");
+        }
+    }
+}
+
+thread_local! {static CURSOR:std::cell::RefCell<Option<(u32,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};}
+fn cursor_buffer(raster: u32) -> MemoryRenderBuffer {
+    let buffer = CURSOR.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.as_ref().is_none_or(|(scale, _)| *scale != raster) {
+            *cache = Some((raster, make_cursor(raster)));
+        }
+        cache.as_ref().unwrap().1.clone()
+    });
+    buffer
+}
+fn make_cursor(raster: u32) -> MemoryRenderBuffer {
+    let mut pix = tiny_skia::Pixmap::new(16 * raster, 22 * raster).unwrap();
+    let mut path = tiny_skia::PathBuilder::new();
+    path.move_to(1., 1.);
+    path.line_to(1., 19.);
+    path.line_to(6., 14.);
+    path.line_to(10., 21.);
+    path.line_to(13., 19.);
+    path.line_to(9., 12.);
+    path.line_to(15., 12.);
+    path.close();
+    let path = path.finish().unwrap();
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color_rgba8(255, 255, 255, 255);
+    let transform = tiny_skia::Transform::from_scale(raster as f32, raster as f32);
+    pix.fill_path(&path, &paint, tiny_skia::FillRule::Winding, transform, None);
+    paint.set_color_rgba8(0, 0, 0, 255);
+    pix.stroke_path(
+        &path,
+        &paint,
+        &tiny_skia::Stroke {
+            width: 1.,
+            ..Default::default()
+        },
+        transform,
+        None,
+    );
+    MemoryRenderBuffer::from_slice(
+        pix.data(),
+        smithay::backend::allocator::Fourcc::Abgr8888,
+        (pix.width() as i32, pix.height() as i32),
+        raster as i32,
+        Transform::Normal,
+        None,
+    )
+}
+
+pub fn lock_overlay(
+    state: &MyWm,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    font: &Option<fontdue::Font>,
+) -> Vec<MemoryRenderBufferRenderElement<GlesRenderer>> {
+    let scale = output.current_scale().fractional_scale();
+    let raster = scale.ceil() as u32;
+    let g = state.space.output_geometry(output).unwrap();
+    let size = g.size;
+    let pos = state.lock_pointer - g.loc.to_f64();
+    let x = pos.x.clamp(0., (size.w - 2).max(0) as f64);
+    let y = pos.y.clamp(0., (size.h - 2).max(0) as f64);
+    let mut elements = Vec::new();
+    if let Ok(cursor) = MemoryRenderBufferRenderElement::from_buffer(
+        renderer,
+        (x * scale, y * scale),
+        &cursor_buffer(raster),
+        None,
+        None,
+        None,
+        Kind::Cursor,
+    ) {
+        elements.push(cursor);
+    }
+    let Some(font) = font else {
+        return elements;
+    };
+    let buffer = LOCK_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let count = state
+            .lock_password
+            .iter()
+            .filter(|b| **b & 0xc0 != 0x80)
+            .count()
+            .min(18);
+        let key = (
+            crate::panel::clock(),
+            count,
+            state.auth_pending,
+            state.auth_failed,
+            raster,
+        );
+        if let Some((old, buf)) = cache.as_ref() {
+            if *old == key {
+                return buf.clone();
+            }
+        }
+        let pix = my_wm::ui::lock_panel(
+            font,
+            count,
+            state.auth_pending,
+            state.auth_failed,
+            raster,
+            &key.0,
+        );
+        let buffer = MemoryRenderBuffer::from_slice(
+            pix.data(),
+            smithay::backend::allocator::Fourcc::Abgr8888,
+            (pix.width() as i32, pix.height() as i32),
+            raster as i32,
+            Transform::Normal,
+            None,
+        );
+        *cache = Some((key, buffer.clone()));
+        buffer
+    });
+    let fit = (size.w as f64 / 640.).min(size.h as f64 / 456.).min(1.);
+    let w = (640. * fit).round() as i32;
+    let h = (456. * fit).round() as i32;
+    elements.extend(MemoryRenderBufferRenderElement::from_buffer(
+        renderer,
+        (
+            ((size.w - w) / 2) as f64 * scale,
+            ((size.h - h) / 2) as f64 * scale,
+        ),
+        &buffer,
+        None,
+        None,
+        Some((w, h).into()),
+        Kind::Unspecified,
+    ));
+    elements
+}
+
+pub fn frozen_element(
+    state: &MyWm,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+) -> Option<MemoryRenderBufferRenderElement<GlesRenderer>> {
+    let (_, _, _, buffer) = state.frozen.as_ref()?;
+    let size = state.space.output_geometry(output)?.size;
+    MemoryRenderBufferRenderElement::from_buffer(
+        renderer,
+        (0., 0.),
+        buffer,
+        None,
+        None,
+        Some(size),
+        Kind::Unspecified,
+    )
+    .ok()
+}
+
+pub fn drawer_open(state: &MyWm) -> bool {
+    state.menu.is_some()
+        || state.quick_panel.is_some()
+        || state.settings_menu.is_some()
+        || state.wireless_menu.is_some()
+        || state.clipboard_menu.is_some()
+        || state.notice_history
+        || state.timer_menu.is_some()
+        || state.logout_confirm
+}

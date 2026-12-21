@@ -1,0 +1,147 @@
+mod compositor;
+mod lock;
+mod xdg_shell;
+
+use crate::MyWm;
+
+//
+// Wl Seat
+//
+
+use smithay::input::{Seat, SeatHandler, SeatState};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::Resource;
+use smithay::wayland::output::OutputHandler;
+use smithay::wayland::selection::data_device::{
+    set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
+    ServerDndGrabHandler,
+};
+use smithay::wayland::selection::SelectionHandler;
+use smithay::{delegate_data_device, delegate_output, delegate_seat};
+
+impl SeatHandler for MyWm {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<MyWm> {
+        &mut self.seat_state
+    }
+
+    fn cursor_image(
+        &mut self,
+        _seat: &Seat<Self>,
+        _image: smithay::input::pointer::CursorImageStatus,
+    ) {
+    }
+
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        let dh = &self.display_handle;
+        let client = if self.locked {
+            None
+        } else {
+            focused.and_then(|s| dh.get_client(s.id()).ok())
+        };
+        set_data_device_focus(dh, seat, client);
+    }
+}
+
+delegate_seat!(MyWm);
+
+//
+// Wl Data Device
+//
+
+impl SelectionHandler for MyWm {
+    type SelectionUserData = Vec<u8>;
+    fn new_selection(
+        &mut self,
+        ty: smithay::wayland::selection::SelectionTarget,
+        source: Option<smithay::wayland::selection::SelectionSource>,
+        seat: Seat<Self>,
+    ) {
+        use std::io::Read;
+        if ty != smithay::wayland::selection::SelectionTarget::Clipboard {
+            return;
+        }
+        self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
+        self.current_clipboard = None;
+        self.pending_clipboard = None;
+        let generation = self.clipboard_generation;
+        let Some(source) = source else {
+            return;
+        };
+        let types = source.mime_types();
+        let Some(mime) = [
+            "text/plain;charset=utf-8",
+            "text/plain",
+            "UTF8_STRING",
+            "image/png",
+        ]
+        .into_iter()
+        .find(|m| types.iter().any(|t| t == m)) else {
+            return;
+        };
+        let Ok((reader, writer)) = std::os::unix::net::UnixStream::pair() else {
+            return;
+        };
+        let _ = reader.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        // Defer until Smithay has installed the new selection.
+        let tx = self.clipboard_tx.clone();
+        self.pending_clipboard = Some((seat, mime.to_string(), writer.into()));
+        let image = mime == "image/png";
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if reader
+                .take(my_wm::policy::HISTORY_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .is_ok()
+                && bytes.len() <= my_wm::policy::HISTORY_BYTES
+                && (image || std::str::from_utf8(&bytes).is_ok())
+            {
+                let _ = tx.send((bytes, image, generation));
+            }
+        });
+    }
+    fn send_selection(
+        &mut self,
+        _: smithay::wayland::selection::SelectionTarget,
+        _: String,
+        fd: std::os::fd::OwnedFd,
+        _: Seat<Self>,
+        data: &Vec<u8>,
+    ) {
+        use std::io::Write;
+        let bytes = data.clone();
+        std::thread::spawn(move || {
+            let _ = std::fs::File::from(fd).write_all(&bytes);
+        });
+    }
+}
+
+impl DataDeviceHandler for MyWm {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.data_device_state
+    }
+}
+
+impl ClientDndGrabHandler for MyWm {}
+impl ServerDndGrabHandler for MyWm {}
+
+delegate_data_device!(MyWm);
+
+//
+// Wl Output & Xdg Output
+//
+
+impl OutputHandler for MyWm {}
+delegate_output!(MyWm);
+
+impl smithay::wayland::selection::wlr_data_control::DataControlHandler for MyWm {
+    fn data_control_state(
+        &self,
+    ) -> &smithay::wayland::selection::wlr_data_control::DataControlState {
+        &self.data_control_state
+    }
+}
+smithay::delegate_data_control!(MyWm);

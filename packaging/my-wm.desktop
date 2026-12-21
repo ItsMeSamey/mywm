@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=My WM
+Comment=Minimal Wayland compositor
+Exec=my-wm --native
+Type=Application
+DesktopNames=my-wm

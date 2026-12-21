@@ -1,0 +1,188 @@
+#![allow(irrefutable_let_patterns)]
+
+mod auth;
+mod config;
+mod ddc;
+mod gesture;
+mod handlers;
+mod media;
+mod panel;
+mod portal;
+mod wireless;
+
+mod control_queue;
+mod grabs;
+mod input;
+mod layout;
+mod native;
+mod render;
+mod state;
+mod typing;
+mod winit;
+
+use smithay::reexports::{
+    calloop::EventLoop,
+    wayland_server::{Display, DisplayHandle},
+};
+pub use state::MyWm;
+
+pub struct CalloopData {
+    state: MyWm,
+    display_handle: DisplayHandle,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Ok(env_filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    } else {
+        tracing_subscriber::fmt().init();
+    }
+
+    if std::env::args().nth(1).as_deref() == Some("--gpu-info") {
+        let cards = my_wm::gpu::discover(std::path::Path::new("/sys/class/drm"))?;
+        for card in &cards {
+            println!("{card:?}");
+        }
+        let profile = std::env::var("GPU_PRIMARY").unwrap_or_else(|_| "nvidia".into());
+        let selected =
+            my_wm::gpu::choose(&cards, &profile).ok_or("no connected output for GPU profile")?;
+        println!("Selected: {}", selected.path.display());
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("--notification-service") {
+        let path = std::env::var_os("XDG_STATE_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| std::path::PathBuf::from(home).join(".local/state"))
+            })
+            .ok_or("no state directory")?
+            .join("my-wm/notifications.json");
+        let _connection = my_wm::notifications::NotificationService::new(path)?.serve()?;
+        loop {
+            std::thread::park();
+        }
+    }
+
+    if std::env::args().any(|a| a == "--native") {
+        std::env::set_var("XDG_CURRENT_DESKTOP", "my-wm");
+        std::env::set_var("XDG_SESSION_TYPE", "wayland");
+    }
+    let mut event_loop: EventLoop<CalloopData> = EventLoop::try_new()?;
+
+    let display: Display<MyWm> = Display::new()?;
+    let display_handle = display.handle();
+    let state = MyWm::new(&mut event_loop, display);
+
+    let mut data = CalloopData {
+        state,
+        display_handle,
+    };
+
+    let _portal_connection = if std::env::args().any(|a| a == "--native" || a == "--with-portal") {
+        Some(portal::serve()?)
+    } else {
+        None
+    };
+    let _notification_connection =
+        if std::env::args().any(|a| a == "--with-notifications" || a == "--native") {
+            let service = my_wm::notifications::NotificationService::new(
+                my_wm::storage::state_path("notifications.json")?,
+            )?;
+            match service.clone().serve() {
+                Ok(connection) => {
+                    data.state.notices = Some(service);
+                    Some(connection)
+                }
+                Err(zbus::Error::NameTaken) if std::env::args().any(|a| a == "--native") => {
+                    eprintln!("Using existing desktop notification service");
+                    None
+                }
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            None
+        };
+    if std::env::args().any(|a| a == "--native") {
+        native::init(&mut event_loop, &mut data)?;
+        if let Err(e) = data.state.spawn_client(
+            std::process::Command::new("dbus-update-activation-environment").args([
+                "--systemd",
+                "WAYLAND_DISPLAY",
+                "XDG_CURRENT_DESKTOP",
+                "XDG_SESSION_TYPE",
+            ]),
+        ) {
+            eprintln!("session environment: {e}");
+        }
+    } else {
+        crate::winit::init_winit(&mut event_loop, &mut data)?;
+    }
+
+    eprintln!(
+        "my-wm nested socket: {}",
+        data.state.socket_name.to_string_lossy()
+    );
+    let mut args = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--with-notifications" && a != "--native" && a != "--with-portal");
+    if let Some(flag) = args.next() {
+        if flag == "--preview-ui" {
+            data.state.menu = Some((String::new(), 0));
+            data.state.osd = Some((
+                my_wm::ui::Control::Brightness,
+                65,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            ));
+        } else if flag == "--test-data-control" {
+        } else if flag == "--preview-panel" {
+            data.state.quick_panel = Some(0);
+            data.state.refresh_panel_controls();
+        } else if flag == "--preview-settings" {
+            data.state.settings_menu = Some(0);
+        } else if flag == "--preview-lock" {
+        } else if flag == "--preview-capture" || flag == "--test-capture" {
+            data.state.selecting = true;
+        } else {
+            if flag != "--command" && flag != "-c" {
+                return Err("expected --command PROGRAM [ARGS]".into());
+            }
+            let command = args.next().ok_or("missing program")?;
+            data.state.spawn_client(
+                my_wm::launcher::client(command, &data.state.socket_name).args(args),
+            )?;
+        }
+    }
+
+    if std::env::args().any(|a| a == "--preview-lock") {
+        data.state.request_lock();
+    }
+    if std::env::args().any(|a| a == "--native") {
+        data.state.refresh_panel_controls();
+    }
+    use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+    let interval = std::time::Duration::from_millis(500);
+    event_loop
+        .handle()
+        .insert_source(Timer::from_duration(interval), move |_, _, data| {
+            data.state.reap();
+            TimeoutAction::ToDuration(interval)
+        })
+        .map_err(|e| e.error)?;
+    event_loop.run(None, &mut data, move |data| {
+        if let Some(mut wake) = data.state.native_wakeup.take() {
+            wake(data);
+            data.state.native_wakeup = Some(wake);
+            if let Err(e) = data.display_handle.flush_clients() {
+                eprintln!("Wayland flush: {e}");
+            }
+        }
+        if let Some((seat, mime, fd)) = data.state.pending_clipboard.take() {
+            let _ = smithay::wayland::selection::data_device::request_data_device_client_selection(
+                &seat, mime, fd,
+            );
+        }
+    })?;
+
+    Ok(())
+}
