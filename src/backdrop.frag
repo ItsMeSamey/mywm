@@ -11,7 +11,7 @@ uniform sampler2D tex;
 #endif
 uniform vec2 step_uv;
 uniform float alpha;
-uniform float locked;
+
 varying vec2 v_coords;
 #ifdef DEBUG_FLAGS
 uniform float tint;
@@ -33,11 +33,6 @@ void main() {
         }
     }
     vec3 color = sum / total;
-    // Preserve the full range for the final lock-screen dither pass.
-    if (locked < 0.5) {
-        float luma = dot(color, vec3(0.2126,0.7152,0.0722));
-        color = clamp(mix(vec3(luma), color, 1.25) * 0.42 + vec3(0.052,0.061,0.093), 0.0, 1.0);
-    }
 #ifdef DEBUG_FLAGS
     color = mix(color, vec3(0.0,0.2,0.0), tint * 0.2);
 #endif

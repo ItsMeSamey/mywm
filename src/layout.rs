@@ -30,7 +30,7 @@ impl Splits {
         }
         result
     }
-    fn adjust(
+    pub(crate) fn adjust(
         &mut self,
         area: Rectangle<i32, Logical>,
         rect: Rectangle<i32, Logical>,

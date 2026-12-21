@@ -9,10 +9,12 @@ fn run(program: &str, args: &[&str]) -> io::Result<String> {
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
+static MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn muted() -> bool {
+    MUTED.load(std::sync::atomic::Ordering::Relaxed)
+}
 fn volume(s: &str) -> io::Result<u8> {
-    if s.contains("[MUTED]") {
-        return Ok(0);
-    }
+    MUTED.store(s.contains("[MUTED]"), std::sync::atomic::Ordering::Relaxed);
     let n: f64 = s
         .split_whitespace()
         .nth(1)
@@ -140,7 +142,7 @@ mod tests {
     fn parses_actual_values() {
         assert_eq!(volume("Volume: 0.42").unwrap(), 42);
         assert_eq!(volume("Volume: 1.75").unwrap(), 175);
-        assert_eq!(volume("Volume: 0.42 [MUTED]").unwrap(), 0);
+        assert_eq!(volume("Volume: 0.42 [MUTED]").unwrap(), 42);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("max_brightness"), "2000").unwrap();
         std::fs::write(dir.path().join("brightness"), "500").unwrap();

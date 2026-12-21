@@ -10,6 +10,7 @@ uniform samplerExternalOES tex;
 uniform sampler2D tex;
 #endif
 uniform float alpha;
+uniform float lock_mode;
 varying vec2 v_coords;
 #ifdef DEBUG_FLAGS
 uniform float tint;
@@ -18,7 +19,11 @@ uniform float tint;
 void main() {
     vec3 color = texture2D(tex, v_coords).rgb;
     float luma = dot(color, vec3(0.2126,0.7152,0.0722));
-    color = mix(vec3(luma), color, 0.77) * 0.26 + vec3(0.031,0.038,0.062);
+    if (lock_mode > 0.5) {
+        color = mix(vec3(luma), color, 0.77) * 0.26 + vec3(0.031,0.038,0.062);
+    } else {
+        color = mix(vec3(luma), color, 1.25) * 0.42 + vec3(0.052,0.061,0.093);
+    }
     // Static interleaved gradient noise at physical pixel spacing. No temporal flicker.
     float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056,0.00583715))));
     color += (noise - 0.5) * (1.5 / 255.0);

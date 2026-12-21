@@ -8,6 +8,7 @@ pub struct Swipe {
 pub enum Action {
     Workspace(i32),
     Move(i32),
+    Resize(i32),
     Fullscreen,
     Float,
 }
@@ -30,6 +31,7 @@ impl Swipe {
         let step = if self.x < 0. { 1 } else { -1 };
         match (self.fingers, horizontal) {
             (3, true) => Some(Action::Workspace(step)),
+            (3, false) => Some(Action::Resize(self.y.round() as i32)),
             (4, true) => Some(Action::Move(step)),
             (4, false) if self.y < 0. => Some(Action::Fullscreen),
             (4, false) => Some(Action::Float),
@@ -43,6 +45,7 @@ mod tests {
     #[test]
     fn swipes() {
         for (f, x, y, a) in [
+            (3, 0., 95., Some(Action::Resize(95))),
             (3, -80., 0., Some(Action::Workspace(1))),
             (4, 80., 0., Some(Action::Move(-1))),
             (4, 0., -80., Some(Action::Fullscreen)),

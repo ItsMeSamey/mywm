@@ -81,6 +81,22 @@ impl NotificationService {
         *state = next;
         Ok(())
     }
+    pub fn active_count(&self) -> usize {
+        self.state.try_lock().map_or(0, |s| s.active.len())
+    }
+    pub fn senders(&self) -> Vec<String> {
+        let Ok(state) = self.state.try_lock() else {
+            return vec![];
+        };
+        state
+            .active
+            .iter()
+            .filter(|n| !n.app.is_empty())
+            .map(|n| n.app.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
     pub fn snapshot(&self) -> Notifications {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -124,26 +140,66 @@ impl NotificationService {
         hints: std::collections::HashMap<String, OwnedValue>,
         expire_timeout: i32,
     ) -> fdo::Result<u32> {
-        let _ = (
-            app_name,
-            replaces_id,
-            app_icon,
-            actions,
-            hints,
-            expire_timeout,
-        );
+        let _ = (replaces_id, app_icon, actions, hints, expire_timeout);
         let mut state = self
             .state
             .lock()
             .map_err(|_| fdo::Error::Failed("history unavailable".into()))?;
         let mut next = state.clone();
-        let id = u32::try_from(next.push(summary, body))
-            .map_err(|_| fdo::Error::Failed("ID exhausted".into()))?;
+        let app = app_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(48)
+            .collect();
+        let id = if let Some(n) = next
+            .active
+            .iter_mut()
+            .find(|n| n.id == u64::from(replaces_id) && n.app == app)
+        {
+            n.title = summary;
+            n.body = body;
+            replaces_id
+        } else {
+            let id = u32::try_from(next.push(summary, body))
+                .map_err(|_| fdo::Error::Failed("ID exhausted".into()))?;
+            if let Some(n) = next.active.last_mut().filter(|n| n.id == u64::from(id)) {
+                n.app = app;
+            }
+            id
+        };
+        next.prune();
         storage::save(&self.path, &next).map_err(|e| fdo::Error::Failed(e.to_string()))?;
         *state = next;
         Ok(id)
     }
     fn close_notification(&self, id: u32) {
-        let _ = id;
+        let _ = self.dismiss(id.into());
     }
+}
+
+#[test]
+fn lock_senders_exclude_contents_and_closed_notifications() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notifications.json");
+    let service = NotificationService::new(path.clone()).unwrap();
+    let post = |id| {
+        service
+            .notify(
+                "Mail".into(),
+                id,
+                String::new(),
+                "Private subject".into(),
+                "Secret".into(),
+                vec![],
+                Default::default(),
+                0,
+            )
+            .unwrap()
+    };
+    let id = post(0);
+    assert_eq!(post(id), id);
+    assert_eq!(service.active_count(), 1);
+    assert_eq!(NotificationService::new(path).unwrap().senders(), ["Mail"]);
+    service.close_notification(id);
+    assert!(service.senders().is_empty());
 }

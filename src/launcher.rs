@@ -308,7 +308,7 @@ pub fn icon_bytes(name: &str) -> Option<Vec<u8>> {
     }
     for root in data_dirs() {
         for theme in ["hicolor", "Adwaita", "breeze", "breeze-dark"] {
-            for size in [96, 128, 64, 256, 48, 32, 24, 16] {
+            for size in [128, 256, 512, 96, 64, 48, 32, 24, 16] {
                 let path = root.join(format!("icons/{theme}/{size}x{size}/apps/{name}.png"));
                 if let Ok(bytes) = std::fs::read(path) {
                     return Some(bytes);

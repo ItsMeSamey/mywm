@@ -28,7 +28,7 @@ impl Palette {
     pub fn new(theme: Theme) -> Self {
         let _ = theme;
         Self {
-            panel: [20, 22, 27, 255],
+            panel: [20, 22, 27, 199],
             text: [239, 241, 246, 255],
             muted: [167, 175, 190, 255],
             track: [36, 40, 49, 255],
@@ -221,6 +221,13 @@ fn text(
         pen += m.advance_width;
     }
 }
+fn volume_color(kind: Control, accent: [u8; 4]) -> [u8; 4] {
+    if kind == Control::Volume && crate::controls::muted() {
+        [255, 91, 99, 255]
+    } else {
+        accent
+    }
+}
 pub fn slider(
     theme: Theme,
     kind: Control,
@@ -231,7 +238,7 @@ pub fn slider(
     let mut p = Pixmap::new(240 * scale, 36 * scale).unwrap();
     let c = Palette::new(theme);
     let max = if kind == Control::Volume { 200 } else { 100 };
-    round(&mut p, 0., 0., 240., 36., 8., [55, 59, 68, 255]);
+    round(&mut p, 0., 0., 240., 36., 8., [55, 59, 68, 65]);
     round(&mut p, 1., 1., 238., 34., 7., c.panel);
     icon(&mut p, kind, c.text, 23., 18.);
     round(&mut p, 50., 14., 142., 8., 4., c.track);
@@ -243,7 +250,7 @@ pub fn slider(
             142. * value.min(max) as f32 / max as f32,
             8.,
             4.,
-            c.accent,
+            volume_color(kind, c.accent),
         );
     }
     if let Some(f) = font {
@@ -517,6 +524,7 @@ pub fn lock_panel(
     failed: bool,
     scale: u32,
     clock: &str,
+    labels: &[String; 2],
 ) -> Pixmap {
     let mut p = Pixmap::new(640 * scale, 456 * scale).unwrap();
     let white = [247, 249, 255, 255];
@@ -568,6 +576,19 @@ pub fn lock_panel(
         );
     } else if count > 0 {
         centered(&mut p, "Press Enter to unlock", 362, 14., subtle);
+    }
+    for (i, label) in labels.iter().enumerate() {
+        let mut line = String::new();
+        let mut width = 0.;
+        for ch in label.chars() {
+            width += font.metrics(ch, 16.).advance_width;
+            if width > 580. {
+                line.push('…');
+                break;
+            }
+            line.push(ch);
+        }
+        centered(&mut p, &line, 404 + 28 * i as i32, 16., subtle);
     }
     p
 }
@@ -914,7 +935,15 @@ pub fn quick_panel(
             let frac = v.unwrap_or(0) as f32 / if i == 2 { 200. } else { 100. };
             round(&mut p, 52., y + 15., 174., 8., 4., [66, 70, 81, 255]);
             if v.is_some() {
-                round(&mut p, 52., y + 15., 174. * frac, 8., 4., c.accent);
+                round(
+                    &mut p,
+                    52.,
+                    y + 15.,
+                    174. * frac,
+                    8.,
+                    4.,
+                    volume_color(kind, c.accent),
+                );
                 round(&mut p, 45. + 174. * frac, y + 12., 14., 14., 7., c.text);
             }
             text(
@@ -1002,11 +1031,14 @@ pub fn quick_panel(
         let x = if let Some(art) = art {
             let f = 32. * scale as f32 / art.width().max(art.height()) as f32;
             p.draw_pixmap(
-                (24 * scale) as i32,
-                (401 * scale) as i32,
+                0,
+                0,
                 art.as_ref(),
-                &tiny_skia::PixmapPaint::default(),
-                Transform::from_scale(f, f),
+                &tiny_skia::PixmapPaint {
+                    quality: tiny_skia::FilterQuality::Bicubic,
+                    ..Default::default()
+                },
+                Transform::from_scale(f, f).post_translate(24. * scale as f32, 401. * scale as f32),
                 None,
             );
             84
@@ -1096,8 +1128,14 @@ pub fn thumbnail(bytes: &[u8], size: u32) -> Option<Pixmap> {
         0,
         0,
         p.as_ref(),
-        &tiny_skia::PixmapPaint::default(),
-        Transform::from_scale(scale, scale),
+        &tiny_skia::PixmapPaint {
+            quality: tiny_skia::FilterQuality::Bicubic,
+            ..Default::default()
+        },
+        Transform::from_scale(scale, scale).post_translate(
+            (size as f32 - p.width() as f32 * scale) * 0.5,
+            (size as f32 - p.height() as f32 * scale) * 0.5,
+        ),
         None,
     );
     Some(out)
@@ -1109,7 +1147,10 @@ pub fn menu_icons(p: &mut Pixmap, icons: &[Option<Pixmap>], scale: u32) {
                 (18 * scale) as i32,
                 ((70 + i as u32 * 35) * scale) as i32,
                 icon.as_ref(),
-                &tiny_skia::PixmapPaint::default(),
+                &tiny_skia::PixmapPaint {
+                    quality: tiny_skia::FilterQuality::Bicubic,
+                    ..Default::default()
+                },
                 Transform::identity(),
                 None,
             );
@@ -1161,11 +1202,14 @@ pub fn app_cell(
     if let Some(icon) = icon {
         let f = 56. * scale as f32 / icon.width() as f32;
         p.draw_pixmap(
-            (40 * scale) as i32,
-            (11 * scale) as i32,
+            0,
+            0,
             icon.as_ref(),
-            &tiny_skia::PixmapPaint::default(),
-            Transform::from_scale(f, f),
+            &tiny_skia::PixmapPaint {
+                quality: tiny_skia::FilterQuality::Bicubic,
+                ..Default::default()
+            },
+            Transform::from_scale(f, f).post_translate(40. * scale as f32, 11. * scale as f32),
             None,
         );
     } else {

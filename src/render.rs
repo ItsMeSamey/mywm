@@ -13,6 +13,7 @@ use smithay::{
 };
 #[derive(PartialEq)]
 struct PanelKey {
+    muted: bool,
     radios: [(bool, String); 2],
     raster: u32,
     selected: usize,
@@ -21,12 +22,11 @@ struct PanelKey {
     media: Option<(String, String, String, bool, i64, i64, u64)>,
 }
 thread_local! {
- static OSD_CACHE:std::cell::RefCell<Option<((my_wm::ui::Control,u8,u32),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
+ static OSD_CACHE:std::cell::RefCell<Option<((my_wm::ui::Control,u8,u32,bool),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
  static LAUNCHER_CACHE:std::cell::RefCell<Option<((String,usize,u32,usize,usize,usize),Vec<MemoryRenderBuffer>)>>=const{std::cell::RefCell::new(None)};
- static LOCK_CACHE:std::cell::RefCell<Option<((String,usize,bool,bool,u32),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
+ static LOCK_CACHE:std::cell::RefCell<Option<((String,usize,bool,bool,u32,[String;2]),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
  static SETTINGS_CACHE:std::cell::RefCell<Option<((Vec<String>,usize,u32),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
  static PANEL_CACHE:std::cell::RefCell<Option<(PanelKey,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
- static PANEL_STATUS:std::cell::RefCell<Option<(std::time::Instant,String)>>=const{std::cell::RefCell::new(None)};
 }
 type MenuKey = (String, Vec<String>, usize, u32, u64);
 thread_local! {
@@ -69,20 +69,6 @@ fn menu_buffer(
         buffer
     })
 }
-fn panel_status() -> String {
-    PANEL_STATUS.with(|c| {
-        let mut c = c.borrow_mut();
-        if let Some((t, s)) = c.as_ref() {
-            if t.elapsed().as_secs() < 1 {
-                return s.clone();
-            }
-        }
-        let s = crate::panel::battery();
-        *c = Some((std::time::Instant::now(), s.clone()));
-        s
-    })
-}
-
 pub fn overlays(
     state: &mut MyWm,
     renderer: &mut GlesRenderer,
@@ -221,8 +207,9 @@ pub fn overlays(
         || state.logout_confirm;
     if let (true, Some(font)) = (shell, font) {
         let i = state.quick_panel.unwrap_or(99);
-        let status = panel_status();
+        let status = state.battery.clone();
         let key = PanelKey {
+            muted: my_wm::controls::muted(),
             radios: std::array::from_fn(|j| {
                 (
                     state.radios[j].on == Some(true),
@@ -306,6 +293,7 @@ pub fn overlays(
         let h = drawer.history_height;
         let n = ((h - 54) / 54) as usize;
         let offset = state.history_offset;
+        let mut images = Vec::new();
         let rows: Vec<(String, String)> = if state.history_notifications {
             state
                 .notices
@@ -328,6 +316,9 @@ pub fn overlays(
                 .take(n)
                 .map(|(i, b)| {
                     if state.clipboard.is_image(i) {
+                        if let Some(slot) = preview(b) {
+                            images.push((i - offset, slot));
+                        }
                         (
                             format!("Image   ·   {} KB", b.len() / 1024),
                             "Click to copy image".into(),
@@ -342,8 +333,39 @@ pub fn overlays(
                 .collect()
         };
         let notifications = state.history_notifications;
+        let ids = images
+            .iter()
+            .map(|(i, slot)| (*i, std::sync::Arc::as_ptr(slot) as usize))
+            .collect::<Vec<_>>();
+        thread_local! {static LAST_IMAGES:std::cell::RefCell<Vec<(usize,usize)>>=const{std::cell::RefCell::new(vec![])};}
+        LAST_IMAGES.with(|last| {
+            if *last.borrow() != ids {
+                REGIONS.with(|c| c.borrow_mut()[0] = None);
+                *last.borrow_mut() = ids;
+            }
+        });
         let history = region(0, (rows, notifications, raster, h), |k| {
-            my_wm::ui::history_panel(font, raster, h, notifications, &k.0)
+            let mut pix = my_wm::ui::history_panel(font, raster, h, notifications, &k.0);
+            for (i, slot) in &images {
+                if let Some(Some(img)) = slot.get() {
+                    let f = 48. * raster as f32 / img.width() as f32;
+                    pix.draw_pixmap(
+                        0,
+                        0,
+                        img.as_ref(),
+                        &tiny_skia::PixmapPaint {
+                            quality: tiny_skia::FilterQuality::Bilinear,
+                            ..Default::default()
+                        },
+                        tiny_skia::Transform::from_scale(f, f).post_translate(
+                            330. * raster as f32,
+                            (57 + 54 * i) as f32 * raster as f32,
+                        ),
+                        None,
+                    );
+                }
+            }
+            pix
         });
         let mut regions = vec![(history, drawer.right, 456. * fit, h as f64)];
         if state.settings_menu.is_none() && !state.submenu_open() {
@@ -671,7 +693,7 @@ pub fn overlays(
         if std::time::Instant::now() < until {
             let buffer = OSD_CACHE.with(|cache| {
                 let mut cache = cache.borrow_mut();
-                let key = (kind, value, raster);
+                let key = (kind, value, raster, my_wm::controls::muted());
                 if let Some((k, b)) = cache.as_ref() {
                     if *k == key {
                         return b.clone();
@@ -1079,12 +1101,38 @@ pub fn lock_overlay(
             .filter(|b| **b & 0xc0 != 0x80)
             .count()
             .min(18);
+        let senders = state
+            .notices
+            .as_ref()
+            .map(|s| s.senders())
+            .unwrap_or_default();
+        let players = state
+            .media_players
+            .iter()
+            .filter(|m| m.playing)
+            .filter_map(|m| {
+                m.bus
+                    .strip_prefix("org.mpris.MediaPlayer2.")?
+                    .split('.')
+                    .next()
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut labels = [String::new(), String::new()];
+        if !senders.is_empty() {
+            labels[0] = format!("Notifications   {}", senders.join(" · "));
+        }
+        if !players.is_empty() {
+            labels[1] = format!("Playing   {}", players.join(" · "));
+        }
         let key = (
             crate::panel::clock(),
             count,
             state.auth_pending,
             state.auth_failed,
             raster,
+            labels,
         );
         if let Some((old, buf)) = cache.as_ref() {
             if *old == key {
@@ -1098,6 +1146,7 @@ pub fn lock_overlay(
             state.auth_failed,
             raster,
             &key.0,
+            &key.5,
         );
         let buffer = MemoryRenderBuffer::from_slice(
             pix.data(),
@@ -1177,5 +1226,48 @@ fn region(
         let buf = pixels(draw(&key), key.2);
         slots[index] = Some((key, buf.clone()));
         buf
+    })
+}
+
+// Weak references let clipboard eviction release the original PNG immediately.
+type Preview = std::sync::Arc<std::sync::OnceLock<Option<tiny_skia::Pixmap>>>;
+type ImageRef = std::sync::Weak<Vec<u8>>;
+struct Previews {
+    jobs: std::sync::mpsc::SyncSender<(ImageRef, Preview)>,
+    entries: std::collections::VecDeque<(ImageRef, Preview)>,
+}
+impl Default for Previews {
+    fn default() -> Self {
+        let (jobs, rx) = std::sync::mpsc::sync_channel::<(ImageRef, Preview)>(32);
+        std::thread::spawn(move || {
+            while let Ok((bytes, slot)) = rx.recv() {
+                if let Some(bytes) = bytes.upgrade() {
+                    let _ = slot.set(my_wm::ui::thumbnail(&bytes, 96));
+                }
+            }
+        });
+        Self {
+            jobs,
+            entries: Default::default(),
+        }
+    }
+}
+thread_local! {static PREVIEWS:std::cell::RefCell<Previews>=Default::default();}
+fn preview(bytes: &std::sync::Arc<Vec<u8>>) -> Option<Preview> {
+    PREVIEWS.with(|cache| {
+        let mut c = cache.borrow_mut();
+        let weak = std::sync::Arc::downgrade(bytes);
+        if let Some(i) = c.entries.iter().position(|(k, _)| k.ptr_eq(&weak)) {
+            let entry = c.entries.remove(i)?;
+            let ready = entry.1.get().is_some().then(|| entry.1.clone());
+            c.entries.push_front(entry);
+            return ready;
+        }
+        let slot = Preview::default();
+        if c.jobs.try_send((weak.clone(), slot.clone())).is_ok() {
+            c.entries.push_front((weak, slot));
+            c.entries.truncate(64);
+        }
+        None
     })
 }

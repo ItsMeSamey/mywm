@@ -942,3 +942,10 @@ fn radio_summary() {
     );
     assert_eq!(Radio::from_names(false, vec![]).label, "Off");
 }
+
+#[test]
+#[ignore = "starts real BlueZ discovery for five seconds"]
+fn host_bluetooth_discovery() {
+    discover().unwrap();
+    eprintln!("Visible Bluetooth devices: {}", bluetooth().unwrap().len());
+}

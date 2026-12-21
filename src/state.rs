@@ -32,9 +32,11 @@ pub struct MyWm {
     pub quick_panel: Option<usize>,
     pub radios: [crate::wireless::Radio; 2],
     pub radio_refresh: std::sync::mpsc::SyncSender<()>,
+    pub battery: String,
     pub radio_checked: std::time::Instant,
     pub radio_pending: [bool; 2],
     pub history_notifications: bool,
+    pub running_offset: usize,
     pub history_offset: usize,
     pub alarm_minutes: bool,
     pub wireless_menu: Option<crate::wireless::Menu>,
@@ -355,7 +357,10 @@ impl MyWm {
         let (updates, receiver) = smithay::reexports::calloop::channel::channel();
         std::thread::spawn(move || {
             while requests.recv().is_ok() {
-                if updates.send(crate::wireless::radios()).is_err() {
+                if updates
+                    .send((crate::wireless::radios(), crate::panel::battery()))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -363,7 +368,8 @@ impl MyWm {
         event_loop
             .handle()
             .insert_source(receiver, |event, _, data| {
-                if let smithay::reexports::calloop::channel::Event::Msg(radios) = event {
+                if let smithay::reexports::calloop::channel::Event::Msg((radios, battery)) = event {
+                    data.state.battery = battery;
                     data.state.radios = radios;
                 }
             })
@@ -544,7 +550,7 @@ impl MyWm {
                     for app in &apps {
                         let name = &app.icon;
                         if !name.is_empty() && !batch.contains_key(name) {
-                            if let Some(icon) = my_wm::launcher::cached_icon(name, 96) {
+                            if let Some(icon) = my_wm::launcher::cached_icon(name, 112) {
                                 batch.insert(name.clone(), icon);
                             }
                         }
@@ -572,9 +578,11 @@ impl MyWm {
             quick_panel: None,
             radios: Default::default(),
             radio_refresh,
+            battery: String::new(),
             radio_checked: std::time::Instant::now(),
             radio_pending: [false; 2],
             history_notifications: false,
+            running_offset: 0,
             history_offset: 0,
             alarm_minutes: false,
             wireless_menu: None,

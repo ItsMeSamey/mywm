@@ -277,3 +277,43 @@ fn jpeg(bytes: &[u8]) -> Option<tiny_skia::Pixmap> {
     }
     Some(p)
 }
+
+#[test]
+#[ignore = "requires mpv-mpris and an isolated session bus"]
+fn host_mpv_playback() {
+    assert!(
+        !players()
+            .iter()
+            .any(|p| p.bus.starts_with("org.mpris.MediaPlayer2.mpv")),
+        "use dbus-run-session"
+    );
+    let mut child = std::process::Command::new("mpv")
+        .args([
+            "--no-terminal",
+            "--no-resume-playback",
+            "--no-save-position-on-quit",
+            "--no-pause",
+            "--ao=null",
+            "--vo=null",
+            "--length=8",
+            "av://lavfi:sine",
+        ])
+        .spawn()
+        .unwrap();
+    let player = (0..30).find_map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        players()
+            .into_iter()
+            .find(|p| p.bus.starts_with("org.mpris.MediaPlayer2.mpv") && p.playing)
+    });
+    let paused = player.as_ref().is_some_and(|p| {
+        action(&p.bus, "Pause");
+        (0..15).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            players().iter().any(|m| m.bus == p.bus && !m.playing)
+        })
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(player.is_some() && paused);
+}

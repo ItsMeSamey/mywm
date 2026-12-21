@@ -141,14 +141,20 @@ impl MyWm {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time_msec(&event);
 
+                let mapped = my_wm::remap::keycode(event.device().usb_id(), raw);
                 let shortcut = self.seat.get_keyboard().unwrap().input::<u32, _>(
                     self,
-                    my_wm::remap::keycode(event.device().usb_id(), event.key_code().raw()).into(),
+                    mapped.into(),
                     event.state(),
                     serial,
                     time,
                     |state, modifiers, key| {
-                        let sym = if modifiers.logo && state.menu.is_none() {
+                        // XKB inet maps F13/F14 to Tools and Launch5 on this layout.
+                        let sym = if mapped == 191 {
+                            0xffca
+                        } else if mapped == 192 {
+                            0xffcb
+                        } else if modifiers.logo && state.menu.is_none() {
                             key.raw_syms()
                                 .first()
                                 .map(|s| s.raw())
@@ -163,6 +169,8 @@ impl MyWm {
                                 | 0x1008ff11
                                 | 0x1008ff12
                                 | 0x1008ff13
+                                | 0x10081192
+                                | 0x10081193
                                 | 0xffca
                                 | 0xffcb
                         ) || sym == 0xff61
@@ -180,7 +188,7 @@ impl MyWm {
                                 && ((0x30..=0x39).contains(&sym)
                                     || sym == 0x67
                                     || sym == 0x63
-                                    || sym == 0x6d
+                                    || sym == 0x61
                                     || sym == 0x6e
                                     || sym == 0x68
                                     || sym == 0x6c
@@ -199,7 +207,7 @@ impl MyWm {
                                             ..=0xff54
                                     )))
                         {
-                            FilterResult::Intercept(if modifiers.logo && sym == 0x6d {
+                            FilterResult::Intercept(if modifiers.logo && sym == 0x61 {
                                 0x20000005
                             } else if modifiers.logo
                                 && (0x30..=0x39).contains(&sym)
@@ -263,6 +271,7 @@ impl MyWm {
                         self.timer_menu = None;
                         self.logout_confirm = false;
                         if !open {
+                            self.running_offset = 0;
                             self.menu.get_or_insert((String::new(), 0));
                             self.quick_panel = Some(0);
                             let _ = self.refresh_apps.try_send(());
@@ -333,8 +342,12 @@ impl MyWm {
                     }
                     use my_wm::ui::Control;
                     let adjustment = match shortcut {
-                        Some(0xffca) => Some((Control::Contrast, -self.input_config.contrast_step)),
-                        Some(0xffcb) => Some((Control::Contrast, self.input_config.contrast_step)),
+                        Some(0xffca | 0x10081193) => {
+                            Some((Control::Contrast, -self.input_config.contrast_step))
+                        }
+                        Some(0xffcb | 0x10081192) => {
+                            Some((Control::Contrast, self.input_config.contrast_step))
+                        }
                         Some(0x1008ff02) => {
                             Some((Control::Brightness, self.input_config.brightness_step))
                         }
@@ -562,7 +575,7 @@ impl MyWm {
                         Some(n @ 0x40000030..=0x40000039) => {
                             self.move_workspace(((n - 0x40000030 + 9) % 10) as usize, false)
                         }
-                        Some(0x6d) => {
+                        Some(0x61) => {
                             self.menu.get_or_insert((String::new(), 0));
                             self.quick_panel = Some(0);
                             let _ = self.refresh_apps.try_send(());
@@ -604,6 +617,7 @@ impl MyWm {
                             (self.active_workspace as i32 + d).rem_euclid(10) as usize,
                             true,
                         ),
+                        Some(Action::Resize(dy)) => self.resize_swipe(dy),
                         Some(Action::Fullscreen) => self.toggle_fullscreen(),
                         Some(Action::Float) => self.toggle_float(),
                         None => {}
@@ -1707,6 +1721,46 @@ impl MyWm {
 }
 
 impl MyWm {
+    fn resize_swipe(&mut self, dy: i32) {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+        if self.drag.is_some() || crate::render::drawer_open(self) {
+            return;
+        }
+        let Some(w) = self.focused_window() else {
+            return;
+        };
+        let Some(t) = w.toplevel() else { return };
+        if t.with_pending_state(|s| s.states.contains(State::Fullscreen)) {
+            return;
+        }
+        let Some(rect) = self.space.element_geometry(&w) else {
+            return;
+        };
+        let Some(area) = self
+            .space
+            .outputs()
+            .next()
+            .and_then(|o| self.space.output_geometry(o))
+        else {
+            return;
+        };
+        if self.floating.contains(&w) {
+            let height = (rect.size.h + dy).clamp(64, area.size.h.max(64));
+            t.with_pending_state(|s| s.size = Some((rect.size.w, height).into()));
+            t.send_pending_configure();
+        } else if rect.size.w < area.size.w {
+            let start = self.seat.get_pointer().unwrap().current_location();
+            let delta = if rect.size.h < area.size.h {
+                (0, dy)
+            } else if rect.loc.x == area.loc.x {
+                (dy, 0)
+            } else {
+                (-dy, 0)
+            };
+            self.splits[self.active_workspace].adjust(area, rect, start, delta.into());
+            self.retile();
+        }
+    }
     fn toggle_float(&mut self) {
         let Some(w) = self.focused_window() else {
             return;
@@ -2004,18 +2058,22 @@ impl MyWm {
         self.space
             .elements()
             .rev()
+            .skip(
+                self.running_offset
+                    .min(self.space.elements().count().saturating_sub(3)),
+            )
             .take(3)
             .filter_map(|w| {
                 let t = w.toplevel()?;
                 let name = with_states(t.wl_surface(), |s| {
                     let attr = s.data_map.get::<XdgToplevelSurfaceData>()?.lock().ok()?;
-                    attr.app_id.clone().or_else(|| attr.title.clone())
+                    attr.title
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| attr.app_id.clone())
                 })
                 .unwrap_or_else(|| "Window".into());
-                Some((
-                    w.clone(),
-                    name.rsplit('.').next().unwrap_or(&name).to_owned(),
-                ))
+                Some((w.clone(), name.chars().take(96).collect()))
             })
             .collect()
     }
@@ -2037,6 +2095,18 @@ impl MyWm {
         };
         let d = crate::panel::Drawer::new(g.size.w, g.size.h);
         let p = self.seat.get_pointer().unwrap().current_location() - g.loc.to_f64();
+        if scroll != 0
+            && p.y < 64. * d.fit
+            && p.x < 400. * d.fit
+            && self.settings_menu.is_none()
+            && !self.submenu_open()
+        {
+            self.running_offset = self
+                .running_offset
+                .saturating_add_signed(scroll as isize)
+                .min(self.space.elements().count().saturating_sub(3));
+            return true;
+        }
         let x = (p.x - d.right) / d.fit;
         let y = p.y / d.fit - 456.;
         if x < 0. || y < 0. {

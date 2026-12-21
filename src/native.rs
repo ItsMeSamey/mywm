@@ -31,7 +31,7 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 smithay::backend::renderer::element::render_elements! {
  NativeElement<='a,GlesRenderer>;
  LockBlur=&'a TextureShaderElement,
- Frost=smithay::backend::renderer::element::texture::TextureRenderElement<smithay::backend::renderer::gles::GlesTexture>,
+
  Surface=WaylandSurfaceRenderElement<GlesRenderer>,
  Memory=smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement<GlesRenderer>,
  Space=smithay::desktop::space::SpaceRenderElements<GlesRenderer,WaylandSurfaceRenderElement<GlesRenderer>>,
@@ -129,10 +129,7 @@ fn backdrop(
                 Transform::Normal,
                 1.,
                 Some(program),
-                &[
-                    Uniform::new("step_uv", step),
-                    Uniform::new("locked", if lock { 1.0f32 } else { 0.0f32 }),
-                ],
+                &[Uniform::new("step_uv", step)],
             )?;
             let _ = frame.finish()?;
         }
@@ -164,7 +161,15 @@ impl Backdrop {
         )
     }
 }
+type SceneKey = Vec<(
+    smithay::backend::renderer::element::Id,
+    smithay::backend::renderer::utils::CommitCounter,
+    smithay::utils::Rectangle<i32, smithay::utils::Physical>,
+)>;
 struct Native {
+    scene_key: SceneKey,
+    frost: Vec<TextureShaderElement>,
+    regions: Vec<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
     blur: Option<GlesTexProgram>,
     backdrop: Option<Backdrop>,
     lock_image: Option<TextureShaderElement>,
@@ -237,11 +242,36 @@ impl Native {
         }
         let scale = self.output.current_scale().fractional_scale();
         let drawer = crate::render::drawer_open(state) && !state.locked && !state.selecting;
-        if !drawer
-            && self.backdrop.take().is_some()
-            && std::env::var_os("MY_WM_TRACE_LATENCY").is_some()
-        {
-            eprintln!("drawer backdrop released");
+        let size = state.space.output_geometry(&self.output).unwrap().size;
+        let mut regions = Vec::new();
+        if drawer {
+            regions.push(smithay::utils::Rectangle::from_size(size));
+        } else if !state.locked && !state.selecting {
+            if state
+                .osd
+                .is_some_and(|(_, _, until)| until > std::time::Instant::now())
+            {
+                regions.push(smithay::utils::Rectangle::new(
+                    ((size.w - 240) / 2, size.h - 48).into(),
+                    (240, 36).into(),
+                ));
+            }
+            if let Some(service) = &state.notices {
+                for i in 0..service
+                    .active_count()
+                    .min(((size.h - 8).max(0) / 72) as usize)
+                {
+                    regions.push(smithay::utils::Rectangle::new(
+                        (size.w - 328, 8 + i as i32 * 72).into(),
+                        (320, 64).into(),
+                    ));
+                }
+            }
+        }
+        if regions.is_empty() {
+            self.backdrop = None;
+            self.frost.clear();
+            self.scene_key.clear();
         }
         let opening = (drawer
             && self.backdrop.is_none()
@@ -284,7 +314,7 @@ impl Native {
                                     TextureShaderElement::new(
                                         b.element(state, &self.output),
                                         finish.clone(),
-                                        vec![],
+                                        vec![Uniform::new("lock_mode", 1f32)],
                                     )
                                 })
                             }
@@ -318,36 +348,72 @@ impl Native {
             {
                 elements.push(NativeElement::Memory(f));
             } else {
-                if self.backdrop.is_none() {
-                    let scene: Vec<_> = smithay::desktop::space::space_render_elements(
-                        &mut self.renderer,
-                        [&state.space],
-                        &self.output,
-                        1.,
-                    )?
-                    .into_iter()
-                    .map(NativeElement::Space)
-                    .collect();
-                    if let Some(program) =
-                        self.blur.as_ref().filter(|_| drawer && !scene.is_empty())
-                    {
-                        let start = std::time::Instant::now();
-                        match backdrop(&mut self.renderer, &self.output, &scene, program, false) {
-                            Ok(b) => {
-                                self.backdrop = Some(b);
-                                if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
-                                    eprintln!("drawer backdrop submission {:?}", start.elapsed());
-                                }
+                let scene: Vec<_> = smithay::desktop::space::space_render_elements(
+                    &mut self.renderer,
+                    [&state.space],
+                    &self.output,
+                    1.,
+                )?
+                .into_iter()
+                .map(NativeElement::Space)
+                .collect();
+                if !regions.is_empty() {
+                    use smithay::backend::renderer::element::Element;
+                    let key: SceneKey = scene
+                        .iter()
+                        .map(|e| (e.id().clone(), e.current_commit(), e.geometry(scale.into())))
+                        .collect();
+                    if key != self.scene_key || self.backdrop.is_none() {
+                        self.scene_key = key;
+                        self.frost.clear();
+                        self.backdrop =
+                            self.blur
+                                .as_ref()
+                                .filter(|_| !scene.is_empty())
+                                .and_then(|program| {
+                                    backdrop(
+                                        &mut self.renderer,
+                                        &self.output,
+                                        &scene,
+                                        program,
+                                        false,
+                                    )
+                                    .map_err(|e| eprintln!("live backdrop: {e}"))
+                                    .ok()
+                                });
+                    }
+                    if self.regions != regions || self.frost.is_empty() {
+                        self.regions = regions;
+                        self.frost.clear();
+                        if let (Some(bg), Some(finish)) = (&self.backdrop, &self.lock_finish) {
+                            for r in &self.regions {
+                                let mut src = bg.source;
+                                let sx = src.size.w / size.w as f64;
+                                let sy = src.size.h / size.h as f64;
+                                src.loc.x += sx * r.loc.x as f64;
+                                src.loc.y += sy * r.loc.y as f64;
+                                src.size.w = sx * r.size.w as f64;
+                                src.size.h = sy * r.size.h as f64;
+                                let texture = TextureRenderElement::from_texture_buffer(
+                                    (r.loc.x as f64 * scale, r.loc.y as f64 * scale),
+                                    &bg.texture,
+                                    None,
+                                    Some(src),
+                                    Some(r.size),
+                                    smithay::backend::renderer::element::Kind::Unspecified,
+                                );
+                                self.frost.push(TextureShaderElement::new(
+                                    texture,
+                                    finish.clone(),
+                                    vec![Uniform::new("lock_mode", 0f32)],
+                                ));
                             }
-                            Err(e) => eprintln!("drawer backdrop: {e}"),
                         }
                     }
-                    if self.backdrop.is_none() {
-                        elements.extend(scene);
-                    }
+                    elements.extend(self.frost.iter().map(NativeElement::LockBlur));
                 }
-                if let Some(bg) = &self.backdrop {
-                    elements.push(NativeElement::Frost(bg.element(state, &self.output)));
+                if !drawer || self.frost.is_empty() {
+                    elements.extend(scene);
                 }
             }
             let ui = crate::render::overlays(
@@ -356,7 +422,7 @@ impl Native {
                 &self.output,
                 &self.font,
                 true,
-                self.backdrop.is_none(),
+                self.frost.is_empty(),
             );
             elements.splice(0..0, ui.into_iter().map(NativeElement::Memory));
         }
@@ -467,16 +533,16 @@ pub fn init(
     // SAFETY: renderer and context are used only on this event-loop thread.
     let mut renderer = unsafe { GlesRenderer::new(context)? };
     let lock_finish = renderer
-        .compile_custom_texture_shader(include_str!("lock_finish.frag"), &[])
+        .compile_custom_texture_shader(
+            include_str!("lock_finish.frag"),
+            &[UniformName::new("lock_mode", UniformType::_1f)],
+        )
         .map_err(|e| eprintln!("lock shader: {e}"))
         .ok();
     let blur = renderer
         .compile_custom_texture_shader(
             include_str!("backdrop.frag"),
-            &[
-                UniformName::new("step_uv", UniformType::_2f),
-                UniformName::new("locked", UniformType::_1f),
-            ],
+            &[UniformName::new("step_uv", UniformType::_2f)],
         )
         .map_err(|e| eprintln!("drawer shader: {e}"))
         .ok();
@@ -553,6 +619,9 @@ pub fn init(
         Some(gbm),
     )?;
     let native = Rc::new(RefCell::new(Native {
+        scene_key: vec![],
+        frost: vec![],
+        regions: vec![],
         backdrop: None,
         lock_image: None,
         lock_finish,

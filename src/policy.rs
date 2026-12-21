@@ -28,6 +28,8 @@ impl Theme {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notice {
+    #[serde(default)]
+    pub app: String,
     pub id: u64,
     pub title: String,
     pub body: String,
@@ -42,6 +44,7 @@ impl Notifications {
     pub fn push(&mut self, title: String, body: String) -> u64 {
         self.next = self.next.checked_add(1).expect("notification ID exhausted");
         self.active.push(Notice {
+            app: String::new(),
             id: self.next,
             title,
             body,
@@ -233,6 +236,7 @@ mod retention_tests {
         let mut n = Notifications::default();
         n.active = (0..HISTORY_COUNT + 1)
             .map(|i| Notice {
+                app: String::new(),
                 id: i as u64,
                 title: "a".into(),
                 body: "b".into(),
