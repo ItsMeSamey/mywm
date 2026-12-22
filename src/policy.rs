@@ -94,6 +94,8 @@ impl Notifications {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Clipboard {
+    #[serde(skip)]
+    pub current: Option<(std::sync::Arc<Vec<u8>>, bool)>,
     pub history: VecDeque<std::sync::Arc<Vec<u8>>>,
     #[serde(default)]
     pub images: VecDeque<bool>,
@@ -121,6 +123,7 @@ impl Clipboard {
             self.history.remove(i);
             self.images.remove(i);
         }
+        self.current = Some((bytes.clone(), image));
         self.images.push_front(image);
         self.history.push_front(bytes);
         self.prune();

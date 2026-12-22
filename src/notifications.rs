@@ -232,13 +232,11 @@ impl NotificationService {
             id
         };
         if let Some(n) = next.active.iter_mut().find(|n| n.id == u64::from(id)) {
-            n.expires = match expire_timeout {
-                0 => None,
-                t => Some(
-                    std::time::SystemTime::now()
-                        + std::time::Duration::from_millis(if t < 0 { 8000 } else { t as u64 }),
-                ),
-            };
+            // The default lifetime is until dismissal. Only explicit deadlines expire.
+            n.expires = (expire_timeout > 0).then(|| {
+                std::time::SystemTime::now()
+                    + std::time::Duration::from_millis(expire_timeout as u64)
+            });
         }
         next.prune();
         self.revision
@@ -376,4 +374,36 @@ fn timed_notice_moves_to_history() {
     n.expire(std::time::SystemTime::now() + std::time::Duration::from_secs(1));
     assert_eq!(n.active_count(), 1);
     assert_eq!(n.snapshot().history.len(), 1);
+}
+
+#[test]
+fn restart_preserves_active_and_dismissed_notices() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notices");
+    let service = NotificationService::new(path.clone()).unwrap();
+    let post = |timeout| {
+        service
+            .notify(
+                "Test".into(),
+                0,
+                String::new(),
+                "Title".into(),
+                "Body".into(),
+                vec![],
+                Default::default(),
+                timeout,
+            )
+            .unwrap() as u64
+    };
+    let active = post(-1);
+    let dismissed = post(0);
+    assert!(service.dismiss(dismissed).unwrap());
+    drop(service);
+    let restored = NotificationService::new(path).unwrap();
+    restored.expire(std::time::SystemTime::now() + std::time::Duration::from_secs(86400));
+    let state = restored.snapshot();
+    assert_eq!(state.active.len(), 1);
+    assert_eq!(state.active[0].id, active);
+    assert_eq!(state.history.len(), 1);
+    assert_eq!(state.history[0].id, dismissed);
 }

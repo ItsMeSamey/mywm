@@ -138,7 +138,7 @@ pub struct MyWm {
     pub pending_clipboard: Option<(Seat<Self>, String, std::os::fd::OwnedFd)>,
     pub clipboard_tx: smithay::reexports::calloop::channel::Sender<(Vec<u8>, bool, u64)>,
     pub clipboard_generation: u64,
-    pub current_clipboard: Option<(std::sync::Arc<Vec<u8>>, bool)>,
+
     pub menu: Option<(String, usize)>,
     pub osd: Option<(mywm::ui::Control, u8, std::time::Instant)>,
     pub app_icons: std::collections::HashMap<String, tiny_skia::Pixmap>,
@@ -165,6 +165,29 @@ pub struct MyWm {
 }
 
 impl MyWm {
+    pub fn publish_clipboard(&self) {
+        if self.locked {
+            return;
+        }
+        let Some((bytes, image)) = &self.clipboard.current else {
+            return;
+        };
+        let types = if *image {
+            vec!["image/png".into()]
+        } else {
+            vec![
+                "text/plain;charset=utf-8".into(),
+                "text/plain".into(),
+                "UTF8_STRING".into(),
+            ]
+        };
+        smithay::wayland::selection::data_device::set_data_device_selection(
+            &self.display_handle,
+            &self.seat,
+            types,
+            bytes.clone(),
+        );
+    }
     pub fn new(event_loop: &mut EventLoop<'static, CalloopData>, display: Display<Self>) -> Self {
         let start_time = std::time::Instant::now();
 
@@ -253,19 +276,15 @@ impl MyWm {
             .insert_source(screenshot_rx, |event, _, data| {
                 if let smithay::reexports::calloop::channel::Event::Msg(png) = event {
                     if !data.state.locked {
-                        smithay::wayland::selection::data_device::set_data_device_selection(
-                            &data.state.display_handle,
-                            &data.state.seat,
-                            vec!["image/png".into()],
-                            png.clone(),
-                        );
+                        data.state.clipboard_generation =
+                            data.state.clipboard_generation.wrapping_add(1);
+                        data.state.clipboard.copy_typed(png, true);
+                        data.state.history_cache = Default::default();
+                        data.state.publish_clipboard();
+                        if let Some(w) = &data.state.clipboard_writer {
+                            w.submit(&data.state.clipboard);
+                        }
                     }
-                    data.state.clipboard_generation =
-                        data.state.clipboard_generation.wrapping_add(1);
-                    let _ =
-                        data.state
-                            .clipboard_tx
-                            .send((png, true, data.state.clipboard_generation));
                 }
             })
             .unwrap();
@@ -281,6 +300,10 @@ impl MyWm {
                         }
                         other => other?,
                     };
+                    clipboard.current = clipboard
+                        .history
+                        .front()
+                        .map(|b| (b.clone(), clipboard.is_image(0)));
                     writer.submit(&clipboard);
                 }
                 Ok((clipboard, Some(std::sync::Arc::new(writer))))
@@ -321,10 +344,12 @@ impl MyWm {
                 )) = event
                 {
                     let bytes = std::sync::Arc::new(bytes);
-                    if generation == data.state.clipboard_generation {
+                    if generation != data.state.clipboard_generation {
+                        return;
+                    }
+                    {
                         // Invalidate the preview rendered while the selection was in transit.
                         data.state.clipboard_generation = generation.wrapping_add(1);
-                        data.state.current_clipboard = Some((bytes.clone(), image));
                     }
                     data.state.history_cache = Default::default();
                     data.state.clipboard.copy_shared(bytes, image);
@@ -546,6 +571,9 @@ impl MyWm {
                         data.state.internal_lock = false;
                         let _ = data.state.refresh_apps.try_send(());
                         data.state.locked = false;
+                        if data.state.clipboard_generation == 0 {
+                            data.state.publish_clipboard();
+                        }
                         data.state.restore_lock_focus();
                         data.state.last_activity = std::time::Instant::now();
                     }
@@ -649,7 +677,7 @@ impl MyWm {
             },
             clipboard_tx,
             clipboard_generation: 0,
-            current_clipboard: None,
+
             clipboard_menu: None,
             pending_clipboard: None,
             start_time,
@@ -858,7 +886,7 @@ impl MyWm {
         if self.locked || self.selecting || self.menu.is_some() {
             return;
         }
-        let Some((bytes, false)) = self.current_clipboard.as_ref() else {
+        let Some((bytes, false)) = self.clipboard.current.as_ref() else {
             return;
         };
         let Ok(text) = std::str::from_utf8(bytes) else {

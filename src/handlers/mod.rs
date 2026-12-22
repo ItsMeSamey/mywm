@@ -53,7 +53,7 @@ delegate_seat!(MyWm);
 //
 
 impl SelectionHandler for MyWm {
-    type SelectionUserData = Vec<u8>;
+    type SelectionUserData = std::sync::Arc<Vec<u8>>;
     fn new_selection(
         &mut self,
         ty: smithay::wayland::selection::SelectionTarget,
@@ -61,14 +61,17 @@ impl SelectionHandler for MyWm {
         seat: Seat<Self>,
     ) {
         use std::io::Read;
-        if ty != smithay::wayland::selection::SelectionTarget::Clipboard {
+        if self.locked || ty != smithay::wayland::selection::SelectionTarget::Clipboard {
             return;
         }
         self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
-        self.current_clipboard = None;
+        self.clipboard.current = None;
         self.pending_clipboard = None;
         let generation = self.clipboard_generation;
         let Some(source) = source else {
+            if let Some(w) = &self.clipboard_writer {
+                w.submit(&self.clipboard);
+            }
             return;
         };
         let types = source.mime_types();
@@ -109,9 +112,12 @@ impl SelectionHandler for MyWm {
         _: String,
         fd: std::os::fd::OwnedFd,
         _: Seat<Self>,
-        data: &Vec<u8>,
+        data: &std::sync::Arc<Vec<u8>>,
     ) {
         use std::io::Write;
+        if self.locked {
+            return;
+        }
         let bytes = data.clone();
         std::thread::spawn(move || {
             let _ = std::fs::File::from(fd).write_all(&bytes);

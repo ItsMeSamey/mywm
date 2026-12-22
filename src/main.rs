@@ -192,6 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--native") {
         data.state.refresh_panel_controls();
     }
+    data.state.publish_clipboard();
     use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
     let interval = std::time::Duration::from_millis(500);
     event_loop

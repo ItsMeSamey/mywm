@@ -1368,23 +1368,12 @@ impl MyWm {
                     {
                         if let Some(bytes) = self.clipboard.history.get(index).cloned() {
                             self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
-                            self.current_clipboard =
-                                Some((bytes.clone(), self.clipboard.is_image(index)));
                             let image = self.clipboard.is_image(index);
-                            self.clipboard.copy_shared(bytes.clone(), image);
+                            self.clipboard.copy_shared(bytes, image);
                             if let Some(w) = &self.clipboard_writer {
                                 w.submit(&self.clipboard);
                             }
-                            smithay::wayland::selection::data_device::set_data_device_selection(
-                                &self.display_handle,
-                                &self.seat,
-                                if image {
-                                    vec!["image/png".into()]
-                                } else {
-                                    vec!["text/plain;charset=utf-8".into(), "text/plain".into()]
-                                },
-                                bytes.as_ref().clone(),
-                            );
+                            self.publish_clipboard();
                         }
                     }
                     self.clipboard_menu = None;

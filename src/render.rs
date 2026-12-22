@@ -464,7 +464,8 @@ pub fn overlays(
     if let (true, Some(font)) = (shell, font) {
         let mut regions = Vec::new();
         let slot = state
-            .current_clipboard
+            .clipboard
+            .current
             .as_ref()
             .filter(|(_, image)| *image)
             .and_then(|(bytes, _)| preview(bytes));
@@ -479,7 +480,8 @@ pub fn overlays(
             ),
             |_| {
                 let label = state
-                    .current_clipboard
+                    .clipboard
+                    .current
                     .as_ref()
                     .map(|(b, image)| {
                         if *image {

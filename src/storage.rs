@@ -146,6 +146,22 @@ mod binary_tests {
     }
 }
 
+type BlobRef = (u64, bool);
+#[derive(Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum ClipboardIndex {
+    Snapshot {
+        history: Vec<BlobRef>,
+        current: Option<BlobRef>,
+    },
+    Legacy(Vec<BlobRef>),
+}
+impl Default for ClipboardIndex {
+    fn default() -> Self {
+        Self::Legacy(Vec::new())
+    }
+}
+
 /// Incremental blob store. Index replacement commits ordering atomically.
 #[derive(Default)]
 struct BlobStore {
@@ -154,7 +170,13 @@ struct BlobStore {
 }
 impl BlobStore {
     fn open(path: &Path) -> io::Result<(Self, crate::policy::Clipboard)> {
-        let index: Vec<(u64, bool)> = load(&path.join("index.json"))?;
+        let (index, current) = match load(&path.join("index.json"))? {
+            ClipboardIndex::Snapshot { history, current } => (history, current),
+            ClipboardIndex::Legacy(history) => {
+                let current = history.first().copied();
+                (history, current)
+            }
+        };
         let mut entries = Vec::new();
         let mut next = 0;
         let mut clipboard = crate::policy::Clipboard::default();
@@ -164,6 +186,16 @@ impl BlobStore {
             clipboard.history.push_back(bytes.clone());
             clipboard.images.push_back(image);
             entries.push((bytes, id));
+        }
+        if let Some((id, image)) = current {
+            let bytes = if let Some((bytes, _)) = entries.iter().find(|(_, key)| *key == id) {
+                bytes.clone()
+            } else {
+                let bytes = std::sync::Arc::new(fs::read(path.join(format!("{id}.blob")))?);
+                entries.push((bytes.clone(), id));
+                bytes
+            };
+            clipboard.current = Some((bytes, image));
         }
         clipboard.prune();
         // Include orphan IDs from an interrupted commit.
@@ -193,7 +225,12 @@ impl BlobStore {
             .iter()
             .map(|(b, id)| (std::sync::Arc::as_ptr(b), *id))
             .collect();
-        for (i, b) in c.history.iter().enumerate() {
+        let history = c
+            .history
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b, c.is_image(i)));
+        for (b, image) in history.chain(c.current.iter().map(|(b, image)| (b, *image))) {
             let id = if let Some(id) = ids.get(&std::sync::Arc::as_ptr(b)) {
                 *id
             } else if let Some((_, id)) = self
@@ -214,10 +251,18 @@ impl BlobStore {
             };
             ids.insert(std::sync::Arc::as_ptr(b), id);
             entries.push((b.clone(), id));
-            index.push((id, c.is_image(i)));
+            index.push((id, image));
         }
-        save(&path.join("index.json"), &index)?;
+
         let keep: std::collections::HashSet<_> = index.iter().map(|(id, _)| *id).collect();
+        let current = c.current.as_ref().and_then(|_| index.pop());
+        save(
+            &path.join("index.json"),
+            &ClipboardIndex::Snapshot {
+                history: index,
+                current,
+            },
+        )?;
         for f in fs::read_dir(path)?.flatten() {
             if let Some(id) = f
                 .file_name()
@@ -345,4 +390,40 @@ mod incremental_tests {
         store.commit(p, &c).unwrap();
         assert!(!p.join(format!("{old}.blob")).exists());
     }
+}
+
+#[test]
+fn active_clipboard_survives_migration_pruning_and_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::write(p.join("1.blob"), b"text").unwrap();
+    save(&p.join("index.json"), &vec![(1, false)]).unwrap();
+    let (mut c, writer) = ClipboardWriter::open(p.into()).unwrap();
+    let (text, image) = c.current.as_ref().unwrap();
+    assert!(!image && std::sync::Arc::ptr_eq(text, &c.history[0]));
+    c.copy_typed(vec![137, 80, 78, 71], true);
+    writer.submit(&c);
+    drop(writer);
+    let (mut c, writer) = ClipboardWriter::open(p.into()).unwrap();
+    assert_eq!(c.history.len(), 2);
+    assert!(std::sync::Arc::ptr_eq(
+        &c.current.as_ref().unwrap().0,
+        &c.history[0]
+    ));
+    c.history.pop_front();
+    c.images.pop_front();
+    writer.submit(&c);
+    drop(writer);
+    let (mut c, writer) = ClipboardWriter::open(p.into()).unwrap();
+    assert_eq!(
+        c.current,
+        Some((std::sync::Arc::new(vec![137, 80, 78, 71]), true))
+    );
+    c.current = None;
+    writer.submit(&c);
+    drop(writer);
+    let c = load_clipboard_blobs(p).unwrap();
+    assert!(c.current.is_none());
+    assert_eq!(c.history[0].as_slice(), b"text");
+    assert!(!p.join("2.blob").exists());
 }

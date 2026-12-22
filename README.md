@@ -37,4 +37,4 @@ clipboard_history_limit = 500
 notification_history_limit = 500
 ```
 
-Clipboard data, notifications and timers live under `$XDG_STATE_HOME/mywm` (normally `~/.local/state/mywm`). Keep this directory private.
+Clipboard data, notifications and timers live under `$XDG_STATE_HOME/mywm` (normally `~/.local/state/mywm`). Keep this directory private. After unlock, the last text or PNG selection is available to paste. Clearing the selection leaves history intact. Active notifications stay until dismissed unless the app sets an explicit timeout. Dismissed and expired notifications remain in history up to the configured limit.
