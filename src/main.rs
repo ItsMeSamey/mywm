@@ -1,6 +1,7 @@
 #![allow(irrefutable_let_patterns)]
 
 mod auth;
+mod blur_compute;
 mod cast;
 mod config;
 mod ddc;

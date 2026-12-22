@@ -1,0 +1,42 @@
+#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=0) uniform highp sampler2D tex;
+layout(rgba8,binding=0) writeonly uniform highp image2D dest;
+// The 16x16 output tile needs a nine-sample halo for the 10-tap kernel.
+// Each input fetch supplies a bilinear 2x2 source sample.
+shared vec4 tile[25][25];
+shared vec4 horizontal[25][16];
+const float weights[10]=float[10](.0160549133,.0436417791,.0923896470,.1523247763,.1955888843,.1955888843,.1523247763,.0923896470,.0436417791,.0160549133);
+void main(){
+  ivec2 origin=ivec2(gl_WorkGroupID.xy)*ivec2(16,16);
+  uint i=gl_LocalInvocationIndex;
+  vec2 step_uv=1.0/vec2(textureSize(tex,0));
+  for(uint j=i;j<625u;j+=256u){
+    ivec2 p=origin+ivec2(int(j%25u),int(j/25u))-4;
+    tile[j/25u][j%25u]=textureLod(tex,clamp(vec2(p)*2.0*step_uv,step_uv*.5,1.-step_uv*.5),0.);
+  }
+  barrier();
+  // Decompose the 2D convolution into horizontal then vertical sums.
+  for(uint j=i;j<400u;j+=256u){
+    uint x=j%16u,y=j/16u;
+    vec4 sum=vec4(0.);
+    sum+=(tile[y][x+0u]+tile[y][x+9u])*weights[0];
+    sum+=(tile[y][x+1u]+tile[y][x+8u])*weights[1];
+    sum+=(tile[y][x+2u]+tile[y][x+7u])*weights[2];
+    sum+=(tile[y][x+3u]+tile[y][x+6u])*weights[3];
+    sum+=(tile[y][x+4u]+tile[y][x+5u])*weights[4];
+    horizontal[y][x]=sum;
+  }
+  barrier();
+  ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+  if(any(greaterThanEqual(p,imageSize(dest))))return;
+  vec4 sum=vec4(0.);
+  sum+=(horizontal[gl_LocalInvocationID.y+0u][gl_LocalInvocationID.x]+horizontal[gl_LocalInvocationID.y+9u][gl_LocalInvocationID.x])*weights[0];
+  sum+=(horizontal[gl_LocalInvocationID.y+1u][gl_LocalInvocationID.x]+horizontal[gl_LocalInvocationID.y+8u][gl_LocalInvocationID.x])*weights[1];
+  sum+=(horizontal[gl_LocalInvocationID.y+2u][gl_LocalInvocationID.x]+horizontal[gl_LocalInvocationID.y+7u][gl_LocalInvocationID.x])*weights[2];
+  sum+=(horizontal[gl_LocalInvocationID.y+3u][gl_LocalInvocationID.x]+horizontal[gl_LocalInvocationID.y+6u][gl_LocalInvocationID.x])*weights[3];
+  sum+=(horizontal[gl_LocalInvocationID.y+4u][gl_LocalInvocationID.x]+horizontal[gl_LocalInvocationID.y+5u][gl_LocalInvocationID.x])*weights[4];
+  imageStore(dest,p,vec4(sum.rgb,1.));
+}

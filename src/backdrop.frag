@@ -18,21 +18,99 @@ uniform float tint;
 #endif
 
 void main() {
-    // Each bilinear tap spans a pair of source texels. Mirror the offsets
-    // around the output center and clamp inside the outermost texel centers.
+    // Omit only the 12 negligible corner taps (0.664% of Gaussian mass).
+    // Renormalized weights are constant, and edge sampling stays clamped.
     vec2 edge = step_uv * 0.5;
     vec3 sum = vec3(0.0);
-    float total = 0.0;
-    for (int y = -9; y <= 9; y += 2) {
-        for (int x = -9; x <= 9; x += 2) {
-            vec2 offset = vec2(float(x),float(y));
-            float weight = exp(-dot(offset,offset) / 32.0);
-            vec2 uv = clamp(v_coords + offset * step_uv, edge, 1.0 - edge);
-            sum += texture2D(tex,uv).rgb * weight;
-            total += weight;
-        }
-    }
-    vec3 color = sum / total;
+    sum += texture2D(tex,clamp(v_coords+vec2(-5.0,-9.0)*step_uv,edge,1.-edge)).rgb*0.0014932173;
+    sum += texture2D(tex,clamp(v_coords+vec2(-3.0,-9.0)*step_uv,edge,1.-edge)).rgb*0.0024618991;
+    sum += texture2D(tex,clamp(v_coords+vec2(-1.0,-9.0)*step_uv,edge,1.-edge)).rgb*0.0031611411;
+    sum += texture2D(tex,clamp(v_coords+vec2(1.0,-9.0)*step_uv,edge,1.-edge)).rgb*0.0031611411;
+    sum += texture2D(tex,clamp(v_coords+vec2(3.0,-9.0)*step_uv,edge,1.-edge)).rgb*0.0024618991;
+    sum += texture2D(tex,clamp(v_coords+vec2(5.0,-9.0)*step_uv,edge,1.-edge)).rgb*0.0014932173;
+    sum += texture2D(tex,clamp(v_coords+vec2(-7.0,-7.0)*step_uv,edge,1.-edge)).rgb*0.0019173290;
+    sum += texture2D(tex,clamp(v_coords+vec2(-5.0,-7.0)*step_uv,edge,1.-edge)).rgb*0.0040589855;
+    sum += texture2D(tex,clamp(v_coords+vec2(-3.0,-7.0)*step_uv,edge,1.-edge)).rgb*0.0066921357;
+    sum += texture2D(tex,clamp(v_coords+vec2(-1.0,-7.0)*step_uv,edge,1.-edge)).rgb*0.0085928723;
+    sum += texture2D(tex,clamp(v_coords+vec2(1.0,-7.0)*step_uv,edge,1.-edge)).rgb*0.0085928723;
+    sum += texture2D(tex,clamp(v_coords+vec2(3.0,-7.0)*step_uv,edge,1.-edge)).rgb*0.0066921357;
+    sum += texture2D(tex,clamp(v_coords+vec2(5.0,-7.0)*step_uv,edge,1.-edge)).rgb*0.0040589855;
+    sum += texture2D(tex,clamp(v_coords+vec2(7.0,-7.0)*step_uv,edge,1.-edge)).rgb*0.0019173290;
+    sum += texture2D(tex,clamp(v_coords+vec2(-9.0,-5.0)*step_uv,edge,1.-edge)).rgb*0.0014932173;
+    sum += texture2D(tex,clamp(v_coords+vec2(-7.0,-5.0)*step_uv,edge,1.-edge)).rgb*0.0040589855;
+    sum += texture2D(tex,clamp(v_coords+vec2(-5.0,-5.0)*step_uv,edge,1.-edge)).rgb*0.0085928723;
+    sum += texture2D(tex,clamp(v_coords+vec2(-3.0,-5.0)*step_uv,edge,1.-edge)).rgb*0.0141672513;
+    sum += texture2D(tex,clamp(v_coords+vec2(-1.0,-5.0)*step_uv,edge,1.-edge)).rgb*0.0181911108;
+    sum += texture2D(tex,clamp(v_coords+vec2(1.0,-5.0)*step_uv,edge,1.-edge)).rgb*0.0181911108;
+    sum += texture2D(tex,clamp(v_coords+vec2(3.0,-5.0)*step_uv,edge,1.-edge)).rgb*0.0141672513;
+    sum += texture2D(tex,clamp(v_coords+vec2(5.0,-5.0)*step_uv,edge,1.-edge)).rgb*0.0085928723;
+    sum += texture2D(tex,clamp(v_coords+vec2(7.0,-5.0)*step_uv,edge,1.-edge)).rgb*0.0040589855;
+    sum += texture2D(tex,clamp(v_coords+vec2(9.0,-5.0)*step_uv,edge,1.-edge)).rgb*0.0014932173;
+    sum += texture2D(tex,clamp(v_coords+vec2(-9.0,-3.0)*step_uv,edge,1.-edge)).rgb*0.0024618991;
+    sum += texture2D(tex,clamp(v_coords+vec2(-7.0,-3.0)*step_uv,edge,1.-edge)).rgb*0.0066921357;
+    sum += texture2D(tex,clamp(v_coords+vec2(-5.0,-3.0)*step_uv,edge,1.-edge)).rgb*0.0141672513;
+    sum += texture2D(tex,clamp(v_coords+vec2(-3.0,-3.0)*step_uv,edge,1.-edge)).rgb*0.0233578486;
+    sum += texture2D(tex,clamp(v_coords+vec2(-1.0,-3.0)*step_uv,edge,1.-edge)).rgb*0.0299920712;
+    sum += texture2D(tex,clamp(v_coords+vec2(1.0,-3.0)*step_uv,edge,1.-edge)).rgb*0.0299920712;
+    sum += texture2D(tex,clamp(v_coords+vec2(3.0,-3.0)*step_uv,edge,1.-edge)).rgb*0.0233578486;
+    sum += texture2D(tex,clamp(v_coords+vec2(5.0,-3.0)*step_uv,edge,1.-edge)).rgb*0.0141672513;
+    sum += texture2D(tex,clamp(v_coords+vec2(7.0,-3.0)*step_uv,edge,1.-edge)).rgb*0.0066921357;
+    sum += texture2D(tex,clamp(v_coords+vec2(9.0,-3.0)*step_uv,edge,1.-edge)).rgb*0.0024618991;
+    sum += texture2D(tex,clamp(v_coords+vec2(-9.0,-1.0)*step_uv,edge,1.-edge)).rgb*0.0031611411;
+    sum += texture2D(tex,clamp(v_coords+vec2(-7.0,-1.0)*step_uv,edge,1.-edge)).rgb*0.0085928723;
+    sum += texture2D(tex,clamp(v_coords+vec2(-5.0,-1.0)*step_uv,edge,1.-edge)).rgb*0.0181911108;
+    sum += texture2D(tex,clamp(v_coords+vec2(-3.0,-1.0)*step_uv,edge,1.-edge)).rgb*0.0299920712;
+    sum += texture2D(tex,clamp(v_coords+vec2(-1.0,-1.0)*step_uv,edge,1.-edge)).rgb*0.0385105818;
+    sum += texture2D(tex,clamp(v_coords+vec2(1.0,-1.0)*step_uv,edge,1.-edge)).rgb*0.0385105818;
+    sum += texture2D(tex,clamp(v_coords+vec2(3.0,-1.0)*step_uv,edge,1.-edge)).rgb*0.0299920712;
+    sum += texture2D(tex,clamp(v_coords+vec2(5.0,-1.0)*step_uv,edge,1.-edge)).rgb*0.0181911108;
+    sum += texture2D(tex,clamp(v_coords+vec2(7.0,-1.0)*step_uv,edge,1.-edge)).rgb*0.0085928723;
+    sum += texture2D(tex,clamp(v_coords+vec2(9.0,-1.0)*step_uv,edge,1.-edge)).rgb*0.0031611411;
+    sum += texture2D(tex,clamp(v_coords+vec2(-9.0,1.0)*step_uv,edge,1.-edge)).rgb*0.0031611411;
+    sum += texture2D(tex,clamp(v_coords+vec2(-7.0,1.0)*step_uv,edge,1.-edge)).rgb*0.0085928723;
+    sum += texture2D(tex,clamp(v_coords+vec2(-5.0,1.0)*step_uv,edge,1.-edge)).rgb*0.0181911108;
+    sum += texture2D(tex,clamp(v_coords+vec2(-3.0,1.0)*step_uv,edge,1.-edge)).rgb*0.0299920712;
+    sum += texture2D(tex,clamp(v_coords+vec2(-1.0,1.0)*step_uv,edge,1.-edge)).rgb*0.0385105818;
+    sum += texture2D(tex,clamp(v_coords+vec2(1.0,1.0)*step_uv,edge,1.-edge)).rgb*0.0385105818;
+    sum += texture2D(tex,clamp(v_coords+vec2(3.0,1.0)*step_uv,edge,1.-edge)).rgb*0.0299920712;
+    sum += texture2D(tex,clamp(v_coords+vec2(5.0,1.0)*step_uv,edge,1.-edge)).rgb*0.0181911108;
+    sum += texture2D(tex,clamp(v_coords+vec2(7.0,1.0)*step_uv,edge,1.-edge)).rgb*0.0085928723;
+    sum += texture2D(tex,clamp(v_coords+vec2(9.0,1.0)*step_uv,edge,1.-edge)).rgb*0.0031611411;
+    sum += texture2D(tex,clamp(v_coords+vec2(-9.0,3.0)*step_uv,edge,1.-edge)).rgb*0.0024618991;
+    sum += texture2D(tex,clamp(v_coords+vec2(-7.0,3.0)*step_uv,edge,1.-edge)).rgb*0.0066921357;
+    sum += texture2D(tex,clamp(v_coords+vec2(-5.0,3.0)*step_uv,edge,1.-edge)).rgb*0.0141672513;
+    sum += texture2D(tex,clamp(v_coords+vec2(-3.0,3.0)*step_uv,edge,1.-edge)).rgb*0.0233578486;
+    sum += texture2D(tex,clamp(v_coords+vec2(-1.0,3.0)*step_uv,edge,1.-edge)).rgb*0.0299920712;
+    sum += texture2D(tex,clamp(v_coords+vec2(1.0,3.0)*step_uv,edge,1.-edge)).rgb*0.0299920712;
+    sum += texture2D(tex,clamp(v_coords+vec2(3.0,3.0)*step_uv,edge,1.-edge)).rgb*0.0233578486;
+    sum += texture2D(tex,clamp(v_coords+vec2(5.0,3.0)*step_uv,edge,1.-edge)).rgb*0.0141672513;
+    sum += texture2D(tex,clamp(v_coords+vec2(7.0,3.0)*step_uv,edge,1.-edge)).rgb*0.0066921357;
+    sum += texture2D(tex,clamp(v_coords+vec2(9.0,3.0)*step_uv,edge,1.-edge)).rgb*0.0024618991;
+    sum += texture2D(tex,clamp(v_coords+vec2(-9.0,5.0)*step_uv,edge,1.-edge)).rgb*0.0014932173;
+    sum += texture2D(tex,clamp(v_coords+vec2(-7.0,5.0)*step_uv,edge,1.-edge)).rgb*0.0040589855;
+    sum += texture2D(tex,clamp(v_coords+vec2(-5.0,5.0)*step_uv,edge,1.-edge)).rgb*0.0085928723;
+    sum += texture2D(tex,clamp(v_coords+vec2(-3.0,5.0)*step_uv,edge,1.-edge)).rgb*0.0141672513;
+    sum += texture2D(tex,clamp(v_coords+vec2(-1.0,5.0)*step_uv,edge,1.-edge)).rgb*0.0181911108;
+    sum += texture2D(tex,clamp(v_coords+vec2(1.0,5.0)*step_uv,edge,1.-edge)).rgb*0.0181911108;
+    sum += texture2D(tex,clamp(v_coords+vec2(3.0,5.0)*step_uv,edge,1.-edge)).rgb*0.0141672513;
+    sum += texture2D(tex,clamp(v_coords+vec2(5.0,5.0)*step_uv,edge,1.-edge)).rgb*0.0085928723;
+    sum += texture2D(tex,clamp(v_coords+vec2(7.0,5.0)*step_uv,edge,1.-edge)).rgb*0.0040589855;
+    sum += texture2D(tex,clamp(v_coords+vec2(9.0,5.0)*step_uv,edge,1.-edge)).rgb*0.0014932173;
+    sum += texture2D(tex,clamp(v_coords+vec2(-7.0,7.0)*step_uv,edge,1.-edge)).rgb*0.0019173290;
+    sum += texture2D(tex,clamp(v_coords+vec2(-5.0,7.0)*step_uv,edge,1.-edge)).rgb*0.0040589855;
+    sum += texture2D(tex,clamp(v_coords+vec2(-3.0,7.0)*step_uv,edge,1.-edge)).rgb*0.0066921357;
+    sum += texture2D(tex,clamp(v_coords+vec2(-1.0,7.0)*step_uv,edge,1.-edge)).rgb*0.0085928723;
+    sum += texture2D(tex,clamp(v_coords+vec2(1.0,7.0)*step_uv,edge,1.-edge)).rgb*0.0085928723;
+    sum += texture2D(tex,clamp(v_coords+vec2(3.0,7.0)*step_uv,edge,1.-edge)).rgb*0.0066921357;
+    sum += texture2D(tex,clamp(v_coords+vec2(5.0,7.0)*step_uv,edge,1.-edge)).rgb*0.0040589855;
+    sum += texture2D(tex,clamp(v_coords+vec2(7.0,7.0)*step_uv,edge,1.-edge)).rgb*0.0019173290;
+    sum += texture2D(tex,clamp(v_coords+vec2(-5.0,9.0)*step_uv,edge,1.-edge)).rgb*0.0014932173;
+    sum += texture2D(tex,clamp(v_coords+vec2(-3.0,9.0)*step_uv,edge,1.-edge)).rgb*0.0024618991;
+    sum += texture2D(tex,clamp(v_coords+vec2(-1.0,9.0)*step_uv,edge,1.-edge)).rgb*0.0031611411;
+    sum += texture2D(tex,clamp(v_coords+vec2(1.0,9.0)*step_uv,edge,1.-edge)).rgb*0.0031611411;
+    sum += texture2D(tex,clamp(v_coords+vec2(3.0,9.0)*step_uv,edge,1.-edge)).rgb*0.0024618991;
+    sum += texture2D(tex,clamp(v_coords+vec2(5.0,9.0)*step_uv,edge,1.-edge)).rgb*0.0014932173;
+    vec3 color = sum;
 #ifdef DEBUG_FLAGS
     color = mix(color, vec3(0.0,0.2,0.0), tint * 0.2);
 #endif

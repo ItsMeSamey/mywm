@@ -41,14 +41,14 @@ use smithay::backend::renderer::{
         element::TextureShaderElement, GlesTexProgram, GlesTexture, Uniform, UniformName,
         UniformType,
     },
+    Texture,
 };
 struct Backdrop {
     texture: TextureBuffer<GlesTexture>,
     source: smithay::utils::Rectangle<f64, smithay::utils::Logical>,
 }
 
-// Render clients at 1/24 resolution and fuse blur, tint and reduction into one pass.
-// All passes stay on the same GLES context. Only the last texture survives.
+// Render clients at 1/24 resolution, then reduce the blurred image to 1/48.
 fn backdrop_size(w: i32, h: i32) -> (i32, i32) {
     (((w + 47) / 48).max(3), ((h + 47) / 48).max(3))
 }
@@ -123,84 +123,159 @@ fn capture_window(
     Ok(())
 }
 
-fn backdrop(
+#[derive(Default)]
+struct BlurScratch {
+    scene: Option<GlesTexture>,
+    result: Option<GlesTexture>,
+    compute_result: Option<GlesTexture>,
+}
+fn blur_texture(
     renderer: &mut GlesRenderer,
-    output: &Output,
-    scene: &[NativeElement],
-    program: &GlesTexProgram,
-    lock: bool,
-) -> Result<Backdrop, Box<dyn std::error::Error>> {
-    use smithay::{
-        backend::renderer::{
-            element::utils::RescaleRenderElement, utils::draw_render_elements, Frame, Offscreen,
-            Renderer,
-        },
-        utils::Rectangle,
-    };
-    let scale = output.current_scale().fractional_scale();
-    let size = output.current_mode().unwrap().size;
-    let (w, h) = backdrop_size(size.w, size.h);
-    let (mut w, mut h) = if lock {
-        (2 * (w / 2).max(3), 2 * (h / 2).max(3))
-    } else {
-        (2 * w, 2 * h)
-    };
-    let mut tex: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (w, h).into())?;
-    {
-        let mut target = renderer.bind(&mut tex)?;
-        let mut frame = renderer.render(&mut target, (w, h).into(), Transform::Normal)?;
-        let damage = [Rectangle::from_size((w, h).into())];
-        frame.clear([0.045, 0.055, 0.08, 1.].into(), &damage)?;
-        let small: Vec<_> = scene
-            .iter()
-            .map(|e| {
-                RescaleRenderElement::from_element(
-                    e,
-                    (0, 0).into(),
-                    (w as f64 / size.w as f64, h as f64 / size.h as f64),
-                )
-            })
-            .collect();
-        draw_render_elements::<GlesRenderer, _, _>(&mut frame, scale, &small, &damage)?;
-        let _ = frame.finish()?;
+    slot: &mut Option<GlesTexture>,
+    w: i32,
+    h: i32,
+) -> Result<GlesTexture, smithay::backend::renderer::gles::GlesError> {
+    use smithay::backend::renderer::Offscreen;
+    if let Some(texture) = slot.as_mut() {
+        if texture.size() == (w, h).into() && texture.is_unique_reference() {
+            return Ok(texture.clone());
+        }
     }
-    {
-        let step = [1. / w as f32, 1. / h as f32];
-        let src = Rectangle::from_size((w as f64, h as f64).into());
-        w /= 2;
-        h /= 2;
-        let mut next: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (w, h).into())?;
+    let texture: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, (w, h).into())?;
+    *slot = Some(texture.clone());
+    Ok(texture)
+}
+
+struct Blur {
+    direct: GlesTexProgram,
+    compute: Option<crate::blur_compute::ComputeBlur>,
+    scratch: BlurScratch,
+}
+impl Blur {
+    fn new(
+        renderer: &mut GlesRenderer,
+    ) -> Result<Self, smithay::backend::renderer::gles::GlesError> {
+        let direct = renderer.compile_custom_texture_shader(
+            include_str!("backdrop.frag"),
+            &[UniformName::new("step_uv", UniformType::_2f)],
+        )?;
+        Ok(Self {
+            direct,
+            compute: crate::blur_compute::ComputeBlur::new(renderer),
+            scratch: BlurScratch::default(),
+        })
+    }
+    fn pass(
+        renderer: &mut GlesRenderer,
+        source: &GlesTexture,
+        target: &mut GlesTexture,
+        program: &GlesTexProgram,
+    ) -> Result<(), smithay::backend::renderer::gles::GlesError> {
+        use smithay::backend::renderer::{Frame, Renderer};
+        use smithay::utils::Rectangle;
+        let size = source.size();
+        let dst_size = target.size();
+        let mut target = renderer.bind(target)?;
+        let mut frame = renderer.render(
+            &mut target,
+            (dst_size.w, dst_size.h).into(),
+            Transform::Normal,
+        )?;
+        let dst = Rectangle::from_size((dst_size.w, dst_size.h).into());
+        frame.render_texture_from_to(
+            source,
+            Rectangle::from_size((size.w as f64, size.h as f64).into()),
+            dst,
+            &[dst],
+            &[dst],
+            Transform::Normal,
+            1.,
+            Some(program),
+            &[Uniform::new(
+                "step_uv",
+                [1. / size.w as f32, 1. / size.h as f32],
+            )],
+        )?;
+        let _ = frame.finish()?;
+        Ok(())
+    }
+    fn filter(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        scene: &GlesTexture,
+    ) -> Result<GlesTexture, smithay::backend::renderer::gles::GlesError> {
+        let size = scene.size();
+        let (w, h) = (size.w / 2, size.h / 2);
+        // The tiled compute pass avoids Smithay's per-pass setup and an
+        // intermediate render target, and won the end-to-end filter benchmark
+        // on both tested GPUs. Use the fragment path on older GLES drivers.
+        if let Some(compute) = &self.compute {
+            if let Some(result) = compute.filter(renderer, scene, &mut self.scratch.compute_result)
+            {
+                return Ok(result);
+            }
+            eprintln!("compute backdrop failed; using fragment fallback");
+            self.compute = None;
+            self.scratch.compute_result = None;
+        }
+        let mut result = blur_texture(renderer, &mut self.scratch.result, w, h)?;
+        Self::pass(renderer, scene, &mut result, &self.direct)?;
+        Ok(result)
+    }
+    fn backdrop(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        output: &Output,
+        scene: &[NativeElement],
+        lock: bool,
+    ) -> Result<Backdrop, Box<dyn std::error::Error>> {
+        use smithay::{
+            backend::renderer::{
+                element::utils::RescaleRenderElement, utils::draw_render_elements, Frame, Renderer,
+            },
+            utils::Rectangle,
+        };
+        let scale = output.current_scale().fractional_scale();
+        let size = output.current_mode().unwrap().size;
+        let (w, h) = backdrop_size(size.w, size.h);
+        let (w, h) = if lock {
+            (2 * (w / 2).max(3), 2 * (h / 2).max(3))
+        } else {
+            (2 * w, 2 * h)
+        };
+        let mut tex = blur_texture(renderer, &mut self.scratch.scene, w, h)?;
         {
-            let mut target = renderer.bind(&mut next)?;
+            let mut target = renderer.bind(&mut tex)?;
             let mut frame = renderer.render(&mut target, (w, h).into(), Transform::Normal)?;
-            let dst = Rectangle::from_size((w, h).into());
-            frame.render_texture_from_to(
-                &tex,
-                src,
-                dst,
-                &[dst],
-                &[dst],
-                Transform::Normal,
-                1.,
-                Some(program),
-                &[Uniform::new("step_uv", step)],
-            )?;
+            let damage = [Rectangle::from_size((w, h).into())];
+            frame.clear([0.045, 0.055, 0.08, 1.].into(), &damage)?;
+            let small: Vec<_> = scene
+                .iter()
+                .map(|e| {
+                    RescaleRenderElement::from_element(
+                        e,
+                        (0, 0).into(),
+                        (w as f64 / size.w as f64, h as f64 / size.h as f64),
+                    )
+                })
+                .collect();
+            draw_render_elements::<GlesRenderer, _, _>(&mut frame, scale, &small, &damage)?;
             let _ = frame.finish()?;
         }
-        tex = next;
+        let tex = self.filter(renderer, &tex)?;
+        let (w, h) = (w / 2, h / 2);
+        Ok(Backdrop {
+            source: backdrop_source(w, h),
+            // A new render-element ID invalidates old damage even when storage is recycled.
+            texture: TextureBuffer::from_texture(
+                renderer,
+                tex,
+                1,
+                Transform::Normal,
+                Some(vec![Rectangle::from_size((w, h).into())]),
+            ),
+        })
     }
-    Ok(Backdrop {
-        // The final magnification uses the renderer's sampler. Inset by
-        // half a texel to prevent linear filtering across opposite edges.
-        source: backdrop_source(w, h),
-        texture: TextureBuffer::from_texture(
-            renderer,
-            tex,
-            1,
-            Transform::Normal,
-            Some(vec![Rectangle::from_size((w, h).into())]),
-        ),
-    })
 }
 impl Backdrop {
     fn element(&self, state: &MyWm, output: &Output) -> TextureRenderElement<GlesTexture> {
@@ -237,7 +312,7 @@ struct Native {
     ui_scene: SceneKey,
     frost: Vec<TextureShaderElement>,
     regions: Vec<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
-    blur: Option<GlesTexProgram>,
+    blur: Option<Blur>,
     backdrop: Option<Backdrop>,
     lock_image: Option<TextureShaderElement>,
     lock_finish: Option<GlesTexProgram>,
@@ -414,7 +489,7 @@ impl Native {
                 if !self.lock_attempted {
                     self.lock_attempted = true;
                     if let (Some(program), Some(finish)) =
-                        (self.blur.as_ref(), self.lock_finish.as_ref())
+                        (self.blur.as_mut(), self.lock_finish.as_ref())
                     {
                         let snapshot =
                             (|| -> Result<Option<Backdrop>, Box<dyn std::error::Error>> {
@@ -430,7 +505,8 @@ impl Native {
                                 if scene.is_empty() {
                                     return Ok(None);
                                 }
-                                backdrop(&mut self.renderer, &self.output, &scene, program, true)
+                                program
+                                    .backdrop(&mut self.renderer, &self.output, &scene, true)
                                     .map(Some)
                             })();
                         match snapshot {
@@ -491,20 +567,16 @@ impl Native {
                     if key != self.scene_key || self.backdrop.is_none() {
                         self.scene_key = key;
                         self.frost.clear();
+                        self.backdrop = None;
                         self.backdrop =
                             self.blur
-                                .as_ref()
+                                .as_mut()
                                 .filter(|_| !scene.is_empty())
                                 .and_then(|program| {
-                                    backdrop(
-                                        &mut self.renderer,
-                                        &self.output,
-                                        &scene,
-                                        program,
-                                        false,
-                                    )
-                                    .map_err(|e| eprintln!("live backdrop: {e}"))
-                                    .ok()
+                                    program
+                                        .backdrop(&mut self.renderer, &self.output, &scene, false)
+                                        .map_err(|e| eprintln!("live backdrop: {e}"))
+                                        .ok()
                                 });
                     }
                     if self.regions != regions || self.frost.is_empty() {
@@ -822,11 +894,7 @@ pub fn init(
         )
         .map_err(|e| eprintln!("lock shader: {e}"))
         .ok();
-    let blur = renderer
-        .compile_custom_texture_shader(
-            include_str!("backdrop.frag"),
-            &[UniformName::new("step_uv", UniformType::_2f)],
-        )
+    let blur = Blur::new(&mut renderer)
         .map_err(|e| eprintln!("drawer shader: {e}"))
         .ok();
     let formats = display
@@ -1120,3 +1188,6 @@ fn apply_input_config(
         let _ = device.config_dwt_set_enabled(cfg.disable_while_typing);
     }
 }
+
+#[cfg(test)]
+mod blur_tests;
