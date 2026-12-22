@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+async-channel = "2"
 tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
 bitflags = "2.2.1"
 serde = { version = "1.0.230", features = ["derive", "rc"] }
@@ -22,9 +23,12 @@ features = [
     "backend_winit",
     "backend_drm",
     "backend_gbm",
-    "backend_session_libseat",
     "backend_libinput",
     "backend_udev",
     "wayland_frontend",
     "desktop",
 ]
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

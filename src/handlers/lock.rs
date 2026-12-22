@@ -19,12 +19,15 @@ impl SessionLockHandler for MyWm {
         self.activation.retain_tokens(|_, _| false);
         self.type_pending = false;
         self.held_control = None;
+        self.cancel_text_repeat();
+        self.dialog_query.clear();
         self.locked = true;
         self.lock_confirmation = Some(confirmation);
         self.menu = None;
         self.revert_display();
         self.settings_menu = None;
         self.quick_panel = None;
+        self.history_expanded = false;
         self.drag = None;
         self.panel_drag = None;
         self.wireless_menu = None;
@@ -61,6 +64,7 @@ impl SessionLockHandler for MyWm {
         if self.internal_lock {
             return;
         }
+        self.cancel_text_repeat();
         self.locked = false;
         self.lock_surface = None;
         self.lock_confirmation = None;
@@ -93,6 +97,8 @@ impl MyWm {
         self.activation.retain_tokens(|_, _| false);
         self.type_pending = false;
         self.held_control = None;
+        self.cancel_text_repeat();
+        self.dialog_query.clear();
         self.locked = true;
         self.internal_lock = true;
         self.lock_pointer = self.seat.get_pointer().unwrap().current_location();
@@ -101,6 +107,7 @@ impl MyWm {
         self.revert_display();
         self.settings_menu = None;
         self.quick_panel = None;
+        self.history_expanded = false;
         self.drag = None;
         self.panel_drag = None;
         self.wireless_menu = None;

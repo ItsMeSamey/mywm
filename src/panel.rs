@@ -1,8 +1,28 @@
+fn battery_mode(status: &str, online: bool) -> &'static str {
+    match status {
+        "Charging" => "Charging",
+        "Discharging" => "Discharging",
+        _ if online => "Plugged",
+        _ => "Discharging",
+    }
+}
+#[test]
+fn battery_needs_external_power_for_plug() {
+    assert_eq!(battery_mode("Not charging", false), "Discharging");
+    assert_eq!(battery_mode("Not charging", true), "Plugged");
+    assert_eq!(battery_mode("Full", true), "Plugged");
+    assert_eq!(battery_mode("Charging", true), "Charging");
+    assert_eq!(battery_mode("Discharging", true), "Discharging");
+}
 pub fn battery() -> String {
     let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
         return "Battery unavailable".into();
     };
-    for e in entries.flatten() {
+    let entries: Vec<_> = entries.flatten().collect();
+    let online = entries
+        .iter()
+        .any(|e| std::fs::read_to_string(e.path().join("online")).is_ok_and(|v| v.trim() == "1"));
+    for e in entries {
         let p = e.path();
         if std::fs::read_to_string(p.join("type"))
             .unwrap_or_default()
@@ -11,7 +31,8 @@ pub fn battery() -> String {
         {
             if let Ok(n) = std::fs::read_to_string(p.join("capacity")) {
                 let status = std::fs::read_to_string(p.join("status")).unwrap_or_default();
-                return format!("Battery {}% · {}", n.trim(), status.trim());
+                let mode = battery_mode(status.trim(), online);
+                return format!("{}% {mode}", n.trim());
             }
         }
     }
@@ -32,11 +53,22 @@ pub const ROWS: [&str; 12] = [
     "Media playback",
 ];
 pub fn hit(x: f64, y: f64) -> Option<(usize, i8)> {
-    if !(12.0..388.0).contains(&x) || !(44.0..401.0).contains(&y) {
+    if (5.0..40.).contains(&y) {
+        return match x {
+            160.0..196.0 => Some((15, 0)),
+            196.0..232.0 => Some((12, 0)),
+            232.0..268.0 => Some((14, 0)),
+            268.0..304.0 => Some((13, 0)),
+            304.0..348.0 => Some((9, 0)),
+            348.0..392.0 => Some((10, 0)),
+            _ => None,
+        };
+    }
+    if !(12.0..388.0).contains(&x) || !(44.0..354.0).contains(&y) {
         return None;
     }
-    if (158.0..374.).contains(&y) {
-        for i in 3..11 {
+    if (158.0..272.).contains(&y) {
+        for i in 3..6 {
             let dx = x - my_wm::ui::tile_x(i) as f64;
             let dy = y - my_wm::ui::control_row(i) as f64;
             if (0.0..185.).contains(&dx) && (0.0..45.).contains(&dy) {
@@ -45,12 +77,12 @@ pub fn hit(x: f64, y: f64) -> Option<(usize, i8)> {
         }
         return None;
     }
-    if y >= 374. {
+    if y >= 272. {
         return Some((
             11,
-            if x >= 362. {
+            if x >= 344. {
                 2
-            } else if x >= 296. && x < 334. {
+            } else if x >= 251. && x < 298. {
                 -1
             } else {
                 0
@@ -73,35 +105,39 @@ pub fn hit(x: f64, y: f64) -> Option<(usize, i8)> {
 #[test]
 fn hit_bounds() {
     assert_eq!(hit(350., 80.), Some((0, 1)));
-    assert_eq!(hit(20., 270.), Some((7, 0)));
-    assert_eq!(hit(20., 380.), Some((11, 0)));
-    assert_eq!(hit(20., 401.), None);
+    assert_eq!(hit(20., 270.), None);
+    assert_eq!(hit(326., 23.), Some((9, 0)));
+    assert_eq!(hit(370., 23.), Some((10, 0)));
+    assert_eq!(hit(20., 278.), Some((11, 0)));
+    assert_eq!(hit(20., 354.), None);
 }
 
 pub fn clock() -> String {
-    let now = unsafe { libc_time(c"%a %d %b  %H:%M") };
+    let now = format_time(epoch(), c"%a %d %b  %H:%M");
     now
 }
-unsafe fn libc_time(fmt: &std::ffi::CStr) -> String {
+pub fn format_time(when: u64, fmt: &std::ffi::CStr) -> String {
     use std::ffi::{c_char, c_long, c_void};
     extern "C" {
-        fn time(t: *mut c_long) -> c_long;
+
         fn localtime_r(t: *const c_long, out: *mut c_void) -> *mut c_void;
         fn strftime(s: *mut c_char, n: usize, fmt: *const c_char, t: *const c_void) -> usize;
     }
-    let t = time(std::ptr::null_mut());
-    let mut tm = [0u64; 16];
-    let mut out = [0u8; 80];
-    if localtime_r(&t, tm.as_mut_ptr().cast()).is_null() {
-        return String::new();
+    let t = when as c_long;
+    unsafe {
+        let mut tm = [0u64; 16];
+        let mut out = [0u8; 80];
+        if localtime_r(&t, tm.as_mut_ptr().cast()).is_null() {
+            return String::new();
+        }
+        let n = strftime(
+            out.as_mut_ptr().cast(),
+            out.len(),
+            fmt.as_ptr(),
+            tm.as_ptr().cast(),
+        );
+        String::from_utf8_lossy(&out[..n]).into_owned()
     }
-    let n = strftime(
-        out.as_mut_ptr().cast(),
-        out.len(),
-        fmt.as_ptr(),
-        tm.as_ptr().cast(),
-    );
-    String::from_utf8_lossy(&out[..n]).into_owned()
 }
 pub fn parse_timer(s: &str) -> Option<std::time::Duration> {
     let seconds = if let Some((m, s)) = s.split_once(':') {
@@ -152,7 +188,7 @@ pub fn schedule(input: &str) -> Option<std::time::Duration> {
     if !input.starts_with('@') {
         return parse_timer(input);
     }
-    let s = unsafe { libc_time(c"%H:%M:%S") };
+    let s = format_time(epoch(), c"%H:%M:%S");
     let mut parts = s.trim().split(':').map(str::parse::<u64>);
     alarm_delay(
         input,
@@ -233,7 +269,7 @@ impl Drawer {
             .min(1.35);
         Self {
             bottom: h as f64 - 76. * fit,
-            history_height: ((h as f64 / fit).ceil() as u32 - 456).min(1400),
+            history_height: ((h as f64 / fit).ceil() as u32 - my_wm::ui::PANEL_HEIGHT).min(1400),
             settings_fit,
             settings_x: (right - 960. * settings_fit) / 2.,
             settings_y: (h as f64 - 620. * settings_fit) / 2.,
@@ -286,7 +322,7 @@ fn drawer_geometry() {
     for (w, h) in [(800, 600), (1920, 1080), (3840, 2160)] {
         let d = Drawer::new(w, h);
         assert!(d.settings_x >= 11. && d.right + 400. * d.fit <= w as f64 + 0.1);
-        for i in 0..12 {
+        for i in (0..6).chain([11]) {
             assert_eq!(
                 hit(
                     if (3..11).contains(&i) {
@@ -334,4 +370,296 @@ pub fn submenu_geometry(w: i32, h: i32) -> (f64, f64, f64) {
         (h as f64 - 456. * d.fit) / 2.,
         d.fit,
     )
+}
+
+pub struct HistoryLayout {
+    key: (bool, bool, u64, String),
+    pub rows: Vec<(u64, String, String, bool)>,
+    pub ends: Vec<usize>,
+    pub total: usize,
+}
+impl crate::MyWm {
+    pub fn history_layout(&mut self, expanded: bool) -> &HistoryLayout {
+        let revision = if !expanded || self.history_notifications {
+            self.notices.as_ref().map_or(0, |n| n.revision())
+        } else {
+            self.clipboard_generation
+        };
+        let key = (
+            !expanded || self.history_notifications,
+            expanded,
+            revision,
+            if expanded {
+                self.dialog_query.clone()
+            } else {
+                String::new()
+            },
+        );
+        if self.history_cache[expanded as usize]
+            .as_ref()
+            .is_none_or(|cache| cache.key != key)
+        {
+            let rows = self.history_rows(expanded);
+            let mut total = 0;
+            let ends = rows
+                .iter()
+                .map(|(_, a, b, _)| {
+                    total += my_wm::ui::history_row_height(a, b, expanded);
+                    total
+                })
+                .collect();
+            self.history_cache[expanded as usize] = Some(HistoryLayout {
+                key,
+                rows,
+                ends,
+                total,
+            });
+        }
+        self.history_cache[expanded as usize].as_ref().unwrap()
+    }
+    fn history_rows(&self, expanded: bool) -> Vec<(u64, String, String, bool)> {
+        if !expanded || self.history_notifications {
+            self.notices
+                .as_ref()
+                .map(|n| {
+                    n.search_visible(
+                        0,
+                        usize::MAX,
+                        expanded,
+                        if expanded { &self.dialog_query } else { "" },
+                    )
+                    .1
+                })
+                .unwrap_or_default()
+        } else {
+            self.clipboard
+                .matching(&self.dialog_query)
+                .into_iter()
+                .map(|i| {
+                    let b = &self.clipboard.history[i];
+                    (
+                        i as u64,
+                        if self.clipboard.is_image(i) {
+                            format!("Image · {} KB", b.len() / 1024)
+                        } else {
+                            String::from_utf8_lossy(&b[..b.len().min(2048)]).into_owned()
+                        },
+                        String::new(),
+                        true,
+                    )
+                })
+                .collect()
+        }
+    }
+}
+
+pub fn timer_geometry(w: i32, h: i32) -> (f64, f64, f64) {
+    let drawer = Drawer::new(w, h);
+    let fit = drawer.settings_fit.min(1.);
+    (
+        (drawer.right - 640. * fit) / 2.,
+        (h as f64 - 456. * fit) / 2.,
+        fit,
+    )
+}
+
+pub fn boot_entries(raw: &str) -> Vec<(String, String)> {
+    raw.lines()
+        .filter_map(|line| {
+            let (id, label) = line.strip_prefix("Boot")?.split_once("* ")?;
+            if id.len() != 4 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            Some((id.to_owned(), label.split('\t').next()?.trim().to_owned()))
+        })
+        .collect()
+}
+#[test]
+fn firmware_choices() {
+    assert_eq!(
+        boot_entries(
+            "BootCurrent: 0000\nBoot0001* Linux\tHD(1)\nBoot0002  disabled\nBootxyz!* invalid"
+        ),
+        vec![("0001".into(), "Linux".into())]
+    );
+}
+impl crate::state::MyWm {
+    pub fn power_title(&self) -> String {
+        match self.power_action {
+            12 => "Hibernate this computer?".into(),
+            13 => "Shut down this computer?".into(),
+            14 => "Restart this computer?".into(),
+            15 => self
+                .boots
+                .get(self.boot_index)
+                .map(|(id, label)| format!("Next boot   {id}   {label}"))
+                .unwrap_or_else(|| "No UEFI entries available".into()),
+            _ => "Close all windows and log off?".into(),
+        }
+    }
+    pub fn confirm_power(&mut self) {
+        use std::process::Command;
+        self.logout_confirm = false;
+        let mut cmd = match self.power_action {
+            10 => {
+                self.loop_signal.stop();
+                return;
+            }
+            i @ 12..=14 => {
+                let mut c = Command::new("/usr/bin/systemctl");
+                c.arg(["hibernate", "poweroff", "reboot"][i - 12]);
+                c
+            }
+            15 => {
+                let Some((id, _)) = self.boots.get(self.boot_index) else {
+                    return;
+                };
+                let mut c = Command::new("/usr/bin/sudo");
+                c.args(["-n", "/usr/bin/efibootmgr", "-n", id]);
+                c
+            }
+            _ => return,
+        };
+        let notices = self.notices.clone();
+        let boot = self.power_action == 15;
+        std::thread::spawn(move || {
+            let success = cmd.status().is_ok_and(|s| s.success());
+            if let Some(n) = notices {
+                if !success {
+                    let _ = n.post(
+                        "System action failed",
+                        "Check permissions and system support.",
+                    );
+                } else if boot {
+                    let _ = n.post(
+                        "Next boot updated",
+                        "The permanent boot order is unchanged.",
+                    );
+                }
+            }
+        });
+    }
+}
+
+pub struct ClockApp {
+    pub alarm: [u8; 2],
+    pub timer: [u8; 3],
+    pub field: usize,
+    pub typing: bool,
+    pub started: Option<std::time::Instant>,
+    pub elapsed: std::time::Duration,
+    pub laps: Vec<std::time::Duration>,
+    pub offset: usize,
+    pub message: String,
+}
+impl Default for ClockApp {
+    fn default() -> Self {
+        Self {
+            alarm: [7, 0],
+            timer: [0, 5, 0],
+            field: 0,
+            typing: false,
+            started: None,
+            elapsed: Default::default(),
+            laps: vec![],
+            offset: 0,
+            message: String::new(),
+        }
+    }
+}
+pub fn duration_label(t: u64) -> String {
+    format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
+}
+impl ClockApp {
+    pub fn elapsed(&self) -> std::time::Duration {
+        self.elapsed + self.started.map(|s| s.elapsed()).unwrap_or_default()
+    }
+    pub fn adjust(&mut self, page: usize, step: i8, digit: Option<u8>) {
+        let i = self.field;
+        let value = if page == 1 {
+            self.alarm.get_mut(i)
+        } else if page == 2 {
+            self.timer.get_mut(i)
+        } else {
+            None
+        };
+        let Some(v) = value else { return };
+        let limit = if i == 0 { 24 } else { 60 };
+        if let Some(n) = digit {
+            let next = if self.typing { *v * 10 + n } else { n };
+            *v = if next < limit { next } else { n };
+            self.typing = !self.typing && n <= (limit - 1) / 10;
+            if !self.typing {
+                self.field = (i + 1) % (page + 1);
+            }
+        } else {
+            *v = (*v as i8 + step).rem_euclid(limit as i8) as u8;
+            self.typing = false;
+        }
+        self.message.clear();
+    }
+    pub fn seconds(&self) -> u64 {
+        let [h, m, s] = self.timer;
+        h as u64 * 3600 + m as u64 * 60 + s as u64
+    }
+}
+#[test]
+fn clock_editing() {
+    let mut c = ClockApp::default();
+    for n in [2, 3, 5, 9] {
+        c.adjust(1, 0, Some(n));
+    }
+    assert_eq!(c.alarm, [23, 59]);
+    c.adjust(1, 1, None);
+    assert_eq!(c.alarm, [0, 59]);
+    for n in [0, 1, 0, 2, 0, 3] {
+        c.adjust(2, 0, Some(n));
+    }
+    assert_eq!(c.seconds(), 3723);
+}
+
+pub struct HistoryView {
+    pub x: f64,
+    pub y: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fit: f64,
+}
+impl HistoryView {
+    pub fn new(w: i32, h: i32, expanded: bool) -> Self {
+        if expanded {
+            let d = Drawer::new(w, h);
+            let fit = d.fit;
+            Self {
+                x: 0.,
+                y: 0.,
+                width: (d.right / fit).floor() as u32,
+                height: (h as f64 / fit).floor() as u32,
+                fit,
+            }
+        } else {
+            let d = Drawer::new(w, h);
+            Self {
+                x: d.right,
+                y: (my_wm::ui::PANEL_HEIGHT + my_wm::ui::CLIP_HEIGHT) as f64 * d.fit,
+                width: 400,
+                height: d.history_height.saturating_sub(my_wm::ui::CLIP_HEIGHT),
+                fit: d.fit,
+            }
+        }
+    }
+}
+
+#[test]
+fn history_dialog_stays_left_of_controls() {
+    for (w, h) in [(800, 600), (1366, 768), (1920, 1080), (3840, 2160)] {
+        let v = HistoryView::new(w, h, true);
+        assert_eq!((v.x, v.y), (0., 0.));
+        assert!((v.width as f64 * v.fit - Drawer::new(w, h).right).abs() < 1.);
+        assert!((v.height as f64 * v.fit - h as f64).abs() < 1.);
+    }
+}
+
+pub fn wireless_rows(h: u32) -> usize {
+    (h.saturating_sub(100) / 62).max(1) as usize
 }

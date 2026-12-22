@@ -27,8 +27,8 @@ fn main() {
     ]
     .map(String::from);
     for scale in [1, 2] {
-        let p = my_wm::ui::settings(&rows, 4, &font, scale);
-        assert_eq!((p.width(), p.height()), (640 * scale, 456 * scale));
+        let p = my_wm::ui::settings(&rows, 4, &font, 960 * scale, 620 * scale);
+        assert_eq!((p.width(), p.height()), (960 * scale, 620 * scale));
         p.save_png(format!(".tmp/settings-{scale}.png")).unwrap();
     }
 }

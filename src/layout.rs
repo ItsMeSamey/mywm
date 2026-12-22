@@ -131,11 +131,11 @@ impl crate::MyWm {
             .zip(self.splits[self.active_workspace].tiles(area, slots.len()))
         {
             for w in slot {
-                if self
-                    .drag
-                    .as_ref()
-                    .is_some_and(|d| d.moved && !d.resize && &d.window == w)
-                {
+                if self.drag.as_ref().is_some_and(|d| {
+                    d.moved
+                        && !d.resize
+                        && (&d.window == w || d.members.iter().any(|(member, _)| member == w))
+                }) {
                     continue;
                 }
                 let t = w.toplevel().unwrap();
@@ -205,7 +205,9 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::Sta
 use smithay::{desktop::Window, utils::Point};
 pub struct Drag {
     pub window: Window,
+    pub members: Vec<(Window, Point<i32, Logical>)>,
     pub button: u32,
+    pub client_drag: bool,
     pub resize: bool,
     pub start: Point<f64, Logical>,
     pub rect: Rectangle<i32, Logical>,
@@ -230,6 +232,14 @@ impl crate::MyWm {
         }
         self.space.raise_element(&w, true);
         self.retile();
+    }
+    pub fn drag_members(&self, window: &Window) -> Vec<(Window, Point<i32, Logical>)> {
+        let group = self.groups.iter().find(|g| g.contains(window));
+        self.space
+            .elements()
+            .filter(|w| *w != window && group.is_some_and(|g| g.contains(w)))
+            .filter_map(|w| Some((w.clone(), self.space.element_location(w)?)))
+            .collect()
     }
     pub fn move_drag(&mut self, pos: Point<f64, Logical>) {
         let Some(d) = &mut self.drag else { return };
@@ -294,6 +304,12 @@ impl crate::MyWm {
                 self.retile();
             }
         } else {
+            for (member, origin) in &d.members {
+                if self.space.element_location(member).is_some() {
+                    self.space
+                        .map_element(member.clone(), *origin + delta, true);
+                }
+            }
             self.space.map_element(w, d.rect.loc + delta, true);
         }
     }
@@ -311,13 +327,20 @@ impl crate::MyWm {
         if !d.moved || self.space.element_location(&d.window).is_none() {
             return;
         }
+        let mut members: Vec<_> = d
+            .members
+            .into_iter()
+            .map(|(w, _)| w)
+            .filter(|w| self.space.element_location(w).is_some())
+            .collect();
+        members.push(d.window.clone());
         let p = pos.to_i32_floor();
         let target = self
             .space
             .elements()
             .rev()
             .find(|w| {
-                *w != &d.window
+                !members.contains(w)
                     && !self.floating.contains(w)
                     && self
                         .space
@@ -332,25 +355,30 @@ impl crate::MyWm {
             let before = offset.x < edge || offset.y < edge;
             let after = offset.x >= rect.size.w - edge || offset.y >= rect.size.h - edge;
             if before || after {
-                self.detach(&d.window);
-                self.floating.retain(|v| v != &d.window);
-                self.window_order.retain(|v| v != &d.window);
+                self.floating.retain(|v| !members.contains(v));
+                self.window_order.retain(|v| !members.contains(v));
                 let index = self
                     .window_order
                     .iter()
                     .position(|v| v == &target)
                     .map(|i| i + usize::from(!before))
                     .unwrap_or(self.window_order.len());
-                self.window_order.insert(index, d.window.clone());
+                self.window_order.splice(index..index, members);
                 self.retile();
                 self.space.raise_element(&d.window, true);
             } else {
-                self.join(d.window, target);
+                for member in members {
+                    self.join(member, target.clone());
+                }
             }
+        } else if d.client_drag {
+            self.retile();
         } else {
-            self.detach(&d.window);
-            if !self.floating.contains(&d.window) {
-                if let Some(t) = d.window.toplevel() {
+            for member in members {
+                if self.floating.contains(&member) {
+                    continue;
+                }
+                if let Some(t) = member.toplevel() {
                     t.with_pending_state(|s| {
                         for f in [
                             State::TiledLeft,
@@ -363,7 +391,7 @@ impl crate::MyWm {
                     });
                     t.send_pending_configure();
                 }
-                self.floating.push(d.window);
+                self.floating.push(member);
             }
             self.retile();
         }

@@ -124,6 +124,9 @@ pub struct App {
     pub icon: String,
 }
 pub fn parse_app(file: PathBuf, s: &str) -> Option<App> {
+    if file.file_name().is_some_and(|n| n == "lstopo.desktop") {
+        return None;
+    }
     let mut section = false;
     let mut name = "";
     let mut icon = "";
@@ -293,6 +296,7 @@ fn explicit_socket_and_driver_selection() {
 fn desktop_entry() {
     let s = "[Desktop Entry]\nType=Application\nName=Browser\nExec=browser %U\nIcon=browser\n";
     assert_eq!(parse_app("a.desktop".into(), s).unwrap().name, "Browser");
+    assert!(parse_app("lstopo.desktop".into(), s).is_none());
     assert!(parse_app("a.desktop".into(), &format!("{s}NoDisplay=true")).is_none());
 }
 pub fn icon_bytes(name: &str) -> Option<Vec<u8>> {

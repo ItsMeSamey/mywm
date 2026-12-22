@@ -1,3 +1,4 @@
+use crate::state::PanelDrag;
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device, Event, GestureBeginEvent,
@@ -17,6 +18,22 @@ use crate::state::MyWm;
 impl MyWm {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         self.last_activity = std::time::Instant::now();
+        match &event {
+            InputEvent::Keyboard { event, .. }
+                if event.state() == smithay::backend::input::KeyState::Pressed
+                    || self
+                        .text_repeat
+                        .as_ref()
+                        .is_some_and(|(key, _)| *key == event.key_code().raw()) =>
+            {
+                self.cancel_text_repeat()
+            }
+            InputEvent::PointerButton { event, .. } if event.state() == ButtonState::Pressed => {
+                self.cancel_text_repeat()
+            }
+            InputEvent::DeviceRemoved { .. } => self.cancel_text_repeat(),
+            _ => {}
+        }
         match &event {
             InputEvent::Keyboard { event, .. }
                 if event.state() == smithay::backend::input::KeyState::Pressed =>
@@ -69,6 +86,9 @@ impl MyWm {
                     if event.state() == smithay::backend::input::KeyState::Pressed
                         && !self.auth_pending
                     {
+                        if self.text_input(event.key_code().raw(), key) {
+                            return;
+                        }
                         match key {
                             Some(0xff0d) => {
                                 self.auth_pending = true;
@@ -79,18 +99,6 @@ impl MyWm {
                                     let _ = tx.send(crate::auth::authenticate(password));
                                 });
                             }
-                            Some(0xff08) => {
-                                while let Some(last) = self.lock_password.last_mut() {
-                                    let continuation = *last & 0xc0 == 0x80;
-                                    unsafe {
-                                        std::ptr::write_volatile(last, 0);
-                                    }
-                                    self.lock_password.pop();
-                                    if !continuation {
-                                        break;
-                                    }
-                                }
-                            }
                             Some(0xff1b) => {
                                 for b in &mut self.lock_password {
                                     unsafe {
@@ -98,14 +106,6 @@ impl MyWm {
                                     }
                                 }
                                 self.lock_password.clear();
-                            }
-                            Some(k) if self.lock_password.len() < 1020 => {
-                                let cp = smithay::input::keyboard::xkb::keysym_to_utf32(k.into());
-                                if let Some(c) = char::from_u32(cp).filter(|c| !c.is_control()) {
-                                    let mut buf = [0; 4];
-                                    self.lock_password
-                                        .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-                                }
                             }
                             _ => {}
                         }
@@ -142,107 +142,145 @@ impl MyWm {
                 let time = Event::time_msec(&event);
 
                 let mapped = my_wm::remap::keycode(event.device().usb_id(), raw);
-                let shortcut = self.seat.get_keyboard().unwrap().input::<u32, _>(
-                    self,
-                    mapped.into(),
-                    event.state(),
-                    serial,
-                    time,
-                    |state, modifiers, key| {
-                        if state.type_pending && modifiers.logo {
-                            return FilterResult::Intercept(0);
-                        }
-                        // XKB inet maps F13/F14 to Tools and Launch5 on this layout.
-                        let sym = if mapped == 191 {
-                            0xffca
-                        } else if mapped == 192 {
-                            0xffcb
-                        } else if modifiers.logo && state.menu.is_none() {
-                            key.raw_syms()
-                                .first()
-                                .map(|s| s.raw())
-                                .unwrap_or(key.modified_sym().raw())
-                        } else {
-                            key.modified_sym().raw()
-                        };
-                        if matches!(
-                            sym,
-                            0x1008ff02
-                                | 0x1008ff03
-                                | 0x1008ff11
-                                | 0x1008ff12
-                                | 0x1008ff13
-                                | 0x10081192
-                                | 0x10081193
-                                | 0xffca
-                                | 0xffcb
-                        ) || sym == 0xff61
-                            || sym == 0xffc3
-                            || state.selecting
-                            || state.menu.is_some()
-                            || state.settings_menu.is_some()
-                            || state.quick_panel.is_some()
-                            || state.wireless_menu.is_some()
-                            || state.logout_confirm
-                            || state.timer_menu.is_some()
-                            || state.notice_history
-                            || state.clipboard_menu.is_some()
-                            || (modifiers.logo
-                                && ((0x30..=0x39).contains(&sym)
-                                    || sym == 0x67
-                                    || sym == 0x63
-                                    || sym == 0x61
-                                    || sym == 0x6e
-                                    || sym == 0x68
-                                    || sym == 0x6c
-                                    || sym == 0x74
-                                    || sym == 0x73
-                                    || matches!(
-                                        sym,
-                                        0x71 | 0x62
-                                            | 0x65
-                                            | 0x76
-                                            | 0x6a
-                                            | 0x66
-                                            | 0x20
-                                            | 0xff09
-                                            | 0xff51
-                                            ..=0xff54
-                                    )))
-                        {
-                            FilterResult::Intercept(if modifiers.logo && sym == 0x61 {
-                                0x20000005
-                            } else if modifiers.logo
-                                && (0x30..=0x39).contains(&sym)
-                                && modifiers.shift
-                            {
-                                sym + 0x30000000
-                            } else if modifiers.logo
-                                && (0x30..=0x39).contains(&sym)
-                                && modifiers.ctrl
-                            {
-                                sym + 0x40000000
-                            } else if modifiers.logo && sym == 0x73 && modifiers.shift {
-                                0x20000004
-                            } else if modifiers.logo && sym == 0xff09 && modifiers.shift {
-                                0x20000003
-                            } else if modifiers.logo
-                                && (0xff51..=0xff54).contains(&sym)
-                                && modifiers.shift
-                            {
-                                sym + 0x30000000
-                            } else if sym == 0xff61 && modifiers.shift {
-                                0x20000001
-                            } else if sym == 0xff61 && modifiers.logo {
-                                0x20000002
+                let keyboard = self.seat.get_keyboard().unwrap();
+                let (decision, mods_changed) =
+                    keyboard.input_intercept::<FilterResult<u32>, _>(
+                        self,
+                        mapped.into(),
+                        event.state(),
+                        |state, modifiers, key| {
+                            // A forwarded release also carries the current modifier mask.
+                            // Keep modifier transitions paired even inside a drawer.
+                            if key.raw_syms().iter().any(|k| {
+                                matches!(k.raw(), 0xffe1..=0xffee | 0xfe03 | 0xff7f | 0xff14)
+                            }) {
+                                return FilterResult::Forward;
+                            }
+                            if state.type_pending && modifiers.logo {
+                                return FilterResult::Intercept(0);
+                            }
+                            // XKB inet maps F13/F14 to Tools and Launch5 on this layout.
+                            let sym = if mapped == 191 {
+                                0xffca
+                            } else if mapped == 192 {
+                                0xffcb
+                            } else if modifiers.logo && state.menu.is_none() {
+                                key.raw_syms()
+                                    .first()
+                                    .map(|s| s.raw())
+                                    .unwrap_or(key.modified_sym().raw())
                             } else {
-                                sym
-                            })
-                        } else {
-                            FilterResult::Forward
+                                key.modified_sym().raw()
+                            };
+                            if matches!(
+                                sym,
+                                0x1008ff02
+                                    | 0x1008ff03
+                                    | 0x1008ff11
+                                    | 0x1008ff12
+                                    | 0x1008ff13
+                                    | 0x10081192
+                                    | 0x10081193
+                                    | 0xffca
+                                    | 0xffcb
+                            ) || sym == 0xff61
+                                || state.selecting
+                                || state.share.prompt().is_some()
+                                || state.menu.is_some()
+                                || state.settings_menu.is_some()
+                                || state.quick_panel.is_some()
+                                || state.wireless_menu.is_some()
+                                || state.logout_confirm
+                                || state.timer_menu.is_some()
+                                || state.notice_history
+                                || state.clipboard_menu.is_some()
+                                || (modifiers.logo
+                                    && ((0x30..=0x39).contains(&sym)
+                                        || sym == 0x67
+                                        || sym == 0x63
+                                        || sym == 0x61
+                                        || sym == 0x6e
+                                        || sym == 0x68
+                                        || sym == 0x6c
+                                        || sym == 0x74
+                                        || sym == 0x73
+                                        || matches!(
+                                            sym,
+                                            0x71 | 0x62
+                                                | 0x65
+                                                | 0x76
+                                                | 0x6a
+                                                | 0x66
+                                                | 0x20
+                                                | 0xff09
+                                                | 0xff51
+                                                ..=0xff54
+                                        )))
+                            {
+                                FilterResult::Intercept(if modifiers.logo && sym == 0x61 {
+                                    0x20000005
+                                } else if modifiers.logo
+                                    && (0x30..=0x39).contains(&sym)
+                                    && modifiers.shift
+                                {
+                                    sym + 0x30000000
+                                } else if modifiers.logo
+                                    && (0x30..=0x39).contains(&sym)
+                                    && modifiers.ctrl
+                                {
+                                    sym + 0x40000000
+                                } else if modifiers.logo && sym == 0x73 && modifiers.shift {
+                                    0x20000004
+                                } else if modifiers.logo && sym == 0xff09 && modifiers.shift {
+                                    0x20000003
+                                } else if modifiers.logo
+                                    && (0xff51..=0xff54).contains(&sym)
+                                    && modifiers.shift
+                                {
+                                    sym + 0x30000000
+                                } else if sym == 0xff61 && modifiers.shift {
+                                    0x20000001
+                                } else if sym == 0xff61 && modifiers.logo {
+                                    0x20000002
+                                } else {
+                                    sym
+                                })
+                            } else {
+                                FilterResult::Forward
+                            }
+                        },
+                    );
+                // XKB sees every transition. A client must receive the matching release
+                // even when the press opened a drawer or a shortcut closed one.
+                let shortcut = if event.state() == smithay::backend::input::KeyState::Released {
+                    if self.forwarded_keys.remove(&mapped) {
+                        keyboard.input_forward(
+                            self,
+                            mapped.into(),
+                            event.state(),
+                            serial,
+                            time,
+                            mods_changed,
+                        );
+                    }
+                    None
+                } else {
+                    match decision {
+                        FilterResult::Intercept(sym) => Some(sym),
+                        FilterResult::Forward => {
+                            self.forwarded_keys.insert(mapped);
+                            keyboard.input_forward(
+                                self,
+                                mapped.into(),
+                                event.state(),
+                                serial,
+                                time,
+                                mods_changed,
+                            );
+                            None
                         }
-                    },
-                );
+                    }
+                };
                 if event.state() == smithay::backend::input::KeyState::Released
                     && self.type_pending
                     && self.seat.get_keyboard().unwrap().pressed_keys().is_empty()
@@ -252,6 +290,12 @@ impl MyWm {
                     return;
                 }
                 if event.state() == smithay::backend::input::KeyState::Pressed {
+                    if self.share.prompt().is_some() {
+                        if shortcut == Some(0xff1b) {
+                            self.share.stop();
+                        }
+                        return;
+                    }
                     if self.type_pending {
                         return;
                     }
@@ -270,16 +314,23 @@ impl MyWm {
                             || self.logout_confirm;
                         self.menu = None;
                         self.quick_panel = None;
+                        self.mode_list = None;
                         self.settings_menu = None;
                         self.wireless_menu = None;
                         self.clipboard_menu = None;
                         self.notice_history = false;
                         self.timer_menu = None;
                         self.logout_confirm = false;
+                        self.dialog_query.clear();
+                        self.history_expanded = false;
                         if !open {
+                            self.history_motion = None;
+                            self.history_offset = 0;
+                            self.mode_list = None;
                             self.running_offset = 0;
                             if self.notices.as_ref().is_some_and(|s| s.active_count() > 0) {
                                 self.history_notifications = true;
+                                self.history_motion = None;
                                 self.history_offset = 0;
                             }
                             self.menu.get_or_insert((String::new(), 0));
@@ -396,6 +447,22 @@ impl MyWm {
                         }
                         return;
                     }
+                    if self.text_input(raw, shortcut) {
+                        return;
+                    }
+                    if self.history_expanded {
+                        match shortcut {
+                            Some(0xff1b) => self.leave_history(),
+                            Some(0xff52 | 0xff55) => {
+                                self.history_action(-100);
+                            }
+                            Some(0xff54 | 0xff56) => {
+                                self.history_action(100);
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
                     if self.submenu_open() {
                         self.submenu_input(shortcut);
                         return;
@@ -406,9 +473,16 @@ impl MyWm {
                     {
                         match shortcut {
                             Some(0xff1b) | Some(0x70) => self.quick_panel = None,
-                            Some(0xff52) => self.quick_panel = Some(i.saturating_sub(1)),
+                            Some(0xff52) => {
+                                self.quick_panel =
+                                    Some(if i == 9 { 5 } else { i.saturating_sub(1) })
+                            }
                             Some(0xff54) => {
-                                self.quick_panel = Some((i + 1).min(crate::panel::ROWS.len() - 1))
+                                self.quick_panel = Some(if i == 5 {
+                                    9
+                                } else {
+                                    (i + 1).min(crate::panel::ROWS.len() - 1)
+                                })
                             }
                             Some(0xff51) => self.panel_action(i, -1),
                             Some(0xffc3) | Some(0xffc4) if i == 11 => {
@@ -422,21 +496,7 @@ impl MyWm {
                                         self.media_jobs.try_send((m.bus.clone(), method.into()));
                                 }
                             }
-                            Some(0xffc2) if i == 11 => {
-                                if !self.media_players.is_empty() {
-                                    let i = self
-                                        .media
-                                        .as_ref()
-                                        .and_then(|m| {
-                                            self.media_players.iter().position(|p| p.bus == m.bus)
-                                        })
-                                        .unwrap_or(0);
-                                    let m = self.media_players[(i + 1) % self.media_players.len()]
-                                        .clone();
-                                    self.media_selected = Some(m.bus.clone());
-                                    self.media = Some(m);
-                                }
-                            }
+                            Some(0xffc2) if i == 11 => self.next_player(),
                             Some(0xff53) if i == 11 => self.panel_action(i, 2),
                             Some(0xff53) | Some(0xff0d) => self.panel_action(i, 1),
                             _ => {}
@@ -447,6 +507,7 @@ impl MyWm {
                         self.panel_drag = None;
                         if self.settings_menu.is_some() {
                             self.revert_display();
+                            self.mode_list = None;
                             self.settings_menu = None;
                             self.quick_panel = Some(0);
                             self.menu.get_or_insert((String::new(), 0));
@@ -457,11 +518,15 @@ impl MyWm {
                         return;
                     }
                     if let Some(i) = self.settings_menu {
+                        if shortcut == Some(0xff1b) && self.mode_list.take().is_some() {
+                            return;
+                        }
                         match shortcut {
                             Some(0xff1b) => {
                                 self.revert_display();
                                 self.panel_drag = None;
                                 self.menu.get_or_insert((String::new(), 0));
+                                self.mode_list = None;
                                 self.settings_menu = None;
                             }
                             Some(0xff52) => self.settings_menu = Some(i.saturating_sub(1)),
@@ -493,10 +558,6 @@ impl MyWm {
                                 self.menu = None;
                                 self.quick_panel = None;
                             }
-                            Some(0xff08) => {
-                                query.pop();
-                                *selected = 0;
-                            }
                             Some(0xff52) => *selected = selected.saturating_sub(cols),
                             Some(0xff51) => *selected = selected.saturating_sub(1),
                             Some(0xff54) | Some(0xff53) => {
@@ -519,12 +580,6 @@ impl MyWm {
                             Some(0xff0d) => {
                                 self.activate_launcher();
                             }
-                            Some(n @ 32..=126) => {
-                                if query.len() < 128 {
-                                    query.push(char::from_u32(n).unwrap());
-                                    *selected = 0;
-                                }
-                            }
                             _ => {}
                         }
                         return;
@@ -543,7 +598,7 @@ impl MyWm {
                             };
                             self.switch_workspace(index);
                         }
-                        Some(0xffc3) => self.click_burst(),
+
                         Some(0x6c) => self.request_lock(),
                         Some(0x68) => {
                             self.history_query.clear();
@@ -671,7 +726,8 @@ impl MyWm {
                     self.drag_panel_at(pos);
                 }
                 self.move_drag(pos);
-                let under = if self.submenu_open()
+                let under = if self.share.prompt().is_some()
+                    || self.submenu_open()
                     || self.drag.is_some()
                     || self.menu.is_some()
                     || self.settings_menu.is_some()
@@ -717,7 +773,8 @@ impl MyWm {
                     self.drag_panel_at(pos);
                 }
                 self.move_drag(pos);
-                let under = if self.submenu_open()
+                let under = if self.share.prompt().is_some()
+                    || self.submenu_open()
                     || self.drag.is_some()
                     || self.menu.is_some()
                     || self.settings_menu.is_some()
@@ -754,9 +811,70 @@ impl MyWm {
                 let button = event.button_code();
 
                 let button_state = event.state();
+                if button == 272
+                    && button_state == ButtonState::Released
+                    && std::mem::take(&mut self.share.pressed)
+                {
+                    return;
+                }
+                let prompt = self.share.prompt().is_some();
+                if prompt || (self.quick_panel.is_some() && self.share.active()) {
+                    let Some(out) = self.space.outputs().next() else {
+                        return;
+                    };
+                    let Some(g) = self.space.output_geometry(out) else {
+                        return;
+                    };
+                    let p = pointer.current_location() - g.loc.to_f64();
+                    let drawer = crate::panel::Drawer::new(g.size.w, g.size.h);
+                    let (sx, sy) = my_wm::ui::stop_sharing_origin();
+                    let stop_x = (p.x - drawer.right) / drawer.fit - sx as f64;
+                    let stop_y = p.y / drawer.fit - sy as f64;
+                    let (ox, oy) = crate::cast::origin(g.size);
+                    let (x, y) = (p.x - ox, p.y - oy);
+                    if button == 272
+                        && button_state == ButtonState::Pressed
+                        && (prompt
+                            || ((0.0..185.).contains(&stop_x) && (0.0..45.).contains(&stop_y)))
+                    {
+                        self.share.pressed = true;
+                        if prompt && (76.0..306.).contains(&y) && (14.0..386.).contains(&x) {
+                            if let Some(mode) = out.current_mode() {
+                                self.share.pick(
+                                    ((y - 76.) / 46.) as usize,
+                                    mode.size,
+                                    out.current_scale().fractional_scale(),
+                                );
+                            }
+                        } else if prompt && y >= 309. && x >= 230. {
+                            self.share.cycle(x >= 309.);
+                        } else if !prompt
+                            || (y >= 309. && x < 150.)
+                            || !(0.0..400.).contains(&x)
+                            || !(0.0..360.).contains(&y)
+                        {
+                            self.share.stop();
+                        }
+                        return;
+                    }
+                    if prompt {
+                        return;
+                    }
+                }
                 if let Some(d) = &self.drag {
                     if button == d.button && button_state == ButtonState::Released {
                         let pos = pointer.current_location();
+                        if d.client_drag {
+                            pointer.button(
+                                self,
+                                &ButtonEvent {
+                                    button,
+                                    state: button_state,
+                                    serial,
+                                    time: event.time_msec(),
+                                },
+                            );
+                        }
                         self.finish_drag(pos);
                         let under = self.surface_under(pos);
                         pointer.motion(
@@ -773,7 +891,10 @@ impl MyWm {
                     return;
                 }
                 if button == 272 && button_state == ButtonState::Released {
-                    if self.panel_drag.take().is_some() {
+                    if let Some(drag) = self.panel_drag.take() {
+                        if let PanelDrag::Setting(i @ (16 | 17)) = drag {
+                            self.adjust_setting(i, 0);
+                        }
                         return;
                     }
                 }
@@ -782,6 +903,12 @@ impl MyWm {
                     && crate::render::drawer_open(self)
                     && self.history_action(0)
                 {
+                    return;
+                }
+                if self.history_expanded {
+                    if button == 273 && button_state == ButtonState::Pressed {
+                        self.leave_history();
+                    }
                     return;
                 }
                 if self.submenu_open()
@@ -799,7 +926,7 @@ impl MyWm {
                     if let Some(g) = g {
                         let p = pointer.current_location() - g.loc.to_f64();
                         let d = crate::panel::Drawer::new(g.size.w, g.size.h);
-                        if p.x >= d.right && p.y < 456. * d.fit {
+                        if p.x >= d.right && p.y < my_wm::ui::PANEL_HEIGHT as f64 * d.fit {
                             self.timer_menu = None;
                             self.wireless_menu = None;
                             self.logout_confirm = false;
@@ -833,6 +960,9 @@ impl MyWm {
                     let drawer = crate::panel::Drawer::new(g.size.w, g.size.h);
                     let px = p.x - g.loc.x as f64;
                     let py = p.y - g.loc.y as f64;
+                    if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
+                        eprintln!("Drawer click {px:.1} {py:.1}");
+                    }
                     if self.settings_menu.is_none() && py < 64. * drawer.fit {
                         if (px - g.size.w as f64 / 2.).abs() < 140. * drawer.fit {
                             self.open_alarm();
@@ -855,12 +985,12 @@ impl MyWm {
                     let x = (px - drawer.right) / drawer.fit;
                     if self.quick_panel.is_some()
                         && (0.0..400.).contains(&x)
-                        && (0.0..456.).contains(&y)
+                        && (0.0..my_wm::ui::PANEL_HEIGHT as f64).contains(&y)
                     {
-                        if (24.0..=376.0).contains(&x) && (435.0..=451.0).contains(&y) {
+                        if (76.0..=324.0).contains(&x) && (354.0..=383.0).contains(&y) {
                             if let Some(m) = &self.media {
                                 if m.duration > 0 {
-                                    let target = ((x - 24.) / 352. * m.duration as f64) as i64;
+                                    let target = ((x - 76.) / 248. * m.duration as f64) as i64;
                                     let _ = self.media_jobs.try_send((
                                         m.bus.clone(),
                                         format!("Seek:{}", target - m.position),
@@ -879,11 +1009,37 @@ impl MyWm {
                         && (!(0.0..960.).contains(&x) || !(0.0..620.).contains(&y))
                     {
                         self.revert_display();
+                        self.mode_list = None;
                         self.settings_menu = None;
                         self.quick_panel = Some(0);
                     } else if self.settings_menu.is_some() {
+                        if let Some(start) = self
+                            .mode_list
+                            .take()
+                            .filter(|_| self.settings_menu == Some(18))
+                        {
+                            if (525.0..900.).contains(&x) && (338.0..548.).contains(&y) {
+                                let target = start + ((y - 338.) / 42.) as usize;
+                                let delta = self.space.outputs().next().and_then(|o| {
+                                    let modes = o.modes();
+                                    modes.get(target)?;
+                                    Some(
+                                        target as i32
+                                            - modes
+                                                .iter()
+                                                .position(|m| Some(*m) == o.current_mode())?
+                                                as i32,
+                                    )
+                                });
+                                if let Some(d) = delta.filter(|d| *d != 0) {
+                                    self.adjust_display(0, d);
+                                }
+                            }
+                            return;
+                        }
                         if x < 120. && y < 58. {
                             self.revert_display();
+                            self.mode_list = None;
                             self.settings_menu = None;
                             self.quick_panel = Some(0);
                             self.menu.get_or_insert((String::new(), 0));
@@ -896,8 +1052,18 @@ impl MyWm {
                                 return;
                             }
                             self.settings_menu = Some(i);
-                            if d != 0 {
-                                self.adjust_setting(i, if (4..=6).contains(&i) { 1 } else { d });
+                            if x < 284. {
+                                return;
+                            }
+                            match i {
+                                18 => self.mode_list = Some(0),
+                                20 if d != 0 => self.adjust_setting(i, d),
+                                4..=6 => self.adjust_setting(i, 1),
+                                0..=3 | 7..=17 | 19 if x >= 615. => {
+                                    self.panel_drag = Some(PanelDrag::Setting(i));
+                                    self.setting_at(i, x);
+                                }
+                                _ => {}
                             }
                         }
                     } else if let Some(row) = drawer.app_hit(px, p.y - g.loc.y as f64) {
@@ -963,6 +1129,12 @@ impl MyWm {
                         });
                         if mods.logo && matches!(button, 272 | 273) && !fullscreen {
                             self.drag = Some(crate::layout::Drag {
+                                client_drag: false,
+                                members: if button == 272 && !mods.shift {
+                                    self.drag_members(&window)
+                                } else {
+                                    Vec::new()
+                                },
                                 window: window.clone(),
                                 rect: self.space.element_geometry(&window).unwrap(),
                                 button,
@@ -1004,12 +1176,28 @@ impl MyWm {
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {
+                if self.share.prompt().is_some() {
+                    if let Some(v) = event
+                        .amount_v120(Axis::Vertical)
+                        .or_else(|| event.amount(Axis::Vertical))
+                        .filter(|v| *v != 0.)
+                    {
+                        self.share.cycle(v > 0.);
+                    }
+                    return;
+                }
                 if crate::render::drawer_open(self) {
                     let dy = event
                         .amount_v120(Axis::Vertical)
                         .or_else(|| event.amount(Axis::Vertical))
                         .unwrap_or_default();
-                    if dy != 0. && self.history_action(if dy > 0. { 1 } else { -1 }) {
+                    if dy != 0.
+                        && self.history_action(if event.amount_v120(Axis::Vertical).is_some() {
+                            ((dy / 3.).abs().round().max(1.) * dy.signum()) as i32
+                        } else {
+                            (dy.abs().round().max(1.) * dy.signum()) as i32
+                        })
+                    {
                         return;
                     }
                 }
@@ -1019,6 +1207,27 @@ impl MyWm {
                         .or_else(|| event.amount(Axis::Vertical))
                         .unwrap_or_default();
                     if dy != 0. {
+                        if let Some(m) = self.wireless_menu.as_mut() {
+                            if m.password.is_none() {
+                                if let Some(g) = self
+                                    .space
+                                    .outputs()
+                                    .next()
+                                    .and_then(|o| self.space.output_geometry(o))
+                                {
+                                    let count = crate::panel::wireless_rows(
+                                        crate::panel::HistoryView::new(g.size.w, g.size.h, true)
+                                            .height,
+                                    );
+                                    m.first = m
+                                        .first
+                                        .saturating_add_signed(if dy > 0. { 1 } else { -1 })
+                                        .min(m.rows.len().saturating_sub(count));
+                                    m.selected = m.selected.clamp(m.first, m.first + count - 1);
+                                }
+                            }
+                            return;
+                        }
                         self.submenu_input(Some(if dy > 0. { 0xff54 } else { 0xff52 }));
                     }
                     return;
@@ -1042,10 +1251,24 @@ impl MyWm {
                     let d = crate::panel::Drawer::new(g.size.w, g.size.h);
                     let pos = self.seat.get_pointer().unwrap().current_location();
                     let x = pos.x - g.loc.x as f64;
-                    if x >= d.right && pos.y - (g.loc.y as f64) < d.top + 456. * d.fit {
+                    if x >= d.right
+                        && pos.y - (g.loc.y as f64) < d.top + my_wm::ui::PANEL_HEIGHT as f64 * d.fit
+                    {
                         return;
                     }
                     if let Some(i) = self.settings_menu {
+                        if let Some(start) = self.mode_list.as_mut().filter(|_| i == 18) {
+                            let len = self
+                                .space
+                                .outputs()
+                                .next()
+                                .map(|o| o.modes().len())
+                                .unwrap_or(0);
+                            *start = start
+                                .saturating_add_signed(dy.signum() as isize)
+                                .min(len.saturating_sub(5));
+                            return;
+                        }
                         self.settings_menu = Some(if dy > 0. {
                             (i + 1).min(self.settings_rows().len().saturating_sub(1))
                         } else {
@@ -1182,10 +1405,15 @@ impl MyWm {
                             self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
                             self.current_clipboard =
                                 Some((bytes.clone(), self.clipboard.is_image(index)));
+                            let image = self.clipboard.is_image(index);
+                            self.clipboard.copy_typed(bytes.as_ref().clone(), image);
+                            if let Some(w) = &self.clipboard_writer {
+                                w.submit(&self.clipboard);
+                            }
                             smithay::wayland::selection::data_device::set_data_device_selection(
                                 &self.display_handle,
                                 &self.seat,
-                                if self.clipboard.is_image(index) {
+                                if image {
                                     vec!["image/png".into()]
                                 } else {
                                     vec!["text/plain;charset=utf-8".into(), "text/plain".into()]
@@ -1195,16 +1423,6 @@ impl MyWm {
                         }
                     }
                     self.clipboard_menu = None;
-                }
-                Some(0xff08) => {
-                    self.history_query.pop();
-                    *selected = 0;
-                }
-                Some(n @ 32..=126) => {
-                    if self.history_query.len() < 128 {
-                        self.history_query.push(char::from_u32(n).unwrap());
-                        *selected = 0;
-                    }
                 }
                 _ => {}
             }
@@ -1237,20 +1455,22 @@ impl MyWm {
                         }
                     }
                 }
-                Some(0xff08) => {
-                    self.history_query.pop();
-                    self.notice_selected = 0;
-                }
-                Some(n @ 32..=126) => {
-                    if self.history_query.len() < 128 {
-                        self.history_query.push(char::from_u32(n).unwrap());
-                        self.notice_selected = 0;
-                    }
-                }
                 _ => {}
             }
             return;
         }
+        let page = || {
+            self.space
+                .outputs()
+                .next()
+                .and_then(|o| self.space.output_geometry(o))
+                .map(|g| {
+                    crate::panel::wireless_rows(
+                        crate::panel::HistoryView::new(g.size.w, g.size.h, true).height,
+                    )
+                })
+                .unwrap_or(10)
+        };
         if let Some(m) = self.wireless_menu.as_mut() {
             if m.busy && shortcut != Some(0xff1b) {
                 return;
@@ -1279,7 +1499,12 @@ impl MyWm {
                     }
                 }
                 Some(0xffc5) if m.password.is_none() => {
-                    if let Some(crate::wireless::Entry::Wifi(s)) = m.rows.get(m.selected).cloned() {
+                    if let Some(crate::wireless::Entry::Wifi(s)) = m
+                        .rows
+                        .get(m.selected)
+                        .filter(|e| matches!(e,crate::wireless::Entry::Wifi(w) if w.connected))
+                        .cloned()
+                    {
                         m.busy = self
                             .wireless_jobs
                             .try_send(crate::wireless::Job::DisconnectWifi(s.ssid))
@@ -1292,14 +1517,22 @@ impl MyWm {
                         .try_send(crate::wireless::Job::Scan(m.bluetooth))
                         .is_ok();
                 }
-                Some(0xff52) if m.password.is_none() => m.selected = m.selected.saturating_sub(1),
+                Some(0xff52) if m.password.is_none() => {
+                    m.selected = m.selected.saturating_sub(1);
+                    m.first = m.first.min(m.selected);
+                }
                 Some(0xff54) if m.password.is_none() => {
-                    m.selected = (m.selected + 1).min(m.rows.len().saturating_sub(1))
+                    m.selected = (m.selected + 1).min(m.rows.len().saturating_sub(1));
+                    m.first = m.first.max((m.selected + 1).saturating_sub(page()));
                 }
                 Some(0xff0d) => {
                     if let Some(e) = m.rows.get(m.selected).cloned() {
-                        if (matches!(&e, crate::wireless::Entry::Wifi(w) if w.secured && !w.connected)
-                            || matches!(&e,crate::wireless::Entry::Bluetooth(d) if !d.paired))
+                        if matches!(&e,crate::wireless::Entry::Wifi(w) if w.connected) {
+                            self.submenu_input(Some(0xffc5));
+                            return;
+                        }
+                        if (matches!(&e, crate::wireless::Entry::Wifi(w) if w.secured && !w.saved && !w.connected)
+                            || matches!(&e,crate::wireless::Entry::Bluetooth(d) if !d.paired && !d.connected))
                             && m.password.is_none()
                         {
                             m.password = Some(String::new());
@@ -1314,23 +1547,6 @@ impl MyWm {
                         }
                     }
                 }
-                Some(0xff08) => {
-                    if let Some(p) = m.password.as_mut() {
-                        p.pop();
-                    }
-                }
-                Some(n) => {
-                    if let Some(p) = m.password.as_mut() {
-                        if let Some(ch) =
-                            char::from_u32(smithay::input::keyboard::xkb::keysym_to_utf32(n.into()))
-                                .filter(|c| !c.is_control())
-                        {
-                            if p.len() + ch.len_utf8() <= 128 {
-                                p.push(ch);
-                            }
-                        }
-                    }
-                }
                 _ => {}
             }
             return;
@@ -1338,52 +1554,35 @@ impl MyWm {
         if self.logout_confirm {
             match shortcut {
                 Some(0xff0d) => {
-                    self.logout_confirm = false;
-                    self.loop_signal.stop();
+                    self.confirm_power();
+                }
+                Some(0xff51 | 0xff53) if self.power_action == 15 && !self.boots.is_empty() => {
+                    self.boot_index =
+                        (self.boot_index as i32 + if shortcut == Some(0xff51) { -1 } else { 1 })
+                            .rem_euclid(self.boots.len() as i32) as usize;
                 }
                 Some(0xff1b) => self.logout_confirm = false,
                 _ => {}
             }
             return;
         }
-        if let Some(q) = self.timer_menu.as_mut() {
+        if let Some(page) = self.timer_menu {
             match shortcut {
-                Some(0xff1b) => self.timer_menu = None,
-                Some(0xff08) => {
-                    q.pop();
+                Some(0xff09) => self.clock_page((page + 1) % 4),
+                Some(0xff0d | 32) => self.clock_start(page),
+                Some(0xff51 | 0xff53) if page == 1 || page == 2 => {
+                    let c = &mut self.clock_app;
+                    c.field =
+                        (c.field + if shortcut == Some(0xff51) { page } else { 1 }) % (page + 1);
+                    c.typing = false;
                 }
-                Some(0xff0d) => {
-                    if let Some(d) = crate::panel::schedule(q) {
-                        if self.timers.len() < 100 {
-                            let mut next = self.timers.clone();
-                            next.push(crate::panel::epoch().saturating_add(d.as_secs()));
-                            next.sort_unstable();
-                            if crate::panel::save_timers(&next).is_ok() {
-                                self.timers = next;
-                                self.timer_menu = None;
-                                self.menu = Some((String::new(), 0));
-                                self.quick_panel = Some(0);
-                            }
-                        }
-                    }
+                Some(0xff52 | 0xff54) => {
+                    self.clock_app
+                        .adjust(page, if shortcut == Some(0xff52) { 1 } else { -1 }, None)
                 }
-                Some(0xffff) => {
-                    let mut next = self.timers.clone();
-                    if !next.is_empty() {
-                        next.remove(0);
-                        if crate::panel::save_timers(&next).is_ok() {
-                            self.timers = next;
-                        }
-                    }
-                }
-                Some(n @ 48..=57) | Some(n @ 58) | Some(n @ 64) => {
-                    if q.len() < 9 {
-                        q.push(char::from_u32(n).unwrap());
-                    }
-                }
+
                 _ => {}
             }
-            return;
         }
     }
     fn submenu_click(&mut self) {
@@ -1396,18 +1595,87 @@ impl MyWm {
             return;
         };
         let p = self.seat.get_pointer().unwrap().current_location() - g.loc.to_f64();
-        let (ox, oy, fit) = crate::panel::submenu_geometry(g.size.w, g.size.h);
+        if let Some(m) = self.wireless_menu.as_mut() {
+            let v = crate::panel::HistoryView::new(g.size.w, g.size.h, true);
+            let (x, y, w) = (p.x / v.fit, p.y / v.fit, v.width as f64);
+            if x >= w || (x < 150. && y < 56.) {
+                self.submenu_input(Some(0xff1b));
+                return;
+            }
+            if m.busy {
+                return;
+            }
+            let on = self.radios[m.bluetooth as usize].on == Some(true);
+            if (15.0..53.).contains(&y) {
+                let pass = m.password.is_some();
+                let key = if (w - 146. ..w - 26.).contains(&x) {
+                    if pass {
+                        0xff0d
+                    } else if on {
+                        0xffc4
+                    } else {
+                        0xffc3
+                    }
+                } else if (w - 278. ..w - 158.).contains(&x) && (pass || on) {
+                    if pass {
+                        0xff1b
+                    } else {
+                        0xffc2
+                    }
+                } else {
+                    return;
+                };
+                self.submenu_input(Some(key));
+                return;
+            }
+            if !on
+                || m.password.is_some()
+                || x < 16.
+                || x > w - 20.
+                || y < 96.
+                || (y - 96.) % 62. >= 56.
+            {
+                return;
+            }
+            let count = crate::panel::wireless_rows(v.height);
+            let row = ((y - 96.) / 62.) as usize;
+            let i = m.first.min(m.rows.len().saturating_sub(count)) + row;
+            if row >= count || i >= m.rows.len() {
+                return;
+            }
+            m.selected = i;
+            if (w - 260. ..w - 146.).contains(&x) {
+                if let crate::wireless::Entry::Bluetooth(d) = &m.rows[i] {
+                    m.busy = self
+                        .wireless_jobs
+                        .try_send(crate::wireless::Job::Trust(d.clone()))
+                        .is_ok();
+                    return;
+                }
+            }
+            self.submenu_input(Some(0xff0d));
+            return;
+        }
+        let (ox, oy, fit) = if self.timer_menu.is_some() {
+            crate::panel::timer_geometry(g.size.w, g.size.h)
+        } else {
+            crate::panel::submenu_geometry(g.size.w, g.size.h)
+        };
         let x = (p.x - ox) / fit;
         let y = (p.y - oy) / fit;
         if (self.logout_confirm && y >= 122.)
             || !(0.0..640.).contains(&x)
             || !(0.0..456.).contains(&y)
-            || (x < 150. && y < 55.)
+            || (x < if self.timer_menu.is_some() { 60. } else { 150. } && y < 55.)
         {
             self.submenu_input(Some(0xff1b));
             return;
         }
         if self.logout_confirm {
+            if self.power_action == 15 && y < 58. && x >= 520. {
+                self.submenu_input(Some(if x < 575. { 0xff51 } else { 0xff53 }));
+                return;
+            }
             if (68.0..109.).contains(&y) && (12.0..628.).contains(&x) {
                 self.submenu_input(Some(if x < 320. { 0xff1b } else { 0xff0d }));
             }
@@ -1417,59 +1685,11 @@ impl MyWm {
             self.alarm_click(x, y);
             return;
         }
-        if let Some(m) = self.wireless_menu.as_ref() {
-            if m.busy {
-                return;
-            }
-            if y >= 420. && m.password.is_none() {
-                let key = if x < 150. {
-                    0xffc2
-                } else if x < 290. {
-                    0xffc3
-                } else if x < 430. {
-                    0xffc4
-                } else {
-                    0xffc5
-                };
-                self.submenu_input(Some(key));
-                return;
-            }
-            if m.password.is_some() {
-                if y < 56. && x > 540. {
-                    self.submenu_input(Some(0xff0d));
-                }
-                return;
-            }
-        }
         if !(67.0..417.).contains(&y) || !(12.0..628.).contains(&x) {
             return;
         }
         let row = ((y - 67.) / 35.) as usize;
-        if let Some(m) = self.wireless_menu.as_mut() {
-            let i = m.selected.saturating_sub(9) + row;
-            if i >= m.rows.len() {
-                return;
-            }
-            m.selected = i;
-            if x >= 525. {
-                if let Some(crate::wireless::Entry::Bluetooth(d)) = m.rows.get(i) {
-                    m.busy = self
-                        .wireless_jobs
-                        .try_send(crate::wireless::Job::Trust(d.clone()))
-                        .is_ok();
-                    return;
-                }
-            }
-            if let Some(crate::wireless::Entry::Wifi(w)) = m.rows.get(i) {
-                if w.connected {
-                    m.busy = self
-                        .wireless_jobs
-                        .try_send(crate::wireless::Job::DisconnectWifi(w.ssid.clone()))
-                        .is_ok();
-                    return;
-                }
-            }
-        } else if let Some(selected) = self.clipboard_menu.as_mut() {
+        if let Some(selected) = self.clipboard_menu.as_mut() {
             let i = selected.saturating_sub(9) + row;
             if i >= self.clipboard.matching(&self.history_query).len() {
                 return;
@@ -1788,6 +2008,27 @@ impl MyWm {
 }
 
 impl MyWm {
+    fn setting_at(&mut self, i: usize, x: f64) {
+        let target = my_wm::ui::slider_value(i, x);
+        let Some(current) = self
+            .settings_rows()
+            .get(i)
+            .and_then(|r| r.split_once(" = "))
+            .and_then(|(_, v)| v.parse::<f64>().ok())
+        else {
+            return;
+        };
+        let delta = ((target - current) / my_wm::ui::slider_range(i).2).round() as i32;
+        if i == 16 || i == 17 {
+            if i == 16 {
+                self.input_config.clipboard_history_limit = target as usize;
+            } else {
+                self.input_config.notification_history_limit = target as usize;
+            }
+        } else if delta != 0 {
+            self.adjust_setting(i, delta);
+        }
+    }
     fn adjust_setting(&mut self, i: usize, d: i32) {
         let n = self.input_config.rows().len();
         if i >= n {
@@ -1797,6 +2038,19 @@ impl MyWm {
         let mut cfg = self.input_config.clone();
         cfg.adjust(i, d);
         self.input_config = cfg;
+        if i == 16 {
+            self.clipboard.limit = Some(self.input_config.clipboard_history_limit);
+            self.history_cache = Default::default();
+            self.clipboard.prune();
+            if let Some(w) = &self.clipboard_writer {
+                w.submit(&self.clipboard);
+            }
+        }
+        if i == 17 {
+            if let Some(n) = &self.notices {
+                n.set_limit(self.input_config.notification_history_limit);
+            }
+        }
         if matches!(i, 7 | 8) {
             self.seat.get_keyboard().unwrap().change_repeat_info(
                 self.input_config.repeat_rate,
@@ -1891,7 +2145,9 @@ impl MyWm {
         }
     }
     fn drag_panel_at(&mut self, pos: smithay::utils::Point<f64, smithay::utils::Logical>) {
-        let Some(i) = self.panel_drag else { return };
+        let Some(ref drag) = self.panel_drag else {
+            return;
+        };
         let Some(g) = self
             .space
             .outputs()
@@ -1900,12 +2156,25 @@ impl MyWm {
         else {
             return;
         };
-        if self.quick_panel.is_none() {
+        if self.quick_panel.is_none() && !matches!(drag, PanelDrag::History) {
             self.panel_drag = None;
             return;
         }
         let drawer = crate::panel::Drawer::new(g.size.w, g.size.h);
-        self.slider_at(i, (pos.x - g.loc.x as f64 - drawer.right) / drawer.fit);
+        match *drag {
+            PanelDrag::Control(i) => {
+                self.slider_at(i, (pos.x - g.loc.x as f64 - drawer.right) / drawer.fit)
+            }
+            PanelDrag::Setting(i) => self.setting_at(
+                i,
+                (pos.x - g.loc.x as f64 - drawer.settings_x) / drawer.settings_fit,
+            ),
+            PanelDrag::History => {
+                let view =
+                    crate::panel::HistoryView::new(g.size.w, g.size.h, self.history_expanded);
+                self.history_scroll_to((pos.y - g.loc.y as f64 - view.y) / view.fit, view.height);
+            }
+        }
     }
     fn slider_at(&mut self, i: usize, x: f64) {
         let target = crate::panel::slider_target(i, x);
@@ -1930,7 +2199,38 @@ impl MyWm {
             eprintln!("slider {kind:?} {target}");
         }
     }
+    fn next_player(&mut self) {
+        self.select_player(1)
+    }
+    fn select_player(&mut self, delta: i32) {
+        if self.media_players.is_empty() {
+            return;
+        }
+        let i = self.media_index();
+        let m = self.media_players
+            [(i as i32 + delta).rem_euclid(self.media_players.len() as i32) as usize]
+            .clone();
+        self.media_selected = Some(m.bus.clone());
+        self.media = Some(m);
+    }
+    pub fn media_index(&self) -> usize {
+        self.media
+            .as_ref()
+            .and_then(|m| self.media_players.iter().position(|p| p.bus == m.bus))
+            .unwrap_or(0)
+    }
     fn panel_click(&mut self, x: f64, y: f64) {
+        if (272.0..304.).contains(&y) && x >= 263. && self.media_players.len() > 1 {
+            if x < 300. {
+                self.select_player(-1);
+            } else {
+                self.next_player();
+            }
+            return;
+        }
+        if y >= 268. && (y < 304. || x < 250. || self.media.is_none()) {
+            return;
+        }
         if let Some((i, d)) = crate::panel::hit(x, y) {
             if matches!(i, 3 | 4) && x - (my_wm::ui::tile_x(i) as f64) < 145. {
                 let j = i - 3;
@@ -1940,6 +2240,9 @@ impl MyWm {
                             .wireless_jobs
                             .try_send(crate::wireless::Job::Power(j == 1, !on))
                             .is_ok();
+                        if self.radio_pending[j] {
+                            self.radios[j].on = Some(!on);
+                        }
                     } else {
                         let _ = self.radio_refresh.try_send(());
                     }
@@ -1948,17 +2251,19 @@ impl MyWm {
             }
             if matches!(i, 6 | 7) {
                 self.history_notifications = i == 7;
+                self.history_motion = None;
                 self.history_offset = 0;
                 return;
             }
             self.quick_panel = Some(i);
             if i < 3 && (46. ..=232.).contains(&x) {
-                self.panel_drag = Some(i);
+                self.panel_drag = Some(PanelDrag::Control(i));
                 self.slider_at(i, x);
             } else if i >= 3 || d != 0 {
                 if i >= 3 && i != 11 && i != 5 {
                     if self.settings_menu.is_some() {
                         self.revert_display();
+                        self.mode_list = None;
                         self.settings_menu = None;
                     }
                     self.menu = None;
@@ -1993,6 +2298,7 @@ impl MyWm {
                     })
                     .is_ok();
                 self.wireless_menu = Some(crate::wireless::Menu {
+                    first: 0,
                     bluetooth,
                     rows: vec![],
                     selected: 0,
@@ -2004,6 +2310,7 @@ impl MyWm {
             5 => {
                 if self.settings_menu.is_some() {
                     self.revert_display();
+                    self.mode_list = None;
                     self.settings_menu = None;
                     self.quick_panel = Some(0);
                 } else {
@@ -2026,7 +2333,16 @@ impl MyWm {
                 }
             }
             9 => self.request_lock(),
-            10 => {
+            10 | 12..=15 => {
+                self.power_action = i;
+                if i == 15 {
+                    self.boot_index = 0;
+                    self.boots = std::process::Command::new("/usr/bin/efibootmgr")
+                        .output()
+                        .ok()
+                        .map(|o| crate::panel::boot_entries(&String::from_utf8_lossy(&o.stdout)))
+                        .unwrap_or_default();
+                }
                 self.quick_panel = None;
                 self.logout_confirm = true;
             }
@@ -2086,6 +2402,29 @@ impl MyWm {
             })
             .collect()
     }
+    fn history_scroll_to(&mut self, y: f64, h: u32) {
+        let total = self.history_layout(self.history_expanded).total;
+        let header = my_wm::ui::history_header(self.history_expanded);
+        let view = h.saturating_sub(header) as usize;
+        if total <= view {
+            return;
+        }
+        let thumb = (view * view / total).max(20).min(view);
+        self.history_motion = None;
+        self.history_offset =
+            (((y - header as f64 - thumb as f64 / 2.) / (view - thumb).max(1) as f64).clamp(0., 1.)
+                * (total - view) as f64)
+                .round() as usize;
+    }
+    fn leave_history(&mut self) {
+        self.dialog_query.clear();
+        self.history_expanded = false;
+        self.history_motion = None;
+        self.history_offset = 0;
+        self.panel_drag = None;
+        self.menu = Some((String::new(), 0));
+        self.quick_panel = Some(0);
+    }
     fn history_action(&mut self, scroll: i32) -> bool {
         if self.quick_panel.is_none()
             && self.wireless_menu.is_none()
@@ -2104,7 +2443,8 @@ impl MyWm {
         };
         let d = crate::panel::Drawer::new(g.size.w, g.size.h);
         let p = self.seat.get_pointer().unwrap().current_location() - g.loc.to_f64();
-        if scroll != 0
+        if !self.history_expanded
+            && scroll != 0
             && p.y < 64. * d.fit
             && p.x < 400. * d.fit
             && self.settings_menu.is_none()
@@ -2112,107 +2452,429 @@ impl MyWm {
         {
             self.running_offset = self
                 .running_offset
-                .saturating_add_signed(scroll as isize)
+                .saturating_add_signed(scroll.signum() as isize)
                 .min(self.running_count().saturating_sub(3));
             return true;
         }
-        let x = (p.x - d.right) / d.fit;
-        let y = p.y / d.fit - 456.;
-        if x < 0. || y < 0. {
+        if p.x >= d.right {
+            let sx = (p.x - d.right) / d.fit;
+            let sy = p.y / d.fit - my_wm::ui::PANEL_HEIGHT as f64;
+            let clip_h = my_wm::ui::CLIP_HEIGHT as f64;
+            if scroll == 0
+                && (342.0..394.).contains(&sx)
+                && ((3.0..45.).contains(&sy) || (3.0..45.).contains(&(sy - clip_h)))
+            {
+                if self.settings_menu.is_some() {
+                    self.revert_display();
+                }
+                self.settings_menu = None;
+                self.mode_list = None;
+                self.menu = None;
+                self.timer_menu = None;
+                self.wireless_menu = None;
+                self.logout_confirm = false;
+                self.quick_panel = Some(0);
+                self.dialog_query.clear();
+                self.history_notifications = sy >= clip_h;
+                self.history_expanded = true;
+                self.history_motion = None;
+                self.history_offset = 0;
+                return true;
+            }
+            if (0.0..clip_h + 54.).contains(&sy) {
+                return true;
+            }
+        }
+        if self.history_expanded && scroll == 0 && p.x >= d.right {
+            self.leave_history();
+        }
+        let view = crate::panel::HistoryView::new(g.size.w, g.size.h, self.history_expanded);
+        let x = (p.x - view.x) / view.fit;
+        let y = (p.y - view.y) / view.fit;
+        let width = view.width as f64;
+        if !self.history_expanded && (x < 0. || y < 0.) {
             return false;
         }
+        if self.history_expanded
+            && scroll == 0
+            && (!(0.0..width).contains(&x) || !(0.0..view.height as f64).contains(&y))
+        {
+            self.leave_history();
+            return true;
+        }
+        let total = self.history_layout(self.history_expanded).total;
+        let header = my_wm::ui::history_header(self.history_expanded);
+        let max = total.saturating_sub(view.height.saturating_sub(header) as usize);
         if scroll != 0 {
-            let count = if self.history_notifications {
-                self.notices
-                    .as_ref()
-                    .map_or(0, |n| n.search_visible(0, 0, true, "").0)
-            } else {
-                self.clipboard.history.len()
-            };
+            self.history_motion = Some((self.history_position(), std::time::Instant::now()));
             self.history_offset = self
                 .history_offset
                 .saturating_add_signed(scroll as isize)
-                .min(count.saturating_sub(((d.history_height - 54) / 54) as usize));
+                .min(max);
         } else if y < 54. {
-            self.history_notifications = x >= 200.;
-            self.history_offset = 0;
+            if self.history_expanded && x < 135. {
+                self.leave_history();
+                return true;
+            }
+        } else if y < header as f64 {
+            if x >= width - 58. {
+                self.dialog_query.clear();
+                self.history_motion = None;
+                self.history_offset = 0;
+            }
+        } else if x >= width - 15. {
+            self.panel_drag = Some(PanelDrag::History);
+            self.history_scroll_to(y, view.height);
         } else {
-            let i = self.history_offset + ((y - 54.) / 54.) as usize;
-            if self.history_notifications {
-                if x >= 350. {
-                    if let Some(n) = &self.notices {
-                        if let Some((id, _, _, true)) = n.search_visible(i, 1, true, "").1.first() {
-                            let _ = n.dismiss(*id);
+            self.history_offset = self.history_position().min(max);
+            self.history_motion = None;
+            let at = (y - header as f64) as usize + self.history_offset;
+            let layout = self.history_layout(self.history_expanded);
+            let index = layout.ends.partition_point(|&end| end <= at);
+            if let Some(&(id, _, _, active)) = layout.rows.get(index) {
+                if !self.history_expanded || self.history_notifications {
+                    if x >= width - 55. {
+                        if let Some(n) = &self.notices {
+                            if active {
+                                let _ = n.dismiss(id);
+                            } else {
+                                n.remove_history(id);
+                            }
                         }
                     }
+                } else {
+                    if x >= width - 55. {
+                        self.history_cache = Default::default();
+                        self.clipboard.history.remove(id as usize);
+                        self.clipboard.images.remove(id as usize);
+                        if let Some(w) = &self.clipboard_writer {
+                            w.submit(&self.clipboard);
+                        }
+                    } else {
+                        self.history_query.clear();
+                        self.clipboard_menu = Some(id as usize);
+                        self.submenu_input(Some(0xff0d));
+                        self.history_motion = None;
+                        self.history_offset = 0;
+                    }
                 }
-            } else if i < self.clipboard.history.len() {
-                self.history_query.clear();
-                self.clipboard_menu = Some(i);
-                self.submenu_input(Some(0xff0d));
             }
         }
         true
     }
     fn open_alarm(&mut self) {
         self.menu = None;
-        self.quick_panel = None;
-        self.alarm_minutes = false;
-        self.timer_menu = Some("@07:00".into());
+        self.quick_panel = Some(0);
+        self.clock_page(0);
     }
-    fn alarm_click(&mut self, x: f64, y: f64) {
-        if y < 55. && x >= 355. {
-            self.alarm_minutes = false;
-            self.timer_menu = Some(if x < 481. {
-                "@07:00".into()
-            } else {
-                String::new()
-            });
-            return;
-        }
-        if (350.0..608.).contains(&x) && (221.0..269.).contains(&y) {
-            self.submenu_input(Some(0xff0d));
-            return;
-        }
-        if x >= 564. && (282.0..418.).contains(&y) {
-            let i = ((y - 282.) / 34.) as usize;
-            if i < self.timers.len() {
+    fn clock_page(&mut self, page: usize) {
+        self.timer_menu = Some(page);
+        let c = &mut self.clock_app;
+        c.field = 0;
+        c.typing = false;
+        c.message.clear();
+        c.offset = 0;
+    }
+    fn clock_start(&mut self, page: usize) {
+        let c = &mut self.clock_app;
+        match page {
+            0 => self.clock_page(1),
+            1 | 2 => {
+                let [h, m] = c.alarm;
+                let delay = if page == 1 {
+                    crate::panel::schedule(&format!("@{h}:{m}"))
+                        .map(|v| v.as_secs())
+                        .unwrap_or(0)
+                } else {
+                    c.seconds()
+                };
+                if delay == 0 {
+                    c.message = "Choose a duration".into();
+                    return;
+                }
+                if self.timers.len() >= 100 {
+                    c.message = "Schedule is full".into();
+                    return;
+                }
+                let when = crate::panel::epoch().saturating_add(delay);
                 let mut next = self.timers.clone();
-                next.remove(i);
+                let i = next.partition_point(|t| *t < when);
+                if page == 1 && next.get(i) == Some(&when) {
+                    c.message = "Alarm already set".into();
+                    return;
+                }
+                next.insert(i, when);
                 if crate::panel::save_timers(&next).is_ok() {
                     self.timers = next;
+                    c.offset = i / 5 * 5;
+                    c.typing = false;
+                    c.message = if page == 1 {
+                        "Alarm set"
+                    } else {
+                        "Timer started"
+                    }
+                    .into();
+                } else {
+                    c.message = "Could not save".into();
+                }
+            }
+            _ => {
+                if let Some(start) = c.started.take() {
+                    c.elapsed += start.elapsed()
+                } else {
+                    c.started = Some(std::time::Instant::now())
+                }
+            }
+        }
+    }
+    fn alarm_click(&mut self, x: f64, y: f64) {
+        let page = self.timer_menu.unwrap();
+        if y < 60. {
+            if (72.0..624.).contains(&x) {
+                self.clock_page(((x - 72.) / 138.) as usize);
+            }
+            return;
+        }
+        let c = &mut self.clock_app;
+        if x >= 372. {
+            let count = if page == 3 {
+                c.laps.len()
+            } else {
+                self.timers.len()
+            };
+            c.offset = c.offset.min(count.saturating_sub(1) / 5 * 5);
+            if (72.0..112.).contains(&y) {
+                if (532.0..575.).contains(&x) {
+                    c.offset = c.offset.saturating_sub(5)
+                } else if x >= 575. && c.offset + 5 < count {
+                    c.offset += 5
+                }
+            } else if page != 3 && x >= 575. && (120.0..430.).contains(&y) {
+                let i = c.offset + ((y - 120.) / 62.) as usize;
+                if i < count {
+                    let mut next = self.timers.clone();
+                    next.remove(i);
+                    if crate::panel::save_timers(&next).is_ok() {
+                        self.timers = next;
+                        c.message.clear();
+                    }
                 }
             }
             return;
         }
-        let Some(q) = self.timer_menu.as_mut().filter(|q| q.starts_with('@')) else {
-            return;
-        };
-        let (mut h, mut m) = q[1..]
-            .split_once(':')
-            .map(|(h, m)| {
-                (
-                    h.parse::<u32>().unwrap_or(7) % 24,
-                    m.parse::<u32>().unwrap_or(0) % 60,
-                )
-            })
-            .unwrap_or((7, 0));
-        let (dx, dy) = (x - 176., y - 233.);
-        if (14.0..=150.).contains(&dx.hypot(dy)) {
-            let v = my_wm::ui::dial_value(dx, dy, self.alarm_minutes);
-            if self.alarm_minutes {
-                m = v;
+        if (372.0..426.).contains(&y) && (28.0..350.).contains(&x) {
+            if page == 0 && x >= 188. {
+                self.clock_page(2);
+            } else if page == 3 && x >= 188. {
+                if c.started.is_some() {
+                    c.laps.push(c.elapsed());
+                    c.offset = 0;
+                } else {
+                    c.elapsed = Default::default();
+                    c.laps.clear();
+                    c.offset = 0;
+                }
             } else {
-                h = h / 12 * 12 + v;
-                self.alarm_minutes = true;
+                self.clock_start(page);
             }
-        } else if (80.0..162.).contains(&y) && x >= 350. {
-            if x >= 526. {
-                h = h % 12 + if y >= 120. { 12 } else { 0 };
-            } else {
-                self.alarm_minutes = x >= 425.;
+            return;
+        }
+        if page == 1 || page == 2 {
+            let left = if page == 1 { 81. } else { 27. };
+            if (136.0..296.).contains(&y) && (left..left + 108. * (page + 1) as f64).contains(&x) {
+                c.field = ((x - left) / 108.) as usize;
+                c.typing = false;
+                if y < 183. || y >= 247. {
+                    c.adjust(page, if y < 183. { 1 } else { -1 }, None);
+                }
+            } else if page == 2 && (307.0..350.).contains(&y) && (28.0..348.).contains(&x) {
+                c.timer = [0, [1, 5, 15, 25][((x - 28.) / 80.) as usize], 0];
+                c.message.clear();
+                c.typing = false;
             }
         }
-        *q = format!("@{h:02}:{m:02}");
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextField {
+    Apps,
+    Dialog(bool),
+    Clipboard,
+    Notices,
+    Wireless,
+    Lock,
+    Clock(usize),
+}
+#[derive(Clone, Copy)]
+enum Edit {
+    Insert(char),
+    Backspace,
+}
+impl Edit {
+    fn parse(sym: u32) -> Option<Self> {
+        if sym == 0xff08 {
+            return Some(Self::Backspace);
+        }
+        char::from_u32(smithay::input::keyboard::xkb::keysym_to_utf32(sym.into()))
+            .filter(|c| !c.is_control())
+            .map(Self::Insert)
+    }
+    fn apply(self, s: &mut String) -> bool {
+        match self {
+            Self::Backspace => s.pop().is_some(),
+            Self::Insert(ch) if s.len() + ch.len_utf8() <= 128 => {
+                s.push(ch);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+impl MyWm {
+    pub fn cancel_text_repeat(&mut self) {
+        if let Some((_, token)) = self.text_repeat.take() {
+            self.loop_handle.remove(token);
+        }
+    }
+    fn text_field(&self) -> Option<TextField> {
+        if self.locked {
+            return (self.internal_lock && !self.auth_pending).then_some(TextField::Lock);
+        }
+        if self.selecting || self.share.prompt().is_some() {
+            return None;
+        }
+        if self.history_expanded {
+            return Some(TextField::Dialog(self.history_notifications));
+        }
+        if self.clipboard_menu.is_some() {
+            return Some(TextField::Clipboard);
+        }
+        if self.notice_history {
+            return Some(TextField::Notices);
+        }
+        if let Some(m) = &self.wireless_menu {
+            return (!m.busy && m.password.is_some()).then_some(TextField::Wireless);
+        }
+        if let Some(page) = self.timer_menu {
+            return matches!(page, 1 | 2).then_some(TextField::Clock(page));
+        }
+        (self.menu.is_some() && self.settings_menu.is_none() && !self.logout_confirm)
+            .then_some(TextField::Apps)
+    }
+    fn apply_edit(&mut self, target: TextField, edit: Edit) -> bool {
+        match target {
+            TextField::Apps => {
+                let (q, selected) = self.menu.as_mut().unwrap();
+                *selected = 0;
+                edit.apply(q)
+            }
+            TextField::Dialog(_) => {
+                self.history_motion = None;
+                self.history_offset = 0;
+                edit.apply(&mut self.dialog_query)
+            }
+            TextField::Clipboard => {
+                self.clipboard_menu = Some(0);
+                edit.apply(&mut self.history_query)
+            }
+            TextField::Notices => {
+                self.notice_selected = 0;
+                edit.apply(&mut self.history_query)
+            }
+            TextField::Wireless => self
+                .wireless_menu
+                .as_mut()
+                .and_then(|m| m.password.as_mut())
+                .is_some_and(|p| edit.apply(p)),
+            TextField::Clock(page) => match edit {
+                Edit::Insert(c) if c.is_ascii_digit() => {
+                    self.clock_app.adjust(page, 0, Some(c as u8 - b'0'));
+                    true
+                }
+                Edit::Backspace => {
+                    let c = &mut self.clock_app;
+                    if !c.typing {
+                        c.field = c.field.saturating_sub(1);
+                    }
+                    let v = if page == 1 {
+                        &mut c.alarm[c.field]
+                    } else {
+                        &mut c.timer[c.field]
+                    };
+                    *v = 0;
+                    c.typing = false;
+                    c.message.clear();
+                    true
+                }
+                _ => false,
+            },
+            TextField::Lock => match edit {
+                Edit::Backspace => {
+                    let changed = !self.lock_password.is_empty();
+                    while let Some(last) = self.lock_password.last_mut() {
+                        let continuation = *last & 0xc0 == 0x80;
+                        unsafe {
+                            std::ptr::write_volatile(last, 0);
+                        }
+                        self.lock_password.pop();
+                        if !continuation {
+                            break;
+                        }
+                    }
+                    changed
+                }
+                Edit::Insert(c) if self.lock_password.len() < 1020 => {
+                    let mut buf = [0; 4];
+                    self.lock_password
+                        .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                    true
+                }
+                _ => false,
+            },
+        }
+    }
+    fn text_input(&mut self, raw: u32, sym: Option<u32>) -> bool {
+        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+        use std::time::Duration;
+        let (Some(field), Some(edit)) = (self.text_field(), sym.and_then(Edit::parse)) else {
+            return false;
+        };
+        if matches!(field, TextField::Clock(_))
+            && matches!(edit,Edit::Insert(ch) if !ch.is_ascii_digit())
+        {
+            return false;
+        }
+        if !self.apply_edit(field, edit) || self.input_config.repeat_rate <= 0 {
+            return true;
+        }
+        let delay = Duration::from_millis(self.input_config.repeat_delay as u64);
+        let timer = Timer::from_duration(delay);
+        // Repeat only edits, never dispatch a second key event or application shortcut.
+        if let Ok(token) = self.loop_handle.insert_source(timer, move |_, _, data| {
+            let state = &mut data.state;
+            let rate = state.input_config.repeat_rate;
+            if state.text_field() != Some(field) || rate <= 0 || !state.apply_edit(field, edit) {
+                state.text_repeat = None;
+                return TimeoutAction::Drop;
+            }
+            TimeoutAction::ToDuration(Duration::from_secs_f64(1. / rate as f64))
+        }) {
+            self.text_repeat = Some((raw, token));
+        }
+        true
+    }
+}
+#[test]
+fn repeated_text_is_bounded_and_deletes_unicode() {
+    let mut s = String::new();
+    for _ in 0..150 {
+        Edit::Insert('é').apply(&mut s);
+    }
+    assert_eq!(s.len(), 128);
+    for _ in 0..64 {
+        assert!(Edit::Backspace.apply(&mut s));
+    }
+    assert!(!Edit::Backspace.apply(&mut s));
+    assert!(Edit::parse(0xff0d).is_none());
 }

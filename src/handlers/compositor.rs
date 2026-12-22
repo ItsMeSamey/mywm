@@ -27,6 +27,10 @@ impl CompositorHandler for MyWm {
         &client.get_data::<ClientState>().unwrap().compositor_state
     }
 
+    fn new_surface(&mut self, surface: &WlSurface) {
+        smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(surface, wait_for_buffer);
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         self.update_surface_scale(surface);
         on_commit_buffer_handler::<Self>(surface);
@@ -40,9 +44,86 @@ impl CompositorHandler for MyWm {
                 .elements()
                 .find(|w| w.toplevel().unwrap().wl_surface() == &root)
                 .cloned();
+            if mapped.is_none() {
+                if let Some(w) = self
+                    .window_order
+                    .iter()
+                    .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+                {
+                    w.on_commit();
+                }
+            }
             if let Some(window) = mapped {
                 let empty = window.geometry().size.is_empty();
                 window.on_commit();
+                if empty && surface == &root {
+                    use smithay::{
+                        reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State,
+                        wayland::shell::xdg::SurfaceCachedState,
+                    };
+                    let t = window.toplevel().unwrap();
+                    let requested_float =
+                        smithay::wayland::compositor::with_states(&root, |states| {
+                            let mut data = states.cached_state.get::<SurfaceCachedState>();
+                            let hints = data.current();
+                            (!hints.min_size.is_empty() && hints.min_size == hints.max_size)
+                                || states
+                                    .data_map
+                                    .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                                    .is_some_and(|attr| attr.lock().unwrap().modal)
+                        });
+                    let parent = t.parent();
+                    if (parent.is_some() || requested_float)
+                        && !self.floating.contains(&window)
+                        && !t.with_pending_state(|s| {
+                            s.states.contains(State::Fullscreen)
+                                || s.states.contains(State::Maximized)
+                        })
+                    {
+                        self.floating.push(window.clone());
+                        t.with_pending_state(|s| {
+                            for flag in [
+                                State::TiledLeft,
+                                State::TiledRight,
+                                State::TiledTop,
+                                State::TiledBottom,
+                            ] {
+                                s.states.unset(flag);
+                            }
+                            s.size = None;
+                        });
+                        self.retile();
+                        if t.is_initial_configure_sent() {
+                            t.send_pending_configure();
+                        }
+                    }
+                    if self.floating.contains(&window) && !window.geometry().size.is_empty() {
+                        let area = parent
+                            .and_then(|p| {
+                                self.space
+                                    .elements()
+                                    .find(|w| w.toplevel().is_some_and(|v| v.wl_surface() == &p))
+                                    .and_then(|w| self.space.element_geometry(w))
+                            })
+                            .or_else(|| {
+                                self.space
+                                    .outputs()
+                                    .next()
+                                    .and_then(|o| self.space.output_geometry(o))
+                            });
+                        if let Some(area) = area {
+                            let size = window.geometry().size;
+                            self.space.map_element(
+                                window.clone(),
+                                (
+                                    area.loc.x + (area.size.w - size.w).max(0) / 2,
+                                    area.loc.y + (area.size.h - size.h).max(0) / 2,
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                }
                 if empty
                     && !window.geometry().size.is_empty()
                     && !self.locked
@@ -122,3 +203,79 @@ impl smithay::wayland::dmabuf::DmabufHandler for MyWm {
     }
 }
 smithay::delegate_dmabuf!(MyWm);
+
+use smithay::wayland::drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState};
+impl DrmSyncobjHandler for MyWm {
+    fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
+        self.syncobj.as_mut()
+    }
+}
+smithay::delegate_drm_syncobj!(MyWm);
+
+// Hold only the committing client's transaction. Input and other windows stay live.
+fn wait_for_buffer(
+    state: &mut MyWm,
+    _: &smithay::reexports::wayland_server::DisplayHandle,
+    surface: &WlSurface,
+) {
+    use smithay::{
+        reexports::{calloop::Interest, wayland_server::Resource},
+        wayland::{
+            compositor::{add_blocker, with_states, BufferAssignment, SurfaceAttributes},
+            dmabuf::get_dmabuf,
+        },
+    };
+    let Some(client) = surface.client() else {
+        return;
+    };
+    let ready = move |data: &mut crate::CalloopData| {
+        if let Some(c) = client.get_data::<ClientState>() {
+            c.compositor_state
+                .blocker_cleared(&mut data.state, &data.display_handle);
+        }
+        Ok(())
+    };
+    let Some(dmabuf) = with_states(surface, |attrs| {
+        let mut buffers = attrs.cached_state.get::<SurfaceAttributes>();
+        match &buffers.pending().buffer {
+            Some(BufferAssignment::NewBuffer(buffer)) => get_dmabuf(buffer).ok().cloned(),
+            _ => None,
+        }
+    }) else {
+        return;
+    };
+    if state.syncobj.is_some() {
+        let point = with_states(surface, |attrs| {
+            attrs
+                .cached_state
+                .get::<DrmSyncobjCachedState>()
+                .pending()
+                .acquire_point
+                .clone()
+        });
+        if let Some(point) = point {
+            if let Ok((blocker, source)) = point.generate_blocker() {
+                if state
+                    .loop_handle
+                    .insert_source(source, move |_, _, data| ready(data))
+                    .is_ok()
+                {
+                    add_blocker(surface, blocker);
+                } else {
+                    eprintln!("failed to register explicit GPU fence");
+                }
+                return;
+            }
+        }
+    }
+    // Legacy clients signal readiness through the DMA-BUF reservation fence.
+    if let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ) {
+        if state
+            .loop_handle
+            .insert_source(source, move |_, _, data| ready(data))
+            .is_ok()
+        {
+            add_blocker(surface, blocker);
+        }
+    }
+}

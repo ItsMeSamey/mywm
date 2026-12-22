@@ -28,6 +28,8 @@ impl Theme {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<std::time::SystemTime>,
     #[serde(default)]
     pub app: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,11 +43,14 @@ pub struct Notifications {
     next: u64,
     pub active: Vec<Notice>,
     pub history: Vec<Notice>,
+    #[serde(skip)]
+    pub limit: Option<usize>,
 }
 impl Notifications {
     pub fn push(&mut self, title: String, body: String) -> u64 {
         self.next = self.next.checked_add(1).expect("notification ID exhausted");
         self.active.push(Notice {
+            expires: None,
             app: String::new(),
             image: None,
             id: self.next,
@@ -64,7 +69,9 @@ impl Notifications {
                 n.title.len() + n.body.len() + n.app.len() + n.image.as_ref().map_or(0, |v| v.len())
             })
             .sum();
-        while self.active.len() + self.history.len() > HISTORY_COUNT || bytes > HISTORY_BYTES {
+        while self.active.len() + self.history.len() > self.limit.unwrap_or(HISTORY_COUNT)
+            || bytes > HISTORY_BYTES
+        {
             let n = if !self.history.is_empty() {
                 self.history.remove(0)
             } else {
@@ -90,6 +97,8 @@ pub struct Clipboard {
     pub history: VecDeque<std::sync::Arc<Vec<u8>>>,
     #[serde(default)]
     pub images: VecDeque<bool>,
+    #[serde(skip)]
+    pub limit: Option<usize>,
 }
 impl Clipboard {
     pub fn copy(&mut self, bytes: Vec<u8>) {
@@ -115,8 +124,8 @@ impl Clipboard {
     }
     pub fn prune(&mut self) {
         self.images.resize(self.history.len(), false);
-        self.history.truncate(HISTORY_COUNT);
-        self.images.truncate(HISTORY_COUNT);
+        self.history.truncate(self.limit.unwrap_or(HISTORY_COUNT));
+        self.images.truncate(self.limit.unwrap_or(HISTORY_COUNT));
         let mut bytes: usize = self
             .history
             .iter()
@@ -244,6 +253,7 @@ mod retention_tests {
         let mut n = Notifications::default();
         n.active = (0..HISTORY_COUNT + 1)
             .map(|i| Notice {
+                expires: None,
                 app: String::new(),
                 image: None,
                 id: i as u64,

@@ -6,19 +6,21 @@ use smithay::{
             Kind,
         },
         gles::{GlesRenderer, GlesTarget},
-        ExportMem, TextureMapping,
+        ExportMem, Renderer, TextureMapping,
     },
     output::Output,
     utils::{Physical, Rectangle, Size, Transform},
 };
 #[derive(PartialEq)]
 struct PanelKey {
+    sharing: bool,
     muted: bool,
     radios: [(bool, String); 2],
     raster: u32,
     selected: usize,
     status: String,
     values: [Option<u8>; 3],
+    players: (usize, usize),
     media: Option<(String, String, String, bool, i64, i64, u64)>,
 }
 thread_local! {
@@ -31,6 +33,47 @@ thread_local! {
 type MenuKey = (String, Vec<String>, usize, u32, u64);
 thread_local! {
  static SUBMENU:std::cell::RefCell<Option<(MenuKey,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
+}
+// Keep a single GPU texture while sliders, progress or the countdown change.
+fn update_pixels(
+    previous: Option<MemoryRenderBuffer>,
+    pix: tiny_skia::Pixmap,
+    raster: u32,
+) -> MemoryRenderBuffer {
+    let Some(mut buffer) = previous else {
+        return pixels(pix, raster);
+    };
+    let size = (pix.width() as i32, pix.height() as i32);
+    {
+        let mut ctx = buffer.render();
+        ctx.resize(size);
+        ctx.draw(|bytes| {
+            let stride = size.0 as usize * 4;
+            let mut first = size.1;
+            let mut last = 0;
+            for (i, (dst, src)) in bytes
+                .chunks_exact_mut(stride)
+                .zip(pix.data().chunks_exact(stride))
+                .enumerate()
+            {
+                if dst != src {
+                    dst.copy_from_slice(src);
+                    first = first.min(i as i32);
+                    last = i as i32 + 1;
+                }
+            }
+            Ok::<_, std::convert::Infallible>(if last > first {
+                vec![Rectangle::new(
+                    (0, first).into(),
+                    (size.0, last - first).into(),
+                )]
+            } else {
+                vec![]
+            })
+        })
+        .unwrap();
+    }
+    buffer
 }
 fn pixels(pix: tiny_skia::Pixmap, raster: u32) -> MemoryRenderBuffer {
     MemoryRenderBuffer::from_slice(
@@ -64,7 +107,11 @@ fn menu_buffer(
             key.3,
         );
         decorate(&mut pix);
-        let buffer = pixels(pix, key.3);
+        let buffer = update_pixels(
+            cache.take().filter(|(k, _)| k.3 == key.3).map(|(_, b)| b),
+            pix,
+            key.3,
+        );
         *cache = Some((key, buffer.clone()));
         buffer
     })
@@ -86,35 +133,12 @@ pub fn overlays(
         }
     }
     LOCK_CACHE.with(|c| *c.borrow_mut() = None);
-    if !state.submenu_open() {
+    // Reuse one texture per drawer surface across open/close cycles.
+    if state.locked {
         SUBMENU.with(|c| *c.borrow_mut() = None);
-    }
-    if state.settings_menu.is_none() || state.locked {
         SETTINGS_CACHE.with(|c| *c.borrow_mut() = None);
-    }
-    if state.menu.is_none() || state.locked {
-        // Reuse only the default app page. Never keep a search, desktop
-        // snapshot or a large grid alive for the next opening.
-        LAUNCHER_CACHE.with(|c| {
-            let mut cache = c.borrow_mut();
-            if state.locked
-                || cache
-                    .as_ref()
-                    .is_some_and(|((query, index, raster, _, _, _), cells)| {
-                        !query.is_empty()
-                            || *index != 0
-                            || (cells.len().saturating_sub(1) * 136 * 110 + 640 * 64)
-                                * 4
-                                * (*raster as usize).pow(2)
-                                > 5 * 1024 * 1024
-                    })
-            {
-                *cache = None;
-            }
-        });
-    }
-    if state.quick_panel.is_none() || state.locked {
         PANEL_CACHE.with(|c| *c.borrow_mut() = None);
+        LAUNCHER_CACHE.with(|c| *c.borrow_mut() = None);
     }
     if state.selecting && state.frozen.is_none() {
         return vec![];
@@ -128,38 +152,80 @@ pub fn overlays(
     let submenu_size = Some(((640. * sfit).round() as i32, (456. * sfit).round() as i32).into());
     let submenu_src = Some(Rectangle::from_size((640., 456.).into()));
     if let (Some(m), Some(font)) = (&state.wireless_menu, font) {
-        let fit = sfit;
-        let title = if m.bluetooth { "Bluetooth" } else { "Wi-Fi" };
-        let query = if let Some(p) = &m.password {
+        let v = crate::panel::HistoryView::new(size.w, size.h, true);
+        let fit = v.fit;
+        let on = state.radios[m.bluetooth as usize].on == Some(true);
+        let count = crate::panel::wireless_rows(v.height);
+        let first = m.first.min(m.rows.len().saturating_sub(count));
+        let status = if let Some(p) = &m.password {
             format!(
-                "{title} · {}: {}",
+                "{}  {}│",
                 if m.bluetooth {
-                    "PIN/passkey (optional)"
+                    "Optional PIN"
                 } else {
                     "Password"
                 },
                 "•".repeat(p.chars().count())
             )
         } else if m.busy {
-            format!("{title} · Working…")
+            "Working…".into()
+        } else if !on {
+            "Turn on to see available connections".into()
+        } else if m.rows.is_empty() && m.status.starts_with("Choose") {
+            "No networks found. Scan to try again.".into()
         } else {
-            format!("{title} · {}", m.status)
+            m.status.clone()
         };
-        let rows: Vec<String> = m
+        let mut rows: Vec<_> = m
             .rows
             .iter()
-            .skip(m.selected.saturating_sub(9))
-            .take(10)
-            .map(|e| e.label())
+            .skip(first)
+            .take(if on { count } else { 0 })
+            .map(crate::wireless::Entry::row)
             .collect();
-        let b = menu_buffer((query, rows, m.selected, raster, 0), font, |_| {});
+        rows.push((
+            format!(
+                "wireless/{}/{first}/{}/{}/{on}/{}/{}",
+                v.width,
+                m.selected,
+                m.rows.len(),
+                m.password.is_some(),
+                m.busy
+            ),
+            status.clone(),
+        ));
+        let b = region(3, (rows, m.bluetooth, raster, v.height), |k| {
+            my_wm::ui::wireless_panel(
+                font,
+                raster,
+                v.width,
+                v.height,
+                m.bluetooth,
+                on,
+                &status,
+                &k.0[..k.0.len() - 1],
+                m.selected,
+                first,
+                m.rows.len(),
+                m.password.is_some(),
+                m.busy,
+            )
+        });
         if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
             renderer,
-            (sx * scale, sy * scale),
+            (0., 0.),
             &b,
             None,
-            Some(Rectangle::from_size((640., 456.).into())),
-            Some(((640. * fit).round() as i32, (456. * fit).round() as i32).into()),
+            Some(Rectangle::from_size(
+                (v.width as f64, v.height as f64).into(),
+            )),
+            Some(
+                (
+                    (v.width as f64 * fit).round() as i32,
+                    (v.height as f64 * fit).round() as i32,
+                )
+                    .into(),
+            ),
             Kind::Unspecified,
         ) {
             overlays.push(e);
@@ -167,29 +233,81 @@ pub fn overlays(
     }
     if let Some(font) = font {
         if state.logout_confirm || state.timer_menu.is_some() {
-            let q = state.timer_menu.as_deref().unwrap_or("");
-            let title = if state.logout_confirm {
-                "Log off? Enter to confirm, Esc to cancel"
-            } else {
-                if state.alarm_minutes {
-                    "Timer:minutes"
+            let b = if let Some(page) = state.timer_menu {
+                use crate::panel::{duration_label, epoch, format_time};
+                let c = &state.clock_app;
+                let now = epoch();
+                let elapsed = c.elapsed();
+                let count = if page == 3 {
+                    c.laps.len()
                 } else {
-                    "Timer:hours"
+                    state.timers.len()
+                };
+                let offset = c.offset.min(count.saturating_sub(1) / 5 * 5);
+                let value = match page {
+                    0 => format_time(now, c"%H:%M:%S"),
+                    1 => format!("{:02}:{:02}", c.alarm[0], c.alarm[1]),
+                    2 => duration_label(c.seconds()),
+                    _ => format!(
+                        "{}.{:01}",
+                        duration_label(elapsed.as_secs()),
+                        elapsed.subsec_millis() / 100
+                    ),
+                };
+                let label = match page {
+                    0 => format_time(now, c"%A, %d %B"),
+                    1 => "Alarm  ·  24-hour time".into(),
+                    2 => "Countdown".into(),
+                    _ if c.started.is_some() => "Running".into(),
+                    _ if elapsed.is_zero() => "Ready".into(),
+                    _ => "Paused".into(),
+                };
+                let mut rows = vec![
+                    value,
+                    label,
+                    format!("{} / {}", offset / 5 + 1, count.div_ceil(5).max(1)),
+                    c.message.clone(),
+                ];
+                if page == 3 {
+                    for (i, d) in c.laps.iter().enumerate().rev().skip(offset).take(5) {
+                        rows.push(format!(
+                            "Lap {}|{}.{:02}",
+                            i + 1,
+                            duration_label(d.as_secs()),
+                            d.subsec_millis() / 10
+                        ));
+                    }
+                } else {
+                    for &t in state.timers.iter().skip(offset).take(5) {
+                        rows.push(format!(
+                            "{}|In {}",
+                            format_time(t, c"%a  %H:%M:%S"),
+                            duration_label(t.saturating_sub(now))
+                        ));
+                    }
                 }
+                menu_buffer(
+                    (format!("Clock:{page}"), rows, c.field, raster, 0),
+                    font,
+                    |_| {},
+                )
+            } else {
+                let title = if state.power_action == 15 {
+                    "Power:boot"
+                } else {
+                    "Power:confirm"
+                };
+                menu_buffer(
+                    (title.into(), vec![state.power_title()], 0, raster, 0),
+                    font,
+                    |_| {},
+                )
             };
-            let mut rows = vec![format!("Input: {q}")];
-            if !state.logout_confirm {
-                for t in &state.timers {
-                    let secs = t.saturating_sub(crate::panel::epoch());
-                    rows.push(format!(
-                        "Remaining: {:02}:{:02}:{:02}",
-                        secs / 3600,
-                        secs / 60 % 60,
-                        secs % 60
-                    ));
-                }
-            }
-            let b = menu_buffer((title.into(), rows, 0, raster, 0), font, |_| {});
+            let (sx, sy, sfit) = if state.timer_menu.is_some() {
+                crate::panel::timer_geometry(size.w, size.h)
+            } else {
+                (sx, sy, sfit)
+            };
             let h = if state.logout_confirm { 122. } else { 456. };
             let submenu_src = Some(Rectangle::from_size((640., h).into()));
             let submenu_size =
@@ -209,14 +327,13 @@ pub fn overlays(
     }
     let drawer = crate::panel::Drawer::new(size.w, size.h);
     let fit = drawer.fit;
-    let shell = state.quick_panel.is_some()
-        || state.wireless_menu.is_some()
-        || state.timer_menu.is_some()
-        || state.logout_confirm;
+    let shell =
+        state.quick_panel.is_some() || state.wireless_menu.is_some() || state.logout_confirm;
     if let (true, Some(font)) = (shell, font) {
         let i = state.quick_panel.unwrap_or(99);
         let status = state.battery.clone();
         let key = PanelKey {
+            sharing: state.share.active(),
             muted: my_wm::controls::muted(),
             radios: std::array::from_fn(|j| {
                 (
@@ -232,6 +349,7 @@ pub fn overlays(
             selected: i,
             status: status.clone(),
             values: state.panel_values,
+            players: (state.media_index(), state.media_players.len()),
             media: state.media.as_ref().map(|m| {
                 (
                     m.bus.clone(),
@@ -255,12 +373,15 @@ pub fn overlays(
                 &crate::panel::ROWS,
                 &status,
                 &key.radios,
+                key.sharing,
+                key.players,
                 state.panel_values,
                 i,
                 font,
                 raster,
                 state.media.as_ref().map(|m| {
                     (
+                        m.bus.as_str(),
                         m.title.as_str(),
                         m.artist.as_str(),
                         m.playing,
@@ -270,13 +391,13 @@ pub fn overlays(
                     )
                 }),
             );
-            let buffer = MemoryRenderBuffer::from_slice(
-                pix.data(),
-                smithay::backend::allocator::Fourcc::Abgr8888,
-                (pix.width() as i32, pix.height() as i32),
-                raster as i32,
-                Transform::Normal,
-                None,
+            let buffer = update_pixels(
+                cache
+                    .take()
+                    .filter(|(old, _)| old.raster == raster)
+                    .map(|(_, b)| b),
+                pix,
+                raster,
             );
             *cache = Some((key, buffer.clone()));
             buffer
@@ -286,8 +407,16 @@ pub fn overlays(
             (drawer.right * scale, drawer.top * scale),
             &buffer,
             None,
-            Some(Rectangle::from_size((400., 456.).into())),
-            Some(((400. * fit).round() as i32, (456. * fit).round() as i32).into()),
+            Some(Rectangle::from_size(
+                (400., my_wm::ui::PANEL_HEIGHT as f64).into(),
+            )),
+            Some(
+                (
+                    (400. * fit).round() as i32,
+                    (my_wm::ui::PANEL_HEIGHT as f64 * fit).round() as i32,
+                )
+                    .into(),
+            ),
             Kind::Unspecified,
         ) {
             overlays.push(e);
@@ -295,104 +424,118 @@ pub fn overlays(
     }
 
     if !shell {
-        REGIONS.with(|c| *c.borrow_mut() = Default::default());
+        state.history_cache = Default::default();
     }
     if let (true, Some(font)) = (shell, font) {
-        let h = drawer.history_height;
-        let n = ((h - 54) / 54) as usize;
-        let offset = state.history_offset;
-        let mut images = Vec::new();
-        let rows: Vec<(String, String)> = if state.history_notifications {
-            state
-                .notices
-                .as_ref()
-                .map(|svc| {
-                    svc.search_visible(offset, n, true, "")
-                        .1
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (id, a, b, _))| {
-                            if let Some(slot) = svc.image(id).and_then(|v| preview(&v)) {
-                                images.push((i, slot));
-                            }
-                            (a, b)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            state
-                .clipboard
-                .history
-                .iter()
-                .enumerate()
-                .skip(offset)
-                .take(n)
-                .map(|(i, b)| {
-                    if state.clipboard.is_image(i) {
-                        if let Some(slot) = preview(b) {
-                            images.push((i - offset, slot));
+        let mut regions = Vec::new();
+        let slot = state
+            .current_clipboard
+            .as_ref()
+            .filter(|(_, image)| *image)
+            .and_then(|(bytes, _)| preview(bytes));
+        let img = slot.as_ref().and_then(|s| s.get()).and_then(|v| v.as_ref());
+        let clip = region(
+            4,
+            (
+                vec![(state.clipboard_generation.to_string(), String::new())],
+                img.is_some(),
+                raster,
+                my_wm::ui::CLIP_HEIGHT,
+            ),
+            |_| {
+                let label = state
+                    .current_clipboard
+                    .as_ref()
+                    .map(|(b, image)| {
+                        if *image {
+                            format!("Image · {} KB", b.len() / 1024)
+                        } else {
+                            String::from_utf8_lossy(&b[..b.len().min(1024)]).into_owned()
                         }
-                        (
-                            format!("Image   ·   {} KB", b.len() / 1024),
-                            "Click to copy image".into(),
-                        )
-                    } else {
-                        (
-                            String::from_utf8_lossy(&b[..b.len().min(256)]).into_owned(),
-                            "Text".into(),
-                        )
-                    }
-                })
-                .collect()
-        };
-        let notifications = state.history_notifications;
-        let ids = images
-            .iter()
-            .map(|(i, slot)| (*i, std::sync::Arc::as_ptr(slot) as usize))
-            .collect::<Vec<_>>();
-        thread_local! {static LAST_IMAGES:std::cell::RefCell<Vec<(usize,usize)>>=const{std::cell::RefCell::new(vec![])};}
-        LAST_IMAGES.with(|last| {
-            if *last.borrow() != ids {
-                REGIONS.with(|c| c.borrow_mut()[0] = None);
-                *last.borrow_mut() = ids;
+                    })
+                    .unwrap_or_default();
+                my_wm::ui::clipboard_section(font, raster, &label, img)
+            },
+        );
+        regions.push((
+            clip,
+            drawer.right,
+            my_wm::ui::PANEL_HEIGHT as f64 * fit,
+            my_wm::ui::CLIP_HEIGHT as f64,
+            400.,
+            fit,
+        ));
+        for expanded in [false, true] {
+            let notifications = !expanded || state.history_notifications;
+            if expanded && !state.history_expanded {
+                continue;
             }
-        });
-        let history = region(0, (rows, notifications, raster, h), |k| {
-            let mut pix = my_wm::ui::history_panel(font, raster, h, notifications, &k.0);
-            for (i, slot) in &images {
-                if let Some(Some(img)) = slot.get() {
-                    let f = 48. * raster as f32 / img.width() as f32;
-                    pix.draw_pixmap(
-                        0,
-                        0,
-                        img.as_ref(),
-                        &tiny_skia::PixmapPaint {
-                            quality: tiny_skia::FilterQuality::Bilinear,
-                            ..Default::default()
-                        },
-                        tiny_skia::Transform::from_scale(f, f).post_translate(
-                            (if notifications { 304. } else { 330. }) * raster as f32,
-                            (57 + 54 * i) as f32 * raster as f32,
-                        ),
-                        None,
-                    );
-                }
-            }
-            pix
-        });
-        let mut regions = vec![(history, drawer.right, 456. * fit, h as f64)];
-        if state.settings_menu.is_none() && !state.submenu_open() {
+            let view_geom = crate::panel::HistoryView::new(size.w, size.h, expanded);
+            let h = view_geom.height;
+            let offset = if expanded == state.history_expanded {
+                state.history_position()
+            } else {
+                0
+            };
+            let layout = state.history_layout(expanded);
+            let total = layout.total;
+            let view = h.saturating_sub(my_wm::ui::history_header(expanded)) as usize;
+            let offset = offset.min(total.saturating_sub(view));
+            let first = layout.ends.partition_point(|&end| end <= offset);
+            let end = (layout.ends.partition_point(|&end| end < offset + view) + 1)
+                .min(layout.rows.len());
+            let top = if first == 0 {
+                0
+            } else {
+                layout.ends[first - 1]
+            };
+            let mut key_rows: Vec<_> = layout.rows[first..end]
+                .iter()
+                .map(|(_, a, b, _)| (a.clone(), b.clone()))
+                .collect();
+            let query = if expanded {
+                state.dialog_query.as_str()
+            } else {
+                ""
+            };
+            key_rows.push((
+                format!("{offset}/{top}/{total}/{}", view_geom.width),
+                query.to_owned(),
+            ));
+            let history = region(
+                if expanded { 3 } else { 0 },
+                (key_rows, notifications, raster, h),
+                |k| {
+                    my_wm::ui::history_panel(
+                        view_geom.width,
+                        font,
+                        raster,
+                        h,
+                        notifications,
+                        &k.0[..k.0.len() - 1],
+                        query,
+                        offset,
+                        expanded,
+                        top,
+                        total,
+                    )
+                },
+            );
+            regions.push((
+                history,
+                view_geom.x,
+                view_geom.y,
+                h as f64,
+                view_geom.width as f64,
+                view_geom.fit,
+            ));
+        }
+        if !state.history_expanded && state.settings_menu.is_none() && !state.submenu_open() {
             let time = crate::panel::clock();
             let clock = region(1, (vec![(time, String::new())], false, raster, 64), |k| {
                 my_wm::ui::header(font, raster, &[k.0[0].0.clone()], true)
             });
-            if !state
-                .osd
-                .is_some_and(|(_, _, until)| until > std::time::Instant::now())
-            {
-                regions.push((clock, size.w as f64 / 2. - 200. * fit, 0., 64.));
-            }
+            regions.push((clock, size.w as f64 / 2. - 200. * fit, 0., 64., 400., fit));
             let names = state
                 .running_windows()
                 .into_iter()
@@ -406,16 +549,16 @@ pub fn overlays(
                     false,
                 )
             });
-            regions.push((running, 0., 0., 64.));
+            regions.push((running, 0., 0., 64., 400., fit));
         }
-        for (buf, x, y, height) in regions {
+        for (buf, x, y, height, width, fit) in regions {
             if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 (x * scale, y * scale),
                 &buf,
                 None,
-                Some(Rectangle::from_size((400., height).into())),
-                Some(((400. * fit).round() as i32, (height * fit).ceil() as i32).into()),
+                Some(Rectangle::from_size((width, height).into())),
+                Some(((width * fit).round() as i32, (height * fit).ceil() as i32).into()),
                 Kind::Unspecified,
             ) {
                 overlays.push(e);
@@ -424,7 +567,30 @@ pub fn overlays(
     }
     if let (Some(i), Some(font)) = (state.settings_menu, font) {
         let fit = drawer.settings_fit;
-        let rows = state.settings_rows();
+        let dest = ((960. * fit).round() as i32, (620. * fit).round() as i32);
+        let raster = (dest.0 as f64 * scale).round() as u32;
+        let pixel_h = (dest.1 as f64 * scale).round() as u32;
+        let mut rows = state.settings_rows();
+        if let Some(start) = state.mode_list.filter(|_| i == 18) {
+            if let Some(o) = state.space.outputs().next() {
+                while rows.len() < 21 {
+                    rows.push(String::new());
+                }
+                for m in o.modes().iter().skip(start).take(5) {
+                    rows.push(format!(
+                        "mode:{}{} × {}   {:.2} Hz",
+                        if Some(*m) == o.current_mode() {
+                            "• "
+                        } else {
+                            ""
+                        },
+                        m.size.w,
+                        m.size.h,
+                        m.refresh as f64 / 1000.
+                    ));
+                }
+            }
+        }
         let buffer = SETTINGS_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
             if let Some(((prev, j, r), buf)) = cache.as_ref() {
@@ -432,15 +598,8 @@ pub fn overlays(
                     return buf.clone();
                 }
             }
-            let pix = my_wm::ui::settings(&rows, i, font, raster);
-            let buffer = MemoryRenderBuffer::from_slice(
-                pix.data(),
-                smithay::backend::allocator::Fourcc::Abgr8888,
-                (pix.width() as i32, pix.height() as i32),
-                raster as i32,
-                Transform::Normal,
-                None,
-            );
+            let pix = my_wm::ui::settings(&rows, i, font, raster, pixel_h);
+            let buffer = update_pixels(cache.take().map(|(_, buf)| buf), pix, 1);
             *cache = Some(((rows, i, raster), buffer.clone()));
             buffer
         });
@@ -449,8 +608,8 @@ pub fn overlays(
             (drawer.settings_x * scale, drawer.settings_y * scale),
             &buffer,
             None,
-            Some(Rectangle::from_size((960., 620.).into())),
-            Some(((960. * fit).round() as i32, (620. * fit).round() as i32).into()),
+            Some(Rectangle::from_size((raster as f64, pixel_h as f64).into())),
+            Some(dest.into()),
             Kind::Unspecified,
         ) {
             overlays.push(e);
@@ -714,6 +873,7 @@ pub fn overlays(
     }
     if let Some((kind, value, until)) = state.osd {
         if std::time::Instant::now() < until {
+            let raster = scale.ceil() as u32;
             let buffer = OSD_CACHE.with(|cache| {
                 let mut cache = cache.borrow_mut();
                 let key = (kind, value, raster, my_wm::controls::muted());
@@ -736,7 +896,10 @@ pub fn overlays(
             });
             if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
-                (((size.w - 240) / 2) as f64 * scale, 12. * scale),
+                (
+                    ((size.w - 240) / 2) as f64 * scale,
+                    (size.h - 48).max(0) as f64 * scale,
+                ),
                 &buffer,
                 None,
                 None,
@@ -899,6 +1062,41 @@ pub fn overlays(
             }
         }
     }
+    state.share.choose(state.window_order.iter().rev().cloned());
+    if !state.locked {
+        if let Some(mode) = output.current_mode() {
+            state.share.auto_start(mode.size, scale);
+        }
+    }
+    let prompt = state.share.prompt();
+    thread_local! {static NOTICE:std::cell::RefCell<Option<(String,u32,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};}
+    if let (Some(font), Some(prompt)) = (font.as_ref(), prompt) {
+        let (x, y) = crate::cast::origin(size);
+        let b = NOTICE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if let Some((app, r, b)) = cache.as_ref() {
+                if app == &prompt && *r == raster {
+                    return b.clone();
+                }
+            }
+            let b = pixels(my_wm::ui::share_notice(font, raster, &prompt), raster);
+            *cache = Some((prompt, raster, b.clone()));
+            b
+        });
+        if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            (x * scale, y * scale),
+            &b,
+            None,
+            None,
+            None,
+            Kind::Unspecified,
+        ) {
+            overlays.insert(0, e);
+        }
+    } else {
+        NOTICE.with(|c| *c.borrow_mut() = None);
+    }
     if cursor
         && !state.screenshot
         && (state.selecting
@@ -908,7 +1106,7 @@ pub fn overlays(
                         < std::time::Duration::from_secs(state.input_config.cursor_hide_seconds)
             }))
     {
-        let buffer = cursor_buffer(raster);
+        let buffer = cursor_buffer(scale.ceil() as u32);
         let pos = state
             .selection_pointer
             .filter(|_| state.selecting)
@@ -943,6 +1141,34 @@ pub fn overlays(
     }
     overlays
 }
+// Read one strip at a time. A single 4K RGBA transfer otherwise pins
+// another 32 MiB on the GPU in addition to the scanout buffers.
+pub fn read_pixels(
+    renderer: &mut GlesRenderer,
+    framebuffer: &GlesTarget<'_>,
+    region: Rectangle<i32, Physical>,
+    native: bool,
+) -> Result<(Vec<u8>, bool), Box<dyn std::error::Error>> {
+    let mut rgba = Vec::with_capacity(region.size.w as usize * region.size.h as usize * 4);
+    let mut flipped = false;
+    let rows = (524288 / region.size.w.max(1)).max(1);
+    for y in (0..region.size.h).step_by(rows as usize) {
+        let part = Rectangle::new(
+            (region.loc.x, region.loc.y + y).into(),
+            (region.size.w, rows.min(region.size.h - y)).into(),
+        );
+        let mapping = renderer.copy_framebuffer(
+            framebuffer,
+            part,
+            smithay::backend::allocator::Fourcc::Abgr8888,
+        )?;
+        flipped = mapping.flipped() ^ native;
+        rgba.extend_from_slice(renderer.map_texture(&mapping)?);
+        drop(mapping);
+        renderer.cleanup_texture_cache()?;
+    }
+    Ok((rgba, flipped))
+}
 pub fn capture(
     state: &mut MyWm,
     renderer: &mut GlesRenderer,
@@ -954,15 +1180,11 @@ pub fn capture(
     if state.selecting && state.frozen.is_none() {
         let result = (|| -> Result<_, Box<dyn std::error::Error>> {
             let size = backend_size_for_capture;
-            let mapping = renderer.copy_framebuffer(
-                framebuffer,
-                Rectangle::from_size((size.w, size.h).into()),
-                smithay::backend::allocator::Fourcc::Abgr8888,
-            )?;
-            let flipped = mapping.flipped() ^ native;
-            let bytes = renderer.map_texture(&mapping)?;
-            let rgba =
-                my_wm::capture::normalize_rgba(bytes, size.w as u32, size.h as u32, flipped)?;
+            let (mut rgba, flipped) =
+                read_pixels(renderer, framebuffer, Rectangle::from_size(size), native)?;
+            if flipped {
+                rgba = my_wm::capture::normalize_rgba(&rgba, size.w as u32, size.h as u32, true)?;
+            }
             eprintln!("Frozen screenshot: {}x{}", size.w, size.h);
             let buffer = MemoryRenderBuffer::from_slice(
                 &rgba,
@@ -1010,7 +1232,8 @@ pub fn capture(
                     copies: 1,
                 }
             } else {
-                let mapping = renderer.copy_framebuffer(
+                let (rgba, flipped) = read_pixels(
+                    renderer,
                     framebuffer,
                     Rectangle::new(
                         (
@@ -1024,10 +1247,8 @@ pub fn capture(
                             .into(),
                         (w as i32, h as i32).into(),
                     ),
-                    smithay::backend::allocator::Fourcc::Abgr8888,
+                    native,
                 )?;
-                let flipped = mapping.flipped() ^ native;
-                let rgba = renderer.map_texture(&mapping)?.to_vec();
                 my_wm::capture::Frame {
                     rgba,
                     width: w,
@@ -1133,6 +1354,9 @@ pub fn lock_overlay(
         return elements;
     };
     SUBMENU.with(|c| *c.borrow_mut() = None);
+    LAUNCHER_CACHE.with(|c| *c.borrow_mut() = None);
+    SETTINGS_CACHE.with(|c| *c.borrow_mut() = None);
+    PANEL_CACHE.with(|c| *c.borrow_mut() = None);
     REGIONS.with(|c| *c.borrow_mut() = Default::default());
     let buffer = LOCK_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
@@ -1251,7 +1475,7 @@ pub fn drawer_open(state: &MyWm) -> bool {
 }
 
 type RegionKey = (Vec<(String, String)>, bool, u32, u32);
-thread_local! {static REGIONS:std::cell::RefCell<[Option<(RegionKey,MemoryRenderBuffer)>;3]>=Default::default();}
+thread_local! {static REGIONS:std::cell::RefCell<[Option<(RegionKey,MemoryRenderBuffer)>;5]>=Default::default();}
 fn region(
     index: usize,
     key: RegionKey,
@@ -1264,7 +1488,14 @@ fn region(
                 return b.clone();
             }
         }
-        let buf = pixels(draw(&key), key.2);
+        let buf = update_pixels(
+            slots[index]
+                .take()
+                .filter(|(prev, _)| prev.2 == key.2)
+                .map(|(_, b)| b),
+            draw(&key),
+            key.2,
+        );
         slots[index] = Some((key, buf.clone()));
         buf
     })

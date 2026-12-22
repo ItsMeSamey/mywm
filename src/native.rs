@@ -1,4 +1,4 @@
-//! Single-output DRM/GBM backend. Session ownership is managed by libseat.
+//! Single-output DRM/GBM backend. Session ownership is managed by systemd-logind.
 use crate::{CalloopData, MyWm};
 use smithay::{
     backend::{
@@ -12,18 +12,16 @@ use smithay::{
             DrmDevice, DrmDeviceFd, DrmEvent,
         },
         egl::{EGLContext, EGLDisplay},
-        libinput::{LibinputInputBackend, LibinputSessionInterface},
+        libinput::LibinputInputBackend,
         renderer::{
             element::surface::WaylandSurfaceRenderElement, gles::GlesRenderer, Bind, ImportDma,
         },
-        session::{libseat::LibSeatSession, Event as SessionEvent, Session},
     },
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
         calloop::EventLoop,
         drm::control::{connector, Device, ModeTypeFlags},
         input::Libinput,
-        rustix::fs::OFlags,
     },
     utils::{DeviceFd, Transform},
 };
@@ -69,6 +67,61 @@ fn backdrop_samples_stay_inside_edge_texels() {
         assert_eq!(r.loc.y + r.size.h, h as f64 - 0.5);
     }
 }
+// Render only the approved surface tree. Cropping the output could disclose
+// overlapping windows, notifications or the lock screen.
+fn capture_window(
+    renderer: &mut GlesRenderer,
+    share: &mut crate::cast::Share,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use smithay::backend::renderer::{
+        element::{surface::render_elements_from_surface_tree, Kind},
+        utils::draw_render_elements,
+        Frame, Offscreen, Renderer,
+    };
+    let window = share.window().ok_or("missing window")?;
+    let g = window.geometry();
+    let size = share.size().ok_or("missing size")?;
+    if g.size.is_empty() {
+        return Err("unmapped".into());
+    }
+    let scale = (size.w as f64 / g.size.w as f64).min(size.h as f64 / g.size.h as f64);
+    let pos = g.loc.to_physical_precise_round::<f64, i32>(scale);
+    let origin = (
+        (size.w - (g.size.w as f64 * scale).round() as i32) / 2 - pos.x,
+        (size.h - (g.size.h as f64 * scale).round() as i32) / 2 - pos.y,
+    );
+    let elements = render_elements_from_surface_tree::<
+        GlesRenderer,
+        WaylandSurfaceRenderElement<GlesRenderer>,
+    >(
+        renderer,
+        window.toplevel().ok_or("closed")?.wl_surface(),
+        origin,
+        scale,
+        1.,
+        Kind::Unspecified,
+    );
+    if elements.is_empty() {
+        return Err("no surface".into());
+    }
+    if share.texture.is_none() {
+        share.texture = Some(renderer.create_buffer(Fourcc::Abgr8888, (size.w, size.h).into())?);
+    }
+    let mut target = renderer.bind(share.texture.as_mut().unwrap())?;
+    let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+    let rect = smithay::utils::Rectangle::from_size(size);
+    frame.clear([0., 0., 0., 1.].into(), &[rect])?;
+    draw_render_elements::<GlesRenderer, _, _>(&mut frame, scale, &elements, &[rect])?;
+    frame.finish()?.wait()?;
+    let (bytes, flipped) = crate::render::read_pixels(renderer, &target, rect, true)?;
+    drop(target);
+    if flipped {
+        return Err("unsupported orientation".into());
+    }
+    share.send(&bytes);
+    Ok(())
+}
+
 fn backdrop(
     renderer: &mut GlesRenderer,
     output: &Output,
@@ -168,6 +221,7 @@ type SceneKey = Vec<(
 )>;
 struct Native {
     scene_key: SceneKey,
+    ui_scene: SceneKey,
     frost: Vec<TextureShaderElement>,
     regions: Vec<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
     blur: Option<GlesTexProgram>,
@@ -186,6 +240,7 @@ struct Native {
     renderer: GlesRenderer,
     output: Output,
     modes: Vec<smithay::reexports::drm::control::Mode>,
+    composite_clients: bool,
     direct: bool,
     pending: bool,
     active: bool,
@@ -234,6 +289,11 @@ impl Native {
         state.space.refresh();
         state.retile();
         state.check_idle();
+        let cast_size = self.output.current_mode().unwrap().size;
+        if state.locked || self.font.is_none() || state.selecting && !state.share.active() {
+            state.share.stop();
+        }
+
         for (buffer, notifier) in state.dmabuf_imports.drain(..) {
             if self.renderer.import_dmabuf(&buffer, None).is_ok() {
                 let _ = notifier.successful::<MyWm>();
@@ -253,7 +313,7 @@ impl Native {
                 .is_some_and(|(_, _, until)| until > std::time::Instant::now())
             {
                 regions.push(smithay::utils::Rectangle::new(
-                    ((size.w - 240) / 2, 12).into(),
+                    ((size.w - 240) / 2, (size.h - 48).max(0)).into(),
                     (240, 36).into(),
                 ));
             }
@@ -427,15 +487,73 @@ impl Native {
             );
             elements.splice(0..0, ui.into_iter().map(NativeElement::Memory));
         }
-        let flags = if state.screenshot || (state.selecting && state.frozen.is_none()) {
+        if state
+            .share
+            .window()
+            .is_some_and(|w| !state.window_order.contains(w) || w.geometry().size.is_empty())
+        {
+            state.share.stop();
+        }
+        // Repaint every swapchain slot from the same UI revision. Cursor motion
+        // alone can still use the hardware cursor and incremental damage.
+        use smithay::backend::renderer::element::{Element, Kind};
+        let ui_scene: SceneKey = elements
+            .iter()
+            .filter_map(|element| {
+                let NativeElement::Memory(e) = element else {
+                    return None;
+                };
+                (e.kind() != Kind::Cursor)
+                    .then(|| (e.id().clone(), e.current_commit(), e.geometry(scale.into())))
+            })
+            .collect();
+        if ui_scene != self.ui_scene
+            || state.screenshot
+            || (state.selecting && state.frozen.is_none())
+        {
+            self.surface.reset_buffer_ages();
+            self.ui_scene = ui_scene;
+        }
+        let window_cast = state.share.window().is_some();
+        let flags = if (state.share.active() && !window_cast)
+            || state.screenshot
+            || (state.selecting && state.frozen.is_none())
+        {
             FrameFlags::empty()
+        } else if self.composite_clients {
+            FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
         } else {
             FrameFlags::DEFAULT
         };
         let result =
             self.surface
                 .render_frame(&mut self.renderer, &elements, [0., 0., 0., 1.], flags)?;
-        if result.needs_sync() || state.screenshot || (state.selecting && state.frozen.is_none()) {
+        let due = !state.locked && state.share.tick(cast_size, window_cast || !result.is_empty);
+        if due && window_cast {
+            if let Some(w) = state
+                .share
+                .window()
+                .filter(|w| state.space.element_location(w).is_none())
+            {
+                w.send_frame(
+                    &self.output,
+                    state.start_time.elapsed(),
+                    Some(Duration::ZERO),
+                    |_, _| Some(self.output.clone()),
+                );
+            }
+            if let Err(e) = capture_window(&mut self.renderer, &mut state.share) {
+                eprintln!("Window sharing stopped: {e}");
+                state.share.stop();
+            }
+        }
+        let casting = due && !window_cast;
+        // Complete composition before handing a rendered buffer to KMS.
+        if !result.is_empty
+            || casting
+            || state.screenshot
+            || (state.selecting && state.frozen.is_none())
+        {
             if let PrimaryPlaneElement::Swapchain(ref primary) = result.primary_element {
                 primary.sync.wait()?;
             }
@@ -445,11 +563,24 @@ impl Native {
             eprintln!("Direct scanout: {direct}");
             self.direct = direct;
         }
-        if !state.locked && (state.screenshot || (state.selecting && state.frozen.is_none())) {
+        if !state.locked
+            && (casting || state.screenshot || (state.selecting && state.frozen.is_none()))
+        {
             if let PrimaryPlaneElement::Swapchain(ref primary) = result.primary_element {
                 use smithay::backend::allocator::dmabuf::AsDmabuf;
                 let mut buffer = primary.buffer().export()?;
                 let target = self.renderer.bind(&mut buffer)?;
+                if casting {
+                    match crate::render::read_pixels(
+                        &mut self.renderer,
+                        &target,
+                        smithay::utils::Rectangle::from_size(cast_size),
+                        true,
+                    ) {
+                        Ok((bytes, false)) => state.share.send(&bytes),
+                        _ => state.share.stop(),
+                    }
+                }
                 crate::render::capture(
                     state,
                     &mut self.renderer,
@@ -501,11 +632,8 @@ pub fn init(
     let profile = std::env::var("GPU_PRIMARY").unwrap_or_else(|_| "nvidia".into());
     let cards = my_wm::gpu::discover(std::path::Path::new("/sys/class/drm"))?;
     let card = my_wm::gpu::choose(&cards, &profile).ok_or("no connected GPU")?;
-    let (mut session, session_notifier) = LibSeatSession::new()?;
-    let fd = session.open(
-        &card.path,
-        OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY,
-    )?;
+    let (session, session_notifier) = crate::logind::Session::new(&card.path)?;
+    let fd = session.card()?;
     let fd = DrmDeviceFd::new(DeviceFd::from(fd));
     let (mut drm, notifier) = DrmDevice::new(fd.clone(), false)?;
     let resources = drm.resource_handles()?;
@@ -527,6 +655,14 @@ pub fn init(
         .flat_map(|e| resources.filter_crtcs(e.possible_crtcs()))
         .next()
         .ok_or("no compatible CRTC")?;
+    use smithay::wayland::drm_syncobj::{supports_syncobj_eventfd, DrmSyncobjState};
+    if supports_syncobj_eventfd(&fd) {
+        data.state.syncobj = Some(DrmSyncobjState::new::<MyWm>(
+            &data.display_handle,
+            fd.clone(),
+        ));
+        eprintln!("DRM explicit sync enabled");
+    }
     let gbm = GbmDevice::new(fd)?;
     // SAFETY: GBM device remains alive through the allocator and EGL display.
     let display = unsafe { EGLDisplay::new(gbm.clone())? };
@@ -600,10 +736,14 @@ pub fn init(
         output.add_mode(Mode::from(*m));
     }
     data.state.space.map_output(&output, (0, 0));
-    data.state.dmabuf_state.create_global::<MyWm>(
-        &data.display_handle,
+    let feedback = smithay::wayland::dmabuf::DmabufFeedbackBuilder::new(
+        drm.device_id(),
         renderer.dmabuf_formats().iter().copied(),
-    );
+    )
+    .build()?;
+    data.state
+        .dmabuf_state
+        .create_global_with_default_feedback::<MyWm>(&data.display_handle, &feedback);
     let cursor_size = drm.cursor_size();
     let surface = DrmCompositor::new(
         &output,
@@ -621,6 +761,7 @@ pub fn init(
     )?;
     let native = Rc::new(RefCell::new(Native {
         scene_key: vec![],
+        ui_scene: vec![],
         frost: vec![],
         regions: vec![],
         backdrop: None,
@@ -633,6 +774,7 @@ pub fn init(
         renderer,
         output,
         modes: connector.modes().to_vec(),
+        composite_clients: profile == "nvidia",
         direct: false,
         pending: false,
         active: true,
@@ -679,10 +821,9 @@ pub fn init(
             DrmEvent::Error(e) => eprintln!("DRM event: {e}"),
         })
         .map_err(|e| e.error)?;
-    let mut input =
-        Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.clone().into());
+    let mut input = Libinput::new_with_udev(session.clone());
     input
-        .udev_assign_seat(&session.seat())
+        .udev_assign_seat(&session.seat)
         .map_err(|_| "libinput seat assignment failed")?;
     event_loop
         .handle()
@@ -690,6 +831,7 @@ pub fn init(
             let n = native.clone();
             let mut devices: Vec<smithay::reexports::input::Device> = Vec::new();
             let mut applied = None;
+            let mut last_leds = None;
             move |event, _, data| {
                 use smithay::backend::input::InputEvent;
                 match &event {
@@ -701,6 +843,17 @@ pub fn init(
                     _ => {}
                 }
                 data.state.process_input_event(event);
+                let leds = data.state.seat.get_keyboard().unwrap().led_state();
+                if applied.is_none() || last_leds != Some(leds) {
+                    for device in &mut devices {
+                        if device
+                            .has_capability(smithay::reexports::input::DeviceCapability::Keyboard)
+                        {
+                            device.led_update(leds.into());
+                        }
+                    }
+                    last_leds = Some(leds);
+                }
                 let cfg = &data.state.input_config;
                 if applied.as_ref() != Some(cfg) {
                     for device in &mut devices {
@@ -719,9 +872,14 @@ pub fn init(
         .handle()
         .insert_source(session_notifier, move |event, _, data| {
             let mut n = n.borrow_mut();
+            use crate::logind::Event;
+            use smithay::reexports::calloop::channel::Event as Channel;
             match event {
-                SessionEvent::PauseSession => {
+                Channel::Closed | Channel::Msg(Event::Removed) => data.state.loop_signal.stop(),
+                Channel::Msg(Event::Pause(ack)) => {
+                    data.state.share.stop();
                     data.state.held_control = None;
+                    data.state.cancel_text_repeat();
                     data.state.drag = None;
                     data.state.panel_drag = None;
                     n.backdrop = None;
@@ -730,8 +888,11 @@ pub fn init(
                     n.pending = false;
                     input.suspend();
                     n.drm.pause();
+                    if ack {
+                        session.paused();
+                    }
                 }
-                SessionEvent::ActivateSession => {
+                Channel::Msg(Event::Resume) => {
                     if n.drm.activate(false).is_ok() {
                         let _ = input.resume();
                         let _ = n.surface.reset_state();
@@ -774,6 +935,8 @@ pub fn init(
                         deadline
                             .saturating_duration_since(std::time::Instant::now())
                             .clamp(Duration::from_millis(1), Duration::from_millis(25))
+                    } else if data.state.share.active() {
+                        Duration::from_millis(16)
                     } else if data.state.capture_flash.is_some() {
                         Duration::from_millis(16)
                     } else {

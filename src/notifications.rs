@@ -8,6 +8,7 @@ use zbus::{blocking::Connection, fdo, zvariant::OwnedValue};
 #[derive(Clone)]
 pub struct NotificationService {
     state: Arc<Mutex<Notifications>>,
+    revision: Arc<std::sync::atomic::AtomicU64>,
     writer: Arc<storage::SnapshotWriter<Notifications>>,
 }
 impl NotificationService {
@@ -16,10 +17,26 @@ impl NotificationService {
         state.prune();
         Ok(Self {
             state: Arc::new(Mutex::new(state)),
+            revision: Default::default(),
             writer: Arc::new(storage::SnapshotWriter::start(move || {
                 move |n: &Notifications| storage::save(&path, n)
             })),
         })
+    }
+    pub fn set_limit(&self, limit: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.limit = Some(limit);
+        state.prune();
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.writer.submit(&state);
+    }
+    pub fn remove_history(&self, id: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.history.retain(|n| n.id != id);
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.writer.submit(&state);
     }
     pub fn visible(
         &self,
@@ -64,14 +81,7 @@ impl NotificationService {
             .filter(|(n, _)| matches(n))
             .skip(offset)
             .take(limit)
-            .map(|(n, a)| {
-                (
-                    n.id,
-                    n.title.chars().take(120).collect(),
-                    n.body.chars().take(160).collect(),
-                    a,
-                )
-            })
+            .map(|(n, a)| (n.id, n.title.clone(), n.body.clone(), a))
             .collect();
         (total, rows)
     }
@@ -79,6 +89,8 @@ impl NotificationService {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = state.clone();
         next.push(title.into(), body.into());
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.writer.submit(&next);
         *state = next;
         Ok(())
@@ -91,6 +103,9 @@ impl NotificationService {
             .find(|n| n.id == id)?
             .image
             .clone()
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::Acquire)
     }
     pub fn active_count(&self) -> usize {
         self.state.try_lock().map_or(0, |s| s.active.len())
@@ -120,11 +135,46 @@ impl NotificationService {
         if !next.dismiss(id) {
             return Ok(false);
         }
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.writer.submit(&next);
         *state = next;
         Ok(true)
     }
+    fn expire(&self, now: std::time::SystemTime) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ids: Vec<_> = state
+            .active
+            .iter()
+            .filter(|n| n.expires.is_some_and(|t| t <= now))
+            .map(|n| n.id)
+            .collect();
+        if !ids.is_empty() {
+            for id in ids {
+                state.dismiss(id);
+            }
+            self.revision
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.writer.submit(&state);
+        }
+    }
     pub fn serve(self) -> zbus::Result<Connection> {
+        self.expire(std::time::SystemTime::now());
+        let weak = Arc::downgrade(&self.state);
+        let revision = self.revision.clone();
+        let writer = Arc::downgrade(&self.writer);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let (Some(state), Some(writer)) = (weak.upgrade(), writer.upgrade()) else {
+                break;
+            };
+            Self {
+                state,
+                writer,
+                revision: revision.clone(),
+            }
+            .expire(std::time::SystemTime::now());
+        });
         zbus::blocking::connection::Builder::session()?
             .name("org.freedesktop.Notifications")?
             .serve_at("/org/freedesktop/Notifications", self)?
@@ -151,7 +201,7 @@ impl NotificationService {
         hints: std::collections::HashMap<String, OwnedValue>,
         expire_timeout: i32,
     ) -> fdo::Result<u32> {
-        let _ = (actions, expire_timeout);
+        let _ = actions;
         let image = notification_image(&app_icon, &hints).map(Arc::new);
         let mut state = self
             .state
@@ -181,7 +231,18 @@ impl NotificationService {
             }
             id
         };
+        if let Some(n) = next.active.iter_mut().find(|n| n.id == u64::from(id)) {
+            n.expires = match expire_timeout {
+                0 => None,
+                t => Some(
+                    std::time::SystemTime::now()
+                        + std::time::Duration::from_millis(if t < 0 { 8000 } else { t as u64 }),
+                ),
+            };
+        }
         next.prune();
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.writer.submit(&next);
         *state = next;
         Ok(id)
@@ -293,4 +354,26 @@ fn notification_image_stride() {
     let pix = tiny_skia::Pixmap::decode_png(&png).unwrap();
     assert_eq!(pix.data(), [255, 0, 0, 255, 0, 255, 0, 255]);
     assert!(inline_png((2, 2, 4, true, 8, 4, vec![0; 8])).is_none());
+}
+
+#[test]
+fn timed_notice_moves_to_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = NotificationService::new(dir.path().join("n")).unwrap();
+    for timeout in [100, 0] {
+        n.notify(
+            "Demo".into(),
+            0,
+            String::new(),
+            "Title".into(),
+            "Body".into(),
+            vec![],
+            Default::default(),
+            timeout,
+        )
+        .unwrap();
+    }
+    n.expire(std::time::SystemTime::now() + std::time::Duration::from_secs(1));
+    assert_eq!(n.active_count(), 1);
+    assert_eq!(n.snapshot().history.len(), 1);
 }

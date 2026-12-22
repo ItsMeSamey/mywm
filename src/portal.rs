@@ -13,7 +13,7 @@ fn setting(namespace: &str, key: &str) -> Option<OwnedValue> {
 }
 #[zbus::interface(name = "org.freedesktop.impl.portal.Settings")]
 impl Settings {
-    #[zbus(property)]
+    #[zbus(property, name = "version")]
     fn version(&self) -> u32 {
         2
     }
@@ -40,10 +40,11 @@ impl Settings {
         }
     }
 }
-pub fn serve() -> zbus::Result<zbus::blocking::Connection> {
+pub fn serve(cast: crate::cast::Portal) -> zbus::Result<zbus::blocking::Connection> {
     zbus::blocking::connection::Builder::session()?
         .name("org.freedesktop.impl.portal.desktop.my_wm")?
         .serve_at("/org/freedesktop/portal/desktop", Settings)?
+        .serve_at("/org/freedesktop/portal/desktop", cast)?
         .build()
 }
 

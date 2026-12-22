@@ -143,6 +143,7 @@ fn access_points(
 }
 #[derive(Clone, Debug)]
 pub struct WifiNetwork {
+    pub saved: bool,
     pub ssid: String,
     pub strength: u8,
     pub secured: bool,
@@ -184,6 +185,7 @@ fn wifi_rows(c: &Connection) -> zbus::Result<Vec<WifiNetwork>> {
             active.insert(ap);
         }
     }
+    let profiles = profiles(c).unwrap_or_default();
     let mut rows: Vec<WifiNetwork> = Vec::new();
     for (_, ap, raw, flags, wpa, rsn, strength) in access_points(c)? {
         let Ok(ssid) = String::from_utf8(raw) else {
@@ -191,10 +193,14 @@ fn wifi_rows(c: &Connection) -> zbus::Result<Vec<WifiNetwork>> {
         };
         let secured = flags & 1 != 0 || wpa != 0 || rsn != 0;
         let connected = active.contains(&ap);
+        let saved = profiles
+            .iter()
+            .any(|(_, s)| matches_ssid(s, &ssid) && compatible(s, flags, wpa, rsn));
         if let Some(row) = rows.iter_mut().find(|r| r.ssid == ssid) {
             if connected || (!row.connected && strength > row.strength) {
                 *row = WifiNetwork {
                     ssid,
+                    saved,
                     strength,
                     secured,
                     connected,
@@ -203,6 +209,7 @@ fn wifi_rows(c: &Connection) -> zbus::Result<Vec<WifiNetwork>> {
         } else {
             rows.push(WifiNetwork {
                 ssid,
+                saved,
                 strength,
                 secured,
                 connected,
@@ -261,6 +268,12 @@ fn wifi_settings(
     Ok(s)
 }
 fn saved_profiles(c: &Connection, ssid: &str) -> zbus::Result<Vec<(OwnedObjectPath, Settings)>> {
+    Ok(profiles(c)?
+        .into_iter()
+        .filter(|(_, s)| matches_ssid(s, ssid))
+        .collect())
+}
+fn profiles(c: &Connection) -> zbus::Result<Vec<(OwnedObjectPath, Settings)>> {
     let p = Proxy::new(
         c,
         NM,
@@ -277,9 +290,7 @@ fn saved_profiles(c: &Connection, ssid: &str) -> zbus::Result<Vec<(OwnedObjectPa
             "org.freedesktop.NetworkManager.Settings.Connection",
         )?;
         let settings: Settings = p.call("GetSettings", &())?;
-        if matches_ssid(&settings, ssid) {
-            out.push((path.clone(), settings));
-        }
+        out.push((path.clone(), settings));
     }
     Ok(out)
 }
@@ -381,36 +392,49 @@ pub enum Entry {
     Bluetooth(Device),
 }
 impl Entry {
-    pub fn label(&self) -> String {
+    pub fn row(&self) -> (String, String) {
         match self {
-            Self::Wifi(s) => format!(
-                "{}  ·  {}%  ·  {}",
-                s.ssid,
-                s.strength,
-                if s.connected {
-                    "Connected"
-                } else if s.secured {
-                    "Secured"
-                } else {
-                    "Open"
-                }
+            Self::Wifi(s) => (
+                s.ssid.clone(),
+                format!(
+                    "{}  ·  {}%",
+                    if s.connected {
+                        "Connected"
+                    } else if s.saved {
+                        "Saved"
+                    } else if s.secured {
+                        "Secured"
+                    } else {
+                        "Open"
+                    },
+                    s.strength
+                ),
             ),
-            Self::Bluetooth(d) => format!(
-                "{}  ·  {}{}",
-                d.label,
-                if d.connected {
-                    "Connected"
-                } else if d.paired {
-                    "Paired"
-                } else {
-                    "New device"
-                },
-                if d.trusted { "  ·  Trusted" } else { "" }
+            Self::Bluetooth(d) => (
+                d.label.clone(),
+                format!(
+                    "{}{}",
+                    if d.connected {
+                        "Connected"
+                    } else if d.paired {
+                        "Paired"
+                    } else {
+                        "New device"
+                    },
+                    if d.trusted { "  ·  Trusted" } else { "" }
+                ),
             ),
         }
     }
 }
+pub struct Jobs(pub [std::sync::mpsc::SyncSender<Job>; 2]);
+impl Jobs {
+    pub fn try_send(&self, job: Job) -> Result<(), std::sync::mpsc::TrySendError<Job>> {
+        self.0[job.bluetooth() as usize].try_send(job)
+    }
+}
 pub struct Menu {
+    pub first: usize,
     pub bluetooth: bool,
     pub rows: Vec<Entry>,
     pub selected: usize,

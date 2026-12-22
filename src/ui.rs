@@ -43,7 +43,7 @@ fn paint(c: [u8; 4]) -> Paint<'static> {
     p
 }
 fn logical_width(p: &Pixmap) -> f32 {
-    if p.width() * 620 == p.height() * 960 {
+    if (p.width() * 620).abs_diff(p.height() * 960) <= 1600 {
         return 960.;
     }
     if p.width() % 400 == 0 {
@@ -70,8 +70,14 @@ fn logical_width(p: &Pixmap) -> f32 {
         640.
     }
 }
+// Resizable panels have no fixed aspect ratio from which to infer scale.
+thread_local! {
+ static PANEL_SCALE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
 fn raster_scale(p: &Pixmap) -> f32 {
-    p.width() as f32 / logical_width(p)
+    PANEL_SCALE
+        .get()
+        .unwrap_or_else(|| p.width() as f32 / logical_width(p))
 }
 fn round(p: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, c: [u8; 4]) {
     if w <= 0.0 || h <= 0.0 {
@@ -275,7 +281,7 @@ pub fn menu(
     let c = Palette::new(theme);
     let tile = [43, 47, 57, 255];
     let active = [49, 71, 107, 255];
-    let height = if query.starts_with("Log off?") {
+    let height = if query.starts_with("Power:") {
         122.
     } else {
         456.
@@ -286,20 +292,15 @@ pub fn menu(
     let wireless = wifi || query.starts_with("Bluetooth");
     let clipboard = query.starts_with("Clipboard history");
     let notices = query.starts_with("Notifications");
-    let logout = query.starts_with("Log off?");
-    let timer = query.starts_with("Timer:");
-    if timer {
-        alarm_face(
-            &mut p,
-            font,
-            items
-                .first()
-                .copied()
-                .unwrap_or("")
-                .trim_start_matches("Input: "),
-            query == "Timer:minutes",
-            items,
-        );
+    let logout = query.starts_with("Power:");
+    if let Some(page) = query
+        .strip_prefix("Clock:")
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|n| *n < 4)
+    {
+        if items.len() >= 4 {
+            clock_face(&mut p, font, page, selected, items);
+        }
         return p;
     }
     let label = if wifi {
@@ -310,32 +311,41 @@ pub fn menu(
         "Clipboard"
     } else if notices {
         "Notifications"
-    } else if timer {
-        "Timers"
     } else {
         "Log off"
     };
     symbol(&mut p, "back", 22., 31., c.accent);
     text(&mut p, font, label, 41, 36, 16., c.text);
     if logout {
+        let boot = query == "Power:boot";
+        round(&mut p, 2., 2., 636., 58., 12., tile);
         text(
             &mut p,
             font,
-            "Close all windows and end this session?",
-            185,
-            36,
-            16.,
+            &short(font, items.first().copied().unwrap_or(""), 17., 470.),
+            24,
+            37,
+            17.,
             c.text,
         );
-        for (x, label, bg) in [(12, "Cancel", tile), (326, "Log off", [143, 54, 62, 255])] {
+        if boot {
+            symbol(&mut p, "back", 548., 32., c.accent);
+            symbol(&mut p, "chevron", 602., 32., c.accent);
+        }
+        for (x, label, bg) in [
+            (12, "Cancel", tile),
+            (
+                326,
+                if boot { "Set once" } else { "Confirm" },
+                [143, 54, 62, 255],
+            ),
+        ] {
             round(&mut p, x as f32, 68., 302., 41., 12., bg);
             text(&mut p, font, label, x + 123, 94, 16., c.text);
         }
         return p;
     }
-    let prompt = if timer {
-        "Minutes, MM:SS or @HH:MM"
-    } else if wireless {
+    let prompt = if wireless {
         query.split_once(" · ").map_or("", |v| v.1)
     } else {
         query
@@ -376,8 +386,6 @@ pub fn menu(
             445.
         } else if notices {
             550.
-        } else if timer {
-            470.
         } else {
             555.
         };
@@ -402,10 +410,6 @@ pub fn menu(
         }
         if notices {
             text(&mut p, font, "×", 597, y + 23, 20., c.muted);
-        }
-        if timer && i == 0 {
-            round(&mut p, 512., y as f32 + 1., 110., 31., 9., tile);
-            text(&mut p, font, "Start", 549, y + 22, 15., c.accent);
         }
     }
     if items.is_empty() {
@@ -436,8 +440,6 @@ pub fn menu(
     } else {
         let hint = if notices {
             "Click × to dismiss"
-        } else if timer {
-            "Enter to start    Delete to cancel the next timer"
         } else if pass {
             "Enter to connect"
         } else {
@@ -618,6 +620,41 @@ pub fn lock_panel(
 }
 
 /// Compact settings panel with separate labels, values and controls.
+pub fn slider_range(i: usize) -> (f64, f64, f64) {
+    match i {
+        0 | 1 => (-1., 1., 0.05),
+        2 | 3 => (0.01, 20., 0.1),
+        7 => (0., 100., 1.),
+        8 => (50., 2000., 10.),
+        9 => (0., 86400., 30.),
+        10 => (0., 3600., 1.),
+        11 => (1., 60., 1.),
+        12..=14 => (1., 100., 1.),
+        15 => (10., 500., 5.),
+        16 | 17 => (1., 100000., 100.),
+        19 => (1., 3., 0.25),
+        _ => (0., 1., 1.),
+    }
+}
+pub fn slider_fraction(i: usize, v: f64) -> f64 {
+    let (lo, hi, _) = slider_range(i);
+    let t = ((v - lo) / (hi - lo)).clamp(0., 1.);
+    if matches!(i, 9 | 10 | 16 | 17) {
+        t.sqrt()
+    } else {
+        t
+    }
+}
+pub fn slider_value(i: usize, x: f64) -> f64 {
+    let (lo, hi, step) = slider_range(i);
+    let t = ((x - 628.) / 252.).clamp(0., 1.);
+    let f = if matches!(i, 9 | 10 | 16 | 17) {
+        t * t
+    } else {
+        t
+    };
+    (((lo + f * (hi - lo)) / step).round() * step).clamp(lo, hi)
+}
 pub const SETTINGS_PAGES: [usize; 4] = [0, 7, 15, 21];
 pub fn settings_page(i: usize) -> usize {
     match i {
@@ -657,8 +694,14 @@ fn page_hits() {
     }
     assert_eq!(settings_hit(80., 240., 0), Some((15, 0)));
 }
-pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u32) -> Pixmap {
-    let mut p = Pixmap::new(960 * scale, 620 * scale).unwrap();
+pub fn settings(
+    rows: &[String],
+    selected: usize,
+    font: &fontdue::Font,
+    width: u32,
+    height: u32,
+) -> Pixmap {
+    let mut p = Pixmap::new(width, height).unwrap();
     let c = Palette::new(Theme::Dark);
     let (bg, fg, muted, accent, border) = (c.panel, c.text, c.muted, c.accent, [59, 64, 76, 255]);
     round(&mut p, 0., 0., 960., 620., 0., bg);
@@ -670,7 +713,7 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
     for (j, (label, detail)) in [
         ("Input", "Mouse and touchpad"),
         ("System", "Keyboard, session and media"),
-        ("Advanced", "Automation and display"),
+        ("Advanced", "History and display"),
     ]
     .iter()
     .enumerate()
@@ -694,6 +737,9 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
     let offset = SETTINGS_PAGES[page];
     let end = SETTINGS_PAGES[page + 1].min(rows.len());
     for (i, row) in rows.iter().enumerate().take(end).skip(offset) {
+        if row.is_empty() {
+            continue;
+        }
         let i = i - offset;
         let (key, value) = row.split_once(" = ").unwrap_or((row, ""));
         let label = match key {
@@ -712,8 +758,8 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
             "brightness_step" => "Brightness step",
             "contrast_step" => "Contrast step",
             "volume_step" => "Volume step",
-            "click_count" => "Auto-click count",
-            "click_delay_ms" => "Auto-click interval",
+            "clipboard_history_limit" => "Clipboard entries",
+            "notification_history_limit" => "Notification entries",
             "swipe_threshold" => "Swipe threshold",
             "display_mode" => "Resolution / refresh rate",
             "display_scale" => "Display scale",
@@ -777,7 +823,7 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
         } else {
             let unit = match key {
                 "repeat_rate" => " Hz",
-                "repeat_delay" | "click_delay_ms" => " ms",
+                "repeat_delay" => " ms",
                 "idle_lock_seconds" | "cursor_hide_seconds" | "osd_seconds" => " s",
                 "brightness_step" | "contrast_step" | "volume_step" => "%",
                 _ => "",
@@ -792,7 +838,11 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
                 &mut p,
                 font,
                 &value,
-                784 - value
+                (if matches!(key, "display_mode" | "display_confirm") {
+                    784
+                } else {
+                    600
+                }) - value
                     .chars()
                     .map(|c| font.metrics(c, 15.).advance_width)
                     .sum::<f32>()
@@ -801,9 +851,26 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
                 15.,
                 fg,
             );
-            for (x, s) in [(804., "less"), (852., "add")] {
-                round(&mut p, x, y as f32 + 3., 42., 27., 4., [48, 54, 66, 255]);
-                symbol(&mut p, s, x + 21., y as f32 + 16., fg);
+            if key == "display_confirm" {
+                for (x, id, col) in [
+                    (825., "cross", [255, 141, 141, 255]),
+                    (873., "tick", [121, 236, 178, 255]),
+                ] {
+                    round(&mut p, x - 21., y as f32 + 2., 42., 29., 7., border);
+                    symbol(&mut p, id, x, y as f32 + 16., col);
+                }
+            } else if key == "display_mode" {
+                round(&mut p, 806., y as f32 + 2., 78., 29., 7., border);
+                symbol(&mut p, "down", 845., y as f32 + 16., fg);
+            } else {
+                let v = row
+                    .split_once(" = ")
+                    .and_then(|(_, v)| v.parse().ok())
+                    .unwrap_or_default();
+                let width = 252. * slider_fraction(i + offset, v) as f32;
+                round(&mut p, 628., y as f32 + 13., 252., 6., 3., border);
+                round(&mut p, 628., y as f32 + 13., width, 6., 3., accent);
+                round(&mut p, 621. + width, y as f32 + 9., 14., 14., 7., fg);
             }
         }
     }
@@ -816,16 +883,16 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
         14.,
         muted,
     );
-    if rows.len() > 20 {
-        text(
-            &mut p,
-            font,
-            "Confirm display changes",
-            677,
-            594,
-            14.,
-            accent,
-        );
+    if selected == 18 {
+        for (j, item) in rows
+            .iter()
+            .filter_map(|r| r.strip_prefix("mode:"))
+            .enumerate()
+        {
+            let y = 338 + j as i32 * 42;
+            round(&mut p, 525., y as f32, 375., 42., 3., [53, 64, 84, 255]);
+            text(&mut p, font, item, 545, y + 27, 16., fg);
+        }
     }
     p
 }
@@ -833,6 +900,77 @@ pub fn settings(rows: &[String], selected: usize, font: &fontdue::Font, scale: u
 fn symbol(p: &mut Pixmap, id: &str, x: f32, y: f32, c: [u8; 4]) {
     let mut b = PathBuilder::new();
     let paths: &[&[(i8, i8)]] = match id {
+        "tick" => &[&[(2, 10), (8, 16), (18, 4)]],
+        "cross" => &[&[(4, 4), (16, 16)], &[(4, 16), (16, 4)]],
+        "up" => &[&[(4, 13), (10, 7), (16, 13)]],
+        "alarm" => {
+            b.push_circle(10., 11., 7.);
+            &[
+                &[(2, 5), (5, 2)],
+                &[(15, 2), (18, 5)],
+                &[(10, 7), (10, 11), (13, 13)],
+                &[(5, 16), (3, 18)],
+                &[(15, 16), (17, 18)],
+            ]
+        }
+        "hourglass" => &[
+            &[
+                (4, 2),
+                (16, 2),
+                (16, 5),
+                (6, 15),
+                (6, 18),
+                (14, 18),
+                (14, 15),
+                (4, 5),
+                (4, 2),
+            ],
+            &[(4, 18), (16, 18)],
+        ],
+        "stopwatch" => {
+            b.push_circle(10., 12., 7.);
+            &[
+                &[(8, 1), (12, 1)],
+                &[(10, 1), (10, 5)],
+                &[(15, 6), (17, 4)],
+                &[(10, 12), (13, 9)],
+            ]
+        }
+        "down" => &[&[(4, 7), (10, 13), (16, 7)]],
+        "hibernate" => &[
+            &[(2, 6), (10, 6), (2, 17), (10, 17)],
+            &[(12, 2), (18, 2), (12, 10), (18, 10)],
+        ],
+        "boot" => &[
+            &[(2, 5), (18, 5), (18, 16), (2, 16), (2, 5)],
+            &[(5, 12), (7, 12)],
+            &[(11, 12), (15, 12)],
+        ],
+        "restart" => {
+            b.move_to(4., 6.);
+            b.cubic_to(16., -6., 25., 18., 10., 18.);
+            b.cubic_to(6., 18., 3., 15., 3., 12.);
+            &[&[(4, 1), (4, 7), (10, 7)]]
+        }
+        "shutdown" => {
+            b.move_to(5., 5.);
+            b.cubic_to(-6., 21., 26., 21., 15., 5.);
+            &[&[(10, 1), (10, 10)]]
+        }
+        "music" => {
+            b.push_circle(4., 15., 3.);
+            b.push_circle(15., 13., 3.);
+            &[&[(7, 15), (7, 4), (18, 2), (18, 13)], &[(7, 7), (18, 5)]]
+        }
+        "previous" => &[&[(4, 4), (4, 16)], &[(16, 4), (7, 10), (16, 16), (16, 4)]],
+        "skip" => &[&[(16, 4), (16, 16)], &[(4, 4), (13, 10), (4, 16), (4, 4)]],
+        "bolt" => &[&[(12, 4), (6, 11), (13, 9), (8, 16)]],
+        "plug" => &[
+            &[(7, 4), (7, 8)],
+            &[(13, 4), (13, 8)],
+            &[(5, 8), (15, 8), (13, 13), (7, 13), (5, 8)],
+            &[(10, 13), (10, 16)],
+        ],
         "chevron" => &[&[(7, 4), (13, 10), (7, 16)]],
         "Wi-Fi" => {
             b.move_to(1., 7.);
@@ -867,6 +1005,12 @@ fn symbol(p: &mut Pixmap, id: &str, x: f32, y: f32, c: [u8; 4]) {
             b.cubic_to(20., 3., 13., 12., 18., 15.);
             b.close();
             &[&[(9, 18), (11, 18)], &[(10, 1), (10, 3)]]
+        }
+        "history" => {
+            b.move_to(3., 8.);
+            b.cubic_to(6., -2., 21., 2., 17., 13.);
+            b.cubic_to(15., 19., 6., 20., 3., 13.);
+            &[&[(2, 3), (2, 9), (7, 9)], &[(10, 6), (10, 11), (13, 13)]]
         }
         "Clock & timers" => {
             b.push_circle(10., 10., 8.);
@@ -928,29 +1072,67 @@ pub fn control_row(i: usize) -> usize {
     match i {
         0..=2 => 44 + 38 * i,
         3..=10 => 166 + (i - 3) / 2 * 51,
-        _ => 374,
+        _ => 272,
     }
 }
 pub fn tile_x(i: usize) -> usize {
     12 + 191 * ((i - 3) % 2)
 }
+pub const PANEL_HEIGHT: u32 = 390;
 pub fn quick_panel(
     rows: &[&str],
     battery: &str,
     radios: &[(bool, String); 2],
+    sharing: bool,
+    players: (usize, usize),
     values: [Option<u8>; 3],
     selected: usize,
     font: &fontdue::Font,
     scale: u32,
-    media: Option<(&str, &str, bool, i64, i64, Option<&Pixmap>)>,
+    media: Option<(&str, &str, &str, bool, i64, i64, Option<&Pixmap>)>,
 ) -> Pixmap {
-    let mut p = Pixmap::new(400 * scale, 456 * scale).unwrap();
+    let mut p = Pixmap::new(400 * scale, PANEL_HEIGHT * scale).unwrap();
     let c = Palette::new(Theme::Dark);
-    round(&mut p, 0., 0., 400., 456., 0., c.panel);
-    round(&mut p, 0., 0., 1., 456., 0., c.track);
-    text(&mut p, font, "Controls", 16, 27, 18., c.text);
-    text(&mut p, font, battery, 110, 26, 12., c.muted);
+    round(&mut p, 0., 0., 400., PANEL_HEIGHT as f32, 0., c.panel);
+    round(&mut p, 0., 0., 1., PANEL_HEIGHT as f32, 0., c.track);
+    if let Some((pct, mode)) = battery.split_once(' ').filter(|(p, _)| p.ends_with('%')) {
+        round(&mut p, 15., 13., 32., 20., 4., c.text);
+        round(&mut p, 17., 15., 28., 16., 2., c.panel);
+        round(&mut p, 48., 19., 3., 8., 1., c.text);
+        match mode {
+            "Charging" => symbol(&mut p, "bolt", 31., 23., c.accent),
+            "Plugged" => symbol(&mut p, "plug", 31., 23., c.text),
+            _ => round(
+                &mut p,
+                19.,
+                17.,
+                24. * pct
+                    .trim_end_matches('%')
+                    .parse::<f32>()
+                    .unwrap_or(0.)
+                    .clamp(0., 100.)
+                    / 100.,
+                12.,
+                1.,
+                c.text,
+            ),
+        }
+        text(&mut p, font, pct, 59, 28, 14., c.text);
+    }
+    for (name, x) in [
+        ("boot", 178.),
+        ("hibernate", 214.),
+        ("restart", 250.),
+        ("shutdown", 286.),
+    ] {
+        symbol(&mut p, name, x, 23., c.text);
+    }
+    symbol(&mut p, "Lock session", 326., 23., c.text);
+    symbol(&mut p, "Log off", 370., 23., c.text);
     for (i, label) in rows.iter().enumerate() {
+        if (6..=10).contains(&i) {
+            continue;
+        }
         let y = control_row(i) as f32;
         if i < 3 {
             let kind = [Control::Brightness, Control::Contrast, Control::Volume][i];
@@ -1044,50 +1226,149 @@ pub fn quick_panel(
                 _ => label,
             };
             text(&mut p, font, name, x as i32 + 43, y as i32 + 27, 14., color);
-        } else {
-            round(&mut p, 16., 371., 368., 1., 0., c.track);
-            text(&mut p, font, "Media", 21, 393, 14., c.muted);
         }
     }
-    if let Some((title, artist, playing, position, duration, art)) = media {
-        let title: String = title.chars().take(30).collect();
-        let artist: String = artist.chars().take(22).collect();
-        let x = if let Some(art) = art {
-            let f = 32. * scale as f32 / art.width().max(art.height()) as f32;
-            p.draw_pixmap(
-                0,
-                0,
-                art.as_ref(),
-                &tiny_skia::PixmapPaint {
-                    quality: tiny_skia::FilterQuality::Bicubic,
-                    ..Default::default()
-                },
-                Transform::from_scale(f, f).post_translate(24. * scale as f32, 401. * scale as f32),
-                None,
-            );
-            84
-        } else {
-            24
-        };
-        text(&mut p, font, &title, x, 414, 15., c.text);
-        text(&mut p, font, &artist, x, 431, 13., c.muted);
-        if duration > 0 {
-            let ratio = (position as f64 / duration as f64).clamp(0., 1.) as f32;
-            round(&mut p, 24., 440., 352., 5., 2., c.track);
-            round(&mut p, 24., 440., 352. * ratio, 5., 2., c.accent);
-            let fmt = |v: i64| format!("{}:{:02}", v.max(0) / 60000000, v.max(0) / 1000000 % 60);
-            text(&mut p, font, &fmt(position), 278, 430, 12., c.muted);
-            text(&mut p, font, &fmt(duration), 330, 430, 12., c.muted);
-        }
-        for (x, id) in [
-            (309., "back"),
-            (346., if playing { "pause" } else { "play" }),
-            (374., "next"),
-        ] {
-            symbol(&mut p, id, x, 387., c.text);
-        }
+    if sharing {
+        let (x, y) = stop_sharing_origin();
+        round(&mut p, x, y, 185., 45., 6., [142, 36, 53, 255]);
+        round(&mut p, x + 15., y + 16., 13., 13., 3., c.text);
+        text(
+            &mut p,
+            font,
+            "Stop sharing",
+            x as i32 + 41,
+            y as i32 + 28,
+            15.,
+            c.text,
+        );
+    }
+    let Some((bus, title, artist, playing, position, duration, art)) = media else {
+        round(&mut p, 12., 271., 376., 109., 13., [34, 38, 47, 255]);
+        symbol(&mut p, "music", 43., 325., c.muted);
+        text(&mut p, font, "No media playing", 68, 331, 15., c.muted);
+        return p;
+    };
+    let source = bus
+        .trim_start_matches("org.mpris.MediaPlayer2.")
+        .split('.')
+        .next()
+        .unwrap_or("Media");
+    let bg = if playing {
+        [39, 53, 77, 255]
     } else {
-        text(&mut p, font, "No active media", 24, 414, 14., c.muted);
+        [37, 41, 51, 255]
+    };
+    round(&mut p, 12., 268., 376., 115., 14., bg);
+    round(&mut p, 24., 281., 66., 66., 10., [57, 75, 106, 255]);
+    if let Some(art) = art {
+        let size = 62. * scale as f32;
+        let f = size / art.width().max(art.height()) as f32;
+        p.draw_pixmap(
+            0,
+            0,
+            art.as_ref(),
+            &tiny_skia::PixmapPaint {
+                quality: tiny_skia::FilterQuality::Bicubic,
+                ..Default::default()
+            },
+            Transform::from_scale(f, f).post_translate(
+                57. * scale as f32 - art.width() as f32 * f * 0.5,
+                314. * scale as f32 - art.height() as f32 * f * 0.5,
+            ),
+            None,
+        );
+    } else {
+        symbol(&mut p, "music", 57., 314., c.accent);
+    }
+    text(
+        &mut p,
+        font,
+        &short(font, &source.to_uppercase(), 11., 145.),
+        103,
+        293,
+        11.,
+        c.accent,
+    );
+    text(
+        &mut p,
+        font,
+        &short(
+            font,
+            if title.is_empty() {
+                "Unknown track"
+            } else {
+                title
+            },
+            16.,
+            149.,
+        ),
+        103,
+        317,
+        16.,
+        c.text,
+    );
+    text(
+        &mut p,
+        font,
+        &short(
+            font,
+            if artist.is_empty() {
+                if playing {
+                    "Playing"
+                } else {
+                    "Paused"
+                }
+            } else {
+                artist
+            },
+            13.,
+            147.,
+        ),
+        103,
+        338,
+        13.,
+        [193, 205, 223, 255],
+    );
+    if players.1 > 1 {
+        round(&mut p, 265., 276., 113., 25., 10., [29, 39, 56, 255]);
+        symbol(&mut p, "back", 282., 288., c.accent);
+        symbol(&mut p, "chevron", 362., 288., c.accent);
+        let label = format!("{} / {}", players.0 + 1, players.1);
+        let w = label
+            .chars()
+            .map(|ch| font.metrics(ch, 13.).advance_width)
+            .sum::<f32>();
+        text(
+            &mut p,
+            font,
+            &label,
+            322 - (w / 2.) as i32,
+            293,
+            13.,
+            c.text,
+        );
+    }
+    let cy = if players.1 > 1 { 328. } else { 320. };
+    round(&mut p, 302., cy - 19., 38., 38., 19., c.accent);
+    symbol(&mut p, "previous", 274., cy, c.text);
+    symbol(
+        &mut p,
+        if playing { "pause" } else { "play" },
+        321.,
+        cy,
+        [18, 31, 49, 255],
+    );
+    symbol(&mut p, "skip", 365., cy, c.text);
+    let fmt = |v: i64| format!("{}:{:02}", v.max(0) / 60000000, v.max(0) / 1000000 % 60);
+    text(&mut p, font, &fmt(position), 26, 369, 12., c.text);
+    if duration > 0 {
+        let ratio = (position as f64 / duration as f64).clamp(0., 1.) as f32;
+        round(&mut p, 76., 363., 248., 4., 2., [81, 96, 122, 255]);
+        round(&mut p, 76., 363., 248. * ratio, 4., 2., c.accent);
+        round(&mut p, 72. + 248. * ratio, 361., 8., 8., 4., c.text);
+        text(&mut p, font, &fmt(duration), 334, 369, 12., c.text);
+    } else {
+        text(&mut p, font, "Live", 334, 369, 12., c.muted);
     }
     p
 }
@@ -1282,72 +1563,288 @@ fn short(font: &fontdue::Font, s: &str, size: f32, limit: f32) -> String {
     }
     out
 }
+fn history_lines(s: &str, expanded: bool) -> Vec<String> {
+    let cols = if expanded { 70 } else { 34 };
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut n = 0;
+    for ch in s.chars().filter(|&c| c != '\r') {
+        if n == cols || ch == '\n' {
+            if lines.len() == 2 {
+                line.pop();
+                line.push('…');
+                lines.push(line);
+                return lines;
+            }
+            lines.push(std::mem::take(&mut line));
+            n = 0;
+            if ch == '\n' {
+                continue;
+            }
+        }
+        line.push(ch);
+        n += 1;
+    }
+    if !line.is_empty() {
+        lines.push(line)
+    }
+    lines
+}
+pub fn history_row_height(label: &str, body: &str, expanded: bool) -> usize {
+    24 + 19 * (history_lines(label, expanded).len().max(1) + history_lines(body, expanded).len())
+}
+pub const CLIP_HEIGHT: u32 = 124;
+fn section_title(p: &mut Pixmap, font: &fontdue::Font, notifications: bool) {
+    let c = Palette::new(Theme::Dark);
+    symbol(
+        p,
+        if notifications {
+            "Notification history"
+        } else {
+            "Clipboard history"
+        },
+        31.,
+        25.,
+        c.accent,
+    );
+    text(
+        p,
+        font,
+        if notifications {
+            "Notifications"
+        } else {
+            "Clipboard"
+        },
+        51,
+        31,
+        16.,
+        c.text,
+    );
+    round(p, 348., 9., 38., 32., 9., [47, 57, 74, 255]);
+    symbol(p, "history", 367., 25., c.text);
+}
+pub fn clipboard_section(
+    font: &fontdue::Font,
+    scale: u32,
+    label: &str,
+    image: Option<&Pixmap>,
+) -> Pixmap {
+    let mut p = Pixmap::new(400 * scale, CLIP_HEIGHT * scale).unwrap();
+    let c = Palette::new(Theme::Dark);
+    round(&mut p, 0., 0., 400., CLIP_HEIGHT as f32, 0., c.panel);
+    section_title(&mut p, font, false);
+    round(&mut p, 12., 45., 376., 74., 9., [36, 40, 50, 255]);
+    if let Some(image) = image {
+        let f = 60. * scale as f32 / image.width().max(image.height()) as f32;
+        p.draw_pixmap(
+            0,
+            0,
+            image.as_ref(),
+            &tiny_skia::PixmapPaint {
+                quality: tiny_skia::FilterQuality::Bilinear,
+                ..Default::default()
+            },
+            Transform::from_scale(f, f).post_translate(24. * scale as f32, 52. * scale as f32),
+            None,
+        );
+        text(&mut p, font, label, 102, 87, 15., c.text);
+    } else if label.trim().is_empty() {
+        text(&mut p, font, "Clipboard empty", 25, 87, 15., c.muted);
+    } else {
+        for (i, line) in history_lines(label, false).iter().enumerate() {
+            text(
+                &mut p,
+                font,
+                &short(font, line, 15., 348.),
+                25,
+                68 + 19 * i as i32,
+                15.,
+                c.text,
+            );
+        }
+    }
+    p
+}
+pub fn history_header(expanded: bool) -> u32 {
+    if expanded {
+        106
+    } else {
+        54
+    }
+}
 pub fn history_panel(
+    width: u32,
     font: &fontdue::Font,
     scale: u32,
     h: u32,
     notifications: bool,
     rows: &[(String, String)],
+    query: &str,
+    offset: usize,
+    expanded: bool,
+    top: usize,
+    total: usize,
 ) -> Pixmap {
-    let mut p = Pixmap::new(400 * scale, h * scale).unwrap();
+    let _restore = panel_scale(scale);
+    let w = width as f32;
+    let mut p = Pixmap::new(width * scale, h * scale).unwrap();
     let c = Palette::new(Theme::Dark);
-    round(&mut p, 0., 0., 400., h as f32, 0., c.panel);
-    round(&mut p, 0., 0., 400., 1., 0., c.track);
-    for (j, name) in ["Clipboard", "Notifications"].iter().enumerate() {
-        let x = j as i32 * 200;
-        let active = (j == 1) == notifications;
+    if expanded {
+        round(&mut p, 0., 0., w, h as f32, 18., [65, 70, 83, 255]);
+        round(&mut p, 1., 1., w - 2., h as f32 - 2., 17., c.panel);
+    } else {
+        round(&mut p, 0., 0., w, h as f32, 0., c.panel);
+    }
+    let header = history_header(expanded);
+    let viewport = h.saturating_sub(header) as usize;
+    let offset = offset.min(total.saturating_sub(viewport));
+    let mut y = header as i32 - (offset - top) as i32;
+    for (label, body) in rows {
+        let height = history_row_height(label, body, expanded) as i32;
+        if y + height > header as i32 && y < h as i32 {
+            let mut baseline = y + 21;
+            for (value, color) in [(label, c.text), (body, c.muted)] {
+                for line in history_lines(value, expanded) {
+                    if baseline > h as i32 + 18 {
+                        break;
+                    }
+                    if baseline < header as i32 {
+                        baseline += 19;
+                        continue;
+                    }
+                    text(
+                        &mut p,
+                        font,
+                        &short(font, &line, 15., w - 90.),
+                        20,
+                        baseline,
+                        15.,
+                        color,
+                    );
+                    baseline += 19;
+                }
+            }
+            symbol(&mut p, "cross", w - 35., y as f32 + 17., c.muted);
+            round(
+                &mut p,
+                18.,
+                (y + height - 1) as f32,
+                w - 50.,
+                1.,
+                0.,
+                c.track,
+            );
+        }
+        y += height;
+        if y >= h as i32 {
+            break;
+        }
+    }
+    if expanded {
+        round(&mut p, 1., 1., w - 2., 53., 17., c.panel);
+        round(&mut p, 1., 28., w - 2., 26., 0., c.panel);
+        round(&mut p, 15., 53., w - 30., 1., 0., c.track);
+    } else {
+        round(&mut p, 0., 0., w, 54., 0., c.panel);
+        section_title(&mut p, font, true);
+    }
+    if expanded {
+        symbol(&mut p, "back", 28., 26., c.accent);
         text(
             &mut p,
             font,
-            name,
-            x + 44,
-            31,
-            16.,
-            if active { c.accent } else { c.muted },
+            if notifications {
+                "Notification history"
+            } else {
+                "Clipboard history"
+            },
+            48,
+            32,
+            18.,
+            c.text,
         );
-        if active {
-            round(&mut p, x as f32 + 15., 44., 170., 2., 1., c.accent);
+        round(&mut p, 1., 54., w - 2., 52., 0., c.panel);
+        round(&mut p, 15., 60., w - 30., 38., 12., [44, 47, 56, 255]);
+        symbol(&mut p, "search", 37., 79., c.muted);
+        let mut shown = query;
+        let mut width = 0.;
+        for (idx, ch) in query.char_indices().rev() {
+            width += font.metrics(ch, 16.).advance_width;
+            if width > w - 130. {
+                shown = &query[idx + ch.len_utf8()..];
+                break;
+            }
         }
+        if query.is_empty() {
+            text(
+                &mut p,
+                font,
+                if notifications {
+                    "Search notifications"
+                } else {
+                    "Search clipboard"
+                },
+                58,
+                85,
+                16.,
+                c.muted,
+            );
+        } else {
+            text(&mut p, font, shown, 58, 85, 16., c.text);
+            symbol(&mut p, "cross", w - 36., 79., c.muted);
+        }
+        let end = shown
+            .chars()
+            .map(|ch| font.metrics(ch, 16.).advance_width)
+            .sum::<f32>();
+        round(
+            &mut p,
+            if query.is_empty() { 54. } else { 60. + end },
+            69.,
+            2.,
+            20.,
+            1.,
+            c.accent,
+        );
     }
     if rows.is_empty() {
         text(
             &mut p,
             font,
-            if notifications {
+            if !query.is_empty() {
+                "No matches"
+            } else if notifications {
                 "No notifications"
             } else {
                 "Clipboard empty"
             },
-            22,
-            90,
+            20,
+            header as i32 + 36,
             15.,
             c.muted,
         );
     }
-    for (j, (label, body)) in rows.iter().enumerate() {
-        let y = 54 + 54 * j as i32;
-        text(
+    if total > viewport && viewport > 0 {
+        let thumb = ((viewport * viewport / total).max(20)).min(viewport);
+        let top = offset * (viewport - thumb) / (total - viewport);
+        round(
             &mut p,
-            font,
-            &short(font, label, 15., if notifications { 276. } else { 302. }),
-            20,
-            y + 21,
-            15.,
-            c.text,
+            w - 10.,
+            header as f32,
+            5.,
+            viewport as f32,
+            2.,
+            c.track,
         );
-        text(
+        round(
             &mut p,
-            font,
-            &short(font, body, 13., if notifications { 276. } else { 302. }),
-            20,
-            y + 41,
-            13.,
-            c.muted,
+            w - 10.,
+            (header as usize + top) as f32,
+            5.,
+            thumb as f32,
+            2.,
+            c.accent,
         );
-        if notifications {
-            text(&mut p, font, "×", 370, y + 30, 19., c.muted);
-        }
-        round(&mut p, 18., y as f32 + 53., 364., 1., 0., c.track);
     }
     p
 }
@@ -1378,154 +1875,443 @@ pub fn header(font: &fontdue::Font, scale: u32, items: &[String], clock: bool) -
     }
     p
 }
-pub fn dial_value(dx: f64, dy: f64, minute: bool) -> u32 {
-    let n = if minute { 60 } else { 12 };
-    ((dx.atan2(-dy) / std::f64::consts::TAU * n as f64).round() as i32).rem_euclid(n) as u32
-}
-#[test]
-fn clock_points() {
-    assert_eq!(dial_value(0., -140., false), 0);
-    assert_eq!(dial_value(100., 0., false), 3);
-    assert_eq!(dial_value(-100., 0., true), 45);
-}
-fn alarm_face(p: &mut Pixmap, font: &fontdue::Font, q: &str, minutes: bool, timers: &[&str]) {
+fn clock_face(p: &mut Pixmap, font: &fontdue::Font, page: usize, field: usize, rows: &[&str]) {
     let c = Palette::new(Theme::Dark);
-    symbol(p, "back", 24., 30., c.accent);
-    text(p, font, "Clock", 45, 36, 19., c.text);
-    let alarm = q.starts_with('@');
-    for (i, name) in ["Alarm", "Timer"].iter().enumerate() {
-        let x = 355 + 126 * i as i32;
-        if (i == 0) == alarm {
-            round(p, x as f32, 12., 118., 36., 6., [49, 71, 107, 255]);
+    let card = [37, 42, 53, 255];
+    let active = [48, 72, 108, 255];
+    let ink = [14, 31, 53, 255];
+    let center = |p: &mut Pixmap, s: &str, x: i32, y: i32, size: f32, color| {
+        let width = s
+            .chars()
+            .map(|ch| font.metrics(ch, size).advance_width)
+            .sum::<f32>();
+        text(p, font, s, x - (width / 2.).round() as i32, y, size, color)
+    };
+    symbol(p, "back", 30., 32., c.text);
+    round(p, 72., 12., 552., 40., 13., card);
+    for (i, label) in ["Clock", "Alarm", "Timer", "Stopwatch"].iter().enumerate() {
+        let x = 72 + 138 * i as i32;
+        if i == page {
+            round(p, x as f32 + 2., 14., 134., 36., 11., active);
         }
-        text(p, font, name, x + 31, 36, 16., c.text);
+        let color = if page == i { c.accent } else { c.muted };
+        let width = label
+            .chars()
+            .map(|ch| font.metrics(ch, 15.).advance_width)
+            .sum::<f32>();
+        symbol(
+            p,
+            ["Clock & timers", "alarm", "hourglass", "stopwatch"][i],
+            x as f32 + 56. - width / 2.,
+            32.,
+            color,
+        );
+        center(p, label, x + 82, 37, 15., color);
     }
-    if alarm {
-        let (h, m) = q
-            .trim_start_matches('@')
-            .split_once(':')
-            .unwrap_or(("07", "00"));
-        let h = h.parse::<u32>().unwrap_or(7) % 24;
-        let m = m.parse::<u32>().unwrap_or(0) % 60;
-        let v = if minutes { m } else { h % 12 * 5 };
-        round(p, 26., 83., 300., 300., 150., [33, 38, 48, 255]);
-        for i in 0..60 {
-            let a = i as f32 * std::f32::consts::TAU / 60.;
-            let (dx, dy) = (a.sin(), -a.cos());
-            let r = if i % 5 == 0 { 2. } else { 1. };
-            round(
-                p,
-                176. + dx * 140. - r,
-                233. + dy * 140. - r,
-                r * 2.,
-                r * 2.,
-                r,
-                c.muted,
-            );
-            if i == v {
-                for j in 0..100 {
-                    round(
-                        p,
-                        175. + dx * j as f32,
-                        232. + dy * j as f32,
-                        3.,
-                        3.,
-                        1.,
-                        c.accent,
-                    );
-                }
-                round(
-                    p,
-                    157. + dx * 114.,
-                    214. + dy * 114.,
-                    38.,
-                    38.,
-                    19.,
-                    [51, 96, 155, 255],
-                );
-            }
-            if i % 5 == 0 {
-                let label = if minutes {
-                    format!("{i:02}")
-                } else {
-                    format!("{}", if i == 0 { 12 } else { i / 5 })
-                };
-                text(
-                    p,
-                    font,
-                    &label,
-                    (176. + dx * 114.) as i32 - 5 * label.len() as i32,
-                    (239. + dy * 114.) as i32,
-                    17.,
-                    c.text,
-                );
-            }
-        }
-        round(p, 171., 228., 10., 10., 5., c.accent);
-        text(
-            p,
-            font,
-            &format!("{:02}", (h + 11) % 12 + 1),
-            352,
-            143,
-            46.,
-            if minutes { c.text } else { c.accent },
-        );
-        text(p, font, ":", 412, 143, 43., c.muted);
-        text(
-            p,
-            font,
-            &format!("{m:02}"),
-            434,
-            143,
-            46.,
-            if minutes { c.accent } else { c.text },
-        );
-        for (i, label) in ["AM", "PM"].iter().enumerate() {
-            let y = 82 + i as i32 * 39;
-            if (h >= 12) == (i == 1) {
-                round(p, 526., y as f32, 80., 34., 5., [49, 71, 107, 255]);
-            }
-            text(p, font, label, 550, y + 23, 15., c.text);
-        }
-        text(
-            p,
-            font,
-            if minutes {
-                "Choose minutes"
-            } else {
-                "Choose the hour"
-            },
-            355,
-            193,
-            16.,
-            c.muted,
-        );
-    } else {
-        text(p, font, "Minutes or MM:SS", 40, 135, 17., c.muted);
-        text(
-            p,
-            font,
-            if q.is_empty() { "00:00" } else { q },
-            40,
-            203,
-            42.,
-            c.text,
-        );
-    }
-    round(p, 350., 221., 258., 48., 7., [57, 92, 148, 255]);
+    round(p, 372., 72., 252., 366., 14., [22, 26, 34, 255]);
     text(
         p,
         font,
-        if alarm { "Set alarm" } else { "Start timer" },
-        428,
-        252,
-        18.,
+        if page == 3 { "Laps" } else { "Upcoming" },
+        389,
+        102,
+        17.,
         c.text,
     );
-    for (i, row) in timers.iter().skip(1).take(4).enumerate() {
-        let y = 306 + i as i32 * 34;
-        text(p, font, row, 350, y, 15., c.muted);
-        text(p, font, "×", 582, y, 19., c.text);
+    if rows[2] != "1 / 1" {
+        center(p, rows[2], 507, 101, 12., c.muted);
+        symbol(p, "back", 552., 96., c.accent);
+        symbol(p, "next", 595., 96., c.accent);
     }
+    if rows.len() == 4 {
+        symbol(p, "Clock & timers", 498., 224., c.muted);
+        center(
+            p,
+            if page == 3 {
+                "No laps yet"
+            } else {
+                "Nothing scheduled"
+            },
+            498,
+            265,
+            16.,
+            c.text,
+        );
+        center(
+            p,
+            if page == 3 {
+                "Tap Lap while running"
+            } else {
+                "Add an alarm or timer"
+            },
+            498,
+            291,
+            14.,
+            c.muted,
+        );
+    }
+    for (i, row) in rows[4..].iter().take(5).enumerate() {
+        let y = 120 + i as i32 * 62;
+        let (a, b) = row.split_once('|').unwrap_or((row, ""));
+        round(p, 384., y as f32, 228., 56., 10., card);
+        text(p, font, a, 397, y + 23, 17., c.text);
+        text(p, font, b, 397, y + 44, 14., c.muted);
+        if page != 3 {
+            symbol(p, "cross", 594., (y + 28) as f32, c.muted);
+        }
+    }
+    match page {
+        0 => {
+            round(p, 89., 78., 200., 200., 100., card);
+            let point = |v: f32, r: f32| {
+                let a = v * std::f32::consts::TAU;
+                (189. + r * a.sin(), 178. - r * a.cos())
+            };
+            for i in 0..60 {
+                let (x, y) = point(i as f32 / 60., 89.);
+                let r = if i % 5 == 0 { 2.6 } else { 1. };
+                round(
+                    p,
+                    x - r,
+                    y - r,
+                    2. * r,
+                    2. * r,
+                    r,
+                    if i % 5 == 0 { c.text } else { c.muted },
+                );
+            }
+            let mut time = rows[0]
+                .split(':')
+                .map(|v| v.parse::<f32>().unwrap_or_default());
+            let (h, m, s) = (
+                time.next().unwrap_or_default(),
+                time.next().unwrap_or_default(),
+                time.next().unwrap_or_default(),
+            );
+            for (v, length, width, color) in [
+                ((h + m / 60.) / 12., 48., 6., c.text),
+                ((m + s / 60.) / 60., 72., 4., c.text),
+                (s / 60., 78., 2., c.accent),
+            ] {
+                let (x, y) = point(v, length);
+                let mut b = PathBuilder::new();
+                b.move_to(189., 178.);
+                b.line_to(x, y);
+                let stroke = tiny_skia::Stroke {
+                    width,
+                    line_cap: tiny_skia::LineCap::Round,
+                    ..Default::default()
+                };
+                let scale = raster_scale(p);
+                p.stroke_path(
+                    &b.finish().unwrap(),
+                    &paint(color),
+                    &stroke,
+                    tiny_skia::Transform::from_scale(scale, scale),
+                    None,
+                );
+            }
+            round(p, 184., 173., 10., 10., 5., c.accent);
+            center(p, rows[0], 189, 321, 36., c.text);
+            center(p, rows[1], 189, 350, 16., c.muted);
+        }
+        1 | 2 => {
+            center(
+                p,
+                if rows[3].is_empty() { rows[1] } else { rows[3] },
+                189,
+                111,
+                19.,
+                if rows[3].is_empty() { c.text } else { c.accent },
+            );
+            let left = if page == 1 { 81 } else { 27 };
+            for (i, n) in rows[0].split(':').enumerate() {
+                let x = left + i as i32 * 108 + 54;
+                round(
+                    p,
+                    x as f32 - 46.,
+                    136.,
+                    92.,
+                    160.,
+                    16.,
+                    if field == i { active } else { card },
+                );
+                symbol(p, "up", x as f32, 160., c.accent);
+                center(p, n, x, 223, 42., c.text);
+                center(p, ["hours", "minutes", "seconds"][i], x, 245, 13., c.muted);
+                symbol(p, "down", x as f32, 272., c.accent);
+            }
+            if page == 2 {
+                for (i, n) in ["1 min", "5 min", "15 min", "25 min"].iter().enumerate() {
+                    let x = 68 + i as i32 * 80;
+                    round(p, x as f32 - 36., 310., 72., 36., 12., card);
+                    center(p, n, x, 334, 14., c.text);
+                }
+            } else {
+                center(
+                    p,
+                    "Select a field and type, or use the arrows",
+                    189,
+                    334,
+                    14.,
+                    c.muted,
+                );
+            }
+        }
+        _ => {
+            center(p, rows[1], 189, 162, 17., c.accent);
+            center(p, rows[0], 189, 239, 47., c.text);
+            center(
+                p,
+                "Hours    ·    Minutes    ·    Seconds",
+                189,
+                280,
+                15.,
+                c.muted,
+            );
+        }
+    }
+    let (main, extra) = match page {
+        0 => ("Set alarm", "New timer"),
+        1 => ("Set alarm", ""),
+        2 => ("Start timer", ""),
+        _ if rows[1] == "Running" => ("Pause", "Lap"),
+        _ if rows[1] == "Paused" => ("Resume", "Reset"),
+        _ => ("Start", "Reset"),
+    };
+    let single = extra.is_empty();
+    round(
+        p,
+        28.,
+        372.,
+        if single { 322. } else { 154. },
+        52.,
+        15.,
+        c.accent,
+    );
+    center(p, main, if single { 189 } else { 105 }, 404, 17., ink);
+    if !single {
+        round(p, 198., 372., 152., 52., 15., active);
+        center(p, extra, 274, 404, 17., c.text);
+    }
+}
+
+#[test]
+fn history_measure_matches_wrapping() {
+    for expanded in [false, true] {
+        for s in ["a\nb".repeat(1000), "宽".repeat(10000), "\n".repeat(1000)] {
+            let lines = history_lines(&s, expanded);
+            assert_eq!(lines.len(), 3);
+            assert!(lines[2].ends_with('…'));
+            assert_eq!(history_row_height(&s, "", expanded), 81);
+        }
+        assert_eq!(history_row_height("short", "", expanded), 43);
+    }
+}
+#[test]
+fn slider_endpoints() {
+    for i in (0..4).chain(7..=17).chain([19]) {
+        let (a, b, _) = slider_range(i);
+        assert_eq!(slider_value(i, 628.), a);
+        assert_eq!(slider_value(i, 880.), b);
+    }
+}
+
+pub fn stop_sharing_origin() -> (f32, f32) {
+    (tile_x(6) as f32, control_row(6) as f32)
+}
+pub fn share_notice(font: &fontdue::Font, scale: u32, app: &str) -> Pixmap {
+    let mut p = Pixmap::new(400 * scale, 360 * scale).unwrap();
+    let c = Palette::new(Theme::Dark);
+    round(&mut p, 0., 0., 400., 360., 16., [83, 103, 138, 255]);
+    round(&mut p, 1., 1., 398., 358., 15., c.panel);
+    text(&mut p, font, "Choose what to share", 18, 32, 21., c.text);
+    let mut lines = app.lines();
+    text(
+        &mut p,
+        font,
+        &short(font, lines.next().unwrap_or(""), 14., 358.),
+        18,
+        58,
+        14.,
+        c.muted,
+    );
+    let page = lines.next().unwrap_or("");
+    for (i, label) in lines.enumerate() {
+        let y = 76 + i as i32 * 46;
+        round(&mut p, 14., y as f32, 372., 42., 9., [46, 58, 79, 255]);
+        text(
+            &mut p,
+            font,
+            &short(font, label, 15., 326.),
+            26,
+            y + 27,
+            15.,
+            c.text,
+        );
+        symbol(&mut p, "next", 366., y as f32 + 21., c.accent);
+    }
+    if app.lines().count() == 2 {
+        text(&mut p, font, "No windows available", 24, 116, 16., c.muted);
+    }
+    text(&mut p, font, "Cancel", 21, 338, 15., c.text);
+    if page != "1 / 1" {
+        symbol(&mut p, "back", 252., 332., c.accent);
+        text(&mut p, font, page, 283, 337, 14., c.text);
+        symbol(&mut p, "next", 366., 332., c.accent);
+    }
+    p
+}
+
+struct RestoreScale(Option<f32>);
+impl Drop for RestoreScale {
+    fn drop(&mut self) {
+        PANEL_SCALE.set(self.0);
+    }
+}
+
+fn panel_scale(scale: u32) -> RestoreScale {
+    RestoreScale(PANEL_SCALE.replace(Some(scale as f32)))
+}
+pub fn wireless_panel(
+    font: &fontdue::Font,
+    scale: u32,
+    width: u32,
+    height: u32,
+    bt: bool,
+    on: bool,
+    status: &str,
+    rows: &[(String, String)],
+    selected: usize,
+    first: usize,
+    total: usize,
+    entry: bool,
+    busy: bool,
+) -> Pixmap {
+    let _restore = panel_scale(scale);
+    let mut p = Pixmap::new(width * scale, height * scale).unwrap();
+    let w = width as f32;
+    let c = Palette::new(Theme::Dark);
+    let tile = [43, 47, 57, 255];
+    let active = [49, 71, 107, 255];
+    let title = if bt { "Bluetooth" } else { "Wi-Fi" };
+    round(&mut p, 0., 0., w, height as f32, 0., c.panel);
+    symbol(&mut p, "back", 27., 31., c.accent);
+    text(&mut p, font, title, 50, 38, 20., c.text);
+    let mut button = |x: f32, label: &str, highlight: bool| {
+        round(
+            &mut p,
+            x,
+            15.,
+            120.,
+            38.,
+            10.,
+            if highlight { active } else { tile },
+        );
+        text(
+            &mut p,
+            font,
+            label,
+            x as i32 + 16,
+            39,
+            15.,
+            if busy { c.muted } else { c.text },
+        );
+    };
+    if entry {
+        button(w - 278., "Cancel", false);
+        button(w - 146., "Connect", true);
+    } else {
+        if on {
+            button(w - 278., if bt { "Pair new" } else { "Scan" }, false);
+        }
+        button(w - 146., if on { "Turn off" } else { "Turn on" }, !on);
+    }
+    text(
+        &mut p,
+        font,
+        &short(font, status, 15., w - 52.),
+        25,
+        79,
+        15.,
+        c.muted,
+    );
+    for (i, (name, detail)) in rows.iter().enumerate() {
+        let y = 96. + 62. * i as f32;
+        let current = first + i == selected;
+        let connected = detail.starts_with("Connected");
+        round(
+            &mut p,
+            16.,
+            y,
+            w - 36.,
+            56.,
+            12.,
+            if current { active } else { tile },
+        );
+        symbol(
+            &mut p,
+            title,
+            42.,
+            y + 28.,
+            if connected { c.accent } else { c.muted },
+        );
+        text(
+            &mut p,
+            font,
+            &short(font, name, 16., w - 345.),
+            70,
+            y as i32 + 23,
+            16.,
+            c.text,
+        );
+        text(
+            &mut p,
+            font,
+            detail,
+            70,
+            y as i32 + 43,
+            14.,
+            if connected { c.accent } else { c.muted },
+        );
+        if !entry && !busy {
+            if bt {
+                text(
+                    &mut p,
+                    font,
+                    if detail.ends_with("Trusted") {
+                        "Untrust"
+                    } else {
+                        "Trust"
+                    },
+                    width as i32 - 244,
+                    y as i32 + 33,
+                    14.,
+                    c.muted,
+                );
+            }
+            text(
+                &mut p,
+                font,
+                if connected {
+                    "Disconnect"
+                } else if bt && detail.starts_with("New") {
+                    "Pair"
+                } else {
+                    "Connect"
+                },
+                width as i32 - 132,
+                y as i32 + 33,
+                15.,
+                c.accent,
+            );
+        }
+    }
+    if total > rows.len() {
+        let track = height as f32 - 108.;
+        let thumb = (track * rows.len() as f32 / total as f32).max(20.);
+        let y = 96. + (track - thumb) * first as f32 / (total - rows.len()) as f32;
+        round(&mut p, w - 11., y, 5., thumb, 2., c.accent);
+    }
+    p
 }

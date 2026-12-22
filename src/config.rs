@@ -1,6 +1,8 @@
 use std::{io, path::PathBuf};
 #[derive(Debug, Clone, PartialEq)]
 pub struct InputConfig {
+    pub clipboard_history_limit: usize,
+    pub notification_history_limit: usize,
     pub mouse_sensitivity: f64,
     pub touchpad_sensitivity: f64,
     pub mouse_scroll_multiplier: f64,
@@ -14,8 +16,6 @@ pub struct InputConfig {
     pub cursor_hide_seconds: u64,
     pub osd_seconds: u64,
     pub swipe_threshold: u32,
-    pub click_delay_ms: u64,
-    pub click_count: u32,
     pub volume_step: i8,
     pub contrast_step: i8,
     pub brightness_step: i8,
@@ -23,6 +23,8 @@ pub struct InputConfig {
 impl Default for InputConfig {
     fn default() -> Self {
         Self {
+            clipboard_history_limit: 10000,
+            notification_history_limit: 10000,
             mouse_sensitivity: -0.5,
             touchpad_sensitivity: -0.5,
             mouse_scroll_multiplier: 1.,
@@ -36,8 +38,6 @@ impl Default for InputConfig {
             cursor_hide_seconds: 5,
             osd_seconds: 2,
             swipe_threshold: 60,
-            click_delay_ms: 6,
-            click_count: 20,
             volume_step: 2,
             contrast_step: 5,
             brightness_step: 1,
@@ -82,6 +82,9 @@ impl InputConfig {
                 };
             }
             match k {
+                "click_count" | "click_delay_ms" => continue,
+                "clipboard_history_limit" => set!(clipboard_history_limit),
+                "notification_history_limit" => set!(notification_history_limit),
                 "mouse_sensitivity" => set!(mouse_sensitivity),
                 "touchpad_sensitivity" => set!(touchpad_sensitivity),
                 "mouse_scroll_multiplier" => set!(mouse_scroll_multiplier),
@@ -95,8 +98,6 @@ impl InputConfig {
                 "cursor_hide_seconds" => set!(cursor_hide_seconds),
                 "osd_seconds" => set!(osd_seconds),
                 "swipe_threshold" => set!(swipe_threshold),
-                "click_delay_ms" => set!(click_delay_ms),
-                "click_count" => set!(click_count),
                 "volume_step" => set!(volume_step),
                 "contrast_step" => set!(contrast_step),
                 "brightness_step" => set!(brightness_step),
@@ -119,9 +120,11 @@ impl InputConfig {
         Ok(c)
     }
     fn validate(&self) -> io::Result<()> {
-        if [self.mouse_sensitivity, self.touchpad_sensitivity]
-            .iter()
-            .any(|v| !(-1.0..=1.0).contains(v))
+        if !(1..=100000).contains(&self.clipboard_history_limit)
+            || !(1..=100000).contains(&self.notification_history_limit)
+            || [self.mouse_sensitivity, self.touchpad_sensitivity]
+                .iter()
+                .any(|v| !(-1.0..=1.0).contains(v))
             || [
                 self.mouse_scroll_multiplier,
                 self.touchpad_scroll_multiplier,
@@ -134,8 +137,6 @@ impl InputConfig {
             || self.cursor_hide_seconds > 3600
             || !(1..=60).contains(&self.osd_seconds)
             || !(10..=500).contains(&self.swipe_threshold)
-            || !(1..=1000).contains(&self.click_delay_ms)
-            || !(1..=100).contains(&self.click_count)
             || !(1..=100).contains(&self.volume_step)
             || !(1..=100).contains(&self.contrast_step)
             || !(1..=100).contains(&self.brightness_step)
@@ -164,13 +165,16 @@ impl InputConfig {
             format!("brightness_step = {}", self.brightness_step),
             format!("contrast_step = {}", self.contrast_step),
             format!("volume_step = {}", self.volume_step),
-            format!("click_count = {}", self.click_count),
-            format!("click_delay_ms = {}", self.click_delay_ms),
             format!("swipe_threshold = {}", self.swipe_threshold),
+            format!("clipboard_history_limit = {}", self.clipboard_history_limit),
+            format!(
+                "notification_history_limit = {}",
+                self.notification_history_limit
+            ),
         ]
     }
     pub fn adjust(&mut self, i: usize, d: i32) {
-        let d = d.signum();
+        let d = d.clamp(-100000, 100000);
         match i {
             0 => {
                 self.mouse_sensitivity = (((self.mouse_sensitivity * 100.).round() + d as f64 * 5.)
@@ -214,14 +218,21 @@ impl InputConfig {
                 self.contrast_step = (self.contrast_step as i64 + d as i64 * 1).clamp(1, 100) as i8
             }
             14 => self.volume_step = (self.volume_step as i64 + d as i64 * 1).clamp(1, 100) as i8,
-            15 => self.click_count = (self.click_count as i64 + d as i64 * 1).clamp(1, 100) as u32,
-            16 => {
-                self.click_delay_ms =
-                    (self.click_delay_ms as i64 + d as i64 * 1).clamp(1, 1000) as u64
-            }
-            17 => {
+            15 => {
                 self.swipe_threshold =
                     (self.swipe_threshold as i64 + d as i64 * 5).clamp(10, 500) as u32
+            }
+            16 => {
+                self.clipboard_history_limit = self
+                    .clipboard_history_limit
+                    .saturating_add_signed(d as isize * 100)
+                    .clamp(1, 100000)
+            }
+            17 => {
+                self.notification_history_limit = self
+                    .notification_history_limit
+                    .saturating_add_signed(d as isize * 100)
+                    .clamp(1, 100000)
             }
             _ => {}
         }

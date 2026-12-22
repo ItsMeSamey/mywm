@@ -24,10 +24,21 @@ use smithay::{
 
 use crate::CalloopData;
 
+pub enum PanelDrag {
+    Control(usize),
+    Setting(usize),
+    History,
+}
 pub struct MyWm {
+    pub share: crate::cast::Share,
+    pub forwarded_keys: std::collections::HashSet<u32>,
     pub type_pending: bool,
     pub previous_workspace: usize,
     pub special_return_workspace: usize,
+    pub mode_list: Option<usize>,
+    pub power_action: usize,
+    pub boots: Vec<(String, String)>,
+    pub boot_index: usize,
     pub settings_menu: Option<usize>,
     pub quick_panel: Option<usize>,
     pub radios: [crate::wireless::Radio; 2],
@@ -35,22 +46,29 @@ pub struct MyWm {
     pub battery: String,
     pub radio_checked: std::time::Instant,
     pub radio_pending: [bool; 2],
+    radio_completed: [Option<std::time::Instant>; 2],
+    pub history_cache: [Option<crate::panel::HistoryLayout>; 2],
     pub history_notifications: bool,
     pub running_offset: usize,
     pub history_offset: usize,
-    pub alarm_minutes: bool,
+    pub history_motion: Option<(usize, std::time::Instant)>,
+    pub history_expanded: bool,
+    pub clipboard_writer: Option<std::sync::Arc<my_wm::storage::ClipboardWriter>>,
+    pub clock_app: crate::panel::ClockApp,
     pub wireless_menu: Option<crate::wireless::Menu>,
-    pub wireless_jobs: std::sync::mpsc::SyncSender<crate::wireless::Job>,
+    pub wireless_jobs: crate::wireless::Jobs,
     pub logout_confirm: bool,
-    pub timer_menu: Option<String>,
+    pub timer_menu: Option<usize>,
     pub timers: Vec<u64>,
     pub history_query: String,
+    pub dialog_query: String,
+    pub text_repeat: Option<(u32, smithay::reexports::calloop::RegistrationToken)>,
     pub media: Option<crate::media::Media>,
     pub media_players: Vec<crate::media::Media>,
     pub media_selected: Option<String>,
     pub media_jobs: std::sync::mpsc::SyncSender<(String, String)>,
     pub panel_values: [Option<u8>; 3],
-    pub panel_drag: Option<usize>,
+    pub panel_drag: Option<PanelDrag>,
     pub display_request: Option<smithay::output::Mode>,
     pub display_scale_request: Option<f64>,
     pub display_rollback: Option<(smithay::output::Mode, f64, std::time::Instant)>,
@@ -88,8 +106,6 @@ pub struct MyWm {
     pub lock_password: Vec<u8>,
     pub auth_pending: bool,
     pub auth_failed: bool,
-    pub click_busy: Arc<std::sync::atomic::AtomicBool>,
-    pub click_jobs: smithay::reexports::calloop::channel::Sender<()>,
     pub held_control: Option<(u32, my_wm::ui::Control, i8, std::time::Instant)>,
     pub control_jobs: crate::control_queue::Queue,
     pub auth_tx: smithay::reexports::calloop::channel::Sender<bool>,
@@ -130,6 +146,8 @@ pub struct MyWm {
     pub apps: Vec<my_wm::launcher::App>,
     pub launcher_usage: my_wm::launcher::Usage,
     pub loop_signal: LoopSignal,
+    pub loop_handle: smithay::reexports::calloop::LoopHandle<'static, CalloopData>,
+    pub syncobj: Option<smithay::wayland::drm_syncobj::DrmSyncobjState>,
 
     // Smithay State
     pub compositor_state: CompositorState,
@@ -147,7 +165,7 @@ pub struct MyWm {
 }
 
 impl MyWm {
-    pub fn new(event_loop: &mut EventLoop<CalloopData>, display: Display<Self>) -> Self {
+    pub fn new(event_loop: &mut EventLoop<'static, CalloopData>, display: Display<Self>) -> Self {
         let start_time = std::time::Instant::now();
 
         let dh = display.handle();
@@ -161,6 +179,7 @@ impl MyWm {
         let kde_decoration = smithay::wayland::shell::kde::decoration::KdeDecorationState::new::<Self>(&dh, smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode::Server);
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities;
         let activation = smithay::wayland::xdg_activation::XdgActivationState::new::<Self>(&dh);
+        smithay::wayland::shell::xdg::dialog::XdgDialogState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new_with_capabilities::<Self>(
             &dh,
             [
@@ -276,7 +295,9 @@ impl MyWm {
         }
         let writer = my_wm::storage::state_path("clipboard-blobs")
             .ok()
-            .map(my_wm::storage::ClipboardWriter::new);
+            .map(my_wm::storage::ClipboardWriter::new)
+            .map(std::sync::Arc::new);
+        let clipboard_writer = writer.clone();
         // Group key presses that land on the same frame. Keep raw 4K frames bounded.
         let (capture_jobs, jobs) = std::sync::mpsc::sync_channel::<my_wm::capture::Frame>(2);
         std::thread::spawn(move || {
@@ -308,40 +329,15 @@ impl MyWm {
                 )) = event
                 {
                     if generation == data.state.clipboard_generation {
+                        // Invalidate the preview rendered while the selection was in transit.
+                        data.state.clipboard_generation = generation.wrapping_add(1);
                         data.state.current_clipboard =
                             Some((std::sync::Arc::new(bytes.clone()), image));
                     }
+                    data.state.history_cache = Default::default();
                     data.state.clipboard.copy_typed(bytes, image);
                     if let Some(writer) = &writer {
                         writer.submit(&data.state.clipboard);
-                    }
-                }
-            })
-            .unwrap();
-        let (click_jobs, click_rx) = smithay::reexports::calloop::channel::channel::<()>();
-        event_loop
-            .handle()
-            .insert_source(click_rx, |event, _, data| {
-                if let smithay::reexports::calloop::channel::Event::Msg(()) = event {
-                    let state = &mut data.state;
-                    if state.locked || state.selecting {
-                        return;
-                    }
-                    let pointer = state.seat.get_pointer().unwrap();
-                    for key in [
-                        smithay::backend::input::ButtonState::Pressed,
-                        smithay::backend::input::ButtonState::Released,
-                    ] {
-                        pointer.button(
-                            state,
-                            &smithay::input::pointer::ButtonEvent {
-                                button: 0x110,
-                                state: key,
-                                serial: smithay::utils::SERIAL_COUNTER.next_serial(),
-                                time: state.start_time.elapsed().as_millis() as u32,
-                            },
-                        );
-                        pointer.frame(state);
                     }
                 }
             })
@@ -376,7 +372,11 @@ impl MyWm {
         std::thread::spawn(move || {
             while requests.recv().is_ok() {
                 if updates
-                    .send((crate::wireless::radios(), crate::panel::battery()))
+                    .send((
+                        std::time::Instant::now(),
+                        crate::wireless::radios(),
+                        crate::panel::battery(),
+                    ))
                     .is_err()
                 {
                     break;
@@ -386,25 +386,41 @@ impl MyWm {
         event_loop
             .handle()
             .insert_source(receiver, |event, _, data| {
-                if let smithay::reexports::calloop::channel::Event::Msg((radios, battery)) = event {
+                if let smithay::reexports::calloop::channel::Event::Msg((
+                    started,
+                    radios,
+                    battery,
+                )) = event
+                {
                     data.state.battery = battery;
-                    data.state.radios = radios;
+                    for (i, radio) in radios.into_iter().enumerate() {
+                        if !data.state.radio_pending[i]
+                            && data.state.radio_completed[i].is_none_or(|done| started >= done)
+                        {
+                            data.state.radios[i] = radio;
+                        }
+                    }
                 }
             })
             .unwrap();
         let _ = radio_refresh.try_send(());
-        let (wireless_jobs, rx) = std::sync::mpsc::sync_channel::<crate::wireless::Job>(4);
+
         let (tx, replies) =
             smithay::reexports::calloop::channel::channel::<(bool, bool, crate::wireless::Reply)>();
-        std::thread::spawn(move || {
-            while let Ok(job) = rx.recv() {
-                let _ = tx.send((
-                    job.bluetooth(),
-                    matches!(job, crate::wireless::Job::Power(..)),
-                    crate::wireless::run(job),
-                ));
-            }
-        });
+        let wireless_jobs = crate::wireless::Jobs(std::array::from_fn(|_| {
+            let (sender, rx) = std::sync::mpsc::sync_channel::<crate::wireless::Job>(4);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _ = tx.send((
+                        job.bluetooth(),
+                        matches!(job, crate::wireless::Job::Power(..)),
+                        crate::wireless::run(job),
+                    ));
+                }
+            });
+            sender
+        }));
         event_loop
             .handle()
             .insert_source(replies, |event, _, data| {
@@ -412,6 +428,7 @@ impl MyWm {
                 {
                     if power {
                         data.state.radio_pending[bt as usize] = false;
+                        data.state.radio_completed[bt as usize] = Some(std::time::Instant::now());
                     }
                     let _ = data.state.radio_refresh.try_send(());
                     if let Some(m) = data
@@ -424,6 +441,7 @@ impl MyWm {
                         match result {
                             Ok(rows) => {
                                 m.rows = rows;
+                                m.first = 0;
                                 m.selected = 0;
                                 m.status = if bt {
                                     "Select a device or pair new"
@@ -587,11 +605,17 @@ impl MyWm {
             }
         });
         Self {
+            forwarded_keys: Default::default(),
             type_pending: false,
+            share: Default::default(),
             previous_workspace: 0,
             special_return_workspace: 0,
             config_writer,
-            input_config,
+            input_config: input_config.clone(),
+            mode_list: None,
+            power_action: 10,
+            boots: vec![],
+            boot_index: 0,
             settings_menu: None,
             quick_panel: None,
             radios: Default::default(),
@@ -599,16 +623,23 @@ impl MyWm {
             battery: String::new(),
             radio_checked: std::time::Instant::now(),
             radio_pending: [false; 2],
+            radio_completed: [None; 2],
+            history_cache: Default::default(),
             history_notifications: false,
             running_offset: 0,
             history_offset: 0,
-            alarm_minutes: false,
+            history_motion: None,
+            history_expanded: false,
+            clipboard_writer,
+            clock_app: Default::default(),
             wireless_menu: None,
             wireless_jobs,
             logout_confirm: false,
             timer_menu: None,
             timers: crate::panel::load_timers(),
             history_query: String::new(),
+            dialog_query: String::new(),
+            text_repeat: None,
             media: None,
             media_players: vec![],
             media_selected: None,
@@ -619,6 +650,7 @@ impl MyWm {
             display_scale_request: None,
             display_rollback: None,
             clipboard: {
+                clipboard.limit = Some(input_config.clipboard_history_limit);
                 clipboard.prune();
                 clipboard
             },
@@ -655,8 +687,6 @@ impl MyWm {
             lock_password: Vec::new(),
             auth_pending: false,
             auth_failed: false,
-            click_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            click_jobs,
             held_control: None,
             control_jobs,
             auth_tx,
@@ -688,6 +718,8 @@ impl MyWm {
             app_icons: Default::default(),
             commands: my_wm::launcher::commands(&std::env::var_os("PATH").unwrap_or_default()),
             loop_signal,
+            loop_handle: event_loop.handle(),
+            syncobj: None,
             socket_name,
 
             compositor_state,
@@ -832,28 +864,6 @@ impl ClientData for ClientState {
 }
 
 impl MyWm {
-    pub fn click_burst(&self) {
-        use std::sync::atomic::Ordering;
-        if self.click_busy.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let busy = self.click_busy.clone();
-        let tx = self.click_jobs.clone();
-        let count = self.input_config.click_count;
-        let delay = self.input_config.click_delay_ms;
-        std::thread::spawn(move || {
-            for _ in 0..count {
-                if tx.send(()).is_err() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(delay));
-            }
-            busy.store(false, Ordering::Release);
-        });
-    }
-}
-
-impl MyWm {
     pub fn type_clipboard(&mut self) {
         if self.locked || self.selecting || self.menu.is_some() {
             return;
@@ -905,6 +915,15 @@ impl MyWm {
 }
 
 impl MyWm {
+    pub fn history_position(&self) -> usize {
+        let Some((start, time)) = self.history_motion else {
+            return self.history_offset;
+        };
+        let t = (time.elapsed().as_secs_f64() / 0.14).min(1.);
+        (self.history_offset as f64
+            + (start as f64 - self.history_offset as f64) * (1. - t).powi(3))
+        .round() as usize
+    }
     pub fn settings_rows(&self) -> Vec<String> {
         let mut rows = self.input_config.rows();
         if let Some(o) = self.space.outputs().next() {
@@ -928,7 +947,8 @@ impl MyWm {
                 "display_confirm = Keep? {} s",
                 deadline
                     .saturating_duration_since(std::time::Instant::now())
-                    .as_secs()
+                    .as_millis()
+                    .div_ceil(1000)
             ));
         }
         rows
@@ -937,6 +957,10 @@ impl MyWm {
         let Some(o) = self.space.outputs().next() else {
             return;
         };
+        if i == 2 && d < 0 {
+            self.revert_display();
+            return;
+        }
         if i == 2 {
             if o.name() != "winit" {
                 if let Some(m) = o.current_mode() {
@@ -959,7 +983,9 @@ impl MyWm {
         if i == 0 && o.modes().len() < 2 {
             return;
         }
-        if self.display_rollback.is_none() {
+        if let Some((_, _, deadline)) = &mut self.display_rollback {
+            *deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        } else {
             if let Some(m) = o.current_mode() {
                 self.display_rollback = Some((
                     m,

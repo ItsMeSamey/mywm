@@ -92,6 +92,17 @@ impl XdgShellHandler for MyWm {
         self.set_window_mode(&surface, xdg_toplevel::State::Fullscreen, false);
     }
     fn maximize_request(&mut self, surface: ToplevelSurface) {
+        // A saved "maximized" preference is not a request to cover existing tiles at launch.
+        let mapped = self
+            .space
+            .elements()
+            .any(|w| w.toplevel() == Some(&surface) && !w.geometry().size.is_empty());
+        if !mapped {
+            if surface.is_initial_configure_sent() {
+                surface.send_configure();
+            }
+            return;
+        }
         self.set_window_mode(&surface, xdg_toplevel::State::Maximized, true);
     }
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
@@ -185,10 +196,19 @@ impl XdgShellHandler for MyWm {
                 return;
             };
             if !self.floating.contains(&window) {
-                self.detach(&window);
-                self.floating.push(window.clone());
-                surface.with_pending_state(|s| clear_tiles(&mut s.states));
-                surface.send_pending_configure();
+                // Use the compositor's normal tiled drag path for client title bars too.
+                self.drag = Some(crate::layout::Drag {
+                    client_drag: true,
+                    members: Vec::new(),
+                    window: window.clone(),
+                    button: start_data.button,
+                    resize: false,
+                    start: start_data.location,
+                    rect: self.space.element_geometry(&window).unwrap(),
+                    moved: false,
+                    initial_splits: self.splits[self.active_workspace].clone(),
+                });
+                return;
             }
 
             let grab = MoveSurfaceGrab {
@@ -232,10 +252,7 @@ impl XdgShellHandler for MyWm {
                 return;
             };
             if !self.floating.contains(&window) {
-                self.detach(&window);
-                self.floating.push(window.clone());
-                surface.with_pending_state(|s| clear_tiles(&mut s.states));
-                surface.send_pending_configure();
+                return;
             }
             let initial_window_size = window.geometry().size;
 
@@ -655,3 +672,6 @@ fn fullscreen_over_maximized_restores_in_order() {
     );
     assert!(states.contains(State::Activated));
 }
+
+impl smithay::wayland::shell::xdg::dialog::XdgDialogHandler for MyWm {}
+smithay::delegate_xdg_dialog!(MyWm);

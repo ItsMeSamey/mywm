@@ -1,6 +1,7 @@
 #![allow(irrefutable_let_patterns)]
 
 mod auth;
+mod cast;
 mod config;
 mod ddc;
 mod gesture;
@@ -14,6 +15,7 @@ mod control_queue;
 mod grabs;
 mod input;
 mod layout;
+mod logind;
 mod native;
 mod render;
 mod state;
@@ -83,7 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let _portal_connection = if std::env::args().any(|a| a == "--native" || a == "--with-portal") {
-        Some(portal::serve()?)
+        Some(portal::serve(data.state.share.portal.clone())?)
     } else {
         None
     };
@@ -92,6 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let service = my_wm::notifications::NotificationService::new(
                 my_wm::storage::state_path("notifications.json")?,
             )?;
+            service.set_limit(data.state.input_config.notification_history_limit);
             match service.clone().serve() {
                 Ok(connection) => {
                     data.state.notices = Some(service);
