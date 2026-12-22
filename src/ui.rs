@@ -422,7 +422,7 @@ pub fn menu(
             text(&mut p, font, trust, 545, y + 21, 14., c.accent);
         }
         if notices {
-            text(&mut p, font, "×", 597, y + 23, 20., c.muted);
+            cross_icon(&mut p, 604., y as f32 + 16., 6., c.muted);
         }
     }
     if items.is_empty() {
@@ -452,7 +452,7 @@ pub fn menu(
         }
     } else {
         let hint = if notices {
-            "Click × to dismiss"
+            "Click the cross to dismiss"
         } else if pass {
             "Enter to connect"
         } else {
@@ -575,6 +575,30 @@ pub fn capture_label_hit(x: f64, y: f64, origin: (i32, i32)) -> Option<bool> {
         None
     }
 }
+fn stroke_icon(p: &mut Pixmap, path: PathBuilder, color: [u8; 4]) {
+    let scale = raster_scale(p);
+    let stroke = Stroke {
+        width: 2.5,
+        line_cap: tiny_skia::LineCap::Round,
+        line_join: tiny_skia::LineJoin::Round,
+        ..Default::default()
+    };
+    p.stroke_path(
+        &path.finish().unwrap(),
+        &paint(color),
+        &stroke,
+        Transform::from_scale(scale, scale),
+        None,
+    );
+}
+fn cross_icon(p: &mut Pixmap, x: f32, y: f32, r: f32, color: [u8; 4]) {
+    let mut path = PathBuilder::new();
+    path.move_to(x - r, y - r);
+    path.line_to(x + r, y + r);
+    path.move_to(x + r, y - r);
+    path.line_to(x - r, y + r);
+    stroke_icon(p, path, color);
+}
 pub fn capture_label(font: &fontdue::Font, w: u32, h: u32, scale: u32) -> Pixmap {
     let mut p = Pixmap::new(CAPTURE_LABEL_WIDTH as u32 * scale, 40 * scale).unwrap();
     round(
@@ -610,26 +634,8 @@ pub fn capture_label(font: &fontdue::Font, w: u32, h: u32, scale: u32) -> Pixmap
     check.move_to(14., 20.);
     check.line_to(20., 26.);
     check.line_to(30., 14.);
-    let mut cross = PathBuilder::new();
-    cross.move_to(292., 14.);
-    cross.line_to(304., 26.);
-    cross.move_to(304., 14.);
-    cross.line_to(292., 26.);
-    let stroke = Stroke {
-        width: 2.5,
-        line_cap: tiny_skia::LineCap::Round,
-        line_join: tiny_skia::LineJoin::Round,
-        ..Default::default()
-    };
-    for (path, color) in [(check, [229, 233, 240, 255]), (cross, [235, 160, 165, 255])] {
-        p.stroke_path(
-            &path.finish().unwrap(),
-            &paint(color),
-            &stroke,
-            Transform::from_scale(scale as f32, scale as f32),
-            None,
-        );
-    }
+    stroke_icon(&mut p, check, [229, 233, 240, 255]);
+    cross_icon(&mut p, 298., 20., 6., [235, 160, 165, 255]);
     p
 }
 
