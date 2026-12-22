@@ -93,7 +93,8 @@ void cast_push(struct cast *c, const uint8_t *pixels, size_t len) {
         struct spa_buffer *buf=pw->buffer;
         struct spa_data *out=&buf->datas[0];
         if (out->data && out->maxsize>=len && len==(size_t)c->width*c->height*4) {
-            memcpy(out->data,pixels,len);
+            if (pixels) memcpy(out->data,pixels,len);
+            else memset(out->data,0,len);
             out->chunk->offset=0;
             out->chunk->stride=c->width*4;
             out->chunk->size=len;

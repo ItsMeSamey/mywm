@@ -282,8 +282,18 @@ impl Drop for Stream {
     }
 }
 use smithay::desktop::Window;
+enum Source {
+    Waiting,
+    Display,
+    Window(Window),
+}
+impl Source {
+    fn selected(window: Option<Window>) -> Self {
+        window.map_or(Self::Display, Self::Window)
+    }
+}
 struct Active {
-    window: Option<Window>,
+    source: Source,
     stream: Stream,
     size: Size<i32, Physical>,
     prompt: Prompt,
@@ -312,6 +322,9 @@ impl Share {
             .is_some_and(|a| a.prompt.closed.load(Ordering::Acquire))
         {
             self.retire();
+        }
+        if self.pending().is_some() {
+            return;
         }
         let q = self.portal.0.lock().unwrap();
         let Some(p) = q.as_ref() else {
@@ -352,7 +365,7 @@ impl Share {
         }
     }
     pub fn auto_start(&mut self, size: Size<i32, Physical>, scale: f64) {
-        if self.choices.len() == 1 && !self.active() {
+        if !self.choices.is_empty() && !self.active() {
             self.approve(size, scale);
         }
     }
@@ -370,35 +383,45 @@ impl Share {
         }
     }
     pub fn window(&self) -> Option<&Window> {
-        self.active.as_ref()?.window.as_ref()
+        match &self.active.as_ref()?.source {
+            Source::Window(w) => Some(w),
+            _ => None,
+        }
+    }
+    fn pending(&self) -> Option<&Prompt> {
+        let a = self.active.as_ref()?;
+        matches!(a.source, Source::Waiting).then_some(&a.prompt)
     }
     pub fn size(&self) -> Option<Size<i32, Physical>> {
         self.active.as_ref().map(|a| a.size)
     }
     pub fn prompt(&self) -> Option<String> {
-        self.portal.0.lock().unwrap().as_ref().map(|p| {
-            let app = if p.app.is_empty() {
-                "A desktop application"
-            } else {
-                p.app.as_str()
-            };
-            let mut lines = vec![
-                app.replace(['\n', '\r'], " "),
-                format!(
-                    "{} / {}",
-                    self.index / 5 + 1,
-                    self.choices.len().div_ceil(5).max(1)
-                ),
-            ];
-            lines.extend(
-                self.choices
-                    .iter()
-                    .skip(self.index / 5 * 5)
-                    .take(5)
-                    .map(|v| v.0.clone()),
-            );
-            lines.join("\n")
-        })
+        let q = self.portal.0.lock().unwrap();
+        self.pending()
+            .or_else(|| q.as_ref().filter(|_| !self.active()))
+            .map(|p| {
+                let app = if p.app.is_empty() {
+                    "A desktop application"
+                } else {
+                    p.app.as_str()
+                };
+                let mut lines = vec![
+                    app.replace(['\n', '\r'], " "),
+                    format!(
+                        "{} / {}",
+                        self.index / 5 + 1,
+                        self.choices.len().div_ceil(5).max(1)
+                    ),
+                ];
+                lines.extend(
+                    self.choices
+                        .iter()
+                        .skip(self.index / 5 * 5)
+                        .take(5)
+                        .map(|v| v.0.clone()),
+                );
+                lines.join("\n")
+            })
     }
     pub fn active(&self) -> bool {
         self.active.is_some()
@@ -431,6 +454,19 @@ impl Share {
         }
     }
     pub fn approve(&mut self, size: Size<i32, Physical>, scale: f64) {
+        if let Some(a) = &mut self.active {
+            if matches!(a.source, Source::Waiting)
+                && self.request == Some(a.prompt.since)
+                && a.prompt.since.elapsed() >= Duration::from_millis(350)
+            {
+                if let Some((_, window)) = self.choices.get(self.index) {
+                    a.source = Source::selected(window.clone());
+                    a.dirty = true;
+                    self.choices.clear();
+                }
+            }
+            return;
+        }
         let Some(prompt) = self.portal.0.lock().unwrap().take() else {
             return;
         };
@@ -443,17 +479,19 @@ impl Share {
             prompt.cancel();
             return;
         };
+        // PipeWire negotiates a fixed size before the user chooses. Window
+        // capture already fits the surface into this canvas with letterboxing.
+        let waiting = self.choices.len() > 1;
         let size = window
             .as_ref()
+            .filter(|_| !waiting)
             .map(|w| w.geometry().size.to_physical_precise_round(scale))
             .unwrap_or(size);
         if size.is_empty()
             || size.w > 16384
             || size.h > 16384
             || size.w as i64 * size.h as i64 > 33554432
-            || self.active()
             || prompt.closed.load(Ordering::Acquire)
-            || (self.choices.len() > 1 && prompt.since.elapsed() < Duration::from_millis(350))
         {
             prompt.cancel();
             return;
@@ -463,7 +501,11 @@ impl Share {
             return;
         };
         self.active = Some(Active {
-            window,
+            source: if waiting {
+                Source::Waiting
+            } else {
+                Source::selected(window)
+            },
             stream: Stream(ptr),
             size,
             prompt,
@@ -487,7 +529,9 @@ impl Share {
         let Some(a) = &mut self.active else {
             return false;
         };
-        if a.prompt.closed.load(Ordering::Acquire) || (a.window.is_none() && a.size != size) {
+        if a.prompt.closed.load(Ordering::Acquire)
+            || (!matches!(a.source, Source::Window(_)) && a.size != size)
+        {
             self.retire();
             return false;
         }
@@ -505,13 +549,32 @@ impl Share {
                     node,
                     a.size.w,
                     a.size.h,
-                    if a.window.is_some() { 2 } else { 1 },
+                    if matches!(a.source, Source::Display) {
+                        1
+                    } else {
+                        2
+                    },
                 )))
                 .is_err()
             {
                 self.retire();
                 return false;
             }
+        }
+        if matches!(a.source, Source::Waiting) {
+            // Keep browser previews alive without ever requesting a readback.
+            if status == 1 && (a.dirty || a.last.elapsed() >= Duration::from_millis(250)) {
+                unsafe {
+                    cast_push(
+                        a.stream.0.as_ptr(),
+                        std::ptr::null(),
+                        a.size.w as usize * a.size.h as usize * 4,
+                    )
+                };
+                a.last = Instant::now();
+                a.dirty = false;
+            }
+            return false;
         }
         a.dirty |= changed;
         let interval = if a.dirty {
@@ -529,7 +592,8 @@ impl Share {
     }
     pub fn send(&self, pixels: &[u8]) {
         if let Some(a) = &self.active {
-            if !a.prompt.closed.load(Ordering::Acquire)
+            if !matches!(a.source, Source::Waiting)
+                && !a.prompt.closed.load(Ordering::Acquire)
                 && pixels.len() == a.size.w as usize * a.size.h as usize * 4
             {
                 unsafe { cast_push(a.stream.0.as_ptr(), pixels.as_ptr(), pixels.len()) }
