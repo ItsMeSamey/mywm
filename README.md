@@ -30,6 +30,8 @@ For native use, select **mywm** in a session manager or run `mywm --native` from
 - Select a wireless tile to toggle its radio or its arrow to manage connections.
 - Use **Stop sharing** in the drawer to end a screencast.
 
+The native session publishes its Wayland socket to D-Bus and systemd before reconnecting the GTK portal and desktop broker. GTK provides file and app choosers, printing, email and access dialogs. The compositor provides appearance settings and screen capture. Clients can export a window through xdg-foreign v2 to parent a dialog across processes. Standalone GTK portal dialogs also float.
+
 Screen sharing uses PipeWire and the desktop portal. The compositor currently accepts capture requests automatically. Only run trusted clients in the session.
 
 ## Diagnostics

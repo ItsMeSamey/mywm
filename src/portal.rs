@@ -6,7 +6,7 @@ fn setting(namespace: &str, key: &str) -> Option<OwnedValue> {
         ("org.freedesktop.appearance", "color-scheme") => Some(1u32.into()),
         ("org.freedesktop.appearance", "contrast") => Some(0u32.into()),
         ("org.freedesktop.appearance", "accent-color") => {
-            OwnedValue::try_from(zbus::zvariant::Value::from((150. / 255., 184. / 255., 1.0))).ok()
+            OwnedValue::try_from(zbus::zvariant::Value::from((136. / 255., 197. / 255., 1.0))).ok()
         }
         _ => None,
     }
@@ -55,7 +55,56 @@ fn appearance_matches_panel() {
     let accent = values[ns]["accent-color"].try_clone().unwrap();
     assert_eq!(
         <(f64, f64, f64)>::try_from(accent).unwrap(),
-        (150. / 255., 184. / 255., 1.)
+        (136. / 255., 197. / 255., 1.)
     );
     assert_eq!(u32::try_from(&values[ns]["color-scheme"]).unwrap(), 1);
+}
+
+// A private dbus-run-session must never change the live desktop's user units.
+fn user_bus(address: Option<&str>, runtime: &str) -> bool {
+    address.is_none_or(|a| a.split(',').next() == Some(format!("unix:path={runtime}/bus").as_str()))
+}
+pub fn activate() {
+    use std::{env, process::Command};
+    let Ok(runtime) = env::var("XDG_RUNTIME_DIR") else {
+        return;
+    };
+    let systemd = user_bus(
+        env::var("DBUS_SESSION_BUS_ADDRESS").ok().as_deref(),
+        &runtime,
+    );
+    let mut update = Command::new("dbus-update-activation-environment");
+    if systemd {
+        update.arg("--systemd");
+    }
+    let result = update
+        .args(["WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"])
+        .args(crate::SESSION_THEME.iter().map(|(key, _)| key))
+        .status();
+    if !matches!(result,Ok(s) if s.success()) {
+        eprintln!("portal environment update failed: {result:?}");
+        return;
+    }
+    if systemd {
+        // The broker can outlive the old compositor and retain stale proxies.
+        // Reconnect GTK first so the broker sees the file chooser at startup.
+        for service in [
+            "xdg-desktop-portal-gtk.service",
+            "xdg-desktop-portal.service",
+        ] {
+            let result = Command::new("systemctl")
+                .args(["--user", "restart", service])
+                .status();
+            if !matches!(result,Ok(s) if s.success()) {
+                eprintln!("portal restart {service}: {result:?}");
+            }
+        }
+    }
+}
+#[test]
+fn private_bus_is_isolated() {
+    let r = "/run/user/1000";
+    assert!(user_bus(Some("unix:path=/run/user/1000/bus,guid=abc"), r));
+    assert!(!user_bus(Some("unix:path=/tmp/dbus-private"), r));
+    assert!(!user_bus(Some("unix:path=/run/user/1001/bus"), r));
 }

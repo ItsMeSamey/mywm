@@ -157,6 +157,7 @@ pub struct MyWm {
     // Smithay State
     pub compositor_state: CompositorState,
     pub activation: smithay::wayland::xdg_activation::XdgActivationState,
+    pub foreign: smithay::wayland::xdg_foreign::XdgForeignState,
     pub xdg_shell_state: XdgShellState,
     pub kde_decoration: smithay::wayland::shell::kde::decoration::KdeDecorationState,
     pub shm_state: ShmState,
@@ -208,6 +209,7 @@ impl MyWm {
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities;
         let activation = smithay::wayland::xdg_activation::XdgActivationState::new::<Self>(&dh);
         smithay::wayland::shell::xdg::dialog::XdgDialogState::new::<Self>(&dh);
+        let foreign = smithay::wayland::xdg_foreign::XdgForeignState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new_with_capabilities::<Self>(
             &dh,
             [
@@ -766,6 +768,7 @@ impl MyWm {
 
             compositor_state,
             activation,
+            foreign,
             xdg_shell_state,
             kde_decoration,
             shm_state,

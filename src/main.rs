@@ -140,19 +140,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // init submits the first DRM frame. Lock before giving it the seat.
         data.state.request_lock();
         native::init(&mut event_loop, &mut data)?;
-        if let Err(e) = data.state.spawn_client(
-            std::process::Command::new("dbus-update-activation-environment")
-                .env("WAYLAND_DISPLAY", &data.state.socket_name)
-                .args([
-                    "--systemd",
-                    "WAYLAND_DISPLAY",
-                    "XDG_CURRENT_DESKTOP",
-                    "XDG_SESSION_TYPE",
-                ])
-                .args(SESSION_THEME.iter().map(|(key, _)| key)),
-        ) {
-            eprintln!("session environment: {e}");
-        }
+        // GTK connects back to this socket during activation. Keep dispatching
+        // Wayland requests while the user manager starts the portal services.
+        std::thread::Builder::new()
+            .name("mywm-portals".into())
+            .spawn(portal::activate)?;
     } else {
         let _ = data.state.refresh_apps.try_send(());
         crate::winit::init_winit(&mut event_loop, &mut data)?;

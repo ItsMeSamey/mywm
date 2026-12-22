@@ -36,7 +36,18 @@ impl XdgShellHandler for MyWm {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         self.stats.opened += 1;
+        // Portals also serve clients with no exported parent. Keep those dialogs
+        // out of the tile tree from their first configure, independent of title.
+        let portal = surface
+            .wl_surface()
+            .client()
+            .and_then(|c| c.get_credentials(&self.display_handle).ok())
+            .and_then(|cred| std::fs::read_link(format!("/proc/{}/exe", cred.pid)).ok())
+            .is_some_and(|path| path.ends_with("xdg-desktop-portal-gtk"));
         let window = Window::new_wayland_window(surface);
+        if portal {
+            self.floating.push(window.clone());
+        }
         self.window_order.push(window.clone());
         self.space.map_element(window, (0, 0), false);
         self.retile();
@@ -701,3 +712,11 @@ fn fullscreen_over_maximized_restores_in_order() {
 
 impl smithay::wayland::shell::xdg::dialog::XdgDialogHandler for MyWm {}
 smithay::delegate_xdg_dialog!(MyWm);
+
+use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
+impl XdgForeignHandler for MyWm {
+    fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
+        &mut self.foreign
+    }
+}
+smithay::delegate_xdg_foreign!(MyWm);
