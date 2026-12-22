@@ -364,11 +364,15 @@ fn host_mpv_playback() {
             .find(|p| p.bus.starts_with("org.mpris.MediaPlayer2.mpv") && p.playing)
     });
     let paused = player.as_ref().is_some_and(|p| {
-        action(&p.bus, "Pause");
-        (0..15).any(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        let c = Connection::session().unwrap();
+        let start = std::time::Instant::now();
+        send_action(&c, &p.bus, "Pause").unwrap();
+        let paused = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
             players().iter().any(|m| m.bus == p.bus && !m.playing)
-        })
+        });
+        eprintln!("Real mpv pause observed after {:?}", start.elapsed());
+        paused
     });
     let _ = child.kill();
     let _ = child.wait();
