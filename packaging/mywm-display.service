@@ -1,12 +1,14 @@
 [Unit]
-Description=MyWM graphical session for %I
+ConditionPathExists=/etc/systemd/system/mywm-display.service.d/user.conf
+Description=MyWM graphical session
 After=systemd-user-sessions.service systemd-logind.service getty@tty1.service
 Conflicts=getty@tty1.service
 PartOf=graphical.target
 
 [Service]
 Type=simple
-User=%I
+# Set User in a local service drop-in before enabling.
+User=nobody
 PAMName=login
 WorkingDirectory=~
 TTYPath=/dev/tty1
@@ -22,4 +24,4 @@ Restart=on-failure
 RestartSec=2
 
 [Install]
-WantedBy=graphical.target
+Alias=display-manager.service
