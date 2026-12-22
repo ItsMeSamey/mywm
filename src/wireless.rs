@@ -54,10 +54,10 @@ pub fn bluetooth_action(d: &Device, pin: String) -> zbus::Result<()> {
         return p.call(if d.connected { "Disconnect" } else { "Connect" }, &());
     }
     let c = zbus::blocking::connection::Builder::system()?
-        .serve_at("/org/my_wm/Agent", Agent { pin })?
+        .serve_at("/org/mywm/Agent", Agent { pin })?
         .build()?;
     let manager = Proxy::new(&c, "org.bluez", "/org/bluez", "org.bluez.AgentManager1")?;
-    let agent = zbus::zvariant::ObjectPath::try_from("/org/my_wm/Agent").unwrap();
+    let agent = zbus::zvariant::ObjectPath::try_from("/org/mywm/Agent").unwrap();
     manager.call::<_, _, ()>("RegisterAgent", &(&agent, "KeyboardOnly"))?;
     let p = Proxy::new(&c, "org.bluez", d.path.as_str(), "org.bluez.Device1")?;
     if d.connected {

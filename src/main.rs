@@ -40,14 +40,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing_subscriber::fmt().init();
     }
 
+    match std::env::args().nth(1).as_deref() {
+        Some("-h" | "--help") => {
+            println!("Usage: mywm [--native] [--command PROGRAM [ARGS...]]\n       mywm --gpu-info | --notification-service | --version");
+            return Ok(());
+        }
+        Some("-V" | "--version") => {
+            println!("mywm {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => {}
+    }
     if std::env::args().nth(1).as_deref() == Some("--gpu-info") {
-        let cards = my_wm::gpu::discover(std::path::Path::new("/sys/class/drm"))?;
+        let cards = mywm::gpu::discover(std::path::Path::new("/sys/class/drm"))?;
         for card in &cards {
             println!("{card:?}");
         }
         let profile = std::env::var("GPU_PRIMARY").unwrap_or_else(|_| "nvidia".into());
         let selected =
-            my_wm::gpu::choose(&cards, &profile).ok_or("no connected output for GPU profile")?;
+            mywm::gpu::choose(&cards, &profile).ok_or("no connected output for GPU profile")?;
         println!("Selected: {}", selected.path.display());
         return Ok(());
     }
@@ -59,15 +70,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|home| std::path::PathBuf::from(home).join(".local/state"))
             })
             .ok_or("no state directory")?
-            .join("my-wm/notifications.json");
-        let _connection = my_wm::notifications::NotificationService::new(path)?.serve()?;
+            .join("mywm/notifications.json");
+        let _connection = mywm::notifications::NotificationService::new(path)?.serve()?;
         loop {
             std::thread::park();
         }
     }
 
     if std::env::args().any(|a| a == "--native") {
-        std::env::set_var("XDG_CURRENT_DESKTOP", "my-wm");
+        std::env::set_var("XDG_CURRENT_DESKTOP", "mywm");
         std::env::set_var("XDG_SESSION_TYPE", "wayland");
         for (key, value) in SESSION_THEME {
             std::env::set_var(key, value);
@@ -91,8 +102,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let _notification_connection =
         if std::env::args().any(|a| a == "--with-notifications" || a == "--native") {
-            let service = my_wm::notifications::NotificationService::new(
-                my_wm::storage::state_path("notifications.json")?,
+            let service = mywm::notifications::NotificationService::new(
+                mywm::storage::state_path("notifications.json")?,
             )?;
             service.set_limit(data.state.input_config.notification_history_limit);
             match service.clone().serve() {
@@ -110,6 +121,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None
         };
     if std::env::args().any(|a| a == "--native") {
+        // init submits the first DRM frame. Lock before giving it the seat.
+        data.state.request_lock();
         native::init(&mut event_loop, &mut data)?;
         if let Err(e) = data.state.spawn_client(
             std::process::Command::new("dbus-update-activation-environment")
@@ -125,11 +138,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("session environment: {e}");
         }
     } else {
+        let _ = data.state.refresh_apps.try_send(());
         crate::winit::init_winit(&mut event_loop, &mut data)?;
     }
 
     eprintln!(
-        "my-wm nested socket: {}",
+        "mywm nested socket: {}",
         data.state.socket_name.to_string_lossy()
     );
     let mut args = std::env::args()
@@ -139,7 +153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if flag == "--preview-ui" {
             data.state.menu = Some((String::new(), 0));
             data.state.osd = Some((
-                my_wm::ui::Control::Brightness,
+                mywm::ui::Control::Brightness,
                 65,
                 std::time::Instant::now() + std::time::Duration::from_secs(30),
             ));
@@ -158,7 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let command = args.next().ok_or("missing program")?;
             data.state.spawn_client(
-                my_wm::launcher::client(command, &data.state.socket_name).args(args),
+                mywm::launcher::client(command, &data.state.socket_name).args(args),
             )?;
         }
     }
@@ -200,7 +214,7 @@ const SESSION_THEME: &[(&str, &str)] = &[
     ("XCURSOR_SIZE", "24"),
     ("SDL_VIDEODRIVER", "wayland"),
     ("CLUTTER_BACKEND", "wayland"),
-    ("XDG_SESSION_DESKTOP", "my-wm"),
+    ("XDG_SESSION_DESKTOP", "mywm"),
     ("QT_QPA_PLATFORM", "wayland"),
     ("QT_WAYLAND_DISABLE_WINDOWDECORATION", "1"),
     ("QT_QPA_PLATFORMTHEME", "gtk3"),

@@ -59,8 +59,8 @@ pub fn init_winit(
 
     state.space.map_output(&output, (0, 0));
 
-    let theme = my_wm::theme::system_theme();
-    let font = my_wm::ui::font();
+    let theme = mywm::theme::system_theme();
+    let font = mywm::ui::font();
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
 
     std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);

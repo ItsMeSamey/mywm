@@ -76,7 +76,7 @@ impl MyWm {
                 if self.internal_lock {
                     let key = keyboard.input::<u32, _>(
                         self,
-                        my_wm::remap::keycode(event.device().usb_id(), event.key_code().raw())
+                        mywm::remap::keycode(event.device().usb_id(), event.key_code().raw())
                             .into(),
                         event.state(),
                         SERIAL_COUNTER.next_serial(),
@@ -120,7 +120,7 @@ impl MyWm {
                 keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
                 keyboard.input::<(), _>(
                     self,
-                    my_wm::remap::keycode(event.device().usb_id(), event.key_code().raw()).into(),
+                    mywm::remap::keycode(event.device().usb_id(), event.key_code().raw()).into(),
                     event.state(),
                     SERIAL_COUNTER.next_serial(),
                     event.time_msec(),
@@ -141,7 +141,7 @@ impl MyWm {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time_msec(&event);
 
-                let mapped = my_wm::remap::keycode(event.device().usb_id(), raw);
+                let mapped = mywm::remap::keycode(event.device().usb_id(), raw);
                 let keyboard = self.seat.get_keyboard().unwrap();
                 let (decision, mods_changed) =
                     keyboard.input_intercept::<FilterResult<u32>, _>(
@@ -407,7 +407,7 @@ impl MyWm {
                         }
                         return;
                     }
-                    use my_wm::ui::Control;
+                    use mywm::ui::Control;
                     let adjustment = match shortcut {
                         Some(0xffca | 0x10081193) => {
                             Some((Control::Contrast, -self.input_config.contrast_step))
@@ -561,18 +561,7 @@ impl MyWm {
                             Some(0xff52) => *selected = selected.saturating_sub(cols),
                             Some(0xff51) => *selected = selected.saturating_sub(1),
                             Some(0xff54) | Some(0xff53) => {
-                                let n = self
-                                    .apps
-                                    .iter()
-                                    .filter(|a| {
-                                        a.name.to_lowercase().contains(&query.to_lowercase())
-                                    })
-                                    .count()
-                                    + if query.is_empty() {
-                                        0
-                                    } else {
-                                        self.launcher_usage.search(&self.commands, query).len()
-                                    };
+                                let n = mywm::launcher::matching(&self.apps, query).count();
                                 *selected = (*selected
                                     + if shortcut == Some(0xff54) { cols } else { 1 })
                                 .min(n.saturating_sub(1));
@@ -827,7 +816,7 @@ impl MyWm {
                     };
                     let p = pointer.current_location() - g.loc.to_f64();
                     let drawer = crate::panel::Drawer::new(g.size.w, g.size.h);
-                    let (sx, sy) = my_wm::ui::stop_sharing_origin();
+                    let (sx, sy) = mywm::ui::stop_sharing_origin();
                     let stop_x = (p.x - drawer.right) / drawer.fit - sx as f64;
                     let stop_y = p.y / drawer.fit - sy as f64;
                     let (ox, oy) = crate::cast::origin(g.size);
@@ -926,7 +915,7 @@ impl MyWm {
                     if let Some(g) = g {
                         let p = pointer.current_location() - g.loc.to_f64();
                         let d = crate::panel::Drawer::new(g.size.w, g.size.h);
-                        if p.x >= d.right && p.y < my_wm::ui::PANEL_HEIGHT as f64 * d.fit {
+                        if p.x >= d.right && p.y < mywm::ui::PANEL_HEIGHT as f64 * d.fit {
                             self.timer_menu = None;
                             self.wireless_menu = None;
                             self.logout_confirm = false;
@@ -985,7 +974,7 @@ impl MyWm {
                     let x = (px - drawer.right) / drawer.fit;
                     if self.quick_panel.is_some()
                         && (0.0..400.).contains(&x)
-                        && (0.0..my_wm::ui::PANEL_HEIGHT as f64).contains(&y)
+                        && (0.0..mywm::ui::PANEL_HEIGHT as f64).contains(&y)
                     {
                         if (76.0..=324.0).contains(&x) && (354.0..=383.0).contains(&y) {
                             if let Some(m) = &self.media {
@@ -1005,9 +994,7 @@ impl MyWm {
                     }
                     let x = (px - drawer.settings_x) / drawer.settings_fit;
                     let y = (p.y - g.loc.y as f64 - drawer.settings_y) / drawer.settings_fit;
-                    if self.settings_menu.is_some()
-                        && (!(0.0..960.).contains(&x) || !(0.0..620.).contains(&y))
-                    {
+                    if self.settings_menu.is_some() && !(0.0..960.).contains(&x) {
                         self.revert_display();
                         self.mode_list = None;
                         self.settings_menu = None;
@@ -1046,7 +1033,7 @@ impl MyWm {
                             return;
                         }
                         if let Some((i, d)) =
-                            my_wm::ui::settings_hit(x, y, self.settings_menu.unwrap_or(0))
+                            mywm::ui::settings_hit(x, y, self.settings_menu.unwrap_or(0))
                         {
                             if i >= self.settings_rows().len() {
                                 return;
@@ -1069,17 +1056,7 @@ impl MyWm {
                     } else if let Some(row) = drawer.app_hit(px, p.y - g.loc.y as f64) {
                         if let Some((q, selected)) = self.menu.as_mut() {
                             let offset = drawer.offset(*selected);
-                            let query = q.to_lowercase();
-                            let count = self
-                                .apps
-                                .iter()
-                                .filter(|a| a.name.to_lowercase().contains(&query))
-                                .count()
-                                + if q.is_empty() {
-                                    0
-                                } else {
-                                    self.launcher_usage.search(&self.commands, q).len()
-                                };
+                            let count = mywm::launcher::matching(&self.apps, q).count();
                             if offset + row < count {
                                 *selected = offset + row;
                                 self.activate_launcher();
@@ -1105,7 +1082,7 @@ impl MyWm {
                                 .zip(self.selection_end)
                                 .map(|(a, b)| (a.x, a.y, b.x, b.y));
                             self.selection_drag =
-                                Some(my_wm::capture::Drag::begin((pos.x, pos.y), rect));
+                                Some(mywm::capture::Drag::begin((pos.x, pos.y), rect));
                             self.update_capture_pointer(pos);
                         } else {
                             self.selection_drag = None;
@@ -1252,7 +1229,7 @@ impl MyWm {
                     let pos = self.seat.get_pointer().unwrap().current_location();
                     let x = pos.x - g.loc.x as f64;
                     if x >= d.right
-                        && pos.y - (g.loc.y as f64) < d.top + my_wm::ui::PANEL_HEIGHT as f64 * d.fit
+                        && pos.y - (g.loc.y as f64) < d.top + mywm::ui::PANEL_HEIGHT as f64 * d.fit
                     {
                         return;
                     }
@@ -1275,19 +1252,7 @@ impl MyWm {
                             i.saturating_sub(1)
                         });
                     } else if let Some((q, i)) = self.menu.as_mut() {
-                        let needle = q.to_lowercase();
-                        let count = self
-                            .apps
-                            .iter()
-                            .filter(|a| {
-                                needle.is_empty() || a.name.to_lowercase().contains(&needle)
-                            })
-                            .count()
-                            + if q.is_empty() {
-                                0
-                            } else {
-                                self.launcher_usage.search(&self.commands, q).len()
-                            };
+                        let count = mywm::launcher::matching(&self.apps, q).count();
                         let page = d.rows * d.cols;
                         let start = d.offset(*i);
                         if dy > 0. && start + page < count {
@@ -1406,7 +1371,7 @@ impl MyWm {
                             self.current_clipboard =
                                 Some((bytes.clone(), self.clipboard.is_image(index)));
                             let image = self.clipboard.is_image(index);
-                            self.clipboard.copy_typed(bytes.as_ref().clone(), image);
+                            self.clipboard.copy_shared(bytes.clone(), image);
                             if let Some(w) = &self.clipboard_writer {
                                 w.submit(&self.clipboard);
                             }
@@ -1597,8 +1562,8 @@ impl MyWm {
         let p = self.seat.get_pointer().unwrap().current_location() - g.loc.to_f64();
         if let Some(m) = self.wireless_menu.as_mut() {
             let v = crate::panel::HistoryView::new(g.size.w, g.size.h, true);
-            let (x, y, w) = (p.x / v.fit, p.y / v.fit, v.width as f64);
-            if x >= w || (x < 150. && y < 56.) {
+            let (x, y, w) = ((p.x - v.x) / v.fit, p.y / v.fit, v.width as f64);
+            if x < 0. || x >= w || (x < 150. && y < 56.) {
                 self.submenu_input(Some(0xff1b));
                 return;
             }
@@ -1665,7 +1630,7 @@ impl MyWm {
         let y = (p.y - oy) / fit;
         if (self.logout_confirm && y >= 122.)
             || !(0.0..640.).contains(&x)
-            || !(0.0..456.).contains(&y)
+            || (self.timer_menu.is_none() && !(0.0..456.).contains(&y))
             || (x < if self.timer_menu.is_some() { 60. } else { 150. } && y < 55.)
         {
             self.submenu_input(Some(0xff1b));
@@ -1682,7 +1647,14 @@ impl MyWm {
             return;
         }
         if self.timer_menu.is_some() {
-            self.alarm_click(x, y);
+            let mut local = y;
+            if x < 372. && y >= 64. {
+                local -= (g.size.h as f64 / fit - 456.) / 2.;
+                if local < 64. {
+                    return;
+                }
+            }
+            self.alarm_click(x, local, crate::panel::clock_rows(g.size.h as f64 / fit));
             return;
         }
         if !(67.0..417.).contains(&y) || !(12.0..628.).contains(&x) {
@@ -1715,55 +1687,25 @@ impl MyWm {
         let Some((query, selected)) = self.menu.clone() else {
             return;
         };
-        let lower = query.to_lowercase();
-        let apps: Vec<_> = self
-            .apps
-            .iter()
-            .filter(|a| a.name.to_lowercase().contains(&lower))
-            .collect();
-        if let Some(a) = apps.get(selected) {
-            if let Err(e) = self.spawn_client(
-                my_wm::launcher::client("gio", &self.socket_name)
-                    .arg("launch")
-                    .arg(&a.file),
-            ) {
-                eprintln!("launch: {e}");
-                return;
-            }
-        } else if !query.is_empty() {
-            let Some(name) = self
-                .launcher_usage
-                .search(&self.commands, &query)
-                .get(selected.saturating_sub(apps.len()))
-                .copied()
-            else {
-                return;
-            };
-            let Some(path) =
-                my_wm::launcher::resolve(name, &std::env::var_os("PATH").unwrap_or_default())
-            else {
-                return;
-            };
-            let name = name.to_owned();
-            if self
-                .spawn_client(&mut my_wm::launcher::client(path, &self.socket_name))
-                .is_err()
-            {
-                return;
-            }
-            self.launcher_usage.record(&name);
-            if let Ok(p) = my_wm::storage::state_path("launcher-usage.json") {
-                let _ = my_wm::storage::save(&p, &self.launcher_usage);
-            }
-        } else {
+        let Some(file) = mywm::launcher::matching(&self.apps, &query)
+            .nth(selected)
+            .map(|a| a.file.clone())
+        else {
+            return;
+        };
+        if let Err(e) = self.spawn_client(
+            mywm::launcher::client("gio", &self.socket_name)
+                .arg("launch")
+                .arg(file),
+        ) {
+            eprintln!("launch: {e}");
             return;
         }
         self.menu = None;
         self.quick_panel = None;
     }
     fn launch_app(&mut self, program: &str) {
-        if let Err(e) = self.spawn_client(&mut my_wm::launcher::client(program, &self.socket_name))
-        {
+        if let Err(e) = self.spawn_client(&mut mywm::launcher::client(program, &self.socket_name)) {
             eprintln!("{program}: {e}");
         }
     }
@@ -2009,7 +1951,7 @@ impl MyWm {
 
 impl MyWm {
     fn setting_at(&mut self, i: usize, x: f64) {
-        let target = my_wm::ui::slider_value(i, x);
+        let target = mywm::ui::slider_value(i, x);
         let Some(current) = self
             .settings_rows()
             .get(i)
@@ -2018,7 +1960,7 @@ impl MyWm {
         else {
             return;
         };
-        let delta = ((target - current) / my_wm::ui::slider_range(i).2).round() as i32;
+        let delta = ((target - current) / mywm::ui::slider_range(i).2).round() as i32;
         if i == 16 || i == 17 {
             if i == 16 {
                 self.input_config.clipboard_history_limit = target as usize;
@@ -2088,8 +2030,8 @@ impl MyWm {
             }
         }
     }
-    fn adjust_control(&mut self, kind: my_wm::ui::Control, delta: i32, output: String) {
-        use my_wm::ui::Control;
+    fn adjust_control(&mut self, kind: mywm::ui::Control, delta: i32, output: String) {
+        use mywm::ui::Control;
         let i = match kind {
             Control::Brightness => 0,
             Control::Contrast => 1,
@@ -2134,11 +2076,11 @@ impl MyWm {
             .map(|o| o.name())
             .unwrap_or_default();
         for kind in [
-            my_wm::ui::Control::Brightness,
-            my_wm::ui::Control::Contrast,
-            my_wm::ui::Control::Volume,
+            mywm::ui::Control::Brightness,
+            mywm::ui::Control::Contrast,
+            mywm::ui::Control::Volume,
         ] {
-            if output == "winit" && !matches!(kind, my_wm::ui::Control::Volume) {
+            if output == "winit" && !matches!(kind, mywm::ui::Control::Volume) {
                 continue;
             }
             self.control_jobs.submit(kind, 0, output.clone(), true);
@@ -2184,9 +2126,9 @@ impl MyWm {
         self.panel_values[i] = Some(target);
         self.osd = None;
         let kind = [
-            my_wm::ui::Control::Brightness,
-            my_wm::ui::Control::Contrast,
-            my_wm::ui::Control::Volume,
+            mywm::ui::Control::Brightness,
+            mywm::ui::Control::Contrast,
+            mywm::ui::Control::Volume,
         ][i];
         let output = self
             .space
@@ -2232,7 +2174,7 @@ impl MyWm {
             return;
         }
         if let Some((i, d)) = crate::panel::hit(x, y) {
-            if matches!(i, 3 | 4) && x - (my_wm::ui::tile_x(i) as f64) < 145. {
+            if matches!(i, 3 | 4) && x - (mywm::ui::tile_x(i) as f64) < 145. {
                 let j = i - 3;
                 if !self.radio_pending[j] {
                     if let Some(on) = self.radios[j].on {
@@ -2273,7 +2215,7 @@ impl MyWm {
         }
     }
     fn panel_action(&mut self, i: usize, d: i8) {
-        use my_wm::ui::Control;
+        use mywm::ui::Control;
         match i {
             0..=2 => {
                 let (kind, step) = match i {
@@ -2404,7 +2346,7 @@ impl MyWm {
     }
     fn history_scroll_to(&mut self, y: f64, h: u32) {
         let total = self.history_layout(self.history_expanded).total;
-        let header = my_wm::ui::history_header(self.history_expanded);
+        let header = mywm::ui::history_header(self.history_expanded);
         let view = h.saturating_sub(header) as usize;
         if total <= view {
             return;
@@ -2458,8 +2400,8 @@ impl MyWm {
         }
         if p.x >= d.right {
             let sx = (p.x - d.right) / d.fit;
-            let sy = p.y / d.fit - my_wm::ui::PANEL_HEIGHT as f64;
-            let clip_h = my_wm::ui::CLIP_HEIGHT as f64;
+            let sy = p.y / d.fit - mywm::ui::PANEL_HEIGHT as f64;
+            let clip_h = mywm::ui::CLIP_HEIGHT as f64;
             if scroll == 0
                 && (342.0..394.).contains(&sx)
                 && ((3.0..45.).contains(&sy) || (3.0..45.).contains(&(sy - clip_h)))
@@ -2503,7 +2445,7 @@ impl MyWm {
             return true;
         }
         let total = self.history_layout(self.history_expanded).total;
-        let header = my_wm::ui::history_header(self.history_expanded);
+        let header = mywm::ui::history_header(self.history_expanded);
         let max = total.saturating_sub(view.height.saturating_sub(header) as usize);
         if scroll != 0 {
             self.history_motion = Some((self.history_position(), std::time::Instant::now()));
@@ -2606,7 +2548,7 @@ impl MyWm {
                 next.insert(i, when);
                 if crate::panel::save_timers(&next).is_ok() {
                     self.timers = next;
-                    c.offset = i / 5 * 5;
+                    c.offset = i;
                     c.typing = false;
                     c.message = if page == 1 {
                         "Alarm set"
@@ -2627,7 +2569,7 @@ impl MyWm {
             }
         }
     }
-    fn alarm_click(&mut self, x: f64, y: f64) {
+    fn alarm_click(&mut self, x: f64, y: f64, capacity: usize) {
         let page = self.timer_menu.unwrap();
         if y < 60. {
             if (72.0..624.).contains(&x) {
@@ -2642,14 +2584,14 @@ impl MyWm {
             } else {
                 self.timers.len()
             };
-            c.offset = c.offset.min(count.saturating_sub(1) / 5 * 5);
+            c.offset = c.offset.min(count.saturating_sub(1)) / capacity * capacity;
             if (72.0..112.).contains(&y) {
                 if (532.0..575.).contains(&x) {
-                    c.offset = c.offset.saturating_sub(5)
-                } else if x >= 575. && c.offset + 5 < count {
-                    c.offset += 5
+                    c.offset = c.offset.saturating_sub(capacity)
+                } else if x >= 575. && c.offset + capacity < count {
+                    c.offset += capacity
                 }
-            } else if page != 3 && x >= 575. && (120.0..430.).contains(&y) {
+            } else if page != 3 && x >= 575. && (120.0..120. + capacity as f64 * 62.).contains(&y) {
                 let i = c.offset + ((y - 120.) / 62.) as usize;
                 if i < count {
                     let mut next = self.timers.clone();

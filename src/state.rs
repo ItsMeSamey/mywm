@@ -53,7 +53,7 @@ pub struct MyWm {
     pub history_offset: usize,
     pub history_motion: Option<(usize, std::time::Instant)>,
     pub history_expanded: bool,
-    pub clipboard_writer: Option<std::sync::Arc<my_wm::storage::ClipboardWriter>>,
+    pub clipboard_writer: Option<std::sync::Arc<mywm::storage::ClipboardWriter>>,
     pub clock_app: crate::panel::ClockApp,
     pub wireless_menu: Option<crate::wireless::Menu>,
     pub wireless_jobs: crate::wireless::Jobs,
@@ -91,7 +91,7 @@ pub struct MyWm {
     pub restore_rects: Vec<(Window, smithay::utils::Rectangle<i32, Logical>)>,
     pub floating: Vec<Window>,
     pub window_order: Vec<Window>,
-    pub notices: Option<my_wm::notifications::NotificationService>,
+    pub notices: Option<mywm::notifications::NotificationService>,
     pub notice_history: bool,
     pub notice_selected: usize,
     pub dmabuf_state: smithay::wayland::dmabuf::DmabufState,
@@ -106,7 +106,7 @@ pub struct MyWm {
     pub lock_password: Vec<u8>,
     pub auth_pending: bool,
     pub auth_failed: bool,
-    pub held_control: Option<(u32, my_wm::ui::Control, i8, std::time::Instant)>,
+    pub held_control: Option<(u32, mywm::ui::Control, i8, std::time::Instant)>,
     pub control_jobs: crate::control_queue::Queue,
     pub auth_tx: smithay::reexports::calloop::channel::Sender<bool>,
     pub lock_manager: smithay::wayland::session_lock::SessionLockManagerState,
@@ -124,27 +124,25 @@ pub struct MyWm {
         smithay::backend::renderer::element::memory::MemoryRenderBuffer,
     )>,
     pub selection_pointer: Option<Point<f64, Logical>>,
-    pub selection_drag: Option<my_wm::capture::Drag>,
+    pub selection_drag: Option<mywm::capture::Drag>,
     pub capture_flash: Option<std::time::Instant>,
-    pub pending_frame: Option<my_wm::capture::Frame>,
-    pub capture_jobs: std::sync::mpsc::SyncSender<my_wm::capture::Frame>,
+    pub pending_frame: Option<mywm::capture::Frame>,
+    pub capture_jobs: std::sync::mpsc::SyncSender<mywm::capture::Frame>,
     pub selection_start: Option<Point<f64, Logical>>,
     pub selection_end: Option<Point<f64, Logical>>,
     pub capture_region: Option<(Point<f64, Logical>, Point<f64, Logical>)>,
-    pub clipboard: my_wm::policy::Clipboard,
+    pub clipboard: mywm::policy::Clipboard,
     pub clipboard_menu: Option<usize>,
     pub pending_clipboard: Option<(Seat<Self>, String, std::os::fd::OwnedFd)>,
     pub clipboard_tx: smithay::reexports::calloop::channel::Sender<(Vec<u8>, bool, u64)>,
     pub clipboard_generation: u64,
     pub current_clipboard: Option<(std::sync::Arc<Vec<u8>>, bool)>,
     pub menu: Option<(String, usize)>,
-    pub osd: Option<(my_wm::ui::Control, u8, std::time::Instant)>,
-    pub commands: Vec<String>,
+    pub osd: Option<(mywm::ui::Control, u8, std::time::Instant)>,
     pub app_icons: std::collections::HashMap<String, tiny_skia::Pixmap>,
     pub refresh_apps: std::sync::mpsc::SyncSender<()>,
     pub app_revision: usize,
-    pub apps: Vec<my_wm::launcher::App>,
-    pub launcher_usage: my_wm::launcher::Usage,
+    pub apps: Vec<mywm::launcher::App>,
     pub loop_signal: LoopSignal,
     pub loop_handle: smithay::reexports::calloop::LoopHandle<'static, CalloopData>,
     pub syncobj: Option<smithay::wayland::drm_syncobj::DrmSyncobjState>,
@@ -269,44 +267,36 @@ impl MyWm {
                 }
             })
             .unwrap();
-        let mut clipboard: my_wm::policy::Clipboard = my_wm::storage::state_path("clipboard-blobs")
+        let (mut clipboard, writer) = mywm::storage::state_path("clipboard-blobs")
             .and_then(|p| {
-                if p.join("index.json").exists() {
-                    my_wm::storage::load_clipboard_blobs(&p)
-                } else {
+                let legacy = !p.join("index.json").exists();
+                let (mut clipboard, writer) = mywm::storage::ClipboardWriter::open(p.clone())?;
+                if legacy {
                     let old = p.with_file_name("clipboard.bin");
-                    match my_wm::storage::load_clipboard(&old) {
+                    clipboard = match mywm::storage::load_clipboard(&old) {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            my_wm::storage::load(&old.with_extension("json"))
+                            mywm::storage::load(&old.with_extension("json"))?
                         }
-                        other => other,
-                    }
+                        other => other?,
+                    };
+                    writer.submit(&clipboard);
                 }
+                Ok((clipboard, Some(std::sync::Arc::new(writer))))
             })
             .unwrap_or_else(|e| {
                 eprintln!("clipboard load: {e}");
                 Default::default()
             });
-        if let Ok(p) = my_wm::storage::state_path("clipboard-blobs") {
-            if !p.join("index.json").exists() {
-                let writer = my_wm::storage::ClipboardWriter::new(p);
-                writer.submit(&clipboard);
-            }
-        }
-        let writer = my_wm::storage::state_path("clipboard-blobs")
-            .ok()
-            .map(my_wm::storage::ClipboardWriter::new)
-            .map(std::sync::Arc::new);
         let clipboard_writer = writer.clone();
         // Group key presses that land on the same frame. Keep raw 4K frames bounded.
-        let (capture_jobs, jobs) = std::sync::mpsc::sync_channel::<my_wm::capture::Frame>(2);
+        let (capture_jobs, jobs) = std::sync::mpsc::sync_channel::<mywm::capture::Frame>(2);
         std::thread::spawn(move || {
             while let Ok(frame) = jobs.recv() {
                 let count = frame.copies;
                 match frame.encode() {
                     Ok(png) => {
                         for _ in 0..count {
-                            match my_wm::capture::save_png(&png) {
+                            match mywm::capture::save_png(&png) {
                                 Ok(p) => eprintln!("Screenshot: {}", p.display()),
                                 Err(e) => eprintln!("Screenshot save: {e}"),
                             }
@@ -328,14 +318,14 @@ impl MyWm {
                     generation,
                 )) = event
                 {
+                    let bytes = std::sync::Arc::new(bytes);
                     if generation == data.state.clipboard_generation {
                         // Invalidate the preview rendered while the selection was in transit.
                         data.state.clipboard_generation = generation.wrapping_add(1);
-                        data.state.current_clipboard =
-                            Some((std::sync::Arc::new(bytes.clone()), image));
+                        data.state.current_clipboard = Some((bytes.clone(), image));
                     }
                     data.state.history_cache = Default::default();
-                    data.state.clipboard.copy_typed(bytes, image);
+                    data.state.clipboard.copy_shared(bytes, image);
                     if let Some(writer) = &writer {
                         writer.submit(&data.state.clipboard);
                     }
@@ -466,7 +456,7 @@ impl MyWm {
             std::thread::spawn(move || loop {
                 let job = jobs.recv(audio);
                 let (kind, output, read_only) = (job.kind, job.output.clone(), job.read_only);
-                use my_wm::ui::Control;
+                use mywm::ui::Control;
                 let mut remaining = job.delta;
                 let result = loop {
                     if job.target.is_some() && !jobs.current(kind, job.revision) {
@@ -488,11 +478,11 @@ impl MyWm {
                         Control::Contrast => crate::ddc::device(&output)
                             .and_then(|p| crate::ddc::adjust(&p, 0x12, delta, job.target)),
                         _ if job.target.is_some() => {
-                            my_wm::controls::set_value(kind, job.target.unwrap())
+                            mywm::controls::set_value(kind, job.target.unwrap())
                         }
-                        Control::Volume if read_only => my_wm::controls::current_volume(),
-                        Control::Volume if delta == 0 => my_wm::controls::mute(),
-                        _ => my_wm::controls::adjust(kind, delta),
+                        Control::Volume if read_only => mywm::controls::current_volume(),
+                        Control::Volume if delta == 0 => mywm::controls::mute(),
+                        _ => mywm::controls::adjust(kind, delta),
                     };
                     remaining -= delta as i32;
                     if remaining == 0 || result.is_err() || delta == 0 {
@@ -518,9 +508,9 @@ impl MyWm {
                     match result {
                         Ok(value) if !data.state.locked => {
                             data.state.panel_values[match kind {
-                                my_wm::ui::Control::Brightness => 0,
-                                my_wm::ui::Control::Contrast => 1,
-                                my_wm::ui::Control::Volume => 2,
+                                mywm::ui::Control::Brightness => 0,
+                                mywm::ui::Control::Contrast => 1,
+                                mywm::ui::Control::Volume => 2,
                             }] = Some(value);
                             if !read_only {
                                 if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
@@ -551,6 +541,7 @@ impl MyWm {
                     data.state.auth_failed = !ok;
                     if ok && data.state.internal_lock {
                         data.state.internal_lock = false;
+                        let _ = data.state.refresh_apps.try_send(());
                         data.state.locked = false;
                         data.state.restore_lock_focus();
                         data.state.last_activity = std::time::Instant::now();
@@ -558,7 +549,7 @@ impl MyWm {
                 }
             })
             .unwrap();
-        let apps = my_wm::launcher::apps();
+        let apps = mywm::launcher::apps();
         let (refresh_apps, requests) = std::sync::mpsc::sync_channel(1);
         let (tx, rx) = smithay::reexports::calloop::channel::channel();
         event_loop
@@ -579,14 +570,14 @@ impl MyWm {
             .unwrap();
         std::thread::spawn(move || {
             let mut last = None;
-            loop {
-                let apps = my_wm::launcher::apps();
+            while requests.recv().is_ok() {
+                let apps = mywm::launcher::apps();
                 if last.as_ref() != Some(&apps) {
                     let mut batch = std::collections::HashMap::new();
                     for app in &apps {
                         let name = &app.icon;
                         if !name.is_empty() && !batch.contains_key(name) {
-                            if let Some(icon) = my_wm::launcher::cached_icon(name, 112) {
+                            if let Some(icon) = mywm::launcher::load_icon(name, 112) {
                                 batch.insert(name.clone(), icon);
                             }
                         }
@@ -598,9 +589,6 @@ impl MyWm {
                     if tx.send((apps, batch)).is_err() {
                         break;
                     }
-                }
-                if requests.recv().is_err() {
-                    break;
                 }
             }
         });
@@ -663,10 +651,10 @@ impl MyWm {
             display_handle: dh,
 
             space,
-            workspaces: vec![Vec::new(); my_wm::policy::WORKSPACES + 1],
+            workspaces: vec![Vec::new(); mywm::policy::WORKSPACES + 1],
             native_wakeup: None,
             swipe: Default::default(),
-            splits: vec![Default::default(); my_wm::policy::WORKSPACES + 1],
+            splits: vec![Default::default(); mywm::policy::WORKSPACES + 1],
             active_workspace: 0,
             children: vec![],
             groups: vec![],
@@ -709,14 +697,10 @@ impl MyWm {
             capture_region: None,
             menu: None,
             osd: None,
-            launcher_usage: my_wm::storage::state_path("launcher-usage.json")
-                .and_then(|p| my_wm::storage::load(&p))
-                .unwrap_or_default(),
             apps,
             refresh_apps,
             app_revision: 0,
             app_icons: Default::default(),
-            commands: my_wm::launcher::commands(&std::env::var_os("PATH").unwrap_or_default()),
             loop_signal,
             loop_handle: event_loop.handle(),
             syncobj: None,

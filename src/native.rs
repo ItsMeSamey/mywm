@@ -507,6 +507,20 @@ impl Native {
                     .then(|| (e.id().clone(), e.current_commit(), e.geometry(scale.into())))
             })
             .collect();
+        if ui_scene.is_empty() && !self.ui_scene.is_empty() {
+            use smithay::backend::renderer::Renderer;
+            self.renderer.cleanup_texture_cache()?;
+            #[cfg(target_env = "gnu")]
+            {
+                unsafe extern "C" {
+                    fn malloc_trim(pad: usize) -> i32;
+                }
+                // Return freed pixmap pages to glibc after closing the UI.
+                unsafe {
+                    malloc_trim(0);
+                }
+            }
+        }
         if ui_scene != self.ui_scene
             || state.screenshot
             || (state.selecting && state.frozen.is_none())
@@ -630,8 +644,8 @@ pub fn init(
     data: &mut CalloopData,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let profile = std::env::var("GPU_PRIMARY").unwrap_or_else(|_| "nvidia".into());
-    let cards = my_wm::gpu::discover(std::path::Path::new("/sys/class/drm"))?;
-    let card = my_wm::gpu::choose(&cards, &profile).ok_or("no connected GPU")?;
+    let cards = mywm::gpu::discover(std::path::Path::new("/sys/class/drm"))?;
+    let card = mywm::gpu::choose(&cards, &profile).ok_or("no connected GPU")?;
     let (session, session_notifier) = crate::logind::Session::new(&card.path)?;
     let fd = session.card()?;
     let fd = DrmDeviceFd::new(DeviceFd::from(fd));
@@ -778,7 +792,7 @@ pub fn init(
         direct: false,
         pending: false,
         active: true,
-        font: my_wm::ui::font(),
+        font: mywm::ui::font(),
     }));
     let n = native.clone();
     event_loop
@@ -813,9 +827,6 @@ pub fn init(
                             );
                         }
                     }
-                    if let Err(e) = n.draw(data) {
-                        eprintln!("DRM draw: {e}");
-                    }
                 }
             }
             DrmEvent::Error(e) => eprintln!("DRM event: {e}"),
@@ -828,7 +839,6 @@ pub fn init(
     event_loop
         .handle()
         .insert_source(LibinputInputBackend::new(input.clone()), {
-            let n = native.clone();
             let mut devices: Vec<smithay::reexports::input::Device> = Vec::new();
             let mut applied = None;
             let mut last_leds = None;
@@ -860,9 +870,6 @@ pub fn init(
                         apply_input_config(device, cfg);
                     }
                     applied = Some(cfg.clone());
-                }
-                if let Err(e) = n.borrow_mut().draw(data) {
-                    eprintln!("DRM input: {e}");
                 }
             }
         })
@@ -926,10 +933,7 @@ pub fn init(
                     data.state.radio_checked = std::time::Instant::now();
                     let _ = data.state.radio_refresh.try_send(());
                 }
-                let mut n = native.borrow_mut();
-                if let Err(e) = n.draw(data) {
-                    eprintln!("DRM timer: {e}");
-                }
+                // The dispatch callback draws once after all ready sources run.
                 smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
                     if let Some((_, _, _, deadline)) = data.state.held_control {
                         deadline
@@ -939,8 +943,17 @@ pub fn init(
                         Duration::from_millis(16)
                     } else if data.state.capture_flash.is_some() {
                         Duration::from_millis(16)
-                    } else {
+                    } else if crate::render::drawer_open(&data.state)
+                        || data.state.osd.is_some()
+                        || data
+                            .state
+                            .notices
+                            .as_ref()
+                            .is_some_and(|n| n.active_count() > 0)
+                    {
                         Duration::from_millis(100)
+                    } else {
+                        Duration::from_millis(500)
                     },
                 )
             },

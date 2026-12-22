@@ -67,7 +67,7 @@ pub fn state_path(name: &str) -> io::Result<std::path::PathBuf> {
         .or_else(|| {
             std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state"))
         })
-        .map(|p| p.join("my-wm").join(name))
+        .map(|p| p.join("mywm").join(name))
         .ok_or_else(|| io::Error::other("no state directory"))
 }
 
@@ -153,17 +153,19 @@ struct BlobStore {
     next: u64,
 }
 impl BlobStore {
-    fn open(path: &Path) -> io::Result<Self> {
+    fn open(path: &Path) -> io::Result<(Self, crate::policy::Clipboard)> {
         let index: Vec<(u64, bool)> = load(&path.join("index.json"))?;
         let mut entries = Vec::new();
         let mut next = 0;
-        for (id, _) in index {
+        let mut clipboard = crate::policy::Clipboard::default();
+        for (id, image) in index {
             next = next.max(id);
-            entries.push((
-                std::sync::Arc::new(fs::read(path.join(format!("{id}.blob")))?),
-                id,
-            ));
+            let bytes = std::sync::Arc::new(fs::read(path.join(format!("{id}.blob")))?);
+            clipboard.history.push_back(bytes.clone());
+            clipboard.images.push_back(image);
+            entries.push((bytes, id));
         }
+        clipboard.prune();
         // Include orphan IDs from an interrupted commit.
         if let Ok(files) = fs::read_dir(path) {
             for f in files.flatten() {
@@ -177,7 +179,7 @@ impl BlobStore {
                 }
             }
         }
-        Ok(Self { entries, next })
+        Ok((Self { entries, next }, clipboard))
     }
     fn commit(&mut self, path: &Path, c: &crate::policy::Clipboard) -> io::Result<()> {
         fs::DirBuilder::new()
@@ -232,17 +234,9 @@ impl BlobStore {
         Ok(())
     }
 }
-pub fn load_clipboard_blobs(path: &Path) -> io::Result<crate::policy::Clipboard> {
-    let index: Vec<(u64, bool)> = load(&path.join("index.json"))?;
-    let mut c = crate::policy::Clipboard::default();
-    for (id, img) in index {
-        c.history.push_back(std::sync::Arc::new(fs::read(
-            path.join(format!("{id}.blob")),
-        )?));
-        c.images.push_back(img);
-    }
-    c.prune();
-    Ok(c)
+#[cfg(test)]
+fn load_clipboard_blobs(path: &Path) -> io::Result<crate::policy::Clipboard> {
+    Ok(BlobStore::open(path)?.1)
 }
 /// One writer with at most one pending snapshot; shutdown drains the queue.
 pub struct SnapshotWriter<T> {
@@ -251,14 +245,12 @@ pub struct SnapshotWriter<T> {
 }
 pub type ClipboardWriter = SnapshotWriter<crate::policy::Clipboard>;
 impl ClipboardWriter {
-    pub fn new(path: std::path::PathBuf) -> Self {
-        Self::start(move || {
-            let mut store = BlobStore::open(&path);
-            move |c: &crate::policy::Clipboard| match &mut store {
-                Ok(s) => s.commit(&path, c),
-                Err(e) => Err(io::Error::other(e.to_string())),
-            }
-        })
+    pub fn open(path: std::path::PathBuf) -> io::Result<(crate::policy::Clipboard, Self)> {
+        let (mut store, clipboard) = BlobStore::open(&path)?;
+        Ok((
+            clipboard,
+            Self::start(move || move |c| store.commit(&path, c)),
+        ))
     }
 }
 impl<T: Clone + Send + 'static> SnapshotWriter<T> {
@@ -315,7 +307,7 @@ mod writer_tests {
     fn shutdown_flushes_latest() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("clipboard.bin");
-        let writer = ClipboardWriter::new(p.clone());
+        let writer = ClipboardWriter::open(p.clone()).unwrap().1;
         let mut c = crate::policy::Clipboard::default();
         for i in 0u32..100 {
             c.copy(i.to_le_bytes().to_vec());
@@ -334,10 +326,15 @@ mod incremental_tests {
     fn unchanged_blob_is_reused() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path();
-        let mut store = BlobStore::open(p).unwrap();
+        let (mut store, _) = BlobStore::open(p).unwrap();
         let mut c = crate::policy::Clipboard::default();
         c.copy_typed(vec![1; 1024], true);
         store.commit(p, &c).unwrap();
+        let (loaded, view) = BlobStore::open(p).unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &loaded.entries[0].0,
+            &view.history[0]
+        ));
         let old = store.entries[0].1;
         c.copy(b"new".to_vec());
         store.commit(p, &c).unwrap();

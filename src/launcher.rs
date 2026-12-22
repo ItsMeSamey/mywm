@@ -1,120 +1,22 @@
-//! Desktop entries and executable PATH search.
-use std::{collections::BTreeSet, os::unix::fs::PermissionsExt, path::PathBuf};
+//! Desktop application discovery and launch.
+use std::{collections::BTreeSet, path::PathBuf};
 
-pub fn commands(path: &std::ffi::OsStr) -> Vec<String> {
-    let mut names = BTreeSet::new();
-    for dir in std::env::split_paths(path) {
-        if !dir.is_absolute() {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if entry
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            {
-                if let Ok(name) = entry.file_name().into_string() {
-                    names.insert(name);
-                }
-            }
-        }
-    }
-    names.into_iter().collect()
+pub fn matching<'a>(apps: &'a [App], query: &str) -> impl Iterator<Item = &'a App> {
+    let needle = query.to_lowercase();
+    apps.iter()
+        .filter(move |a| needle.is_empty() || a.name.to_lowercase().contains(&needle))
 }
 
-pub fn search<'a>(commands: &'a [String], query: &str) -> Vec<&'a str> {
-    let query = query.to_lowercase();
-    commands
-        .iter()
-        .filter(|name| name.to_lowercase().contains(&query))
-        .map(String::as_str)
-        .collect()
-}
-
-pub fn resolve(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
-    if name.is_empty() || name.contains('/') {
-        return None;
-    }
-    std::env::split_paths(path)
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join(name))
-        .find(|p| {
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn case_insensitive_search() {
-        assert_eq!(
-            search(&["kitty".into(), "brave".into()], "KIT"),
-            vec!["kitty"]
-        );
-    }
-    #[test]
-    fn no_path_traversal() {
-        assert!(resolve("../bin/sh", std::ffi::OsStr::new("/usr/bin")).is_none());
-    }
-}
-
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-pub struct Usage {
-    counts: std::collections::BTreeMap<String, u32>,
-}
-impl Usage {
-    pub fn record(&mut self, name: &str) {
-        let n = self.counts.entry(name.into()).or_default();
-        *n = n.saturating_add(1);
-    }
-    pub fn search<'a>(&self, commands: &'a [String], query: &str) -> Vec<&'a str> {
-        let q = query.to_lowercase();
-        let mut results = search(commands, &q);
-        results.sort_by_cached_key(|name| {
-            let lower = name.to_lowercase();
-            let relevance = if q.is_empty() {
-                0
-            } else if lower == q {
-                0
-            } else if lower.starts_with(&q) {
-                1
-            } else {
-                2
-            };
-            let count = self.counts.get(*name).copied().unwrap_or(0);
-            // Each promotion requires twice as many launches as the preceding one.
-            let tier = (count / 3 + 1).ilog2();
-            (relevance, std::cmp::Reverse(tier), lower)
-        });
-        results
-    }
-}
-#[cfg(test)]
-mod usage_tests {
-    use super::*;
-    #[test]
-    fn gradual_and_relevant() {
-        let commands = vec!["alpha".into(), "beta".into(), "alphabet".into()];
-        let mut u = Usage::default();
-        u.record("beta");
-        u.record("beta");
-        assert_eq!(u.search(&commands, "")[0], "alpha");
-        u.record("beta");
-        assert_eq!(u.search(&commands, "")[0], "beta");
-        for _ in 0..100 {
-            u.record("alphabet");
-        }
-        assert_eq!(u.search(&commands, "alpha")[0], "alpha");
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("usage.json");
-        crate::storage::save(&path, &u).unwrap();
-        let restored: Usage = crate::storage::load(&path).unwrap();
-        assert_eq!(restored.search(&commands, ""), u.search(&commands, ""));
-    }
+#[test]
+fn only_display_names_are_searchable() {
+    let apps = [parse_app(
+        "tool.desktop".into(),
+        "[Desktop Entry]\nType=Application\nName=Photo Viewer\nExec=hidden-binary",
+    )
+    .unwrap()];
+    assert_eq!(matching(&apps, "VIEW").count(), 1);
+    assert_eq!(matching(&apps, "hidden-binary").count(), 0);
+    assert_eq!(matching(&apps, "tool.desktop").count(), 0);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -333,37 +235,42 @@ pub fn cached_icon(name: &str, size: u32) -> Option<tiny_skia::Pixmap> {
         if let Some(v) = c.get(&key) {
             return v.clone();
         }
-        let mut icon = icon_bytes(name).and_then(|b| crate::ui::thumbnail(&b, size));
-        if icon.is_none() && !name.contains('/') && !name.is_empty() {
-            'roots: for root in data_dirs() {
-                for theme in ["hicolor", "breeze", "Adwaita"] {
-                    for sub in ["scalable/apps", "apps/48", "apps/32"] {
-                        let path = root.join(format!("icons/{theme}/{sub}/{name}.svg"));
-                        if std::path::Path::new(&path).is_file() {
-                            if let Ok(o) = std::process::Command::new("rsvg-convert")
-                                .args(["-w", &size.to_string(), "-h", &size.to_string()])
-                                .arg(path)
-                                .output()
-                            {
-                                if o.status.success() {
-                                    icon = crate::ui::thumbnail(&o.stdout, size);
-                                }
-                            }
-                            if icon.is_some() {
-                                break;
-                            }
-                        }
-                    }
-                    if icon.is_some() {
-                        break 'roots;
-                    }
-                }
-            }
-        }
+        let icon = load_icon(name, size);
         if c.len() >= 256 {
             c.clear();
         }
         c.insert(key, icon.clone());
         icon
     })
+}
+
+pub fn load_icon(name: &str, size: u32) -> Option<tiny_skia::Pixmap> {
+    let mut icon = icon_bytes(name).and_then(|b| crate::ui::thumbnail(&b, size));
+    if icon.is_none() && !name.contains('/') && !name.is_empty() {
+        'roots: for root in data_dirs() {
+            for theme in ["hicolor", "breeze", "Adwaita"] {
+                for sub in ["scalable/apps", "apps/48", "apps/32"] {
+                    let path = root.join(format!("icons/{theme}/{sub}/{name}.svg"));
+                    if std::path::Path::new(&path).is_file() {
+                        if let Ok(o) = std::process::Command::new("rsvg-convert")
+                            .args(["-w", &size.to_string(), "-h", &size.to_string()])
+                            .arg(path)
+                            .output()
+                        {
+                            if o.status.success() {
+                                icon = crate::ui::thumbnail(&o.stdout, size);
+                            }
+                        }
+                        if icon.is_some() {
+                            break;
+                        }
+                    }
+                }
+                if icon.is_some() {
+                    break 'roots;
+                }
+            }
+        }
+    }
+    icon
 }

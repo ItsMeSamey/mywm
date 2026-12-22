@@ -277,7 +277,23 @@ pub fn menu(
     font: &fontdue::Font,
     scale: u32,
 ) -> Pixmap {
-    let mut p = Pixmap::new(640 * scale, 456 * scale).unwrap();
+    let _scale = panel_scale(scale);
+    let h = if query.starts_with("Clock:") {
+        clock_height(items.len())
+    } else {
+        456
+    };
+    let mut p = Pixmap::new(640 * scale, h * scale).unwrap();
+    if let Some(page) = query
+        .strip_prefix("Clock:")
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|n| *n < 4)
+    {
+        if items.len() >= 4 {
+            clock_face(&mut p, font, page, selected, items);
+        }
+        return p;
+    }
     let c = Palette::new(theme);
     let tile = [43, 47, 57, 255];
     let active = [49, 71, 107, 255];
@@ -293,16 +309,6 @@ pub fn menu(
     let clipboard = query.starts_with("Clipboard history");
     let notices = query.starts_with("Notifications");
     let logout = query.starts_with("Power:");
-    if let Some(page) = query
-        .strip_prefix("Clock:")
-        .and_then(|n| n.parse::<usize>().ok())
-        .filter(|n| *n < 4)
-    {
-        if items.len() >= 4 {
-            clock_face(&mut p, font, page, selected, items);
-        }
-        return p;
-    }
     let label = if wifi {
         "Wi-Fi"
     } else if wireless {
@@ -704,8 +710,7 @@ pub fn settings(
     let mut p = Pixmap::new(width, height).unwrap();
     let c = Palette::new(Theme::Dark);
     let (bg, fg, muted, accent, border) = (c.panel, c.text, c.muted, c.accent, [59, 64, 76, 255]);
-    round(&mut p, 0., 0., 960., 620., 0., bg);
-    round(&mut p, 250., 0., 1., 620., 0., border);
+
     symbol(&mut p, "back", 27., 33., accent);
     text(&mut p, font, "Apps", 46, 38, 15., accent);
     text(&mut p, font, "Settings", 24, 94, 29., fg);
@@ -1469,7 +1474,7 @@ pub fn app_search(query: &str, count: usize, font: &fontdue::Font, scale: u32) -
     round(&mut p, 2., 7., 636., 50., 25., [44, 47, 56, 245]);
     symbol(&mut p, "search", 29., 32., c.muted);
     let q = if query.is_empty() {
-        "Search apps and commands".to_string()
+        "Search apps".to_string()
     } else {
         query
             .chars()
@@ -1689,10 +1694,7 @@ pub fn history_panel(
     let w = width as f32;
     let mut p = Pixmap::new(width * scale, h * scale).unwrap();
     let c = Palette::new(Theme::Dark);
-    if expanded {
-        round(&mut p, 0., 0., w, h as f32, 18., [65, 70, 83, 255]);
-        round(&mut p, 1., 1., w - 2., h as f32 - 2., 17., c.panel);
-    } else {
+    if !expanded {
         round(&mut p, 0., 0., w, h as f32, 0., c.panel);
     }
     let header = history_header(expanded);
@@ -1741,8 +1743,8 @@ pub fn history_panel(
         }
     }
     if expanded {
-        round(&mut p, 1., 1., w - 2., 53., 17., c.panel);
-        round(&mut p, 1., 28., w - 2., 26., 0., c.panel);
+        round(&mut p, 0., 0., w, 106., 0., [20, 22, 27, 255]);
+
         round(&mut p, 15., 53., w - 30., 1., 0., c.track);
     } else {
         round(&mut p, 0., 0., w, 54., 0., c.panel);
@@ -1763,7 +1765,7 @@ pub fn history_panel(
             18.,
             c.text,
         );
-        round(&mut p, 1., 54., w - 2., 52., 0., c.panel);
+
         round(&mut p, 15., 60., w - 30., 38., 12., [44, 47, 56, 255]);
         symbol(&mut p, "search", 37., 79., c.muted);
         let mut shown = query;
@@ -1875,6 +1877,9 @@ pub fn header(font: &fontdue::Font, scale: u32, items: &[String], clock: bool) -
     }
     p
 }
+pub fn clock_height(len: usize) -> u32 {
+    456.max(136 + 62 * len.saturating_sub(4) as u32)
+}
 fn clock_face(p: &mut Pixmap, font: &fontdue::Font, page: usize, field: usize, rows: &[&str]) {
     let c = Palette::new(Theme::Dark);
     let card = [37, 42, 53, 255];
@@ -1908,7 +1913,15 @@ fn clock_face(p: &mut Pixmap, font: &fontdue::Font, page: usize, field: usize, r
         );
         center(p, label, x + 82, 37, 15., color);
     }
-    round(p, 372., 72., 252., 366., 14., [22, 26, 34, 255]);
+    round(
+        p,
+        372.,
+        72.,
+        252.,
+        clock_height(rows.len()) as f32 - 90.,
+        14.,
+        [22, 26, 34, 255],
+    );
     text(
         p,
         font,
@@ -1950,7 +1963,7 @@ fn clock_face(p: &mut Pixmap, font: &fontdue::Font, page: usize, field: usize, r
             c.muted,
         );
     }
-    for (i, row) in rows[4..].iter().take(5).enumerate() {
+    for (i, row) in rows[4..].iter().enumerate() {
         let y = 120 + i as i32 * 62;
         let (a, b) = row.split_once('|').unwrap_or((row, ""));
         round(p, 384., y as f32, 228., 56., 10., card);
@@ -2195,7 +2208,7 @@ pub fn wireless_panel(
     let tile = [43, 47, 57, 255];
     let active = [49, 71, 107, 255];
     let title = if bt { "Bluetooth" } else { "Wi-Fi" };
-    round(&mut p, 0., 0., w, height as f32, 0., c.panel);
+
     symbol(&mut p, "back", 27., 31., c.accent);
     text(&mut p, font, title, 50, 38, 20., c.text);
     let mut button = |x: f32, label: &str, highlight: bool| {

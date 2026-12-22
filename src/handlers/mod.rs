@@ -93,10 +93,10 @@ impl SelectionHandler for MyWm {
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
             if reader
-                .take(my_wm::policy::HISTORY_BYTES as u64 + 1)
+                .take(mywm::policy::HISTORY_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)
                 .is_ok()
-                && bytes.len() <= my_wm::policy::HISTORY_BYTES
+                && bytes.len() <= mywm::policy::HISTORY_BYTES
                 && (image || std::str::from_utf8(&bytes).is_ok())
             {
                 let _ = tx.send((bytes, image, generation));

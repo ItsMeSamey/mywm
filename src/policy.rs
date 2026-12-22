@@ -105,6 +105,9 @@ impl Clipboard {
         self.copy_typed(bytes, false);
     }
     pub fn copy_typed(&mut self, bytes: Vec<u8>, image: bool) {
+        self.copy_shared(std::sync::Arc::new(bytes), image);
+    }
+    pub fn copy_shared(&mut self, bytes: std::sync::Arc<Vec<u8>>, image: bool) {
         if bytes.is_empty() || (!image && bytes.len() > HISTORY_BYTES) {
             return;
         }
@@ -113,13 +116,13 @@ impl Clipboard {
             .history
             .iter()
             .zip(&self.images)
-            .position(|(b, img)| b.as_ref() == &bytes && *img == image)
+            .position(|(b, img)| b == &bytes && *img == image)
         {
             self.history.remove(i);
             self.images.remove(i);
         }
         self.images.push_front(image);
-        self.history.push_front(std::sync::Arc::new(bytes));
+        self.history.push_front(bytes);
         self.prune();
     }
     pub fn prune(&mut self) {

@@ -50,7 +50,7 @@ impl InputConfig {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .ok_or_else(|| io::Error::other("no config directory"))?
-            .join("my-wm/input.conf"))
+            .join("mywm/input.conf"))
     }
     pub fn load() -> io::Result<Self> {
         match std::fs::read_to_string(Self::path()?) {

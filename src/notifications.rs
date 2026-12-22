@@ -187,7 +187,7 @@ impl NotificationService {
         vec!["body", "persistence", "icon-static"]
     }
     fn get_server_information(&self) -> (&str, &str, &str, &str) {
-        ("my-wm", "my-wm", env!("CARGO_PKG_VERSION"), "1.2")
+        ("mywm", "mywm", env!("CARGO_PKG_VERSION"), "1.2")
     }
     #[allow(clippy::too_many_arguments)]
     fn notify(

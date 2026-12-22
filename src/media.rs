@@ -168,7 +168,7 @@ fn artwork(url: &str) -> Option<tiny_skia::Pixmap> {
         if bytes.len() > 8 * 1024 * 1024 {
             return None;
         }
-        let result = my_wm::ui::cached_thumbnail(&bytes, 96).or_else(|| jpeg(&bytes));
+        let result = mywm::ui::cached_thumbnail(&bytes, 96).or_else(|| jpeg(&bytes));
         cache.push_front((key, result.clone()));
         cache.truncate(16);
         result
@@ -225,7 +225,7 @@ mod tests {
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
         let _service = zbus::blocking::connection::Builder::session()
             .unwrap()
-            .name("org.mpris.MediaPlayer2.my_wm_test")
+            .name("org.mpris.MediaPlayer2.mywm_test")
             .unwrap()
             .serve_at("/org/mpris/MediaPlayer2", Fake(calls.clone()))
             .unwrap()
@@ -233,7 +233,7 @@ mod tests {
             .unwrap();
         let p = players()
             .into_iter()
-            .find(|p| p.bus.ends_with("my_wm_test"))
+            .find(|p| p.bus.ends_with("mywm_test"))
             .unwrap();
         assert_eq!(p.title, "Test track");
         assert_eq!(p.position, 30000000);

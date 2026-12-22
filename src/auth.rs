@@ -128,7 +128,7 @@ mod tests {
     #[test]
     fn rejects_wrong_password() {
         assert!(!super::authenticate(
-            b"my-wm-test-invalid-password-9f8c7e".to_vec()
+            b"mywm-test-invalid-password-9f8c7e".to_vec()
         ));
     }
     #[test]

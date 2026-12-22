@@ -69,8 +69,8 @@ pub fn hit(x: f64, y: f64) -> Option<(usize, i8)> {
     }
     if (158.0..272.).contains(&y) {
         for i in 3..6 {
-            let dx = x - my_wm::ui::tile_x(i) as f64;
-            let dy = y - my_wm::ui::control_row(i) as f64;
+            let dx = x - mywm::ui::tile_x(i) as f64;
+            let dy = y - mywm::ui::control_row(i) as f64;
             if (0.0..185.).contains(&dx) && (0.0..45.).contains(&dy) {
                 return Some((i, 0));
             }
@@ -92,7 +92,7 @@ pub fn hit(x: f64, y: f64) -> Option<(usize, i8)> {
     Some((
         (0..3)
             .rev()
-            .find(|&i| y >= my_wm::ui::control_row(i) as f64)?,
+            .find(|&i| y >= mywm::ui::control_row(i) as f64)?,
         if x >= 344. {
             1
         } else if x >= 296. {
@@ -211,16 +211,16 @@ pub fn epoch() -> u64 {
         .as_secs()
 }
 pub fn load_timers() -> Vec<u64> {
-    let mut timers: Vec<u64> = my_wm::storage::state_path("timers.json")
+    let mut timers: Vec<u64> = mywm::storage::state_path("timers.json")
         .ok()
-        .and_then(|p| my_wm::storage::load(&p).ok())
+        .and_then(|p| mywm::storage::load(&p).ok())
         .unwrap_or_default();
     timers.sort_unstable();
     timers.truncate(100);
     timers
 }
 pub fn save_timers(t: &Vec<u64>) -> std::io::Result<()> {
-    my_wm::storage::save(&my_wm::storage::state_path("timers.json")?, t)
+    mywm::storage::save(&mywm::storage::state_path("timers.json")?, t)
 }
 
 pub fn due_timers(timers: &[u64], now: u64) -> (usize, Vec<u64>) {
@@ -231,16 +231,16 @@ pub fn due_timers(timers: &[u64], now: u64) -> (usize, Vec<u64>) {
 fn timer_restart_and_expiry() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("timers.json");
-    my_wm::storage::save(&path, &vec![100u64, 101, 200]).unwrap();
-    let restored: Vec<u64> = my_wm::storage::load(&path).unwrap();
+    mywm::storage::save(&path, &vec![100u64, 101, 200]).unwrap();
+    let restored: Vec<u64> = mywm::storage::load(&path).unwrap();
     let (due, remaining) = due_timers(&restored, 101);
     assert_eq!(due, 2);
     assert_eq!(remaining, vec![200]);
-    my_wm::storage::save(&path, &remaining).unwrap();
-    let restored: Vec<u64> = my_wm::storage::load(&path).unwrap();
+    mywm::storage::save(&path, &remaining).unwrap();
+    let restored: Vec<u64> = mywm::storage::load(&path).unwrap();
     assert_eq!(due_timers(&restored, 101), (0, vec![200]));
-    my_wm::storage::save(&path, &Vec::<u64>::new()).unwrap();
-    assert!(my_wm::storage::load::<Vec<u64>>(&path).unwrap().is_empty());
+    mywm::storage::save(&path, &Vec::<u64>::new()).unwrap();
+    assert!(mywm::storage::load::<Vec<u64>>(&path).unwrap().is_empty());
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -264,15 +264,13 @@ impl Drawer {
         let width = (right - 24.) / fit;
         let cols = ((width / 138.) as usize).max(1);
         let rows = (((h as f64 / fit - 166.) / 110.) as usize).max(1);
-        let settings_fit = ((right - 24.) / 960.)
-            .min((h as f64 - 32.) / 620.)
-            .min(1.35);
+        let settings_fit = ((right - 24.) / 960.).min((h as f64 - 32.) / 620.).min(1.);
         Self {
             bottom: h as f64 - 76. * fit,
-            history_height: ((h as f64 / fit).ceil() as u32 - my_wm::ui::PANEL_HEIGHT).min(1400),
+            history_height: (h as f64 / fit).ceil() as u32 - mywm::ui::PANEL_HEIGHT,
             settings_fit,
             settings_x: (right - 960. * settings_fit) / 2.,
-            settings_y: (h as f64 - 620. * settings_fit) / 2.,
+            settings_y: 0.,
             top: 0.,
             right,
             fit,
@@ -326,11 +324,11 @@ fn drawer_geometry() {
             assert_eq!(
                 hit(
                     if (3..11).contains(&i) {
-                        my_wm::ui::tile_x(i) as f64 + 15.
+                        mywm::ui::tile_x(i) as f64 + 15.
                     } else {
                         25.
                     },
-                    my_wm::ui::control_row(i) as f64 + 10.
+                    mywm::ui::control_row(i) as f64 + 10.
                 )
                 .unwrap()
                 .0,
@@ -404,7 +402,7 @@ impl crate::MyWm {
             let ends = rows
                 .iter()
                 .map(|(_, a, b, _)| {
-                    total += my_wm::ui::history_row_height(a, b, expanded);
+                    total += mywm::ui::history_row_height(a, b, expanded);
                     total
                 })
                 .collect();
@@ -456,11 +454,7 @@ impl crate::MyWm {
 pub fn timer_geometry(w: i32, h: i32) -> (f64, f64, f64) {
     let drawer = Drawer::new(w, h);
     let fit = drawer.settings_fit.min(1.);
-    (
-        (drawer.right - 640. * fit) / 2.,
-        (h as f64 - 456. * fit) / 2.,
-        fit,
-    )
+    ((drawer.right - 640. * fit) / 2., 0., fit)
 }
 
 pub fn boot_entries(raw: &str) -> Vec<(String, String)> {
@@ -630,10 +624,11 @@ impl HistoryView {
         if expanded {
             let d = Drawer::new(w, h);
             let fit = d.fit;
+            let width = (d.right / fit).floor().min(960.) as u32;
             Self {
-                x: 0.,
+                x: ((d.right - width as f64 * fit) / 2.).round(),
                 y: 0.,
-                width: (d.right / fit).floor() as u32,
+                width,
                 height: (h as f64 / fit).floor() as u32,
                 fit,
             }
@@ -641,9 +636,9 @@ impl HistoryView {
             let d = Drawer::new(w, h);
             Self {
                 x: d.right,
-                y: (my_wm::ui::PANEL_HEIGHT + my_wm::ui::CLIP_HEIGHT) as f64 * d.fit,
+                y: (mywm::ui::PANEL_HEIGHT + mywm::ui::CLIP_HEIGHT) as f64 * d.fit,
                 width: 400,
-                height: d.history_height.saturating_sub(my_wm::ui::CLIP_HEIGHT),
+                height: d.history_height.saturating_sub(mywm::ui::CLIP_HEIGHT),
                 fit: d.fit,
             }
         }
@@ -654,12 +649,17 @@ impl HistoryView {
 fn history_dialog_stays_left_of_controls() {
     for (w, h) in [(800, 600), (1366, 768), (1920, 1080), (3840, 2160)] {
         let v = HistoryView::new(w, h, true);
-        assert_eq!((v.x, v.y), (0., 0.));
-        assert!((v.width as f64 * v.fit - Drawer::new(w, h).right).abs() < 1.);
+        assert_eq!(v.y, 0.);
+        assert!(v.width <= 960 && v.x >= 0.);
+        assert!((2. * v.x + v.width as f64 * v.fit - Drawer::new(w, h).right).abs() <= 1.);
         assert!((v.height as f64 * v.fit - h as f64).abs() < 1.);
     }
 }
 
 pub fn wireless_rows(h: u32) -> usize {
     (h.saturating_sub(100) / 62).max(1) as usize
+}
+
+pub fn clock_rows(height: f64) -> usize {
+    ((height - 136.) / 62.).floor().max(5.) as usize
 }

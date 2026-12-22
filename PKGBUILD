@@ -1,4 +1,4 @@
-pkgname=my-wm
+pkgname=mywm
 pkgver=0.1.0
 pkgrel=1
 pkgdesc='Minimal integrated Wayland compositor'
@@ -16,11 +16,34 @@ check() {
 }
 package() {
   cd "$startdir"
-  install -Dm755 target/release/my-wm "$pkgdir/usr/bin/my-wm"
-  install -Dm644 packaging/my-wm.desktop "$pkgdir/usr/share/wayland-sessions/my-wm.desktop"
-  install -Dm644 packaging/70-my-wm-ddc.rules "$pkgdir/usr/lib/udev/rules.d/70-my-wm-ddc.rules"
-  install -Dm644 packaging/my-wm-ddc.conf "$pkgdir/usr/lib/modules-load.d/my-wm-ddc.conf"
-  install -Dm644 packaging/my-wm.portal "$pkgdir/usr/share/xdg-desktop-portal/portals/my-wm.portal"
-  install -Dm644 packaging/my-wm-portals.conf "$pkgdir/usr/share/xdg-desktop-portal/my-wm-portals.conf"
-  install -Dm644 LICENSE-Smithay "$pkgdir/usr/share/licenses/my-wm/LICENSE-Smithay"
+  install -Dm755 target/release/mywm "$pkgdir/usr/bin/mywm"
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/wayland-sessions/mywm.desktop" <<'EOF'
+[Desktop Entry]
+Name=mywm
+Comment=Minimal Wayland compositor
+Exec=mywm --native
+Type=Application
+DesktopNames=mywm
+EOF
+  install -Dm644 /dev/stdin "$pkgdir/usr/lib/udev/rules.d/70-mywm-ddc.rules" <<'EOF'
+# Permit the active local desktop session to access display DDC adapters.
+SUBSYSTEM=="i2c-dev", KERNEL=="i2c-[0-9]*", ATTR{name}=="*DDC*", TAG+="uaccess"
+SUBSYSTEM=="i2c-dev", KERNEL=="i2c-[0-9]*", ATTR{name}=="*NVIDIA i2c adapter*", TAG+="uaccess"
+EOF
+  install -Dm644 /dev/stdin "$pkgdir/usr/lib/modules-load.d/mywm-ddc.conf" <<'EOF'
+i2c-dev
+EOF
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/xdg-desktop-portal/portals/mywm.portal" <<'EOF'
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.mywm
+Interfaces=org.freedesktop.impl.portal.Settings;org.freedesktop.impl.portal.ScreenCast;
+UseIn=mywm;
+EOF
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/xdg-desktop-portal/mywm-portals.conf" <<'EOF'
+[preferred]
+default=gtk
+org.freedesktop.impl.portal.Settings=mywm
+org.freedesktop.impl.portal.ScreenCast=mywm
+EOF
+  install -Dm644 LICENSE-Smithay "$pkgdir/usr/share/licenses/mywm/LICENSE-Smithay"
 }

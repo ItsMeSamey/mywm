@@ -49,12 +49,12 @@ struct cast *cast_create(uint32_t width, uint32_t height) {
     if (!c) return NULL;
     c->width=width;
     c->height=height;
-    c->loop=pw_thread_loop_new("my-wm-cast",NULL);
+    c->loop=pw_thread_loop_new("mywm-cast",NULL);
     if (!c->loop) goto fail;
-    c->stream=pw_stream_new_simple(pw_thread_loop_get_loop(c->loop),"my-wm display",
+    c->stream=pw_stream_new_simple(pw_thread_loop_get_loop(c->loop),"mywm display",
         pw_properties_new(PW_KEY_MEDIA_TYPE,"Video", PW_KEY_MEDIA_CATEGORY,"Capture",
             PW_KEY_MEDIA_ROLE,"Screen", PW_KEY_MEDIA_CLASS,"Video/Source",
-            PW_KEY_NODE_NAME,"my-wm.screencast", PW_KEY_NODE_DESCRIPTION,"Shared display",
+            PW_KEY_NODE_NAME,"mywm.screencast", PW_KEY_NODE_DESCRIPTION,"Shared display",
             PW_KEY_NODE_VIRTUAL,"true",NULL),&events,c);
     if (!c->stream) goto fail;
     uint8_t buf[512];

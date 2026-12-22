@@ -1,4 +1,4 @@
-use my_wm::ui::Control;
+use mywm::ui::Control;
 use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Clone)]
