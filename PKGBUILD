@@ -1,6 +1,6 @@
 pkgname=mywm
 pkgver=0.1.0
-pkgrel=6
+pkgrel=7
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 license=('MIT')
