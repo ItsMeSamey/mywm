@@ -31,8 +31,24 @@ impl SeatHandler for MyWm {
     fn cursor_image(
         &mut self,
         _seat: &Seat<Self>,
-        _image: smithay::input::pointer::CursorImageStatus,
+        image: smithay::input::pointer::CursorImageStatus,
     ) {
+        use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
+        if self.dnd.is_none() {
+            self.cursor_hotspot = match image {
+                CursorImageStatus::Surface(s) => {
+                    smithay::wayland::compositor::with_states(&s, |states| {
+                        states
+                            .data_map
+                            .get::<CursorImageSurfaceData>()
+                            .and_then(|v| v.lock().ok())
+                            .map(|v| v.hotspot)
+                            .unwrap_or_default()
+                    })
+                }
+                _ => Default::default(),
+            };
+        }
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
@@ -131,7 +147,23 @@ impl DataDeviceHandler for MyWm {
     }
 }
 
-impl ClientDndGrabHandler for MyWm {}
+impl ClientDndGrabHandler for MyWm {
+    fn started(
+        &mut self,
+        _source: Option<smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource>,
+        icon: Option<WlSurface>,
+        _: Seat<Self>,
+    ) {
+        if !self.locked {
+            self.dnd = Some(crate::drag::Icon::new(icon, self.cursor_hotspot));
+            self.stats.drags += 1;
+        }
+    }
+    fn dropped(&mut self, _: Option<WlSurface>, _: bool, _: Seat<Self>) {
+        self.dnd = None;
+        self.retired_buffers = true;
+    }
+}
 impl ServerDndGrabHandler for MyWm {}
 
 delegate_data_device!(MyWm);

@@ -29,6 +29,9 @@ impl CompositorHandler for MyWm {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.stats.destroyed += 1;
+        if self.dnd.as_ref().and_then(|d| d.surface.as_ref()) == Some(surface) {
+            self.dnd = None;
+        }
         // Defer cleanup until Smithay has finished tearing down the tree.
         crate::shm::release(surface);
         self.retired_surfaces = true;
@@ -43,10 +46,34 @@ impl CompositorHandler for MyWm {
         self.stats.commits += 1;
         self.update_surface_scale(surface);
         on_commit_buffer_handler::<Self>(surface);
+        if let Some(d) = self
+            .dnd
+            .as_mut()
+            .filter(|d| d.surface.as_ref() == Some(surface))
+        {
+            d.committed(surface);
+        }
         if !is_sync_subsurface(surface) {
             let mut root = surface.clone();
             while let Some(parent) = get_parent(&root) {
                 root = parent;
+            }
+            if surface == &root {
+                use smithay::{
+                    backend::renderer::utils::with_renderer_surface_state,
+                    reexports::wayland_server::Resource, wayland::shm::ShmBufferUserData,
+                };
+                if with_renderer_surface_state(surface, |state| {
+                    state
+                        .buffer()
+                        .is_some_and(|b| b.data::<ShmBufferUserData>().is_some())
+                })
+                .unwrap_or(false)
+                {
+                    self.shm_dirty = true;
+                } else {
+                    crate::shm::release(surface);
+                }
             }
             let mapped = self
                 .space
@@ -64,23 +91,6 @@ impl CompositorHandler for MyWm {
             }
             if let Some(window) = mapped {
                 let empty = window.geometry().size.is_empty();
-                if surface == &root {
-                    use smithay::{
-                        backend::renderer::utils::with_renderer_surface_state,
-                        reexports::wayland_server::Resource, wayland::shm::ShmBufferUserData,
-                    };
-                    if with_renderer_surface_state(surface, |state| {
-                        state
-                            .buffer()
-                            .is_some_and(|b| b.data::<ShmBufferUserData>().is_some())
-                    })
-                    .unwrap_or(false)
-                    {
-                        self.shm_dirty = true;
-                    } else {
-                        crate::shm::release(surface);
-                    }
-                }
                 window.on_commit();
                 if empty && surface == &root {
                     use smithay::{

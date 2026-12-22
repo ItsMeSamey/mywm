@@ -29,6 +29,7 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 smithay::backend::renderer::element::render_elements! {
  NativeElement<='a,GlesRenderer>;
  LockBlur=&'a TextureShaderElement,
+ Preview=crate::drag::Overlay,
 
  Surface=WaylandSurfaceRenderElement<GlesRenderer>,
  Memory=smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement<GlesRenderer>,
@@ -377,6 +378,16 @@ impl Native {
             self.lock_image = None;
             self.lock_attempted = false;
         }
+        if self.composite_clients
+            && (!state.locked || (state.internal_lock && !self.lock_attempted))
+            && std::mem::take(&mut state.shm_dirty)
+        {
+            for window in state.space.elements() {
+                if let Some(t) = window.toplevel() {
+                    crate::shm::prepare(&mut self.renderer, &self.shm_device, t.wl_surface());
+                }
+            }
+        }
         if state.locked {
             if state.internal_lock {
                 // Sample once. Never present client surfaces on the lock path,
@@ -443,17 +454,6 @@ impl Native {
             {
                 elements.push(NativeElement::Memory(f));
             } else {
-                if self.composite_clients && std::mem::take(&mut state.shm_dirty) {
-                    for window in state.space.elements() {
-                        if let Some(t) = window.toplevel() {
-                            crate::shm::prepare(
-                                &mut self.renderer,
-                                &self.shm_device,
-                                t.wl_surface(),
-                            );
-                        }
-                    }
-                }
                 let scene: Vec<_> = smithay::desktop::space::space_render_elements(
                     &mut self.renderer,
                     [&state.space],
@@ -530,7 +530,15 @@ impl Native {
                 true,
                 self.frost.is_empty(),
             );
+            let index = crate::drag::below_cursor(&ui);
             elements.splice(0..0, ui.into_iter().map(NativeElement::Memory));
+            if state.dnd.is_some() || state.drag.is_some() {
+                let preview = crate::drag::preview(state, &mut self.renderer, &self.output);
+                elements.splice(
+                    index..index,
+                    preview.into_iter().map(NativeElement::Preview),
+                );
+            }
         }
         if state
             .share
@@ -609,6 +617,7 @@ impl Native {
                 self.renderer.with_context(|gl| unsafe { gl.Flush() })?;
                 crate::trim_heap();
             }
+            crate::drag::frame(state, &self.output);
             for w in state.space.elements() {
                 w.send_frame(
                     &self.output,
@@ -642,6 +651,11 @@ impl Native {
                 .window()
                 .filter(|w| state.space.element_location(w).is_none())
             {
+                if self.composite_clients {
+                    if let Some(t) = w.toplevel() {
+                        crate::shm::prepare(&mut self.renderer, &self.shm_device, t.wl_surface());
+                    }
+                }
                 w.send_frame(
                     &self.output,
                     state.start_time.elapsed(),
@@ -712,6 +726,7 @@ impl Native {
                     );
                 }
             } else {
+                crate::drag::frame(state, &self.output);
                 for w in state.space.elements() {
                     w.send_frame(
                         &self.output,
@@ -919,6 +934,7 @@ pub fn init(
                             );
                         }
                     } else {
+                        crate::drag::frame(&data.state, &n.output);
                         for w in data.state.space.elements() {
                             w.send_frame(
                                 &n.output,

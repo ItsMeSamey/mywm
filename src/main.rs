@@ -5,6 +5,7 @@ mod cast;
 mod config;
 mod ddc;
 mod diagnostics;
+mod drag;
 mod gesture;
 mod handlers;
 mod media;

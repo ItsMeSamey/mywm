@@ -9,6 +9,11 @@ pub struct Device {
     pub connected: bool,
     pub paired: bool,
     pub trusted: bool,
+    pub battery: Option<u8>,
+}
+fn battery(interfaces: &HashMap<String, HashMap<String, OwnedValue>>) -> Option<u8> {
+    let value = u8::try_from(interfaces.get("org.bluez.Battery1")?.get("Percentage")?).ok()?;
+    (value <= 100).then_some(value)
 }
 pub fn bluetooth() -> zbus::Result<Vec<Device>> {
     let c = Connection::system()?;
@@ -40,6 +45,7 @@ pub fn bluetooth() -> zbus::Result<Vec<Device>> {
                     connected: get("Connected"),
                     paired: get("Paired"),
                     trusted: get("Trusted"),
+                    battery: battery(&ifs),
                 });
             }
         }
@@ -413,7 +419,7 @@ impl Entry {
             Self::Bluetooth(d) => (
                 d.label.clone(),
                 format!(
-                    "{}{}",
+                    "{}{}{}",
                     if d.connected {
                         "Connected"
                     } else if d.paired {
@@ -421,6 +427,10 @@ impl Entry {
                     } else {
                         "New device"
                     },
+                    d.battery
+                        .filter(|_| d.connected)
+                        .map(|p| format!("  ·  {p}% battery"))
+                        .unwrap_or_default(),
                     if d.trusted { "  ·  Trusted" } else { "" }
                 ),
             ),
@@ -857,6 +867,7 @@ fn host_wireless_read_only() {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Radio {
+    pub batteries: HashMap<OwnedObjectPath, u8>,
     pub on: Option<bool>,
     pub label: String,
 }
@@ -873,12 +884,14 @@ impl Radio {
         };
         Self {
             on: Some(on),
+            batteries: Default::default(),
             label,
         }
     }
 }
 pub fn radios() -> [Radio; 2] {
     let unavailable = || Radio {
+        batteries: Default::default(),
         on: None,
         label: "Unavailable".into(),
     };
@@ -918,7 +931,8 @@ pub fn radios() -> [Radio; 2] {
                 .call("GetManagedObjects", &())?;
         let mut on = None;
         let mut names = vec![];
-        for obj in objects.values() {
+        let mut batteries = HashMap::new();
+        for (path, obj) in &objects {
             if let Some(a) = obj.get("org.bluez.Adapter1") {
                 on = Some(
                     on.unwrap_or(false)
@@ -929,17 +943,39 @@ pub fn radios() -> [Radio; 2] {
             }
             if let Some(d) = obj.get("org.bluez.Device1") {
                 if d.get("Connected").and_then(|v| bool::try_from(v).ok()) == Some(true) {
-                    names.push(
-                        d.get("Alias")
-                            .and_then(|v| <&str>::try_from(v).ok())
-                            .unwrap_or("Connected")
-                            .into(),
-                    );
+                    let name = d
+                        .get("Alias")
+                        .and_then(|v| <&str>::try_from(v).ok())
+                        .unwrap_or("Connected");
+                    if let Some(level) = battery(obj) {
+                        batteries.insert(path.clone(), level);
+                        names.push(format!("{level}% · {name}"));
+                    } else {
+                        names.push(name.to_owned());
+                    }
                 }
             }
         }
         Ok(on
-            .map(|on| Radio::from_names(on, names))
+            .map(|on| {
+                let count = names.len();
+                let mut radio = Radio::from_names(on, names);
+                if on && count > 1 && !batteries.is_empty() {
+                    let mut levels = batteries.values().copied().collect::<Vec<_>>();
+                    levels.sort_unstable();
+                    radio.label = format!(
+                        "{count} · {}",
+                        levels
+                            .iter()
+                            .take(3)
+                            .map(|p| format!("{p}%"))
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                    );
+                }
+                radio.batteries = batteries;
+                radio
+            })
             .unwrap_or_else(unavailable))
     })()
     .unwrap_or_else(|_| unavailable());
@@ -971,5 +1007,44 @@ fn radio_summary() {
 #[ignore = "starts real BlueZ discovery for five seconds"]
 fn host_bluetooth_discovery() {
     discover().unwrap();
-    eprintln!("Visible Bluetooth devices: {}", bluetooth().unwrap().len());
+    let devices = bluetooth().unwrap();
+    let radios = radios();
+    for d in devices.iter().filter(|d| d.connected) {
+        if let Some(p) = d.battery {
+            assert!(Entry::Bluetooth(d.clone())
+                .row()
+                .1
+                .contains(&format!("{p}% battery")));
+            assert!(radios[1].batteries.contains_key(&d.path));
+            eprintln!("Connected Bluetooth battery: {p}%");
+        }
+    }
+}
+
+#[test]
+fn battery_rows() {
+    let mut interfaces = HashMap::new();
+    assert_eq!(battery(&interfaces), None);
+    for value in [0u8, 62, 100, 101, 255] {
+        interfaces.insert(
+            "org.bluez.Battery1".into(),
+            HashMap::from([("Percentage".into(), OwnedValue::from(value))]),
+        );
+        assert_eq!(battery(&interfaces), (value <= 100).then_some(value));
+    }
+    let mut d = Device {
+        label: "Test".into(),
+        path: OwnedObjectPath::try_from("/test").unwrap(),
+        adapter: OwnedObjectPath::try_from("/adapter").unwrap(),
+        connected: true,
+        trusted: true,
+        paired: true,
+        battery: Some(0),
+    };
+    assert_eq!(
+        Entry::Bluetooth(d.clone()).row().1,
+        "Connected  ·  0% battery  ·  Trusted"
+    );
+    d.connected = false;
+    assert!(!Entry::Bluetooth(d).row().1.contains('%'));
 }

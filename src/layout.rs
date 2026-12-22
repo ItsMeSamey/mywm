@@ -65,6 +65,9 @@ impl Splits {
 }
 impl crate::MyWm {
     pub fn retile(&mut self) {
+        // A hidden client may have committed a new SHM buffer while another
+        // workspace consumed the dirty flag. Import it before normal rendering.
+        self.shm_dirty = true;
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
         let Some(area) = self
             .space

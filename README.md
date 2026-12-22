@@ -38,7 +38,11 @@ Run `mywm --diagnostics` inside the session for a JSON snapshot. The read-only s
 
 Use `journalctl -b -t mywm -g '^mywm[.]stats ' -o cat` for summaries every 30 seconds and after window count changes. Events are batched for at least 2.5 seconds. CPU percentage uses one logical core as 100%. Compare frame, commit and wake counts over `interval_ms`.
 
-RAM figures are in KiB. Shared client buffers appear in RSS. `mapped_gbm_bytes` counts mapped window buffers. The CLI queries NVIDIA process memory in MiB on demand. This driver metric excludes some display buffers. For a time series, run the following and stop with Ctrl+C.
+RAM figures are in KiB. Shared client buffers appear in RSS. Compare `pss_kib` and `private_dirty_kib` with `wayland_shm_kib`, `nvidia_control_kib` and `nvidia_libraries_kib` before and after closing an app. These measurements overlap. The driver mappings are host RAM. `mapped_gbm_bytes` and `hidden_gbm_bytes` track window buffers.
+
+For drag issues, check that `drag_active` clears on drop. `drag_icon_frames` counts frames with a client icon. Clients without an icon get an outline. Bluetooth devices that report a charge level through BlueZ show it in Quick Settings and the device list.
+
+The CLI queries NVIDIA process memory in MiB on demand. This driver metric excludes some display buffers. For a time series, run the following and stop with Ctrl+C.
 
 ```sh
 while mywm --diagnostics; do sleep 10; done

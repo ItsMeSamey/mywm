@@ -89,6 +89,8 @@ pub struct MyWm {
     pub children: Vec<(std::ffi::OsString, std::process::Child)>,
     pub groups: Vec<Vec<Window>>,
     pub drag: Option<crate::layout::Drag>,
+    pub dnd: Option<crate::drag::Icon>,
+    pub cursor_hotspot: Point<i32, Logical>,
     pub minimized: Vec<(Window, usize, Point<i32, Logical>)>,
     pub restore_rects: Vec<(Window, smithay::utils::Rectangle<i32, Logical>)>,
     pub floating: Vec<Window>,
@@ -418,6 +420,20 @@ impl MyWm {
                         if !data.state.radio_pending[i]
                             && data.state.radio_completed[i].is_none_or(|done| started >= done)
                         {
+                            if i == 1 && radio.on.is_some() {
+                                if let Some(menu) = data
+                                    .state
+                                    .wireless_menu
+                                    .as_mut()
+                                    .filter(|m| m.bluetooth && !m.busy)
+                                {
+                                    for row in &mut menu.rows {
+                                        if let crate::wireless::Entry::Bluetooth(d) = row {
+                                            d.battery = radio.batteries.get(&d.path).copied();
+                                        }
+                                    }
+                                }
+                            }
                             data.state.radios[i] = radio;
                         }
                     }
@@ -696,6 +712,8 @@ impl MyWm {
             children: vec![],
             groups: vec![],
             drag: None,
+            dnd: None,
+            cursor_hotspot: Default::default(),
             minimized: vec![],
             restore_rects: vec![],
             floating: Vec::new(),

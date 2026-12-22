@@ -1,5 +1,7 @@
+mod widgets;
 use crate::policy::Theme;
 use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
+use widgets::card as surface;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
@@ -30,9 +32,9 @@ impl Palette {
         Self {
             panel: [20, 22, 27, 199],
             text: [239, 241, 246, 255],
-            muted: [167, 175, 190, 255],
+            muted: [181, 192, 211, 255],
             track: [36, 40, 49, 255],
-            accent: [150, 184, 255, 255],
+            accent: [136, 197, 255, 255],
         }
     }
 }
@@ -254,18 +256,13 @@ pub fn slider(
     round(&mut p, 0., 0., 240., 36., 8., [55, 59, 68, 65]);
     round(&mut p, 1., 1., 238., 34., 7., c.panel);
     icon(&mut p, kind, c.text, 23., 18.);
-    round(&mut p, 50., 14., 142., 8., 4., c.track);
-    if value != 255 {
-        round(
-            &mut p,
-            50.,
-            14.,
-            142. * value.min(max) as f32 / max as f32,
-            8.,
-            4.,
-            volume_color(kind, c.accent),
-        );
-    }
+    widgets::slider(
+        &mut p,
+        [50., 18., 142.],
+        (value != 255).then_some(value as f32 / max as f32),
+        volume_color(kind, c.accent),
+    );
+
     if let Some(f) = font {
         let label = if value == 255 {
             "…".into()
@@ -302,8 +299,8 @@ pub fn menu(
         return p;
     }
     let c = Palette::new(theme);
-    let tile = [43, 47, 57, 255];
-    let active = [49, 71, 107, 255];
+    let tile = widgets::SURFACE;
+    let active = widgets::SELECTED;
     let height = if query.starts_with("Power:") {
         122.
     } else {
@@ -716,7 +713,7 @@ pub fn settings(
 ) -> Pixmap {
     let mut p = Pixmap::new(width, height).unwrap();
     let c = Palette::new(Theme::Dark);
-    let (bg, fg, muted, accent, border) = (c.panel, c.text, c.muted, c.accent, [59, 64, 76, 255]);
+    let (fg, muted, accent, border) = (c.text, c.muted, c.accent, [59, 64, 76, 255]);
 
     symbol(&mut p, "back", 27., 33., accent);
     text(&mut p, font, "Apps", 46, 38, 15., accent);
@@ -732,7 +729,7 @@ pub fn settings(
     {
         let y = 122 + j as i32 * 52;
         if j == page {
-            round(&mut p, 12., y as f32, 226., 48., 6., [44, 62, 90, 255]);
+            surface(&mut p, [12., y as f32, 226., 48.], true);
             text(&mut p, font, label, 286, 60, 27., fg);
             text(&mut p, font, detail, 286, 90, 16., muted);
         }
@@ -780,19 +777,8 @@ pub fn settings(
         };
         let y = 122 + i as i32 * 54;
         let active = i + offset == selected;
-        round(
-            &mut p,
-            284.,
-            y as f32,
-            616.,
-            50.,
-            3.,
-            if active {
-                [42, 59, 85, 255]
-            } else {
-                [36, 39, 47, 255]
-            },
-        );
+        surface(&mut p, [284., y as f32, 616., 50.], active);
+
         let y = y + 9;
         text(
             &mut p,
@@ -805,24 +791,8 @@ pub fn settings(
         );
         if value == "true" || value == "false" {
             let on = value == "true";
-            round(
-                &mut p,
-                822.,
-                y as f32 + 7.,
-                48.,
-                20.,
-                10.,
-                if on { accent } else { border },
-            );
-            round(
-                &mut p,
-                if on { 852. } else { 825. },
-                y as f32 + 10.,
-                14.,
-                14.,
-                7.,
-                if on { bg } else { muted },
-            );
+            widgets::switch(&mut p, 824., y as f32 + 5., on, c);
+
             text(
                 &mut p,
                 font,
@@ -879,10 +849,12 @@ pub fn settings(
                     .split_once(" = ")
                     .and_then(|(_, v)| v.parse().ok())
                     .unwrap_or_default();
-                let width = 252. * slider_fraction(i + offset, v) as f32;
-                round(&mut p, 628., y as f32 + 13., 252., 6., 3., border);
-                round(&mut p, 628., y as f32 + 13., width, 6., 3., accent);
-                round(&mut p, 621. + width, y as f32 + 9., 14., 14., 7., fg);
+                widgets::slider(
+                    &mut p,
+                    [628., y as f32 + 16., 252.],
+                    Some(slider_fraction(i + offset, v) as f32),
+                    accent,
+                );
             }
         }
     }
@@ -1109,7 +1081,7 @@ pub fn quick_panel(
     round(&mut p, 0., 0., 1., PANEL_HEIGHT as f32, 0., c.track);
     if let Some((pct, mode)) = battery.split_once(' ').filter(|(p, _)| p.ends_with('%')) {
         round(&mut p, 15., 13., 32., 20., 4., c.text);
-        round(&mut p, 17., 15., 28., 16., 2., c.panel);
+        round(&mut p, 17., 15., 28., 16., 2., [20, 22, 27, 255]);
         round(&mut p, 48., 19., 3., 8., 1., c.text);
         match mode {
             "Charging" => symbol(&mut p, "bolt", 31., 23., c.accent),
@@ -1151,19 +1123,13 @@ pub fn quick_panel(
             icon(&mut p, kind, c.text, 30., y + 19.);
             let v = values[i];
             let frac = v.unwrap_or(0) as f32 / if i == 2 { 200. } else { 100. };
-            round(&mut p, 52., y + 15., 174., 8., 4., [66, 70, 81, 255]);
-            if v.is_some() {
-                round(
-                    &mut p,
-                    52.,
-                    y + 15.,
-                    174. * frac,
-                    8.,
-                    4.,
-                    volume_color(kind, c.accent),
-                );
-                round(&mut p, 45. + 174. * frac, y + 12., 14., 14., 7., c.text);
-            }
+            widgets::slider(
+                &mut p,
+                [52., y + 19., 174.],
+                v.map(|_| frac),
+                volume_color(kind, c.accent),
+            );
+
             text(
                 &mut p,
                 font,
@@ -1181,12 +1147,8 @@ pub fn quick_panel(
             let x = tile_x(i) as f32;
             if i == 3 || i == 4 {
                 let (on, detail) = &radios[i - 3];
-                let bg = if *on {
-                    [52, 80, 122, 255]
-                } else {
-                    [40, 44, 53, 255]
-                };
-                round(&mut p, x, y, 185., 45., 6., bg);
+                surface(&mut p, [x, y, 185., 45.], *on);
+
                 symbol(&mut p, label, x + 20., y + 22., c.text);
                 text(
                     &mut p,
@@ -1211,19 +1173,8 @@ pub fn quick_panel(
                 continue;
             }
             let active = i == selected;
-            round(
-                &mut p,
-                x,
-                y,
-                185.,
-                45.,
-                5.,
-                if active {
-                    [56, 84, 130, 255]
-                } else {
-                    [44, 47, 56, 255]
-                },
-            );
+            surface(&mut p, [x, y, 185., 45.], active);
+
             let color = if i == 10 {
                 [255, 158, 154, 255]
             } else {
@@ -1255,7 +1206,7 @@ pub fn quick_panel(
         );
     }
     let Some((bus, title, artist, playing, position, duration, art)) = media else {
-        round(&mut p, 12., 271., 376., 109., 13., [34, 38, 47, 255]);
+        surface(&mut p, [12., 271., 376., 109.], false);
         symbol(&mut p, "music", 43., 325., c.muted);
         text(&mut p, font, "No media playing", 68, 331, 15., c.muted);
         return p;
@@ -1265,12 +1216,8 @@ pub fn quick_panel(
         .split('.')
         .next()
         .unwrap_or("Media");
-    let bg = if playing {
-        [39, 53, 77, 255]
-    } else {
-        [37, 41, 51, 255]
-    };
-    round(&mut p, 12., 268., 376., 115., 14., bg);
+    surface(&mut p, [12., 268., 376., 115.], playing);
+
     round(&mut p, 24., 281., 66., 66., 10., [57, 75, 106, 255]);
     if let Some(art) = art {
         let size = 62. * scale as f32;
@@ -1478,7 +1425,7 @@ pub fn menu_icons(p: &mut Pixmap, icons: &[Option<Pixmap>], scale: u32) {
 pub fn app_search(query: &str, count: usize, font: &fontdue::Font, scale: u32) -> Pixmap {
     let mut p = Pixmap::new(640 * scale, 64 * scale).unwrap();
     let c = Palette::new(Theme::Dark);
-    round(&mut p, 2., 7., 636., 50., 25., [44, 47, 56, 245]);
+    surface(&mut p, [2., 7., 636., 50.], true);
     symbol(&mut p, "search", 29., 32., c.muted);
     let q = if query.is_empty() {
         "Search apps".to_string()
@@ -1514,7 +1461,7 @@ pub fn app_cell(
     let mut p = Pixmap::new(136 * scale, 110 * scale).unwrap();
     let c = Palette::new(Theme::Dark);
     if selected {
-        round(&mut p, 3., 1., 130., 107., 18., [99, 145, 226, 100]);
+        surface(&mut p, [3., 1., 130., 107.], true);
     }
     if let Some(icon) = icon {
         let f = 56. * scale as f32 / icon.width() as f32;
@@ -1645,7 +1592,7 @@ pub fn clipboard_section(
     let c = Palette::new(Theme::Dark);
     round(&mut p, 0., 0., 400., CLIP_HEIGHT as f32, 0., c.panel);
     section_title(&mut p, font, false);
-    round(&mut p, 12., 45., 376., 74., 9., [36, 40, 50, 255]);
+    surface(&mut p, [12., 45., 376., 74.], false);
     if let Some(image) = image {
         let f = 60. * scale as f32 / image.width().max(image.height()) as f32;
         p.draw_pixmap(
@@ -1773,7 +1720,7 @@ pub fn history_panel(
             c.text,
         );
 
-        round(&mut p, 15., 60., w - 30., 38., 12., [44, 47, 56, 255]);
+        surface(&mut p, [15., 60., w - 30., 38.], true);
         symbol(&mut p, "search", 37., 79., c.muted);
         let mut shown = query;
         let mut width = 0.;
@@ -1889,8 +1836,8 @@ pub fn clock_height(len: usize) -> u32 {
 }
 fn clock_face(p: &mut Pixmap, font: &fontdue::Font, page: usize, field: usize, rows: &[&str]) {
     let c = Palette::new(Theme::Dark);
-    let card = [37, 42, 53, 255];
-    let active = [48, 72, 108, 255];
+    let card = widgets::SURFACE;
+    let active = widgets::SELECTED;
     let ink = [14, 31, 53, 255];
     let center = |p: &mut Pixmap, s: &str, x: i32, y: i32, size: f32, color| {
         let width = s
@@ -1904,7 +1851,7 @@ fn clock_face(p: &mut Pixmap, font: &fontdue::Font, page: usize, field: usize, r
     for (i, label) in ["Clock", "Alarm", "Timer", "Stopwatch"].iter().enumerate() {
         let x = 72 + 138 * i as i32;
         if i == page {
-            round(p, x as f32 + 2., 14., 134., 36., 11., active);
+            surface(p, [x as f32 + 2., 14., 134., 36.], true);
         }
         let color = if page == i { c.accent } else { c.muted };
         let width = label
@@ -1973,7 +1920,7 @@ fn clock_face(p: &mut Pixmap, font: &fontdue::Font, page: usize, field: usize, r
     for (i, row) in rows[4..].iter().enumerate() {
         let y = 120 + i as i32 * 62;
         let (a, b) = row.split_once('|').unwrap_or((row, ""));
-        round(p, 384., y as f32, 228., 56., 10., card);
+        surface(p, [384., y as f32, 228., 56.], false);
         text(p, font, a, 397, y + 23, 17., c.text);
         text(p, font, b, 397, y + 44, 14., c.muted);
         if page != 3 {
@@ -2212,22 +2159,14 @@ pub fn wireless_panel(
     let mut p = Pixmap::new(width * scale, height * scale).unwrap();
     let w = width as f32;
     let c = Palette::new(Theme::Dark);
-    let tile = [43, 47, 57, 255];
-    let active = [49, 71, 107, 255];
+
     let title = if bt { "Bluetooth" } else { "Wi-Fi" };
 
     symbol(&mut p, "back", 27., 31., c.accent);
     text(&mut p, font, title, 50, 38, 20., c.text);
     let mut button = |x: f32, label: &str, highlight: bool| {
-        round(
-            &mut p,
-            x,
-            15.,
-            120.,
-            38.,
-            10.,
-            if highlight { active } else { tile },
-        );
+        surface(&mut p, [x, 15., 120., 38.], highlight);
+
         text(
             &mut p,
             font,
@@ -2260,15 +2199,11 @@ pub fn wireless_panel(
         let y = 96. + 62. * i as f32;
         let current = first + i == selected;
         let connected = detail.starts_with("Connected");
-        round(
-            &mut p,
-            16.,
-            y,
-            w - 36.,
-            56.,
-            12.,
-            if current { active } else { tile },
-        );
+        surface(&mut p, [16., y, w - 36., 56.], current);
+        if connected {
+            round(&mut p, 22., y + 16., 3., 24., 1.5, [107, 225, 184, 255]);
+        }
+
         symbol(
             &mut p,
             title,

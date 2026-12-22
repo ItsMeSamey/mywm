@@ -21,6 +21,7 @@ impl SessionLockHandler for MyWm {
         self.held_control = None;
         self.cancel_text_repeat();
         self.dialog_query.clear();
+        self.dnd = None;
         self.locked = true;
         self.lock_confirmation = Some(confirmation);
         self.menu = None;
@@ -99,6 +100,7 @@ impl MyWm {
         self.held_control = None;
         self.cancel_text_repeat();
         self.dialog_query.clear();
+        self.dnd = None;
         self.locked = true;
         self.internal_lock = true;
         self.lock_pointer = self.seat.get_pointer().unwrap().current_location();

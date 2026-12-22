@@ -19,6 +19,8 @@ use std::{
 
 #[derive(Default)]
 pub struct Stats {
+    pub drags: u64,
+    pub icon_frames: u64,
     pub wakeups: u64,
     pub commits: u64,
     pub queued: u64,
@@ -73,12 +75,24 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
         "clipboard_bytes":s.clipboard.history.iter().map(|b|b.len()).sum::<usize>(),
         "mapped_gbm_bytes":s.window_order.iter().filter_map(|w|w.toplevel()).map(|t|crate::shm::mapped_bytes(t.wl_surface())).sum::<usize>()
     });
+    out["drags"] = json!(a.drags);
+    out["drag_active"] = json!(s.dnd.is_some());
+    out["drag_icon_frames"] = json!(a.icon_frames);
+    out["bt_battery_count"] = json!(s.radios[1].batteries.len());
+    out["hidden_gbm_bytes"] = json!(s
+        .window_order
+        .iter()
+        .filter(|w| s.space.element_location(w).is_none())
+        .filter_map(|w| w.toplevel())
+        .map(|t| crate::shm::mapped_bytes(t.wl_surface()))
+        .sum::<usize>());
     if detail && !s.locked {
         out["layout"]=Value::Array(s.window_order.iter().enumerate().take(128).map(|(i,w)|{
             let rect=s.space.element_geometry(w).map(|r|[r.loc.x,r.loc.y,r.size.w,r.size.h]);
             let group=s.groups.iter().position(|g|g.contains(w));
             let mode=w.toplevel().map(|t|format!("{:?}",t.current_state().states));
-            json!({"window":i,"group":group,"rect":rect,"floating":s.floating.contains(w),"states":mode})
+            let mapped=w.toplevel().map(|t|crate::shm::mapped_bytes(t.wl_surface())).unwrap_or(0);
+            json!({"gbm_bytes":mapped,"window":i,"group":group,"rect":rect,"floating":s.floating.contains(w),"states":mode})
         }).collect());
     }
     out
@@ -107,6 +121,46 @@ fn path(display: &str) -> io::Result<PathBuf> {
     }
     Ok(PathBuf::from(dir).join(format!("mywm-{display}.stats")))
 }
+// Account for the driver's host allocations and client mappings separately.
+// Run on demand outside the event loop, even when the caller cannot read smaps.
+fn mapping_stats(out: &mut Value) {
+    if let Ok(text) = fs::read_to_string("/proc/self/smaps_rollup") {
+        out["pss_kib"] = json!(memory(&text, "Pss:"));
+        out["private_dirty_kib"] = json!(memory(&text, "Private_Dirty:"));
+    }
+    if let Ok(text) = fs::read_to_string("/proc/self/smaps") {
+        let mut totals = [0u64; 3];
+        let mut class = None;
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("Rss:") {
+                if let Some(idx) = class {
+                    totals[idx] += value
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                }
+            } else if line
+                .split_whitespace()
+                .next()
+                .is_some_and(|v| v.contains('-'))
+            {
+                class = if line.ends_with("/dev/nvidiactl") {
+                    Some(0usize)
+                } else if line.contains("memfd:wayland-shm") {
+                    Some(1)
+                } else if line.contains("/libnvidia-") {
+                    Some(2)
+                } else {
+                    None
+                };
+            }
+        }
+        out["nvidia_control_kib"] = json!(totals[0]);
+        out["wayland_shm_kib"] = json!(totals[1]);
+        out["nvidia_libraries_kib"] = json!(totals[2]);
+    }
+}
 pub fn listen(ev: &EventLoop<CalloopData>, s: &MyWm) -> io::Result<()> {
     let p = path(&s.socket_name.to_string_lossy())?;
     if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_socket()) {
@@ -115,14 +169,22 @@ pub fn listen(ev: &EventLoop<CalloopData>, s: &MyWm) -> io::Result<()> {
     let listener = UnixListener::bind(&p)?;
     fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(UnixStream, Value)>(1);
+    std::thread::Builder::new()
+        .name("mywm-stats".into())
+        .spawn(move || {
+            while let Ok((mut stream, mut report)) = rx.recv() {
+                mapping_stats(&mut report);
+                let _ = stream.write_all(report.to_string().as_bytes());
+            }
+        })?;
     ev.handle()
         .insert_source(
             Generic::new(listener, Interest::READ, Mode::Level),
-            |_, l, data| {
-                if let Ok((mut stream, _)) = l.accept() {
+            move |_, l, data| {
+                if let Ok((stream, _)) = l.accept() {
                     if stream.set_nonblocking(true).is_ok() {
-                        let _ =
-                            stream.write_all(snapshot(&data.state, true).to_string().as_bytes());
+                        let _ = tx.try_send((stream, snapshot(&data.state, true)));
                     }
                 }
                 Ok(PostAction::Continue)
@@ -139,10 +201,6 @@ pub fn report() -> Result<(), Box<dyn std::error::Error>> {
     stream.take(256 * 1024).read_to_string(&mut buf)?;
     let mut v: Value = serde_json::from_str(&buf)?;
     let pid = v["pid"].as_u64().ok_or("missing pid")?;
-    if let Ok(text) = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
-        v["pss_kib"] = json!(memory(&text, "Pss:"));
-        v["private_dirty_kib"] = json!(memory(&text, "Private_Dirty:"));
-    }
     if let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) {
         v["fds"] = json!(fds.count());
     }

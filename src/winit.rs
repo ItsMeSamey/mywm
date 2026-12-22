@@ -2,10 +2,7 @@ use std::time::Duration;
 
 use smithay::{
     backend::{
-        renderer::{
-            damage::OutputDamageTracker, element::memory::MemoryRenderBufferRenderElement,
-            gles::GlesRenderer, ImportDma,
-        },
+        renderer::{damage::OutputDamageTracker, gles::GlesRenderer, ImportDma},
         winit::{self, WinitEvent},
     },
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
@@ -192,9 +189,18 @@ pub fn init_winit(
                                     )
                                     .unwrap();
                             } else {
+                                let index = crate::drag::below_cursor(&overlays);
+                                let mut overlays: Vec<_> = overlays
+                                    .into_iter()
+                                    .map(crate::drag::Overlay::Memory)
+                                    .collect();
+                                overlays.splice(
+                                    index..index,
+                                    crate::drag::preview(state, renderer, &output),
+                                );
                                 smithay::desktop::space::render_output::<
                                     _,
-                                    MemoryRenderBufferRenderElement<GlesRenderer>,
+                                    crate::drag::Overlay,
                                     _,
                                     _,
                                 >(
@@ -267,6 +273,7 @@ pub fn init_winit(
                         return;
                     }
 
+                    crate::drag::frame(state, &output);
                     state.space.elements().for_each(|window| {
                         window.send_frame(
                             &output,
