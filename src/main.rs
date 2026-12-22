@@ -18,7 +18,6 @@ mod grabs;
 mod input;
 mod ipc;
 mod ipc_input;
-mod ipc_mcp;
 mod layout;
 mod logind;
 mod native;
@@ -64,11 +63,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match std::env::args().nth(1).as_deref() {
         Some("-h" | "--help") => {
-            println!("Usage: mywm [--native] [--command PROGRAM [ARGS...]]\n       mywm --diagnostics | --gpu-info | --notification-service | --version");
+            println!("Usage: mywm [--native] [--command PROGRAM [ARGS...]]\n       mywm --diagnostics | --gpu-info | --notification-service | --version\n       mywm cli --help");
             return Ok(());
         }
-        Some("--mcp") => return Ok(ipc_mcp::run()?),
-        Some("ctl") => return ipc::cli(&std::env::args().nth(2).ok_or("expected JSON request")?),
+        Some("ctl" | "cli") => {
+            return ipc::cli(&std::env::args().nth(2).unwrap_or_else(|| "--help".into()))
+        }
+        Some("--mcp") => return Err("Use mywm cli --help".into()),
         Some("--diagnostics") => return diagnostics::report(),
         Some("-V" | "--version") => {
             println!("mywm {}", env!("CARGO_PKG_VERSION"));

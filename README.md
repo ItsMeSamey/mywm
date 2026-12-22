@@ -102,7 +102,6 @@ The input_sequence action accepts up to 128 input events in an events array.
 The screenshot action returns a capture_id; screenshot_result accepts that ID
 and returns pending or the saved PNG path. Only one remote capture is in flight.
 
-Run `mywm --mcp` as a stdio MCP server with WAYLAND_DISPLAY and XDG_RUNTIME_DIR
-set to the target session. The server exposes typed schemas for each control action.
+Run `mywm cli --help` for all control actions and fields. The `ctl` alias remains supported.
 The subscribe action accepts the previous result as since and waits for a changed
 layout or a 20-second timeout. At most three subscriptions can wait concurrently.

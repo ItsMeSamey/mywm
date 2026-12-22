@@ -123,6 +123,10 @@ pub fn request(request: &Value) -> Result<Value, Box<dyn std::error::Error>> {
     Ok(value)
 }
 pub fn cli(raw: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if matches!(raw, "--help" | "-h" | "help") {
+        println!("{}", CLI_HELP);
+        return Ok(());
+    }
     let value = request(&serde_json::from_str(raw)?)?;
     println!("{}", serde_json::to_string_pretty(&value)?);
     if value["ok"] != true {
@@ -524,3 +528,25 @@ pub fn publish(s: &mut MyWm) {
         }
     });
 }
+
+const CLI_HELP: &str = r#"Usage: mywm cli '<JSON request>' (ctl is an alias)
+Set WAYLAND_DISPLAY and XDG_RUNTIME_DIR to the target session.
+Actions and JSON fields:
+  status, windows, outputs, pointer_position, settings, screenshot, lock
+  workspace: workspace
+  move_workspace: id, workspace
+  launch: program, args (string array), workspace
+  focus, close, minimize, tile: id
+  fullscreen, maximize, group: id, enabled (boolean)
+  join, swap: id, target
+  geometry: id, x, y, width, height
+  pointer, scroll: x, y
+  key, button: code (Linux evdev), pressed (boolean)
+  input_sequence: events (up to 128 input objects)
+  adjust_setting: index, delta
+  control: name (volume/brightness/contrast), value
+  screenshot_result: capture_id
+  subscribe: since (optional previous result)
+Workspace indices are zero-based. Only status is allowed while locked.
+Example: mywm cli '{"action":"windows"}'
+"#;
