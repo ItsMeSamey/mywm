@@ -606,8 +606,30 @@ pub fn capture_label(font: &fontdue::Font, w: u32, h: u32, scale: u32) -> Pixmap
     );
     round(&mut p, 4., 4., 36., 32., 5., [36, 40, 49, 255]);
     round(&mut p, 280., 4., 36., 32., 5., [36, 40, 49, 255]);
-    text(&mut p, font, "✓", 13, 27, 22., [229, 233, 240, 255]);
-    text(&mut p, font, "×", 290, 27, 24., [235, 160, 165, 255]);
+    let mut check = PathBuilder::new();
+    check.move_to(14., 20.);
+    check.line_to(20., 26.);
+    check.line_to(30., 14.);
+    let mut cross = PathBuilder::new();
+    cross.move_to(292., 14.);
+    cross.line_to(304., 26.);
+    cross.move_to(304., 14.);
+    cross.line_to(292., 26.);
+    let stroke = Stroke {
+        width: 2.5,
+        line_cap: tiny_skia::LineCap::Round,
+        line_join: tiny_skia::LineJoin::Round,
+        ..Default::default()
+    };
+    for (path, color) in [(check, [229, 233, 240, 255]), (cross, [235, 160, 165, 255])] {
+        p.stroke_path(
+            &path.finish().unwrap(),
+            &paint(color),
+            &stroke,
+            Transform::from_scale(scale as f32, scale as f32),
+            None,
+        );
+    }
     p
 }
 
