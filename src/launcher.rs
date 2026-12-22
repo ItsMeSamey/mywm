@@ -1,6 +1,30 @@
 //! Desktop application discovery and launch.
 use std::{collections::BTreeSet, path::PathBuf};
 
+/// Built-in unmodified Super-key application launch targets.
+pub fn shortcut_program(keysym: u32) -> Option<&'static str> {
+    match keysym {
+        0x71 => Some("myterm"),
+        0x62 => Some("brave"),
+        0x65 => Some("dolphin"),
+        0x76 => Some("myvid"),
+        0x6e => Some("myted"),
+        _ => None,
+    }
+}
+
+#[test]
+fn native_application_shortcuts() {
+    for (key, expected) in [(b'q', "myterm"), (b'v', "myvid"), (b'n', "myted")] {
+        let program = shortcut_program(u32::from(key)).unwrap();
+        assert_eq!(program, expected);
+        let command = client(program, "wayland-test".as_ref());
+        assert_eq!(command.get_program(), expected);
+    }
+    assert_eq!(shortcut_program(u32::from(b'Q')), None);
+    assert_eq!(shortcut_program(0x20), None);
+}
+
 pub fn matching<'a>(apps: &'a [App], query: &str) -> impl Iterator<Item = &'a App> {
     let needle = query.to_lowercase();
     apps.iter()

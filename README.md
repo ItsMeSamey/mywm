@@ -45,6 +45,7 @@ For native use, select **mywm** in a session manager or run `mywm --native` from
 - **Super+G** toggles group mode on the focused window. New windows opened under the pointer join that group; existing neighbors stay separate. A group remains active with one member. **Super+Tab** cycles group members.
 - **Super+Space**, Super-drag, resize, fullscreen, minimise and workspace moves apply to the group.
 - **Super+A** opens the launcher and controls. Type to search apps.
+- **Super+Q** launches MyTerm, **Super+V** launches MyVid, and **Super+N** launches MyTed.
 - Select the clock for timers, alarms and the stopwatch.
 - Use the history buttons beside Clipboard and Notifications to search saved entries. Escape goes back.
 - Select a wireless tile to toggle its radio or its arrow to manage connections.

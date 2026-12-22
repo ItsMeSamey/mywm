@@ -603,11 +603,11 @@ impl MyWm {
                                 self.toggle_group(&w);
                             }
                         }
-                        Some(0x71) => self.launch_app("kitty"),
-                        Some(0x62) => self.launch_app("brave"),
-                        Some(0x65) => self.launch_app("dolphin"),
-                        Some(0x76) => self.launch_app("mpv"),
-                        Some(0x6e) => self.launch_app("myted"),
+                        Some(key @ (0x71 | 0x62 | 0x65 | 0x76 | 0x6e)) => {
+                            if let Some(program) = mywm::launcher::shortcut_program(key) {
+                                self.launch_app(program);
+                            }
+                        }
                         Some(0x66) => self.toggle_fullscreen(),
                         Some(0x20) => self.toggle_float(),
                         Some(0xff09) => self.cycle_window(),
