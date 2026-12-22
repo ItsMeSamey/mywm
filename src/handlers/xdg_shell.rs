@@ -43,7 +43,11 @@ impl XdgShellHandler for MyWm {
             .client()
             .and_then(|c| c.get_credentials(&self.display_handle).ok())
             .and_then(|cred| std::fs::read_link(format!("/proc/{}/exe", cred.pid)).ok())
-            .is_some_and(|path| path.ends_with("xdg-desktop-portal-gtk"));
+            .is_some_and(|path| {
+                path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    matches!(n, "xdg-desktop-portal-gtk" | "xdg-desktop-portal-kde")
+                })
+            });
         let group = (!portal && surface.parent().is_none())
             .then(|| self.hovered_group())
             .flatten();

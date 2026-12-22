@@ -4,7 +4,8 @@ pkgrel=1
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 license=('MIT')
-depends=('libinput' 'systemd' 'pipewire' 'libpipewire' 'libdrm' 'mesa' 'libglvnd' 'libxkbcommon' 'wayland' 'pam' 'fontconfig' 'dbus' 'wireplumber' 'networkmanager' 'bluez' 'glib2' 'librsvg' 'libcanberra' 'xdg-desktop-portal' 'xdg-desktop-portal-gtk')
+depends=('libinput' 'systemd' 'pipewire' 'libpipewire' 'libdrm' 'mesa' 'libglvnd' 'libxkbcommon' 'wayland' 'pam' 'fontconfig' 'dbus' 'wireplumber' 'networkmanager' 'bluez' 'glib2' 'librsvg' 'libcanberra' 'xdg-desktop-portal')
+optdepends=('xdg-desktop-portal-gtk: GTK file chooser' 'xdg-desktop-portal-kde: KDE file chooser')
 makedepends=('rust' 'pkgconf' 'gcc')
 build() {
   cd "$startdir"
@@ -41,7 +42,7 @@ UseIn=mywm;
 EOF
   install -Dm644 /dev/stdin "$pkgdir/usr/share/xdg-desktop-portal/mywm-portals.conf" <<'EOF'
 [preferred]
-default=gtk
+default=kde;gtk;
 org.freedesktop.impl.portal.Settings=mywm
 org.freedesktop.impl.portal.ScreenCast=mywm
 EOF

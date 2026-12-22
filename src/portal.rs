@@ -87,11 +87,27 @@ pub fn activate() {
     }
     if systemd {
         // The broker can outlive the old compositor and retain stale proxies.
-        // Reconnect GTK first so the broker sees the file chooser at startup.
-        for service in [
-            "xdg-desktop-portal-gtk.service",
-            "xdg-desktop-portal.service",
+        // Restart installed chooser backends before the broker.
+        let mut services = Vec::new();
+        for (backend, service) in [
+            ("gtk", "xdg-desktop-portal-gtk.service"),
+            ("kde", "plasma-xdg-desktop-portal-kde.service"),
+            ("kde", "xdg-desktop-portal-kde.service"),
         ] {
+            if std::path::Path::new(&format!(
+                "/usr/share/xdg-desktop-portal/portals/{backend}.portal"
+            ))
+            .exists()
+                && Command::new("systemctl")
+                    .args(["--user", "cat", service])
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            {
+                services.push(service);
+            }
+        }
+        services.push("xdg-desktop-portal.service");
+        for service in services {
             let result = Command::new("systemctl")
                 .args(["--user", "restart", service])
                 .status();
