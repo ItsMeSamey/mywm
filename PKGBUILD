@@ -6,7 +6,7 @@ arch=('x86_64')
 license=('MIT')
 options=(!debug !strip)
 depends=('glibc' 'gcc-libs' 'kbd' 'ttf-dejavu' 'libinput' 'systemd' 'pipewire' 'libpipewire' 'libdrm' 'mesa' 'libglvnd' 'libxkbcommon' 'wayland' 'pam' 'fontconfig' 'dbus' 'wireplumber' 'networkmanager' 'bluez' 'glib2' 'librsvg' 'libcanberra' 'xdg-desktop-portal')
-optdepends=('xdg-desktop-portal-gtk: GTK file chooser' 'xdg-desktop-portal-kde: KDE file chooser' 'efibootmgr: UEFI boot selection' 'sudo: privileged UEFI boot selection' 'sddm: graphical login manager' 'gdm: graphical login manager')
+optdepends=('xdg-desktop-portal-gtk: GTK file chooser' 'xdg-desktop-portal-kde: KDE file chooser' 'efibootmgr: UEFI boot selection' 'sudo: privileged UEFI boot selection')
 makedepends=('rust' 'pkgconf' 'gcc')
 build() {
   cd "$startdir"
