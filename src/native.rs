@@ -229,7 +229,9 @@ struct VisibleElement {
     alpha: f32,
 }
 struct Native {
+    shm_device: GbmDevice<DrmDeviceFd>,
     last_desktop: Option<Vec<VisibleElement>>,
+    last_render: Option<std::time::Instant>,
     scene_key: SceneKey,
     ui_scene: SceneKey,
     frost: Vec<TextureShaderElement>,
@@ -301,6 +303,10 @@ impl Native {
         // Mapping, window mode, input and output changes already update the layout.
         // A new video buffer or a frame callback does not change tile sizes.
         state.space.refresh();
+        if std::mem::take(&mut state.retired_surfaces) {
+            state.popups.cleanup();
+            state.retired_buffers = true;
+        }
         state.check_idle();
         let cast_size = self.output.current_mode().unwrap().size;
         if state.locked || self.font.is_none() || state.selecting && !state.share.active() {
@@ -437,6 +443,17 @@ impl Native {
             {
                 elements.push(NativeElement::Memory(f));
             } else {
+                if self.composite_clients && std::mem::take(&mut state.shm_dirty) {
+                    for window in state.space.elements() {
+                        if let Some(t) = window.toplevel() {
+                            crate::shm::prepare(
+                                &mut self.renderer,
+                                &self.shm_device,
+                                t.wl_surface(),
+                            );
+                        }
+                    }
+                }
                 let scene: Vec<_> = smithay::desktop::space::space_render_elements(
                     &mut self.renderer,
                     [&state.space],
@@ -574,6 +591,20 @@ impl Native {
                     .collect::<Vec<_>>()
             });
         if desktop.is_some() && desktop == self.last_desktop {
+            // The current DRM frame owns its scanout slot through the next
+            // page flip. Drop spare slots only once, after motion has stopped.
+            if self
+                .last_render
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1250))
+            {
+                self.last_render = None;
+                self.surface.reset_buffers();
+                use smithay::backend::renderer::Renderer;
+                self.renderer.cleanup_texture_cache()?;
+                // Submit pending deletions even if there is no next draw.
+                self.renderer.with_context(|gl| unsafe { gl.Flush() })?;
+                crate::trim_heap();
+            }
             for w in state.space.elements() {
                 w.send_frame(
                     &self.output,
@@ -694,6 +725,7 @@ impl Native {
             }
             self.pending = true;
         }
+        self.last_render = Some(std::time::Instant::now());
         self.last_desktop = desktop;
         Ok(())
     }
@@ -830,12 +862,14 @@ pub fn init(
         [Fourcc::Argb8888, Fourcc::Abgr8888],
         formats,
         cursor_size,
-        Some(gbm),
+        Some(gbm.clone()),
     )?;
     let native = Rc::new(RefCell::new(Native {
+        shm_device: gbm,
         scene_key: vec![],
         ui_scene: vec![],
         last_desktop: None,
+        last_render: None,
         frost: vec![],
         regions: vec![],
         backdrop: None,

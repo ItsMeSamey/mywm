@@ -12,6 +12,8 @@ cargo build --release --locked
 target/release/mywm --gpu-info
 ```
 
+To test large shared-memory windows on NVIDIA, set `MYWM_TEST_RENDER_NODE` to the GPU’s render node under `/dev/dri` and run `cargo test --locked --bin mywm shared_texture_readback -- --ignored`. The test checks repeated pixel updates at three sizes, including 4K. The compositor falls back to standard texture uploads if it cannot map a linear buffer.
+
 ## Run
 
 Run `mywm` inside a desktop for a nested session. Use `mywm --command kitty` to start a client in it.

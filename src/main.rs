@@ -18,6 +18,7 @@ mod layout;
 mod logind;
 mod native;
 mod render;
+mod shm;
 mod state;
 mod typing;
 mod winit;

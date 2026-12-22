@@ -27,6 +27,12 @@ impl CompositorHandler for MyWm {
         &client.get_data::<ClientState>().unwrap().compositor_state
     }
 
+    fn destroyed(&mut self, surface: &WlSurface) {
+        // Defer cleanup until Smithay has finished tearing down the tree.
+        crate::shm::release(surface);
+        self.retired_surfaces = true;
+    }
+
     fn new_surface(&mut self, surface: &WlSurface) {
         smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(surface, wait_for_buffer);
     }
@@ -55,6 +61,23 @@ impl CompositorHandler for MyWm {
             }
             if let Some(window) = mapped {
                 let empty = window.geometry().size.is_empty();
+                if surface == &root {
+                    use smithay::{
+                        backend::renderer::utils::with_renderer_surface_state,
+                        reexports::wayland_server::Resource, wayland::shm::ShmBufferUserData,
+                    };
+                    if with_renderer_surface_state(surface, |state| {
+                        state
+                            .buffer()
+                            .is_some_and(|b| b.data::<ShmBufferUserData>().is_some())
+                    })
+                    .unwrap_or(false)
+                    {
+                        self.shm_dirty = true;
+                    } else {
+                        crate::shm::release(surface);
+                    }
+                }
                 window.on_commit();
                 if empty && surface == &root {
                     use smithay::{
