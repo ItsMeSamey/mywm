@@ -479,20 +479,13 @@ mod tests {
     }
 }
 
-pub fn notice(
-    theme: Theme,
-    title: &str,
-    body: &str,
-    font: &fontdue::Font,
-    scale: u32,
-    img: Option<&Pixmap>,
-) -> Pixmap {
-    let mut p = Pixmap::new(320 * scale, 64 * scale).unwrap();
-    let c = Palette::new(theme);
-    round(&mut p, 0., 0., 320., 64., 8., c.panel);
-    round(&mut p, 8., 10., 3., 44., 1.5, c.accent);
-    let width = if let Some(img) = img {
-        let f = 48. * scale as f32 / img.width() as f32;
+pub const NOTICE_HEIGHT: i32 = 52;
+pub const NOTICE_STEP: i32 = NOTICE_HEIGHT + 5;
+fn notice_icon(p: &mut Pixmap, img: Option<&Pixmap>, x: f32, y: f32, scale: u32, c: &Palette) {
+    if let Some(img) = img {
+        let factor = 30. * scale as f32 / img.width().max(img.height()) as f32;
+        let dx = (x + 15.) * scale as f32 - img.width() as f32 * factor / 2.;
+        let dy = (y + 15.) * scale as f32 - img.height() as f32 * factor / 2.;
         p.draw_pixmap(
             0,
             0,
@@ -501,32 +494,61 @@ pub fn notice(
                 quality: tiny_skia::FilterQuality::Bilinear,
                 ..Default::default()
             },
-            Transform::from_scale(f, f).post_translate(262. * scale as f32, 8. * scale as f32),
+            Transform::from_scale(factor, factor).post_translate(dx, dy),
             None,
         );
-        232.
     } else {
-        288.
-    };
+        symbol(p, "Notification history", x + 15., y + 15., c.accent);
+    }
+}
+pub fn notice(
+    theme: Theme,
+    title: &str,
+    body: &str,
+    font: &fontdue::Font,
+    scale: u32,
+    img: Option<&Pixmap>,
+) -> Pixmap {
+    let _restore = panel_scale(scale);
+    let mut p = Pixmap::new(320 * scale, NOTICE_HEIGHT as u32 * scale).unwrap();
+    let c = Palette::new(theme);
+    round(&mut p, 0., 0., 320., NOTICE_HEIGHT as f32, 10., c.panel);
+    notice_icon(&mut p, img, 11., 11., scale, &c);
+    notice_text(&mut p, font, title, body, 51, 0, 257., &c);
+    p
+}
+fn notice_text(
+    p: &mut Pixmap,
+    font: &fontdue::Font,
+    title: &str,
+    body: &str,
+    x: i32,
+    y: i32,
+    width: f32,
+    c: &Palette,
+) {
+    let single = body.is_empty() || title.is_empty();
+    let title = if title.is_empty() { body } else { title };
     text(
-        &mut p,
+        p,
         font,
-        &short(font, title, 16., width),
-        19,
-        25,
-        16.,
+        &short(font, title, 14., width),
+        x,
+        y + if single { 31 } else { 21 },
+        14.,
         c.text,
     );
-    text(
-        &mut p,
-        font,
-        &short(font, body, 13., width),
-        19,
-        45,
-        13.,
-        c.muted,
-    );
-    p
+    if !single {
+        text(
+            p,
+            font,
+            &short(font, &body.replace(['\r', '\n'], " "), 13., width),
+            x,
+            y + 39,
+            13.,
+            c.muted,
+        );
+    }
 }
 
 pub fn capture_label(font: &fontdue::Font, w: u32, h: u32, scale: u32) -> Pixmap {
@@ -1638,6 +1660,7 @@ pub fn history_panel(
     h: u32,
     notifications: bool,
     rows: &[(String, String)],
+    icons: &[Option<&Pixmap>],
     query: &str,
     offset: usize,
     expanded: bool,
@@ -1655,7 +1678,31 @@ pub fn history_panel(
     let viewport = h.saturating_sub(header) as usize;
     let offset = offset.min(total.saturating_sub(viewport));
     let mut y = header as i32 - (offset - top) as i32;
-    for (label, body) in rows {
+    for (i, (label, body)) in rows.iter().enumerate() {
+        if notifications && !expanded {
+            notice_icon(
+                &mut p,
+                icons.get(i).copied().flatten(),
+                16.,
+                y as f32 + 11.,
+                scale,
+                &c,
+            );
+            notice_text(&mut p, font, label, body, 56, y, w - 111., &c);
+            symbol(&mut p, "cross", w - 32., y as f32 + 26., c.muted);
+            y += NOTICE_HEIGHT;
+            continue;
+        }
+        if notifications {
+            notice_icon(
+                &mut p,
+                icons.get(i).copied().flatten(),
+                16.,
+                y as f32 + 6.,
+                scale,
+                &c,
+            );
+        }
         let height = history_row_height(label, body, expanded) as i32;
         if y + height > header as i32 && y < h as i32 {
             let mut baseline = y + 21;
@@ -1671,8 +1718,8 @@ pub fn history_panel(
                     text(
                         &mut p,
                         font,
-                        &short(font, &line, 15., w - 90.),
-                        20,
+                        &short(font, &line, 15., w - if notifications { 120. } else { 90. }),
+                        if notifications { 56 } else { 20 },
                         baseline,
                         15.,
                         color,

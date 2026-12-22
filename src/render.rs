@@ -514,6 +514,7 @@ pub fn overlays(
             } else {
                 0
             };
+            let notices = state.notices.clone();
             let layout = state.history_layout(expanded);
             let total = layout.total;
             let h = if expanded {
@@ -531,6 +532,21 @@ pub fn overlays(
             } else {
                 layout.ends[first - 1]
             };
+            let icons: Vec<_> = layout.rows[first..end]
+                .iter()
+                .map(|(id, ..)| {
+                    if !notifications {
+                        return None;
+                    }
+                    let bytes = notices.as_ref()?.image(*id)?;
+                    preview(&bytes)
+                })
+                .collect();
+            let ready = icons
+                .iter()
+                .map(|slot| if slot.is_some() { '1' } else { '0' })
+                .collect::<String>();
+            let revision = notices.as_ref().map_or(0, |s| s.revision());
             let mut key_rows: Vec<_> = layout.rows[first..end]
                 .iter()
                 .map(|(_, a, b, _)| (a.clone(), b.clone()))
@@ -541,7 +557,10 @@ pub fn overlays(
                 ""
             };
             key_rows.push((
-                format!("{offset}/{top}/{total}/{}", view_geom.width),
+                format!(
+                    "{offset}/{top}/{total}/{revision}/{ready}/{}",
+                    view_geom.width
+                ),
                 query.to_owned(),
             ));
             let history = region(
@@ -555,6 +574,10 @@ pub fn overlays(
                         h,
                         notifications,
                         &k.0[..k.0.len() - 1],
+                        &icons
+                            .iter()
+                            .map(|slot| slot.as_ref()?.get()?.as_ref())
+                            .collect::<Vec<_>>(),
                         query,
                         offset,
                         expanded,
@@ -893,7 +916,11 @@ pub fn overlays(
             vec![]
         } else {
             service
-                .visible(0, ((size.h - 8).max(0) / 72) as usize, false)
+                .visible(
+                    0,
+                    ((size.h - 8).max(0) / mywm::ui::NOTICE_STEP) as usize,
+                    false,
+                )
                 .1
                 .into_iter()
                 .enumerate()
@@ -905,7 +932,7 @@ pub fn overlays(
                             mywm::ui::notice(theme, &title, &body, font, raster, img),
                             raster,
                         ),
-                        (size.w - 328, 8 + i as i32 * 72),
+                        (size.w - 328, 8 + i as i32 * mywm::ui::NOTICE_STEP),
                     )
                 })
                 .collect()

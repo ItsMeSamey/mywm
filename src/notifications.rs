@@ -7,6 +7,7 @@ use zbus::{blocking::Connection, fdo, zvariant::OwnedValue};
 
 #[derive(Clone)]
 pub struct NotificationService {
+    bus: Arc<std::sync::OnceLock<std::sync::Weak<Connection>>>,
     state: Arc<Mutex<Notifications>>,
     revision: Arc<std::sync::atomic::AtomicU64>,
     writer: Arc<storage::SnapshotWriter<Notifications>>,
@@ -16,6 +17,7 @@ impl NotificationService {
         let mut state: Notifications = storage::load(&path)?;
         state.prune();
         Ok(Self {
+            bus: Default::default(),
             state: Arc::new(Mutex::new(state)),
             revision: Default::default(),
             writer: Arc::new(storage::SnapshotWriter::start(move || {
@@ -127,11 +129,43 @@ impl NotificationService {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
     pub fn dismiss(&self, id: u64) -> std::io::Result<bool> {
+        self.finish(id, false, 2)
+    }
+    pub fn activate(&self, id: u64) {
+        let _ = self.finish(id, true, 2);
+    }
+    fn signal(&self, id: u64, action: bool, reason: u32) {
+        let Some(bus) = self.bus.get().and_then(|b| b.upgrade()) else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let path = "/org/freedesktop/Notifications";
+            let iface = "org.freedesktop.Notifications";
+            if action {
+                let _ = bus.emit_signal(
+                    None::<&str>,
+                    path,
+                    iface,
+                    "ActionInvoked",
+                    &(id as u32, "default"),
+                );
+            }
+            let _ = bus.emit_signal(
+                None::<&str>,
+                path,
+                iface,
+                "NotificationClosed",
+                &(id as u32, reason),
+            );
+        });
+    }
+    fn finish(&self, id: u64, activate: bool, reason: u32) -> std::io::Result<bool> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| std::io::Error::other("history unavailable"))?;
         let mut next = state.clone();
+        let action = activate && next.active.iter().any(|n| n.id == id && n.default_action);
         if !next.dismiss(id) {
             return Ok(false);
         }
@@ -139,6 +173,7 @@ impl NotificationService {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.writer.submit(&next);
         *state = next;
+        self.signal(id, action, reason);
         Ok(true)
     }
     fn expire(&self, now: std::time::SystemTime) {
@@ -152,14 +187,17 @@ impl NotificationService {
         if !ids.is_empty() {
             for id in ids {
                 state.dismiss(id);
+                self.signal(id, false, 1);
             }
             self.revision
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
             self.writer.submit(&state);
         }
     }
-    pub fn serve(self) -> zbus::Result<Connection> {
+    pub fn serve(self) -> zbus::Result<Arc<Connection>> {
         self.expire(std::time::SystemTime::now());
+        let bus = self.bus.clone();
+        let signals = bus.clone();
         let weak = Arc::downgrade(&self.state);
         let revision = self.revision.clone();
         let writer = Arc::downgrade(&self.writer);
@@ -169,22 +207,27 @@ impl NotificationService {
                 break;
             };
             Self {
+                bus: signals.clone(),
                 state,
                 writer,
                 revision: revision.clone(),
             }
             .expire(std::time::SystemTime::now());
         });
-        zbus::blocking::connection::Builder::session()?
-            .name("org.freedesktop.Notifications")?
-            .serve_at("/org/freedesktop/Notifications", self)?
-            .build()
+        let connection = Arc::new(
+            zbus::blocking::connection::Builder::session()?
+                .name("org.freedesktop.Notifications")?
+                .serve_at("/org/freedesktop/Notifications", self)?
+                .build()?,
+        );
+        let _ = bus.set(Arc::downgrade(&connection));
+        Ok(connection)
     }
 }
 #[zbus::interface(name = "org.freedesktop.Notifications")]
 impl NotificationService {
     fn get_capabilities(&self) -> Vec<&str> {
-        vec!["body", "persistence", "icon-static"]
+        vec!["actions", "body", "persistence", "icon-static"]
     }
     fn get_server_information(&self) -> (&str, &str, &str, &str) {
         ("mywm", "mywm", env!("CARGO_PKG_VERSION"), "1.2")
@@ -201,8 +244,19 @@ impl NotificationService {
         hints: std::collections::HashMap<String, OwnedValue>,
         expire_timeout: i32,
     ) -> fdo::Result<u32> {
-        let _ = actions;
-        let image = notification_image(&app_icon, &hints).map(Arc::new);
+        let image = notification_image(&app_icon, &hints)
+            .or_else(|| {
+                let desktop = hints
+                    .get("desktop-entry")
+                    .and_then(|v| <&str>::try_from(v).ok())
+                    .unwrap_or(&app_name);
+                if desktop.contains('/') || desktop.is_empty() {
+                    return None;
+                }
+                notification_image(desktop, &Default::default())
+                    .or_else(|| notification_image(&desktop.to_lowercase(), &Default::default()))
+            })
+            .map(Arc::new);
         let mut state = self
             .state
             .lock()
@@ -232,6 +286,7 @@ impl NotificationService {
             id
         };
         if let Some(n) = next.active.iter_mut().find(|n| n.id == u64::from(id)) {
+            n.default_action = actions.chunks_exact(2).any(|pair| pair[0] == "default");
             // The default lifetime is until dismissal. Only explicit deadlines expire.
             n.expires = (expire_timeout > 0).then(|| {
                 std::time::SystemTime::now()
@@ -246,7 +301,7 @@ impl NotificationService {
         Ok(id)
     }
     fn close_notification(&self, id: u32) {
-        let _ = self.dismiss(id.into());
+        let _ = self.finish(id.into(), false, 3);
     }
 }
 
@@ -406,4 +461,31 @@ fn restart_preserves_active_and_dismissed_notices() {
     assert_eq!(state.active[0].id, active);
     assert_eq!(state.history.len(), 1);
     assert_eq!(state.history[0].id, dismissed);
+}
+
+#[test]
+fn replacing_a_notification_replaces_its_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = NotificationService::new(dir.path().join("history")).unwrap();
+    let post = |id, actions| {
+        service
+            .notify(
+                "Player".into(),
+                id,
+                String::new(),
+                "Playing".into(),
+                String::new(),
+                actions,
+                Default::default(),
+                0,
+            )
+            .unwrap()
+    };
+    let id = post(0, vec!["default".into(), "Open".into()]);
+    assert!(service.snapshot().active[0].default_action);
+    assert_eq!(post(id, vec!["delete".into(), "Delete".into()]), id);
+    assert!(!service.snapshot().active[0].default_action);
+    service.activate(id.into());
+    assert_eq!(service.active_count(), 0);
+    assert_eq!(service.snapshot().history.len(), 1);
 }

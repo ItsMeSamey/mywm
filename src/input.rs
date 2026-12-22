@@ -806,6 +806,24 @@ impl MyWm {
                 {
                     return;
                 }
+                if matches!(button, 272 | 273) {
+                    let bit = 1u8 << (button - 272);
+                    if button_state == ButtonState::Released && self.notice_buttons & bit != 0 {
+                        self.notice_buttons &= !bit;
+                        return;
+                    }
+                    if button_state == ButtonState::Pressed
+                        && !self.locked
+                        && !self.selecting
+                        && self.drag.is_none()
+                        && self.dnd.is_none()
+                        && self.share.prompt().is_none()
+                        && self.notice_click(button == 273)
+                    {
+                        self.notice_buttons |= bit;
+                        return;
+                    }
+                }
                 let prompt = self.share.prompt().is_some();
                 if prompt || (self.quick_panel.is_some() && self.share.active()) {
                     let Some(out) = self.space.outputs().next() else {
@@ -2361,6 +2379,73 @@ impl MyWm {
         self.panel_drag = None;
         self.menu = Some((String::new(), 0));
         self.quick_panel = Some(0);
+    }
+    fn notice_click(&mut self, right: bool) -> bool {
+        let Some(g) = self
+            .space
+            .outputs()
+            .next()
+            .and_then(|o| self.space.output_geometry(o))
+        else {
+            return false;
+        };
+        let p = self.seat.get_pointer().unwrap().current_location() - g.loc.to_f64();
+        let (id, dismiss) = if crate::render::drawer_open(self) {
+            if self.quick_panel.is_none() || (self.history_expanded && !self.history_notifications)
+            {
+                return false;
+            }
+            let view = crate::panel::HistoryView::new(g.size.w, g.size.h, self.history_expanded);
+            let x = (p.x - view.x) / view.fit;
+            let y = (p.y - view.y) / view.fit;
+            let header = mywm::ui::history_header(self.history_expanded) as f64;
+            if !(0. ..view.width as f64 - 15.).contains(&x)
+                || !(header..view.height as f64).contains(&y)
+            {
+                return false;
+            }
+            let offset = self.history_position();
+            let layout = self.history_layout(self.history_expanded);
+            let at = (y - header) as usize
+                + offset.min(
+                    layout
+                        .total
+                        .saturating_sub(view.height as usize - header as usize),
+                );
+            let index = layout.ends.partition_point(|&end| end <= at);
+            let Some(&(id, _, _, true)) = layout.rows.get(index) else {
+                return false;
+            };
+            (id, right || x >= view.width as f64 - 55.)
+        } else {
+            let y = p.y - 8.;
+            let step = mywm::ui::NOTICE_STEP as f64;
+            if !(g.size.w as f64 - 328. ..g.size.w as f64 - 8.).contains(&p.x)
+                || y < 0.
+                || y % step >= mywm::ui::NOTICE_HEIGHT as f64
+            {
+                return false;
+            }
+            let row = (y / step) as usize;
+            if row >= ((g.size.h - 8).max(0) / mywm::ui::NOTICE_STEP) as usize {
+                return false;
+            }
+            let Some(service) = &self.notices else {
+                return false;
+            };
+            let Some((id, ..)) = service.visible(row, 1, false).1.pop() else {
+                return false;
+            };
+            (id, right)
+        };
+        if let Some(service) = &self.notices {
+            if dismiss {
+                let _ = service.dismiss(id);
+            } else {
+                service.activate(id);
+            }
+        }
+        true
     }
     fn history_action(&mut self, scroll: i32) -> bool {
         if self.quick_panel.is_none()

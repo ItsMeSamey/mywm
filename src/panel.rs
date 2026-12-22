@@ -402,7 +402,11 @@ impl crate::MyWm {
             let ends = rows
                 .iter()
                 .map(|(_, a, b, _)| {
-                    total += mywm::ui::history_row_height(a, b, expanded);
+                    total += if expanded {
+                        mywm::ui::history_row_height(a, b, true)
+                    } else {
+                        mywm::ui::NOTICE_HEIGHT as usize
+                    };
                     total
                 })
                 .collect();
