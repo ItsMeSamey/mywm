@@ -219,7 +219,17 @@ type SceneKey = Vec<(
     smithay::backend::renderer::utils::CommitCounter,
     smithay::utils::Rectangle<i32, smithay::utils::Physical>,
 )>;
+#[derive(PartialEq)]
+struct VisibleElement {
+    id: smithay::backend::renderer::element::Id,
+    commit: smithay::backend::renderer::utils::CommitCounter,
+    rect: smithay::utils::Rectangle<i32, smithay::utils::Physical>,
+    src: smithay::utils::Rectangle<f64, smithay::utils::Buffer>,
+    transform: Transform,
+    alpha: f32,
+}
 struct Native {
+    last_desktop: Option<Vec<VisibleElement>>,
     scene_key: SceneKey,
     ui_scene: SceneKey,
     frost: Vec<TextureShaderElement>,
@@ -273,6 +283,7 @@ impl Native {
                 changed = true;
             }
             if changed {
+                self.last_desktop = None;
                 self.backdrop = None;
                 state.selecting = false;
                 state.frozen = None;
@@ -303,6 +314,21 @@ impl Native {
         }
         let scale = self.output.current_scale().fractional_scale();
         let drawer = crate::render::drawer_open(state) && !state.locked && !state.selecting;
+        if drawer || state.internal_lock {
+            let interval = Duration::from_secs(if drawer { 2 } else { 10 });
+            if state
+                .media_checked
+                .is_none_or(|last| last.elapsed() >= interval)
+                && state
+                    .media_jobs
+                    .try_send((String::new(), String::new()))
+                    .is_ok()
+            {
+                state.media_checked = Some(std::time::Instant::now());
+            }
+        } else {
+            state.media_checked = None;
+        }
         let size = state.space.output_geometry(&self.output).unwrap().size;
         let mut regions = Vec::new();
         if drawer {
@@ -528,6 +554,41 @@ impl Native {
             self.surface.reset_buffer_ages();
             self.ui_scene = ui_scene;
         }
+        // Empty commits (including frame callback requests) need no DRM plane test.
+        // Keep callbacks flowing, but leave scanout untouched until pixels change.
+        let desktop = (!state.locked
+            && !drawer
+            && !state.selecting
+            && !state.screenshot
+            && !state.share.active()
+            && self.ui_scene.is_empty()
+            && self.frost.is_empty()
+            && self.composite_clients)
+            .then(|| {
+                elements
+                    .iter()
+                    .map(|e| VisibleElement {
+                        id: e.id().clone(),
+                        commit: e.current_commit(),
+                        rect: e.geometry(scale.into()),
+                        src: e.src(),
+                        transform: e.transform(),
+                        alpha: e.alpha(),
+                    })
+                    .collect::<Vec<_>>()
+            });
+        if desktop.is_some() && desktop == self.last_desktop {
+            for w in state.space.elements() {
+                w.send_frame(
+                    &self.output,
+                    state.start_time.elapsed(),
+                    Some(Duration::from_millis(16)),
+                    |_, _| Some(self.output.clone()),
+                );
+            }
+            return Ok(());
+        }
+        self.last_desktop = None;
         let window_cast = state.share.window().is_some();
         let flags = if (state.share.active() && !window_cast)
             || state.screenshot
@@ -636,6 +697,7 @@ impl Native {
             }
             self.pending = true;
         }
+        self.last_desktop = desktop;
         Ok(())
     }
 }
@@ -776,6 +838,7 @@ pub fn init(
     let native = Rc::new(RefCell::new(Native {
         scene_key: vec![],
         ui_scene: vec![],
+        last_desktop: None,
         frost: vec![],
         regions: vec![],
         backdrop: None,
@@ -903,6 +966,7 @@ pub fn init(
                     if n.drm.activate(false).is_ok() {
                         let _ = input.resume();
                         let _ = n.surface.reset_state();
+                        n.last_desktop = None;
                         n.surface.reset_buffers();
                         n.active = true;
                         if let Err(e) = n.draw(data) {

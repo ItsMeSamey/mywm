@@ -78,6 +78,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if std::env::args().any(|a| a == "--native") {
+        // Avoid loading Mesa and LLVM alongside the proprietary NVIDIA EGL driver.
+        let vendor = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json";
+        if std::env::var_os("__EGL_VENDOR_LIBRARY_FILENAMES").is_none()
+            && std::path::Path::new(vendor).is_file()
+            && std::env::var("GPU_PRIMARY").unwrap_or_else(|_| "nvidia".into()) == "nvidia"
+            && std::path::Path::new("/sys/module/nvidia_drm").exists()
+        {
+            std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", vendor);
+        }
         std::env::set_var("XDG_CURRENT_DESKTOP", "mywm");
         std::env::set_var("XDG_SESSION_TYPE", "wayland");
         for (key, value) in SESSION_THEME {

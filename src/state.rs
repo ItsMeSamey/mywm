@@ -44,6 +44,7 @@ pub struct MyWm {
     pub radios: [crate::wireless::Radio; 2],
     pub radio_refresh: std::sync::mpsc::SyncSender<()>,
     pub battery: String,
+    pub media_checked: Option<std::time::Instant>,
     pub radio_checked: std::time::Instant,
     pub radio_pending: [bool; 2],
     radio_completed: [Option<std::time::Instant>; 2],
@@ -335,10 +336,11 @@ impl MyWm {
         let (media_jobs, media_rx) = std::sync::mpsc::sync_channel::<(String, String)>(4);
         let (media_tx, media_results) = smithay::reexports::calloop::channel::channel();
         std::thread::spawn(move || loop {
-            match media_rx.recv_timeout(std::time::Duration::from_secs(2)) {
-                Ok((bus, method)) => crate::media::action(&bus, &method),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                _ => {}
+            let Ok((bus, method)) = media_rx.recv() else {
+                break;
+            };
+            if !bus.is_empty() {
+                crate::media::action(&bus, &method);
             }
             if media_tx.send(crate::media::players()).is_err() {
                 break;
@@ -609,6 +611,7 @@ impl MyWm {
             radios: Default::default(),
             radio_refresh,
             battery: String::new(),
+            media_checked: None,
             radio_checked: std::time::Instant::now(),
             radio_pending: [false; 2],
             radio_completed: [None; 2],
