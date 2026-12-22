@@ -96,6 +96,7 @@ pub struct MyWm {
     pub notice_history: bool,
     pub notice_selected: usize,
     pub dmabuf_state: smithay::wayland::dmabuf::DmabufState,
+    pub retired_buffers: bool,
     pub dmabuf_imports: Vec<(
         smithay::backend::allocator::dmabuf::Dmabuf,
         smithay::wayland::dmabuf::ImportNotifier,
@@ -587,6 +588,7 @@ impl MyWm {
                             break;
                         }
                     }
+                    crate::trim_heap();
                     last = Some(apps.clone());
                     if tx.send((apps, batch)).is_err() {
                         break;
@@ -670,6 +672,7 @@ impl MyWm {
             notice_history: false,
             notice_selected: 0,
             dmabuf_state: smithay::wayland::dmabuf::DmabufState::new(),
+            retired_buffers: false,
             dmabuf_imports: Vec::new(),
             locked: false,
             prelock_focus: None,

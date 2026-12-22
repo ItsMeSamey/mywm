@@ -422,7 +422,7 @@ pub fn overlays(
                         m.playing,
                         m.position,
                         m.duration,
-                        m.artwork.as_ref(),
+                        m.artwork.as_deref(),
                     )
                 }),
             );

@@ -283,6 +283,7 @@ impl Native {
                 changed = true;
             }
             if changed {
+                state.retile();
                 self.last_desktop = None;
                 self.backdrop = None;
                 state.selecting = false;
@@ -297,8 +298,9 @@ impl Native {
             }
         }
 
+        // Mapping, window mode, input and output changes already update the layout.
+        // A new video buffer or a frame callback does not change tile sizes.
         state.space.refresh();
-        state.retile();
         state.check_idle();
         let cast_size = self.output.current_mode().unwrap().size;
         if state.locked || self.font.is_none() || state.selecting && !state.share.active() {
@@ -533,18 +535,12 @@ impl Native {
                     .then(|| (e.id().clone(), e.current_commit(), e.geometry(scale.into())))
             })
             .collect();
-        if ui_scene.is_empty() && !self.ui_scene.is_empty() {
+        let retired = std::mem::take(&mut state.retired_buffers);
+        if retired || (ui_scene.is_empty() && !self.ui_scene.is_empty()) {
             use smithay::backend::renderer::Renderer;
             self.renderer.cleanup_texture_cache()?;
-            #[cfg(target_env = "gnu")]
-            {
-                unsafe extern "C" {
-                    fn malloc_trim(pad: usize) -> i32;
-                }
-                // Return freed pixmap pages to glibc after closing the UI.
-                unsafe {
-                    malloc_trim(0);
-                }
+            if !self.ui_scene.is_empty() && ui_scene.is_empty() {
+                crate::trim_heap();
             }
         }
         if ui_scene != self.ui_scene
@@ -623,7 +619,8 @@ impl Native {
             }
         }
         let casting = due && !window_cast;
-        // Complete composition before handing a rendered buffer to KMS.
+        // Finish the current buffer before queuing it so the driver cannot
+        // accumulate additional in-flight 4K render targets.
         if !result.is_empty
             || casting
             || state.screenshot

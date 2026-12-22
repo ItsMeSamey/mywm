@@ -148,7 +148,9 @@ impl CompositorHandler for MyWm {
 }
 
 impl BufferHandler for MyWm {
-    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
+    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {
+        self.retired_buffers = true;
+    }
 }
 
 impl ShmHandler for MyWm {

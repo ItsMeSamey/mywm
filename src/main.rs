@@ -232,3 +232,17 @@ const SESSION_THEME: &[(&str, &str)] = &[
     ("GDK_BACKEND", "wayland"),
     ("GTK_THEME", "Breeze-Dark"),
 ];
+
+// Large transient icon and UI allocations can leave free pages in glibc arenas.
+fn trim_heap() {
+    #[cfg(target_env = "gnu")]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: malloc_trim is thread-safe and accepts a byte count.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}

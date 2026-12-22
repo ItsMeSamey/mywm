@@ -163,7 +163,14 @@ pub fn font() -> Option<fontdue::Font> {
     ]
     .iter()
     .find_map(|path| {
-        fontdue::Font::from_bytes(std::fs::read(path).ok()?, fontdue::FontSettings::default()).ok()
+        fontdue::Font::from_bytes(
+            std::fs::read(path).ok()?,
+            fontdue::FontSettings {
+                load_substitutions: false,
+                ..Default::default()
+            },
+        )
+        .ok()
     })
 }
 // Reuse grayscale glyphs across redraws. Bound the cache for large character sets.

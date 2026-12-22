@@ -9,7 +9,7 @@ pub struct Media {
     pub playing: bool,
     pub position: i64,
     pub duration: i64,
-    pub artwork: Option<tiny_skia::Pixmap>,
+    pub artwork: Option<std::sync::Arc<tiny_skia::Pixmap>>,
     pub artwork_key: u64,
 }
 pub fn players() -> Vec<Media> {
@@ -130,7 +130,7 @@ fn file_path(url: &str) -> Option<std::path::PathBuf> {
     }
     Some(std::ffi::OsString::from_vec(out).into())
 }
-fn artwork(url: &str) -> Option<tiny_skia::Pixmap> {
+fn artwork(url: &str) -> Option<std::sync::Arc<tiny_skia::Pixmap>> {
     use std::{
         io::Read,
         os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -152,7 +152,7 @@ fn artwork(url: &str) -> Option<tiny_skia::Pixmap> {
         meta.mtime(),
         meta.mtime_nsec(),
     );
-    thread_local! {static CACHE:std::cell::RefCell<std::collections::VecDeque<((u64,u64,u64,i64,i64),Option<tiny_skia::Pixmap>)>>=const{std::cell::RefCell::new(std::collections::VecDeque::new())};}
+    thread_local! {static CACHE:std::cell::RefCell<std::collections::VecDeque<((u64,u64,u64,i64,i64),Option<std::sync::Arc<tiny_skia::Pixmap>>)>>=const{std::cell::RefCell::new(std::collections::VecDeque::new())};}
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(i) = cache.iter().position(|(k, _)| *k == key) {
@@ -168,7 +168,9 @@ fn artwork(url: &str) -> Option<tiny_skia::Pixmap> {
         if bytes.len() > 8 * 1024 * 1024 {
             return None;
         }
-        let result = mywm::ui::cached_thumbnail(&bytes, 96).or_else(|| jpeg(&bytes));
+        let result = mywm::ui::thumbnail(&bytes, 96)
+            .or_else(|| jpeg(&bytes))
+            .map(std::sync::Arc::new);
         cache.push_front((key, result.clone()));
         cache.truncate(16);
         result
