@@ -4,6 +4,7 @@ mod auth;
 mod cast;
 mod config;
 mod ddc;
+mod diagnostics;
 mod gesture;
 mod handlers;
 mod media;
@@ -43,9 +44,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match std::env::args().nth(1).as_deref() {
         Some("-h" | "--help") => {
-            println!("Usage: mywm [--native] [--command PROGRAM [ARGS...]]\n       mywm --gpu-info | --notification-service | --version");
+            println!("Usage: mywm [--native] [--command PROGRAM [ARGS...]]\n       mywm --diagnostics | --gpu-info | --notification-service | --version");
             return Ok(());
         }
+        Some("--diagnostics") => return diagnostics::report(),
         Some("-V" | "--version") => {
             println!("mywm {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -105,6 +107,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         display_handle,
     };
 
+    if let Err(e) = diagnostics::listen(&event_loop, &data.state) {
+        eprintln!("diagnostics: {e}");
+    }
     let _portal_connection = if std::env::args().any(|a| a == "--native" || a == "--with-portal") {
         Some(portal::serve(data.state.share.portal.clone())?)
     } else {
@@ -200,10 +205,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .handle()
         .insert_source(Timer::from_duration(interval), move |_, _, data| {
             data.state.reap();
+            diagnostics::tick(&mut data.state);
             TimeoutAction::ToDuration(interval)
         })
         .map_err(|e| e.error)?;
     event_loop.run(None, &mut data, move |data| {
+        data.state.stats.wakeups += 1;
         if let Some(mut wake) = data.state.native_wakeup.take() {
             wake(data);
             data.state.native_wakeup = Some(wake);

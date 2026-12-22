@@ -1,6 +1,6 @@
 use crate::MyWm;
 use smithay::{
-    desktop::{Space, Window},
+    desktop::Window,
     input::pointer::{
         AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
         GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
@@ -133,13 +133,7 @@ impl PointerGrab<MyWm> for ResizeSurfaceGrab {
             new_window_height.max(min_height).min(max_height),
         ));
 
-        let xdg = self.window.toplevel().unwrap();
-        xdg.with_pending_state(|state| {
-            state.states.set(xdg_toplevel::State::Resizing);
-            state.size = Some(self.last_window_size);
-        });
-
-        xdg.send_pending_configure();
+        data.float_group(&self.window, Some(self.last_window_size), true);
     }
 
     fn relative_motion(
@@ -168,14 +162,16 @@ impl PointerGrab<MyWm> for ResizeSurfaceGrab {
             // No more buttons are pressed, release the grab.
             handle.unset_grab(self, data, event.serial, event.time, true);
 
+            for member in data.group_members(&self.window) {
+                if let Some(t) = member.toplevel() {
+                    t.with_pending_state(|s| {
+                        s.states.unset(xdg_toplevel::State::Resizing);
+                        s.size = Some(self.last_window_size);
+                    });
+                    t.send_pending_configure();
+                }
+            }
             let xdg = self.window.toplevel().unwrap();
-            xdg.with_pending_state(|state| {
-                state.states.unset(xdg_toplevel::State::Resizing);
-                state.size = Some(self.last_window_size);
-            });
-
-            xdg.send_pending_configure();
-
             ResizeSurfaceState::with(xdg.wl_surface(), |state| {
                 *state = ResizeSurfaceState::WaitingForLastCommit {
                     edges: self.edges,
@@ -332,7 +328,8 @@ impl ResizeSurfaceState {
 }
 
 /// Should be called on `WlSurface::commit`
-pub fn handle_commit(space: &mut Space<Window>, surface: &WlSurface) -> Option<()> {
+pub fn handle_commit(data: &mut MyWm, surface: &WlSurface) -> Option<()> {
+    let space = &data.space;
     let window = space
         .elements()
         .find(|w| w.toplevel().unwrap().wl_surface() == surface)
@@ -371,7 +368,9 @@ pub fn handle_commit(space: &mut Space<Window>, surface: &WlSurface) -> Option<(
 
     if new_loc.x.is_some() || new_loc.y.is_some() {
         // If TOP or LEFT side of the window got resized, we have to move it
-        space.map_element(window, window_loc, false);
+        for member in data.group_members(&window) {
+            data.space.map_element(member, window_loc, false);
+        }
     }
 
     Some(())

@@ -216,6 +216,51 @@ pub struct Drag {
 }
 
 impl crate::MyWm {
+    // Apply layout changes bottom to top, keeping the initiating tab on top.
+    pub fn group_members(&self, w: &Window) -> Vec<Window> {
+        let mut members = self
+            .groups
+            .iter()
+            .find(|g| g.contains(w))
+            .cloned()
+            .unwrap_or_default();
+        members.retain(|v| v != w);
+        members.push(w.clone());
+        members
+    }
+
+    pub fn float_group(
+        &mut self,
+        w: &Window,
+        size: Option<smithay::utils::Size<i32, Logical>>,
+        resizing: bool,
+    ) {
+        let members = self.group_members(w);
+        self.floating.retain(|v| !members.contains(v));
+        for member in members {
+            if let Some(t) = member.toplevel().filter(|t| t.alive()) {
+                t.with_pending_state(|s| {
+                    if size.is_some() {
+                        s.size = size;
+                    }
+                    if resizing {
+                        s.states.set(State::Resizing);
+                    }
+                    for flag in [
+                        State::TiledLeft,
+                        State::TiledRight,
+                        State::TiledTop,
+                        State::TiledBottom,
+                    ] {
+                        s.states.unset(flag);
+                    }
+                });
+                t.send_pending_configure();
+                self.floating.push(member);
+            }
+        }
+    }
+
     pub fn detach(&mut self, w: &Window) {
         for g in &mut self.groups {
             g.retain(|v| v != w);
@@ -223,13 +268,15 @@ impl crate::MyWm {
         self.groups.retain(|g| g.len() > 1);
     }
     pub fn join(&mut self, w: Window, target: Window) {
-        self.detach(&w);
-        self.floating.retain(|v| v != &w);
-        if let Some(g) = self.groups.iter_mut().find(|g| g.contains(&target)) {
-            g.push(w.clone());
-        } else {
-            self.groups.push(vec![target, w.clone()]);
+        let mut members = self.group_members(&target);
+        if members.contains(&w) {
+            return;
         }
+        members.extend(self.group_members(&w));
+        self.groups
+            .retain(|g| !g.contains(&target) && !g.contains(&w));
+        self.floating.retain(|v| !members.contains(v));
+        self.groups.push(members);
         self.space.raise_element(&w, true);
         self.retile();
     }
@@ -249,7 +296,7 @@ impl crate::MyWm {
         }
         d.moved = true;
         let w = d.window.clone();
-        let Some(t) = w.toplevel().filter(|t| t.alive()) else {
+        let Some(_) = w.toplevel().filter(|t| t.alive()) else {
             self.drag = None;
             return;
         };
@@ -277,30 +324,21 @@ impl crate::MyWm {
                         let split = &mut self.splits[self.active_workspace];
                         split.clone_from(&d.initial_splits);
                         split.adjust(area, d.rect, d.start, delta);
-                        t.with_pending_state(|s| {
-                            s.states.set(State::Resizing);
-                        });
+                        for member in self.group_members(&w) {
+                            if let Some(t) = member.toplevel() {
+                                t.with_pending_state(|s| {
+                                    s.states.set(State::Resizing);
+                                });
+                            }
+                        }
                         self.retile();
                         return;
                     }
                 }
             }
-            t.with_pending_state(|s| {
-                s.size = Some(((size.w + delta.x).max(96), (size.h + delta.y).max(64)).into());
-                s.states.set(State::Resizing);
-                for f in [
-                    State::TiledLeft,
-                    State::TiledRight,
-                    State::TiledTop,
-                    State::TiledBottom,
-                ] {
-                    s.states.unset(f);
-                }
-            });
-            t.send_pending_configure();
+            let size = ((size.w + delta.x).max(96), (size.h + delta.y).max(64)).into();
+            self.float_group(&w, Some(size), true);
             if first {
-                self.detach(&w);
-                self.floating.push(w);
                 self.retile();
             }
         } else {
@@ -316,11 +354,13 @@ impl crate::MyWm {
     pub fn finish_drag(&mut self, pos: Point<f64, Logical>) {
         let Some(d) = self.drag.take() else { return };
         if d.resize && d.moved {
-            if let Some(t) = d.window.toplevel().filter(|t| t.alive()) {
-                t.with_pending_state(|s| {
-                    s.states.unset(State::Resizing);
-                });
-                t.send_pending_configure();
+            for member in self.group_members(&d.window) {
+                if let Some(t) = member.toplevel().filter(|t| t.alive()) {
+                    t.with_pending_state(|s| {
+                        s.states.unset(State::Resizing);
+                    });
+                    t.send_pending_configure();
+                }
             }
             return;
         }
@@ -367,32 +407,12 @@ impl crate::MyWm {
                 self.retile();
                 self.space.raise_element(&d.window, true);
             } else {
-                for member in members {
-                    self.join(member, target.clone());
-                }
+                self.join(d.window, target);
             }
         } else if d.client_drag {
             self.retile();
         } else {
-            for member in members {
-                if self.floating.contains(&member) {
-                    continue;
-                }
-                if let Some(t) = member.toplevel() {
-                    t.with_pending_state(|s| {
-                        for f in [
-                            State::TiledLeft,
-                            State::TiledRight,
-                            State::TiledTop,
-                            State::TiledBottom,
-                        ] {
-                            s.states.unset(f);
-                        }
-                    });
-                    t.send_pending_configure();
-                }
-                self.floating.push(member);
-            }
+            self.float_group(&d.window, None, false);
             self.retile();
         }
     }

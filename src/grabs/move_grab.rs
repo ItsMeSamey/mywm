@@ -30,8 +30,12 @@ impl PointerGrab<MyWm> for MoveSurfaceGrab {
 
         let delta = event.location - self.start_data.location;
         let new_location = self.initial_window_location.to_f64() + delta;
-        data.space
-            .map_element(self.window.clone(), new_location.to_i32_round(), true);
+        for member in data.group_members(&self.window) {
+            if data.space.element_location(&member).is_some() {
+                data.space
+                    .map_element(member, new_location.to_i32_round(), true);
+            }
+        }
     }
 
     fn relative_motion(

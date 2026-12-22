@@ -22,6 +22,8 @@ For native use, select **mywm** in a session manager or run `mywm --native` from
 
 ## Desktop
 
+- **Super+G** joins the focused window to another tile or explicitly detaches it. **Super+Tab** cycles group members.
+- **Super+Space**, Super-drag, resize, fullscreen, minimise and workspace moves apply to the group.
 - **Super+A** opens the launcher and controls. Type to search apps.
 - Select the clock for timers, alarms and the stopwatch.
 - Use the history buttons beside Clipboard and Notifications to search saved entries. Escape goes back.
@@ -29,6 +31,18 @@ For native use, select **mywm** in a session manager or run `mywm --native` from
 - Use **Stop sharing** in the drawer to end a screencast.
 
 Screen sharing uses PipeWire and the desktop portal. The compositor currently accepts capture requests automatically. Only run trusted clients in the session.
+
+## Diagnostics
+
+Run `mywm --diagnostics` inside the session for a JSON snapshot. The read-only socket is private to the account. The snapshot includes group membership and geometry while unlocked. Window titles, input and clipboard contents are excluded.
+
+Use `journalctl -b -t mywm -g '^mywm[.]stats ' -o cat` for summaries every 30 seconds and after window count changes. Events are batched for at least 2.5 seconds. CPU percentage uses one logical core as 100%. Compare frame, commit and wake counts over `interval_ms`.
+
+RAM figures are in KiB. Shared client buffers appear in RSS. `mapped_gbm_bytes` counts mapped window buffers. The CLI queries NVIDIA process memory in MiB on demand. This driver metric excludes some display buffers. For a time series, run the following and stop with Ctrl+C.
+
+```sh
+while mywm --diagnostics; do sleep 10; done
+```
 
 ## Configuration
 

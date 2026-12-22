@@ -35,6 +35,7 @@ impl XdgShellHandler for MyWm {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        self.stats.opened += 1;
         let window = Window::new_wayland_window(surface);
         self.window_order.push(window.clone());
         self.space.map_element(window, (0, 0), false);
@@ -48,6 +49,7 @@ impl XdgShellHandler for MyWm {
             .find(|w| w.toplevel() == Some(&surface))
             .cloned();
         let Some(w) = closed else { return };
+        self.stats.closed += 1;
         if self.drag.as_ref().is_some_and(|d| d.window == w) {
             self.drag = None;
         }
@@ -124,14 +126,27 @@ impl XdgShellHandler for MyWm {
             return;
         };
         let keyboard = self.seat.get_keyboard().unwrap();
-        let focused = keyboard.current_focus().as_ref() == Some(surface.wl_surface());
-        if self.drag.as_ref().is_some_and(|d| d.window == w) {
+        let members = self.group_members(&w);
+        let focused = keyboard.current_focus().is_some_and(|f| {
+            members
+                .iter()
+                .any(|m| m.toplevel().is_some_and(|t| t.wl_surface() == &f))
+        });
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|d| members.contains(&d.window))
+        {
             self.drag = None;
         }
-        w.set_activated(false);
-        self.space.unmap_elem(&w);
-        self.minimized.push((w, self.active_workspace, loc));
-        surface.send_pending_configure();
+        for member in members {
+            member.set_activated(false);
+            self.space.unmap_elem(&member);
+            if let Some(t) = member.toplevel() {
+                t.send_pending_configure();
+            }
+            self.minimized.push((member, self.active_workspace, loc));
+        }
         self.retile();
         if focused {
             let next = self.space.elements().next_back().cloned();
@@ -199,7 +214,7 @@ impl XdgShellHandler for MyWm {
                 // Use the compositor's normal tiled drag path for client title bars too.
                 self.drag = Some(crate::layout::Drag {
                     client_drag: true,
-                    members: Vec::new(),
+                    members: self.drag_members(&window),
                     window: window.clone(),
                     button: start_data.button,
                     resize: false,
@@ -256,11 +271,7 @@ impl XdgShellHandler for MyWm {
             }
             let initial_window_size = window.geometry().size;
 
-            surface.with_pending_state(|state| {
-                state.states.set(xdg_toplevel::State::Resizing);
-            });
-
-            surface.send_pending_configure();
+            self.float_group(&window, None, true);
 
             let grab = ResizeSurfaceGrab::start(
                 start_data,
@@ -475,67 +486,77 @@ impl MyWm {
         else {
             return;
         };
-        let visible = self.space.element_location(&w).is_some();
-        let (was, now) = t.with_pending_state(|s| {
-            let result = change_mode(&mut s.states, mode, on);
-            if !s.states.contains(State::Fullscreen) {
-                s.fullscreen_output = None;
-            }
-            if result.1 {
-                s.size = Some(area.size);
-            }
-            result
-        });
-        if now {
-            if !was && self.floating.contains(&w) {
-                if let Some(rect) = self.space.element_geometry(&w) {
-                    self.restore_rects.push((w.clone(), rect));
+        let mut retile = false;
+        for member in self.group_members(&w) {
+            let primary = member == w;
+            let w = member;
+            let Some(t) = w.toplevel() else { continue };
+            let visible = self.space.element_location(&w).is_some();
+            let (was, now) = t.with_pending_state(|s| {
+                let result = change_mode(&mut s.states, mode, on);
+                if !s.states.contains(State::Fullscreen) {
+                    s.fullscreen_output = None;
                 }
-            }
-            if visible && !self.locked {
-                let k = self.seat.get_keyboard().unwrap();
-                let may_raise = k.current_focus().is_none_or(|f| f == *t.wl_surface())
-                    || !t.is_initial_configure_sent();
-                if self.space.element_location(&w) != Some(area.loc) {
-                    self.space.map_element(w.clone(), area.loc, false);
+                if result.1 {
+                    s.size = Some(area.size);
                 }
-                if may_raise
-                    && !crate::render::drawer_open(self)
-                    && !self.seat.get_keyboard().unwrap().is_grabbed()
-                {
-                    self.space.raise_element(&w, true);
-                    self.seat.get_keyboard().unwrap().set_focus(
-                        self,
-                        Some(t.wl_surface().clone()),
-                        smithay::utils::SERIAL_COUNTER.next_serial(),
-                    );
-                }
-            }
-        } else if was {
-            if let Some(i) = self.restore_rects.iter().position(|(v, _)| v == &w) {
-                let (_, rect) = self.restore_rects.swap_remove(i);
-                t.with_pending_state(|s| s.size = Some(rect.size));
-                if visible {
-                    self.space.map_element(w.clone(), rect.loc, false);
-                }
-                for (v, _, loc) in &mut self.minimized {
-                    if *v == w {
-                        *loc = rect.loc;
+                result
+            });
+            if now {
+                if !was && self.floating.contains(&w) {
+                    if let Some(rect) = self.space.element_geometry(&w) {
+                        self.restore_rects.push((w.clone(), rect));
                     }
                 }
-                for (v, loc) in self.workspaces.iter_mut().flatten() {
-                    if *v == w {
-                        *loc = rect.loc;
+                if visible && !self.locked {
+                    let k = self.seat.get_keyboard().unwrap();
+                    let may_raise = k.current_focus().is_none_or(|f| f == *t.wl_surface())
+                        || !t.is_initial_configure_sent();
+                    if self.space.element_location(&w) != Some(area.loc) {
+                        self.space.map_element(w.clone(), area.loc, false);
+                    }
+                    if primary
+                        && may_raise
+                        && !crate::render::drawer_open(self)
+                        && !self.seat.get_keyboard().unwrap().is_grabbed()
+                    {
+                        self.space.raise_element(&w, true);
+                        self.seat.get_keyboard().unwrap().set_focus(
+                            self,
+                            Some(t.wl_surface().clone()),
+                            smithay::utils::SERIAL_COUNTER.next_serial(),
+                        );
                     }
                 }
-            } else {
-                t.with_pending_state(|s| s.size = None);
+            } else if was {
+                if let Some(i) = self.restore_rects.iter().position(|(v, _)| v == &w) {
+                    let (_, rect) = self.restore_rects.swap_remove(i);
+                    t.with_pending_state(|s| s.size = Some(rect.size));
+                    if visible {
+                        self.space.map_element(w.clone(), rect.loc, false);
+                    }
+                    for (v, _, loc) in &mut self.minimized {
+                        if *v == w {
+                            *loc = rect.loc;
+                        }
+                    }
+                    for (v, loc) in self.workspaces.iter_mut().flatten() {
+                        if *v == w {
+                            *loc = rect.loc;
+                        }
+                    }
+                } else {
+                    t.with_pending_state(|s| s.size = None);
+                }
+                retile = true;
             }
-            self.retile();
+            // Even a repeated request requires a configure. Initial state is sent on first commit.
+            if t.is_initial_configure_sent() {
+                t.send_configure();
+            }
         }
-        // Even a repeated request requires a configure. Initial state is sent on first commit.
-        if t.is_initial_configure_sent() {
-            t.send_configure();
+        if retile {
+            self.retile();
         }
     }
 }
@@ -608,9 +629,14 @@ impl MyWm {
             return;
         }
         if let Some(i) = self.minimized.iter().position(|(v, _, _)| v == w) {
-            let (_, ws, loc) = self.minimized.remove(i);
+            let ws = self.minimized[i].1;
             self.switch_workspace(ws);
-            self.space.map_element(w.clone(), loc, false);
+            for member in self.group_members(w) {
+                if let Some(i) = self.minimized.iter().position(|(v, _, _)| v == &member) {
+                    let (_, _, loc) = self.minimized.remove(i);
+                    self.space.map_element(member, loc, false);
+                }
+            }
             self.retile();
         } else if let Some(ws) = self
             .workspaces

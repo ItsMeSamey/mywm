@@ -1107,11 +1107,7 @@ impl MyWm {
                         if mods.logo && matches!(button, 272 | 273) && !fullscreen {
                             self.drag = Some(crate::layout::Drag {
                                 client_drag: false,
-                                members: if button == 272 && !mods.shift {
-                                    self.drag_members(&window)
-                                } else {
-                                    Vec::new()
-                                },
+                                members: self.drag_members(&window),
                                 window: window.clone(),
                                 rect: self.space.element_geometry(&window).unwrap(),
                                 button,
@@ -1757,10 +1753,11 @@ impl MyWm {
             (r.loc.x + r.size.w / 2, r.loc.y + r.size.h / 2)
         };
         let (x, y) = center(rect);
+        let current_group = self.group_members(&current);
         let target = self
             .space
             .elements()
-            .filter(|w| *w != &current)
+            .filter(|w| !current_group.contains(w))
             .filter_map(|w| {
                 let (a, b) = center(self.space.element_geometry(w)?);
                 let (dx, dy) = (a - x, b - y);
@@ -1781,13 +1778,26 @@ impl MyWm {
             .map(|(_, w)| w);
         if let Some(target) = target {
             if swap {
-                if let (Some(a), Some(b)) = (
-                    self.window_order.iter().position(|w| w == &current),
-                    self.window_order.iter().position(|w| w == &target),
-                ) {
-                    self.window_order.swap(a, b);
-                    self.retile();
+                let other = self.group_members(&target);
+                let mut order = Vec::with_capacity(self.window_order.len());
+                let (mut left, mut right) = (false, false);
+                for w in &self.window_order {
+                    if current_group.contains(w) {
+                        if !left {
+                            order.extend(other.iter().cloned());
+                            left = true;
+                        }
+                    } else if other.contains(w) {
+                        if !right {
+                            order.extend(current_group.iter().cloned());
+                            right = true;
+                        }
+                    } else {
+                        order.push(w.clone());
+                    }
                 }
+                self.window_order = order;
+                self.retile();
             } else {
                 self.space.raise_element(&target, true);
                 self.seat.get_keyboard().unwrap().set_focus(
@@ -1829,9 +1839,10 @@ impl MyWm {
         }
         if let Some(w) = self.focused_window() {
             let loc = self.space.element_location(&w).unwrap_or_default();
-            self.detach(&w);
-            self.space.unmap_elem(&w);
-            self.workspaces[index].push((w, loc));
+            for member in self.group_members(&w) {
+                self.space.unmap_elem(&member);
+                self.workspaces[index].push((member, loc));
+            }
             self.retile();
             self.seat
                 .get_keyboard()
@@ -1887,8 +1898,7 @@ impl MyWm {
         };
         if self.floating.contains(&w) {
             let height = (rect.size.h + dy).clamp(64, area.size.h.max(64));
-            t.with_pending_state(|s| s.size = Some((rect.size.w, height).into()));
-            t.send_pending_configure();
+            self.float_group(&w, Some((rect.size.w, height).into()), false);
         } else if rect.size.w < area.size.w {
             let start = self.seat.get_pointer().unwrap().current_location();
             let delta = if rect.size.h < area.size.h {
@@ -1906,15 +1916,11 @@ impl MyWm {
         let Some(w) = self.focused_window() else {
             return;
         };
-        if let Some(i) = self.floating.iter().position(|v| v == &w) {
-            self.floating.remove(i);
+        if self.floating.contains(&w) {
+            let members = self.group_members(&w);
+            self.floating.retain(|v| !members.contains(v));
         } else {
-            self.detach(&w);
-            self.floating.push(w.clone());
-            if let Some(t) = w.toplevel() {
-                t.with_pending_state(|s|{use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;for flag in [State::TiledLeft,State::TiledRight,State::TiledTop,State::TiledBottom]{s.states.unset(flag);}s.size=Some((800,600).into());});
-                t.send_pending_configure();
-            }
+            self.float_group(&w, Some((800, 600).into()), false);
         }
         self.retile();
     }

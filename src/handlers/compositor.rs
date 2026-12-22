@@ -28,16 +28,19 @@ impl CompositorHandler for MyWm {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        self.stats.destroyed += 1;
         // Defer cleanup until Smithay has finished tearing down the tree.
         crate::shm::release(surface);
         self.retired_surfaces = true;
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
+        self.stats.created += 1;
         smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(surface, wait_for_buffer);
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        self.stats.commits += 1;
         self.update_surface_scale(surface);
         on_commit_buffer_handler::<Self>(surface);
         if !is_sync_subsurface(surface) {
@@ -96,7 +99,8 @@ impl CompositorHandler for MyWm {
                                     .is_some_and(|attr| attr.lock().unwrap().modal)
                         });
                     let parent = t.parent();
-                    if (parent.is_some() || requested_float)
+                    if !self.groups.iter().any(|g| g.contains(&window))
+                        && (parent.is_some() || requested_float)
                         && !self.floating.contains(&window)
                         && !t.with_pending_state(|s| {
                             s.states.contains(State::Fullscreen)
@@ -120,7 +124,10 @@ impl CompositorHandler for MyWm {
                             t.send_pending_configure();
                         }
                     }
-                    if self.floating.contains(&window) && !window.geometry().size.is_empty() {
+                    if !self.groups.iter().any(|g| g.contains(&window))
+                        && self.floating.contains(&window)
+                        && !window.geometry().size.is_empty()
+                    {
                         let area = parent
                             .and_then(|p| {
                                 self.space
@@ -166,12 +173,13 @@ impl CompositorHandler for MyWm {
         };
 
         xdg_shell::handle_commit(&mut self.popups, &self.space, surface);
-        resize_grab::handle_commit(&mut self.space, surface);
+        resize_grab::handle_commit(self, surface);
     }
 }
 
 impl BufferHandler for MyWm {
     fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {
+        self.stats.buffers_destroyed += 1;
         self.retired_buffers = true;
     }
 }

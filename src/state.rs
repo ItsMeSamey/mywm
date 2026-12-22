@@ -30,6 +30,7 @@ pub enum PanelDrag {
     History,
 }
 pub struct MyWm {
+    pub stats: crate::diagnostics::Stats,
     pub share: crate::cast::Share,
     pub forwarded_keys: std::collections::HashSet<u32>,
     pub type_pending: bool,
@@ -627,6 +628,7 @@ impl MyWm {
             }
         });
         Self {
+            stats: Default::default(),
             forwarded_keys: Default::default(),
             type_pending: false,
             share: Default::default(),

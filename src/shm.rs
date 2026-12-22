@@ -85,6 +85,15 @@ impl Linear {
     }
 }
 
+pub fn mapped_bytes(surface: &WlSurface) -> usize {
+    with_states(surface, |s| {
+        s.data_map
+            .get::<Cached>()
+            .and_then(|cache| cache.borrow().as_ref().map(|v| v.mapping.length()))
+            .unwrap_or(0)
+    })
+}
+
 pub fn release(surface: &WlSurface) {
     with_states(surface, |s| {
         if let Some(cache) = s.data_map.get::<Cached>() {

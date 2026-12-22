@@ -552,6 +552,8 @@ impl Native {
                     .then(|| (e.id().clone(), e.current_commit(), e.geometry(scale.into())))
             })
             .collect();
+        state.stats.ui = ui_scene.len();
+        state.stats.frost = self.frost.len();
         let retired = std::mem::take(&mut state.retired_buffers);
         if retired || (ui_scene.is_empty() && !self.ui_scene.is_empty()) {
             use smithay::backend::renderer::Renderer;
@@ -591,12 +593,14 @@ impl Native {
                     .collect::<Vec<_>>()
             });
         if desktop.is_some() && desktop == self.last_desktop {
+            state.stats.skipped += 1;
             // The current DRM frame owns its scanout slot through the next
             // page flip. Drop spare slots only once, after motion has stopped.
             if self
                 .last_render
                 .is_some_and(|t| t.elapsed() >= Duration::from_millis(1250))
             {
+                state.stats.trims += 1;
                 self.last_render = None;
                 self.surface.reset_buffers();
                 use smithay::backend::renderer::Renderer;
@@ -616,6 +620,7 @@ impl Native {
             return Ok(());
         }
         self.last_desktop = None;
+        state.stats.renders += 1;
         let window_cast = state.share.window().is_some();
         let flags = if (state.share.active() && !window_cast)
             || state.screenshot
@@ -662,6 +667,7 @@ impl Native {
             }
         }
         let direct = matches!(result.primary_element, PrimaryPlaneElement::Element(_));
+        state.stats.direct = direct;
         if direct != self.direct {
             eprintln!("Direct scanout: {direct}");
             self.direct = direct;
@@ -717,6 +723,7 @@ impl Native {
             }
         } else {
             self.surface.queue_frame(state.locked)?;
+            state.stats.queued += 1;
             if let Some(t) = opening {
                 eprintln!("drawer composition to queue {:?}", t.elapsed());
             }
