@@ -604,12 +604,8 @@ impl MyWm {
                                     self.detach(&w);
                                     self.retile();
                                 } else {
-                                    let target = self
-                                        .space
-                                        .elements()
-                                        .rev()
-                                        .find(|v| *v != &w && !self.floating.contains(v))
-                                        .cloned();
+                                    let target =
+                                        self.space.elements().rev().find(|v| *v != &w).cloned();
                                     if let Some(target) = target {
                                         self.join(w, target);
                                     }
@@ -1772,6 +1768,10 @@ impl MyWm {
         };
         let (x, y) = center(rect);
         let current_group = self.group_members(&current);
+        if swap && current_group.len() > 1 {
+            self.pop_tab(&current, key, rect);
+            return;
+        }
         let target = self
             .space
             .elements()
@@ -1796,26 +1796,7 @@ impl MyWm {
             .map(|(_, w)| w);
         if let Some(target) = target {
             if swap {
-                let other = self.group_members(&target);
-                let mut order = Vec::with_capacity(self.window_order.len());
-                let (mut left, mut right) = (false, false);
-                for w in &self.window_order {
-                    if current_group.contains(w) {
-                        if !left {
-                            order.extend(other.iter().cloned());
-                            left = true;
-                        }
-                    } else if other.contains(w) {
-                        if !right {
-                            order.extend(current_group.iter().cloned());
-                            right = true;
-                        }
-                    } else {
-                        order.push(w.clone());
-                    }
-                }
-                self.window_order = order;
-                self.retile();
+                self.swap_slots(&current_group, &target);
             } else {
                 self.space.raise_element(&target, true);
                 self.seat.get_keyboard().unwrap().set_focus(

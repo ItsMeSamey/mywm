@@ -3,10 +3,47 @@ use smithay::utils::{Logical, Rectangle};
 #[derive(Default, Clone)]
 pub struct Splits {
     master: Option<f64>,
+    // Each extra leaf splits one existing slot, in creation order.
+    cuts: Vec<Cut>,
     edges: Vec<f64>,
+}
+#[derive(Clone)]
+struct Cut {
+    count: usize,
+    slot: usize,
+    vertical: bool,
+    ratio: f64,
+}
+impl Cut {
+    fn halves(&self, area: Rectangle<i32, Logical>) -> [Rectangle<i32, Logical>; 2] {
+        let (mut first, mut second) = (area, area);
+        if self.vertical {
+            first.size.h = (area.size.h as f64 * self.ratio).floor() as i32;
+            second.loc.y += first.size.h;
+            second.size.h -= first.size.h;
+        } else {
+            first.size.w = (area.size.w as f64 * self.ratio).floor() as i32;
+            second.loc.x += first.size.w;
+            second.size.w -= first.size.w;
+        }
+        [first, second]
+    }
 }
 impl Splits {
     fn tiles(
+        &mut self,
+        area: Rectangle<i32, Logical>,
+        count: usize,
+    ) -> Vec<Rectangle<i32, Logical>> {
+        self.cuts.retain(|c| c.count <= count);
+        let mut result = self.base_tiles(area, count - self.cuts.len());
+        for cut in &self.cuts {
+            let halves = cut.halves(result[cut.slot]);
+            result.splice(cut.slot..=cut.slot, halves);
+        }
+        result
+    }
+    fn base_tiles(
         &mut self,
         area: Rectangle<i32, Logical>,
         count: usize,
@@ -37,6 +74,28 @@ impl Splits {
         start: Point<f64, Logical>,
         delta: Point<i32, Logical>,
     ) {
+        if let Some(last) = self.cuts.last() {
+            let mut regions = self.base_tiles(area, last.count - self.cuts.len());
+            let mut parents = Vec::new();
+            for cut in &self.cuts {
+                let parent = regions[cut.slot];
+                parents.push(parent);
+                regions.splice(cut.slot..=cut.slot, cut.halves(parent));
+            }
+            for (cut, parent) in self.cuts.iter_mut().zip(parents).rev() {
+                if parent.contains(rect.loc) {
+                    let (length, change, min) = if cut.vertical {
+                        (parent.size.h, delta.y, 64.)
+                    } else {
+                        (parent.size.w, delta.x, 96.)
+                    };
+                    let limit = (min / length.max(1) as f64).min(0.5);
+                    cut.ratio =
+                        (cut.ratio + change as f64 / length.max(1) as f64).clamp(limit, 1. - limit);
+                    return;
+                }
+            }
+        }
         let x = rect.loc.x - area.loc.x;
         let split = if x == 0 { rect.size.w } else { x };
         let width = area.size.w.max(1) as f64;
@@ -103,32 +162,11 @@ impl crate::MyWm {
                 }
             }
         }
-        let windows: Vec<_> = self
-            .window_order
-            .iter()
-            .filter(|w| {
-                w.toplevel().is_some_and(|t| t.alive())
-                    && !self.floating.contains(w)
-                    && self.space.element_location(w).is_some()
-            })
-            .cloned()
-            .collect();
         for g in &mut self.groups {
             g.retain(|w| self.window_order.contains(w));
         }
         self.groups.retain(|g| g.len() > 1);
-        let mut slots: Vec<Vec<Window>> = vec![];
-        for w in windows {
-            if let Some(slot) = slots.iter_mut().find(|slot| {
-                self.groups
-                    .iter()
-                    .any(|g| g.contains(&slot[0]) && g.contains(&w))
-            }) {
-                slot.push(w);
-            } else {
-                slots.push(vec![w]);
-            }
-        }
+        let slots = self.tiled_slots();
         for (slot, r) in slots
             .iter()
             .zip(self.splits[self.active_workspace].tiles(area, slots.len()))
@@ -188,6 +226,33 @@ mod tests {
             (830, 830, 590, 590)
         );
         assert_eq!(t[1].size.h + t[2].size.h, 1080);
+    }
+    #[test]
+    fn local_cuts_preserve_neighbors_and_collapse() {
+        let area = Rectangle::from_size((1919, 1079).into());
+        let mut s = Splits::default();
+        let original = s.tiles(area, 2);
+        s.cuts.push(Cut {
+            count: 3,
+            slot: 0,
+            vertical: true,
+            ratio: 0.5,
+        });
+        let t = s.tiles(area, 3);
+        assert_eq!(t[2], original[1]);
+        assert_eq!(t[0].size.h + t[1].size.h, 1079);
+        assert_eq!(t[1].loc.y, t[0].size.h);
+        s.cuts.push(Cut {
+            count: 4,
+            slot: 1,
+            vertical: false,
+            ratio: 0.5,
+        });
+        let u = s.tiles(area, 4);
+        assert_eq!(u[1].size.w + u[2].size.w, t[1].size.w);
+        assert_eq!(u[3], original[1]);
+        assert_eq!(s.tiles(area, 2), original);
+        assert!(s.cuts.is_empty());
     }
     #[test]
     fn exact_coverage() {
@@ -271,6 +336,11 @@ impl crate::MyWm {
         self.groups.retain(|g| g.len() > 1);
     }
     pub fn join(&mut self, w: Window, target: Window) {
+        let floating = self
+            .floating
+            .contains(&target)
+            .then(|| self.space.element_geometry(&target))
+            .flatten();
         let mut members = self.group_members(&target);
         if members.contains(&w) {
             return;
@@ -280,8 +350,106 @@ impl crate::MyWm {
             .retain(|g| !g.contains(&target) && !g.contains(&w));
         self.floating.retain(|v| !members.contains(v));
         self.groups.push(members);
-        self.space.raise_element(&w, true);
+        if let Some(rect) = floating {
+            self.float_group(&w, Some(rect.size), false);
+            for member in self.group_members(&w) {
+                self.space.map_element(member, rect.loc, false);
+            }
+        }
         self.retile();
+        self.space.raise_element(&w, true);
+    }
+    fn tiled_slots(&self) -> Vec<Vec<Window>> {
+        let windows: Vec<_> = self
+            .window_order
+            .iter()
+            .filter(|w| {
+                w.toplevel().is_some_and(|t| t.alive())
+                    && !self.floating.contains(w)
+                    && self.space.element_location(w).is_some()
+            })
+            .cloned()
+            .collect();
+        let mut slots: Vec<Vec<Window>> = vec![];
+        for w in windows {
+            if let Some(slot) = slots.iter_mut().find(|slot| {
+                self.groups
+                    .iter()
+                    .any(|g| g.contains(&slot[0]) && g.contains(&w))
+            }) {
+                slot.push(w);
+            } else {
+                slots.push(vec![w]);
+            }
+        }
+        slots
+    }
+    pub fn swap_slots(&mut self, current_group: &[Window], target: &Window) {
+        let other = self.group_members(target);
+        let mut order = Vec::with_capacity(self.window_order.len());
+        let (mut left, mut right) = (false, false);
+        for w in &self.window_order {
+            if current_group.contains(w) {
+                if !left {
+                    order.extend(other.iter().cloned());
+                    left = true;
+                }
+            } else if other.contains(w) {
+                if !right {
+                    order.extend(current_group.iter().cloned());
+                    right = true;
+                }
+            } else {
+                order.push(w.clone());
+            }
+        }
+        self.window_order = order;
+        self.retile();
+    }
+    pub fn pop_tab(&mut self, w: &Window, key: u32, rect: Rectangle<i32, Logical>) {
+        let before = matches!(key, 0xff51 | 0xff52);
+        let vertical = matches!(key, 0xff52 | 0xff54);
+        let slots = self.tiled_slots();
+        let mut cut = Cut {
+            count: slots.len() + 1,
+            slot: 0,
+            vertical,
+            ratio: 0.5,
+        };
+        let group = self.group_members(w);
+        if self.floating.contains(w) {
+            self.detach(w);
+            let halves = cut.halves(rect);
+            for (member, r) in [
+                (&group[0], halves[before as usize]),
+                (w, halves[!before as usize]),
+            ] {
+                self.float_group(member, Some(r.size), false);
+                for m in self.group_members(member) {
+                    self.space.map_element(m, r.loc, false);
+                }
+            }
+        } else {
+            let Some(slot) = slots.iter().position(|s| s.contains(w)) else {
+                return;
+            };
+            cut.slot = slot;
+            self.splits[self.active_workspace].cuts.push(cut);
+            self.detach(w);
+            let index = self
+                .window_order
+                .iter()
+                .position(|v| group.contains(v))
+                .unwrap();
+            self.window_order.retain(|v| !group.contains(v));
+            let mut ordered = group;
+            if before {
+                ordered.rotate_right(1);
+            }
+            self.window_order.splice(index..index, ordered);
+            self.retile();
+        }
+        self.space.raise_element(w, true);
     }
     pub fn drag_members(&self, window: &Window) -> Vec<(Window, Point<i32, Logical>)> {
         let group = self.groups.iter().find(|g| g.contains(window));
@@ -317,7 +485,7 @@ impl crate::MyWm {
                     .next()
                     .and_then(|o| self.space.output_geometry(o));
                 if let Some(area) = area {
-                    if size.w < area.size.w
+                    if (size.w < area.size.w || size.h < area.size.h)
                         && self.space.elements().any(|v| {
                             v != &w
                                 && !self.floating.contains(v)
@@ -384,7 +552,6 @@ impl crate::MyWm {
             .rev()
             .find(|w| {
                 !members.contains(w)
-                    && !self.floating.contains(w)
                     && self
                         .space
                         .element_geometry(w)
@@ -392,6 +559,15 @@ impl crate::MyWm {
             })
             .cloned();
         if let Some(target) = target {
+            if self.floating.contains(&target) || self.groups.iter().any(|g| g.contains(&target)) {
+                self.join(d.window, target);
+                return;
+            }
+            if !d.client_drag && !self.floating.contains(&d.window) {
+                self.swap_slots(&members, &target);
+                self.space.raise_element(&d.window, true);
+                return;
+            }
             let rect = self.space.element_geometry(&target).unwrap();
             let offset = p - rect.loc;
             let edge = (rect.size.w.min(rect.size.h) / 6).clamp(8, 80);
@@ -412,10 +588,7 @@ impl crate::MyWm {
             } else {
                 self.join(d.window, target);
             }
-        } else if d.client_drag {
-            self.retile();
         } else {
-            self.float_group(&d.window, None, false);
             self.retile();
         }
     }
