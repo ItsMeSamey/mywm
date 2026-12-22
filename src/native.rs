@@ -256,6 +256,7 @@ struct Native {
     composite_clients: bool,
     direct: bool,
     pending: bool,
+    screen_off: bool,
     active: bool,
     font: Option<fontdue::Font>,
 }
@@ -309,6 +310,27 @@ impl Native {
             state.retired_buffers = true;
         }
         state.check_idle();
+        if state.screen_off_due() {
+            if !self.screen_off {
+                self.surface.clear()?;
+                if let Some(c) = state.lock_confirmation.take() {
+                    c.lock();
+                }
+                self.screen_off = true;
+                self.last_desktop = None;
+                self.surface.reset_buffers();
+                self.backdrop = None;
+                self.frost.clear();
+                self.lock_image = None;
+                self.lock_attempted = false;
+            }
+            return Ok(());
+        }
+        if self.screen_off {
+            self.screen_off = false;
+            self.surface.reset_buffer_ages();
+            self.last_desktop = None;
+        }
         let cast_size = self.output.current_mode().unwrap().size;
         if state.locked || self.font.is_none() || state.selecting && !state.share.active() {
             state.share.stop();
@@ -322,7 +344,7 @@ impl Native {
             }
         }
         let scale = self.output.current_scale().fractional_scale();
-        let drawer = crate::render::drawer_open(state) && !state.locked && !state.selecting;
+        let drawer = crate::render::drawer_open(state) && !state.locked && state.frozen.is_none();
         if drawer || state.internal_lock {
             let interval = Duration::from_secs(if drawer { 2 } else { 10 });
             if state
@@ -342,7 +364,7 @@ impl Native {
         let mut regions = Vec::new();
         if drawer {
             regions.push(smithay::utils::Rectangle::from_size(size));
-        } else if !state.locked && !state.selecting {
+        } else if !state.locked && state.frozen.is_none() {
             if state
                 .osd
                 .is_some_and(|(_, _, until)| until > std::time::Instant::now())
@@ -907,6 +929,7 @@ pub fn init(
         composite_clients: profile == "nvidia",
         direct: false,
         pending: false,
+        screen_off: false,
         active: true,
         font: mywm::ui::font(),
     }));
@@ -1023,6 +1046,7 @@ pub fn init(
                         n.last_desktop = None;
                         n.surface.reset_buffers();
                         n.active = true;
+                        n.screen_off = false;
                         if let Err(e) = n.draw(data) {
                             eprintln!("DRM resume: {e}");
                         }

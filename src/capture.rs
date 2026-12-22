@@ -249,6 +249,7 @@ pub struct Frame {
     pub flipped: bool,
     pub crop: (u32, u32, u32, u32),
     pub copies: usize,
+    pub remote: Option<u64>,
 }
 impl Frame {
     pub fn encode(self) -> io::Result<Vec<u8>> {

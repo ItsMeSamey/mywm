@@ -45,6 +45,9 @@ fn paint(c: [u8; 4]) -> Paint<'static> {
     p
 }
 fn logical_width(p: &Pixmap) -> f32 {
+    if p.width() == 8 * p.height() {
+        return 320.;
+    }
     if (p.width() * 620).abs_diff(p.height() * 960) <= 1600 {
         return 960.;
     }
@@ -551,14 +554,43 @@ fn notice_text(
     }
 }
 
+pub const CAPTURE_LABEL_WIDTH: i32 = 320;
+pub fn capture_label_origin(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> (i32, i32) {
+    (
+        ((l + r) / 2 - CAPTURE_LABEL_WIDTH / 2).clamp(0, (w - CAPTURE_LABEL_WIDTH).max(0)),
+        if b + 48 <= h { b + 8 } else { (t - 48).max(0) },
+    )
+}
+pub fn capture_label_hit(x: f64, y: f64, origin: (i32, i32)) -> Option<bool> {
+    let x = x - origin.0 as f64;
+    let y = y - origin.1 as f64;
+    if !(4. ..36.).contains(&y) {
+        return None;
+    }
+    if (4. ..40.).contains(&x) {
+        Some(true)
+    } else if (280. ..316.).contains(&x) {
+        Some(false)
+    } else {
+        None
+    }
+}
 pub fn capture_label(font: &fontdue::Font, w: u32, h: u32, scale: u32) -> Pixmap {
-    let mut p = Pixmap::new(240 * scale, 40 * scale).unwrap();
-    round(&mut p, 0., 0., 240., 40., 7., [25, 27, 33, 255]);
+    let mut p = Pixmap::new(CAPTURE_LABEL_WIDTH as u32 * scale, 40 * scale).unwrap();
+    round(
+        &mut p,
+        0.,
+        0.,
+        CAPTURE_LABEL_WIDTH as f32,
+        40.,
+        7.,
+        [25, 27, 33, 255],
+    );
     text(
         &mut p,
         font,
         &format!("{w} × {h} px"),
-        12,
+        52,
         17,
         14.,
         [229, 233, 240, 255],
@@ -567,11 +599,15 @@ pub fn capture_label(font: &fontdue::Font, w: u32, h: u32, scale: u32) -> Pixmap
         &mut p,
         font,
         "Enter: capture   Esc: cancel",
-        12,
+        52,
         32,
         12.,
         [145, 153, 170, 255],
     );
+    round(&mut p, 4., 4., 36., 32., 5., [36, 40, 49, 255]);
+    round(&mut p, 280., 4., 36., 32., 5., [36, 40, 49, 255]);
+    text(&mut p, font, "✓", 13, 27, 22., [229, 233, 240, 255]);
+    text(&mut p, font, "×", 290, 27, 24., [235, 160, 165, 255]);
     p
 }
 
@@ -664,7 +700,8 @@ pub fn slider_range(i: usize) -> (f64, f64, f64) {
         12..=14 => (1., 100., 1.),
         15 => (10., 500., 5.),
         16 | 17 => (1., 100000., 100.),
-        19 => (1., 3., 0.25),
+        18 => (0., 86400., 30.),
+        20 => (1., 3., 0.25),
         _ => (0., 1., 1.),
     }
 }
@@ -784,6 +821,7 @@ pub fn settings(
             "repeat_rate" => "Keyboard repeat rate",
             "repeat_delay" => "Keyboard repeat delay",
             "idle_lock_seconds" => "Automatic lock",
+            "idle_screen_off_seconds" => "Automatic screen off",
             "cursor_hide_seconds" => "Hide idle cursor",
             "osd_seconds" => "Indicator duration",
             "brightness_step" => "Brightness step",
@@ -828,16 +866,22 @@ pub fn settings(
             let unit = match key {
                 "repeat_rate" => " Hz",
                 "repeat_delay" => " ms",
-                "idle_lock_seconds" | "cursor_hide_seconds" | "osd_seconds" => " s",
+                "idle_lock_seconds"
+                | "idle_screen_off_seconds"
+                | "cursor_hide_seconds"
+                | "osd_seconds" => " s",
                 "brightness_step" | "contrast_step" | "volume_step" => "%",
                 _ => "",
             };
-            let value =
-                if value == "0" && (key == "idle_lock_seconds" || key == "cursor_hide_seconds") {
-                    "Off".to_string()
-                } else {
-                    format!("{value}{unit}")
-                };
+            let value = if value == "0"
+                && (key == "idle_lock_seconds"
+                    || key == "idle_screen_off_seconds"
+                    || key == "cursor_hide_seconds")
+            {
+                "Off".to_string()
+            } else {
+                format!("{value}{unit}")
+            };
             text(
                 &mut p,
                 font,
@@ -889,7 +933,7 @@ pub fn settings(
         14.,
         muted,
     );
-    if selected == 18 {
+    if selected == 19 {
         for (j, item) in rows
             .iter()
             .filter_map(|r| r.strip_prefix("mode:"))
@@ -2124,7 +2168,7 @@ fn history_measure_matches_wrapping() {
 }
 #[test]
 fn slider_endpoints() {
-    for i in (0..4).chain(7..=17).chain([19]) {
+    for i in (0..4).chain(7..=18).chain([20]) {
         let (a, b, _) = slider_range(i);
         assert_eq!(slider_value(i, 628.), a);
         assert_eq!(slider_value(i, 880.), b);
@@ -2316,4 +2360,17 @@ pub fn wireless_panel(
         round(&mut p, w - 11., y, 5., thumb, 2., c.accent);
     }
     p
+}
+
+#[test]
+fn capture_buttons_match_label() {
+    let origin = capture_label_origin(100, 100, 500, 400, 1920, 1080);
+    assert_eq!(origin, (140, 408));
+    assert_eq!(capture_label_hit(162., 428., origin), Some(true));
+    assert_eq!(capture_label_hit(438., 428., origin), Some(false));
+    assert_eq!(capture_label_hit(200., 428., origin), None);
+    assert_eq!(
+        capture_label_origin(0, 900, 100, 1080, 1920, 1080),
+        (0, 852)
+    );
 }

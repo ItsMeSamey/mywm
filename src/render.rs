@@ -150,858 +150,860 @@ pub fn overlays(
     } else if !state.history_expanded && state.wireless_menu.is_none() {
         REGIONS.with(|c| c.borrow_mut()[3] = None);
     }
-    if state.selecting && state.frozen.is_none() {
-        return vec![];
-    }
     let theme = mywm::theme::system_theme();
     let scale = output.current_scale().fractional_scale();
     let raster = scale.ceil() as u32;
     let size = state.space.output_geometry(output).unwrap().size;
     let mut overlays = Vec::new();
-    let (sx, sy, sfit) = crate::panel::submenu_geometry(size.w, size.h);
-    let submenu_size = Some(((640. * sfit).round() as i32, (456. * sfit).round() as i32).into());
-    let submenu_src = Some(Rectangle::from_size((640., 456.).into()));
-    if let (Some(m), Some(font)) = (&state.wireless_menu, font) {
-        let v = crate::panel::HistoryView::new(size.w, size.h, true);
-        let fit = v.fit;
-        let on = state.radios[m.bluetooth as usize].on == Some(true);
-        let count = crate::panel::wireless_rows(v.height);
-        let first = m.first.min(m.rows.len().saturating_sub(count));
-        let status = if let Some(p) = &m.password {
-            format!(
-                "{}  {}│",
-                if m.bluetooth {
-                    "Optional PIN"
-                } else {
-                    "Password"
-                },
-                "•".repeat(p.chars().count())
-            )
-        } else if m.busy {
-            "Working…".into()
-        } else if !on {
-            "Turn on to see available connections".into()
-        } else if m.rows.is_empty() && m.status.starts_with("Choose") {
-            "No networks found. Scan to try again.".into()
-        } else {
-            m.status.clone()
-        };
-        let mut rows: Vec<_> = m
-            .rows
-            .iter()
-            .skip(first)
-            .take(if on { count } else { 0 })
-            .map(crate::wireless::Entry::row)
-            .collect();
-        rows.push((
-            format!(
-                "wireless/{}/{first}/{}/{}/{on}/{}/{}",
-                v.width,
-                m.selected,
-                m.rows.len(),
-                m.password.is_some(),
-                m.busy
-            ),
-            status.clone(),
-        ));
-        // The single background pixel covers the page. Allocate only visible content.
-        let drawn_height = if m.rows.len() > count && on {
-            v.height
-        } else {
-            (100 + 62 * (rows.len() - 1) as u32).min(v.height)
-        };
-        let b = region(3, (rows, m.bluetooth, raster, drawn_height), |k| {
-            mywm::ui::wireless_panel(
-                font,
-                raster,
-                v.width,
-                drawn_height,
-                m.bluetooth,
-                on,
-                &status,
-                &k.0[..k.0.len() - 1],
-                m.selected,
-                first,
-                m.rows.len(),
-                m.password.is_some(),
-                m.busy,
-            )
-        });
-        if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
-            renderer,
-            (v.x * scale, v.y * scale),
-            &b,
-            None,
-            Some(Rectangle::from_size(
-                (v.width as f64, drawn_height as f64).into(),
-            )),
-            Some(
-                (
-                    (v.width as f64 * fit).round() as i32,
-                    (drawn_height as f64 * fit).round() as i32,
+    // The first capture frame includes the live drawer; subsequent frames
+    // show only selection UI over the already-composited snapshot.
+    if state.frozen.is_none() {
+        let (sx, sy, sfit) = crate::panel::submenu_geometry(size.w, size.h);
+        let submenu_size =
+            Some(((640. * sfit).round() as i32, (456. * sfit).round() as i32).into());
+        let submenu_src = Some(Rectangle::from_size((640., 456.).into()));
+        if let (Some(m), Some(font)) = (&state.wireless_menu, font) {
+            let v = crate::panel::HistoryView::new(size.w, size.h, true);
+            let fit = v.fit;
+            let on = state.radios[m.bluetooth as usize].on == Some(true);
+            let count = crate::panel::wireless_rows(v.height);
+            let first = m.first.min(m.rows.len().saturating_sub(count));
+            let status = if let Some(p) = &m.password {
+                format!(
+                    "{}  {}│",
+                    if m.bluetooth {
+                        "Optional PIN"
+                    } else {
+                        "Password"
+                    },
+                    "•".repeat(p.chars().count())
                 )
-                    .into(),
-            ),
-            Kind::Unspecified,
-        ) {
-            overlays.push(e);
+            } else if m.busy {
+                "Working…".into()
+            } else if !on {
+                "Turn on to see available connections".into()
+            } else if m.rows.is_empty() && m.status.starts_with("Choose") {
+                "No networks found. Scan to try again.".into()
+            } else {
+                m.status.clone()
+            };
+            let mut rows: Vec<_> = m
+                .rows
+                .iter()
+                .skip(first)
+                .take(if on { count } else { 0 })
+                .map(crate::wireless::Entry::row)
+                .collect();
+            rows.push((
+                format!(
+                    "wireless/{}/{first}/{}/{}/{on}/{}/{}",
+                    v.width,
+                    m.selected,
+                    m.rows.len(),
+                    m.password.is_some(),
+                    m.busy
+                ),
+                status.clone(),
+            ));
+            // The single background pixel covers the page. Allocate only visible content.
+            let drawn_height = if m.rows.len() > count && on {
+                v.height
+            } else {
+                (100 + 62 * (rows.len() - 1) as u32).min(v.height)
+            };
+            let b = region(3, (rows, m.bluetooth, raster, drawn_height), |k| {
+                mywm::ui::wireless_panel(
+                    font,
+                    raster,
+                    v.width,
+                    drawn_height,
+                    m.bluetooth,
+                    on,
+                    &status,
+                    &k.0[..k.0.len() - 1],
+                    m.selected,
+                    first,
+                    m.rows.len(),
+                    m.password.is_some(),
+                    m.busy,
+                )
+            });
+            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (v.x * scale, v.y * scale),
+                &b,
+                None,
+                Some(Rectangle::from_size(
+                    (v.width as f64, drawn_height as f64).into(),
+                )),
+                Some(
+                    (
+                        (v.width as f64 * fit).round() as i32,
+                        (drawn_height as f64 * fit).round() as i32,
+                    )
+                        .into(),
+                ),
+                Kind::Unspecified,
+            ) {
+                overlays.push(e);
+            }
         }
-    }
-    if let Some(font) = font {
-        if state.logout_confirm || state.timer_menu.is_some() {
-            let mut h = 122.;
-            let b = if let Some(page) = state.timer_menu {
-                let capacity = crate::panel::clock_rows(
-                    size.h as f64 / crate::panel::timer_geometry(size.w, size.h).2,
-                );
-                use crate::panel::{duration_label, epoch, format_time};
-                let c = &state.clock_app;
-                let now = epoch();
-                let elapsed = c.elapsed();
-                let count = if page == 3 {
-                    c.laps.len()
-                } else {
-                    state.timers.len()
-                };
-                let offset = (c.offset.min(count.saturating_sub(1)) / capacity) * capacity;
-                let value = match page {
-                    0 => format_time(now, c"%H:%M:%S"),
-                    1 => format!("{:02}:{:02}", c.alarm[0], c.alarm[1]),
-                    2 => duration_label(c.seconds()),
-                    _ => format!(
-                        "{}.{:01}",
-                        duration_label(elapsed.as_secs()),
-                        elapsed.subsec_millis() / 100
-                    ),
-                };
-                let label = match page {
-                    0 => format_time(now, c"%A, %d %B"),
-                    1 => "Alarm  ·  24-hour time".into(),
-                    2 => "Countdown".into(),
-                    _ if c.started.is_some() => "Running".into(),
-                    _ if elapsed.is_zero() => "Ready".into(),
-                    _ => "Paused".into(),
-                };
-                let mut rows = vec![
-                    value,
-                    label,
-                    format!(
-                        "{} / {}",
-                        offset / capacity + 1,
-                        count.div_ceil(capacity).max(1)
-                    ),
-                    c.message.clone(),
-                ];
-                if page == 3 {
-                    for (i, d) in c.laps.iter().enumerate().rev().skip(offset).take(capacity) {
-                        rows.push(format!(
-                            "Lap {}|{}.{:02}",
-                            i + 1,
-                            duration_label(d.as_secs()),
-                            d.subsec_millis() / 10
-                        ));
+        if let Some(font) = font {
+            if state.logout_confirm || state.timer_menu.is_some() {
+                let mut h = 122.;
+                let b = if let Some(page) = state.timer_menu {
+                    let capacity = crate::panel::clock_rows(
+                        size.h as f64 / crate::panel::timer_geometry(size.w, size.h).2,
+                    );
+                    use crate::panel::{duration_label, epoch, format_time};
+                    let c = &state.clock_app;
+                    let now = epoch();
+                    let elapsed = c.elapsed();
+                    let count = if page == 3 {
+                        c.laps.len()
+                    } else {
+                        state.timers.len()
+                    };
+                    let offset = (c.offset.min(count.saturating_sub(1)) / capacity) * capacity;
+                    let value = match page {
+                        0 => format_time(now, c"%H:%M:%S"),
+                        1 => format!("{:02}:{:02}", c.alarm[0], c.alarm[1]),
+                        2 => duration_label(c.seconds()),
+                        _ => format!(
+                            "{}.{:01}",
+                            duration_label(elapsed.as_secs()),
+                            elapsed.subsec_millis() / 100
+                        ),
+                    };
+                    let label = match page {
+                        0 => format_time(now, c"%A, %d %B"),
+                        1 => "Alarm  ·  24-hour time".into(),
+                        2 => "Countdown".into(),
+                        _ if c.started.is_some() => "Running".into(),
+                        _ if elapsed.is_zero() => "Ready".into(),
+                        _ => "Paused".into(),
+                    };
+                    let mut rows = vec![
+                        value,
+                        label,
+                        format!(
+                            "{} / {}",
+                            offset / capacity + 1,
+                            count.div_ceil(capacity).max(1)
+                        ),
+                        c.message.clone(),
+                    ];
+                    if page == 3 {
+                        for (i, d) in c.laps.iter().enumerate().rev().skip(offset).take(capacity) {
+                            rows.push(format!(
+                                "Lap {}|{}.{:02}",
+                                i + 1,
+                                duration_label(d.as_secs()),
+                                d.subsec_millis() / 10
+                            ));
+                        }
+                    } else {
+                        for &t in state.timers.iter().skip(offset).take(capacity) {
+                            rows.push(format!(
+                                "{}|In {}",
+                                format_time(t, c"%a  %H:%M:%S"),
+                                duration_label(t.saturating_sub(now))
+                            ));
+                        }
                     }
+                    h = mywm::ui::clock_height(rows.len()) as f64;
+                    menu_buffer(
+                        (format!("Clock:{page}"), rows, c.field, raster, 0),
+                        font,
+                        |_| {},
+                    )
                 } else {
-                    for &t in state.timers.iter().skip(offset).take(capacity) {
-                        rows.push(format!(
-                            "{}|In {}",
-                            format_time(t, c"%a  %H:%M:%S"),
-                            duration_label(t.saturating_sub(now))
-                        ));
+                    let title = if state.power_action == 15 {
+                        "Power:boot"
+                    } else {
+                        "Power:confirm"
+                    };
+                    menu_buffer(
+                        (title.into(), vec![state.power_title()], 0, raster, 0),
+                        font,
+                        |_| {},
+                    )
+                };
+                let (sx, sy, sfit) = if state.timer_menu.is_some() {
+                    crate::panel::timer_geometry(size.w, size.h)
+                } else {
+                    (sx, sy, sfit)
+                };
+
+                // Split the clock texture so the tabs stay at the top while the dial
+                // centres vertically, without allocating a display-sized texture.
+                let parts = if state.timer_menu.is_some() {
+                    vec![
+                        (0., 0., 640., 64., 0.),
+                        (0., 64., 372., 392., (size.h as f64 - 456. * sfit) / 2.),
+                        (372., 64., 268., h - 64., 0.),
+                    ]
+                } else {
+                    vec![(0., 0., 640., h, 0.)]
+                };
+                for (x, y, w, h, dy) in parts {
+                    if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        ((sx + x * sfit) * scale, (sy + y * sfit + dy) * scale),
+                        &b,
+                        None,
+                        Some(Rectangle::new((x, y).into(), (w, h).into())),
+                        Some(((w * sfit).round() as i32, (h * sfit).round() as i32).into()),
+                        Kind::Unspecified,
+                    ) {
+                        overlays.push(e);
                     }
                 }
-                h = mywm::ui::clock_height(rows.len()) as f64;
-                menu_buffer(
-                    (format!("Clock:{page}"), rows, c.field, raster, 0),
-                    font,
-                    |_| {},
-                )
-            } else {
-                let title = if state.power_action == 15 {
-                    "Power:boot"
-                } else {
-                    "Power:confirm"
-                };
-                menu_buffer(
-                    (title.into(), vec![state.power_title()], 0, raster, 0),
-                    font,
-                    |_| {},
-                )
+            }
+        }
+        let drawer = crate::panel::Drawer::new(size.w, size.h);
+        let fit = drawer.fit;
+        let shell =
+            state.quick_panel.is_some() || state.wireless_menu.is_some() || state.logout_confirm;
+        if let (true, Some(font)) = (shell, font) {
+            let i = state.quick_panel.unwrap_or(99);
+            let status = state.battery.clone();
+            let key = PanelKey {
+                sharing: state.share.active(),
+                muted: mywm::controls::muted(),
+                radios: std::array::from_fn(|j| {
+                    (
+                        state.radios[j].on == Some(true),
+                        if state.radio_pending[j] {
+                            "Updating…".into()
+                        } else {
+                            state.radios[j].label.clone()
+                        },
+                    )
+                }),
+                raster,
+                selected: i,
+                status: status.clone(),
+                values: state.panel_values,
+                players: (state.media_index(), state.media_players.len()),
+                media: state.media.as_ref().map(|m| {
+                    (
+                        m.bus.clone(),
+                        m.title.clone(),
+                        m.artist.clone(),
+                        m.playing,
+                        m.position,
+                        m.duration,
+                        m.artwork_key,
+                    )
+                }),
             };
-            let (sx, sy, sfit) = if state.timer_menu.is_some() {
-                crate::panel::timer_geometry(size.w, size.h)
-            } else {
-                (sx, sy, sfit)
-            };
+            let buffer = PANEL_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if let Some((k, b)) = cache.as_ref() {
+                    if *k == key {
+                        return b.clone();
+                    }
+                }
+                let pix = mywm::ui::quick_panel(
+                    &crate::panel::ROWS,
+                    &status,
+                    &key.radios,
+                    key.sharing,
+                    key.players,
+                    state.panel_values,
+                    i,
+                    font,
+                    raster,
+                    state.media.as_ref().map(|m| {
+                        (
+                            m.bus.as_str(),
+                            m.title.as_str(),
+                            m.artist.as_str(),
+                            m.playing,
+                            m.position,
+                            m.duration,
+                            m.artwork.as_deref(),
+                        )
+                    }),
+                );
+                let buffer = update_pixels(
+                    cache
+                        .take()
+                        .filter(|(old, _)| old.raster == raster)
+                        .map(|(_, b)| b),
+                    pix,
+                    raster,
+                );
+                *cache = Some((key, buffer.clone()));
+                buffer
+            });
+            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (drawer.right * scale, drawer.top * scale),
+                &buffer,
+                None,
+                Some(Rectangle::from_size(
+                    (400., mywm::ui::PANEL_HEIGHT as f64).into(),
+                )),
+                Some(
+                    (
+                        (400. * fit).round() as i32,
+                        (mywm::ui::PANEL_HEIGHT as f64 * fit).round() as i32,
+                    )
+                        .into(),
+                ),
+                Kind::Unspecified,
+            ) {
+                overlays.push(e);
+            }
+        }
 
-            // Split the clock texture so the tabs stay at the top while the dial
-            // centres vertically, without allocating a display-sized texture.
-            let parts = if state.timer_menu.is_some() {
-                vec![
-                    (0., 0., 640., 64., 0.),
-                    (0., 64., 372., 392., (size.h as f64 - 456. * sfit) / 2.),
-                    (372., 64., 268., h - 64., 0.),
-                ]
-            } else {
-                vec![(0., 0., 640., h, 0.)]
-            };
-            for (x, y, w, h, dy) in parts {
+        if !shell {
+            state.history_cache = Default::default();
+        }
+        if let (true, Some(font)) = (shell, font) {
+            let mut regions = Vec::new();
+            let slot = state
+                .clipboard
+                .current
+                .as_ref()
+                .filter(|(_, image)| *image)
+                .and_then(|(bytes, _)| preview(bytes));
+            let img = slot.as_ref().and_then(|s| s.get()).and_then(|v| v.as_ref());
+            let clip = region(
+                4,
+                (
+                    vec![(state.clipboard_generation.to_string(), String::new())],
+                    img.is_some(),
+                    raster,
+                    mywm::ui::CLIP_HEIGHT,
+                ),
+                |_| {
+                    let label = state
+                        .clipboard
+                        .current
+                        .as_ref()
+                        .map(|(b, image)| {
+                            if *image {
+                                format!("Image · {} KB", b.len() / 1024)
+                            } else {
+                                String::from_utf8_lossy(&b[..b.len().min(1024)]).into_owned()
+                            }
+                        })
+                        .unwrap_or_default();
+                    mywm::ui::clipboard_section(font, raster, &label, img)
+                },
+            );
+            regions.push((
+                clip,
+                drawer.right,
+                mywm::ui::PANEL_HEIGHT as f64 * fit,
+                mywm::ui::CLIP_HEIGHT as f64,
+                400.,
+                fit,
+            ));
+            for expanded in [false, true] {
+                let notifications = !expanded || state.history_notifications;
+                if expanded && !state.history_expanded {
+                    continue;
+                }
+                let view_geom = crate::panel::HistoryView::new(size.w, size.h, expanded);
+                let h = view_geom.height;
+                let offset = if expanded == state.history_expanded {
+                    state.history_position()
+                } else {
+                    0
+                };
+                let notices = state.notices.clone();
+                let layout = state.history_layout(expanded);
+                let total = layout.total;
+                let h = if expanded {
+                    h.min((total + 180).min(u32::MAX as usize) as u32)
+                } else {
+                    h
+                };
+                let view = h.saturating_sub(mywm::ui::history_header(expanded)) as usize;
+                let offset = offset.min(total.saturating_sub(view));
+                let first = layout.ends.partition_point(|&end| end <= offset);
+                let end = (layout.ends.partition_point(|&end| end < offset + view) + 1)
+                    .min(layout.rows.len());
+                let top = if first == 0 {
+                    0
+                } else {
+                    layout.ends[first - 1]
+                };
+                let icons: Vec<_> = layout.rows[first..end]
+                    .iter()
+                    .map(|(id, ..)| {
+                        if !notifications {
+                            return None;
+                        }
+                        let bytes = notices.as_ref()?.image(*id)?;
+                        preview(&bytes)
+                    })
+                    .collect();
+                let ready = icons
+                    .iter()
+                    .map(|slot| if slot.is_some() { '1' } else { '0' })
+                    .collect::<String>();
+                let revision = notices.as_ref().map_or(0, |s| s.revision());
+                let mut key_rows: Vec<_> = layout.rows[first..end]
+                    .iter()
+                    .map(|(_, a, b, _)| (a.clone(), b.clone()))
+                    .collect();
+                let query = if expanded {
+                    state.dialog_query.as_str()
+                } else {
+                    ""
+                };
+                key_rows.push((
+                    format!(
+                        "{offset}/{top}/{total}/{revision}/{ready}/{}",
+                        view_geom.width
+                    ),
+                    query.to_owned(),
+                ));
+                let history = region(
+                    if expanded { 3 } else { 0 },
+                    (key_rows, notifications, raster, h),
+                    |k| {
+                        mywm::ui::history_panel(
+                            view_geom.width,
+                            font,
+                            raster,
+                            h,
+                            notifications,
+                            &k.0[..k.0.len() - 1],
+                            &icons
+                                .iter()
+                                .map(|slot| slot.as_ref()?.get()?.as_ref())
+                                .collect::<Vec<_>>(),
+                            query,
+                            offset,
+                            expanded,
+                            top,
+                            total,
+                        )
+                    },
+                );
+                regions.push((
+                    history,
+                    view_geom.x,
+                    view_geom.y,
+                    h as f64,
+                    view_geom.width as f64,
+                    view_geom.fit,
+                ));
+            }
+            if !state.history_expanded && state.settings_menu.is_none() && !state.submenu_open() {
+                let time = crate::panel::clock();
+                let clock = region(1, (vec![(time, String::new())], false, raster, 64), |k| {
+                    mywm::ui::header(font, raster, &[k.0[0].0.clone()], true)
+                });
+                regions.push((clock, size.w as f64 / 2. - 200. * fit, 0., 64., 400., fit));
+                let names = state
+                    .running_windows()
+                    .into_iter()
+                    .map(|(_, label)| (label, String::new()))
+                    .collect();
+                let running = region(2, (names, false, raster, 64), |k| {
+                    mywm::ui::header(
+                        font,
+                        raster,
+                        &k.0.iter().map(|v| v.0.clone()).collect::<Vec<_>>(),
+                        false,
+                    )
+                });
+                regions.push((running, 0., 0., 64., 400., fit));
+            }
+            for (buf, x, y, height, width, fit) in regions {
                 if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
-                    ((sx + x * sfit) * scale, (sy + y * sfit + dy) * scale),
-                    &b,
+                    (x * scale, y * scale),
+                    &buf,
                     None,
-                    Some(Rectangle::new((x, y).into(), (w, h).into())),
-                    Some(((w * sfit).round() as i32, (h * sfit).round() as i32).into()),
+                    Some(Rectangle::from_size((width, height).into())),
+                    Some(((width * fit).round() as i32, (height * fit).ceil() as i32).into()),
                     Kind::Unspecified,
                 ) {
                     overlays.push(e);
                 }
             }
         }
-    }
-    let drawer = crate::panel::Drawer::new(size.w, size.h);
-    let fit = drawer.fit;
-    let shell =
-        state.quick_panel.is_some() || state.wireless_menu.is_some() || state.logout_confirm;
-    if let (true, Some(font)) = (shell, font) {
-        let i = state.quick_panel.unwrap_or(99);
-        let status = state.battery.clone();
-        let key = PanelKey {
-            sharing: state.share.active(),
-            muted: mywm::controls::muted(),
-            radios: std::array::from_fn(|j| {
-                (
-                    state.radios[j].on == Some(true),
-                    if state.radio_pending[j] {
-                        "Updating…".into()
-                    } else {
-                        state.radios[j].label.clone()
-                    },
-                )
-            }),
-            raster,
-            selected: i,
-            status: status.clone(),
-            values: state.panel_values,
-            players: (state.media_index(), state.media_players.len()),
-            media: state.media.as_ref().map(|m| {
-                (
-                    m.bus.clone(),
-                    m.title.clone(),
-                    m.artist.clone(),
-                    m.playing,
-                    m.position,
-                    m.duration,
-                    m.artwork_key,
-                )
-            }),
-        };
-        let buffer = PANEL_CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if let Some((k, b)) = cache.as_ref() {
-                if *k == key {
-                    return b.clone();
+        if let (Some(i), Some(font)) = (state.settings_menu, font) {
+            let fit = drawer.settings_fit;
+            let dest = ((960. * fit).round() as i32, (620. * fit).round() as i32);
+            let raster = (dest.0 as f64 * scale).round() as u32;
+            let pixel_h = (dest.1 as f64 * scale).round() as u32;
+            let mut rows = state.settings_rows();
+            if let Some(start) = state.mode_list.filter(|_| i == 18) {
+                if let Some(o) = state.space.outputs().next() {
+                    while rows.len() < 21 {
+                        rows.push(String::new());
+                    }
+                    for m in o.modes().iter().skip(start).take(5) {
+                        rows.push(format!(
+                            "mode:{}{} × {}   {:.2} Hz",
+                            if Some(*m) == o.current_mode() {
+                                "• "
+                            } else {
+                                ""
+                            },
+                            m.size.w,
+                            m.size.h,
+                            m.refresh as f64 / 1000.
+                        ));
+                    }
                 }
             }
-            let pix = mywm::ui::quick_panel(
-                &crate::panel::ROWS,
-                &status,
-                &key.radios,
-                key.sharing,
-                key.players,
-                state.panel_values,
-                i,
-                font,
-                raster,
-                state.media.as_ref().map(|m| {
-                    (
-                        m.bus.as_str(),
-                        m.title.as_str(),
-                        m.artist.as_str(),
-                        m.playing,
-                        m.position,
-                        m.duration,
-                        m.artwork.as_deref(),
-                    )
-                }),
-            );
-            let buffer = update_pixels(
-                cache
-                    .take()
-                    .filter(|(old, _)| old.raster == raster)
-                    .map(|(_, b)| b),
-                pix,
-                raster,
-            );
-            *cache = Some((key, buffer.clone()));
-            buffer
-        });
-        if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
-            renderer,
-            (drawer.right * scale, drawer.top * scale),
-            &buffer,
-            None,
-            Some(Rectangle::from_size(
-                (400., mywm::ui::PANEL_HEIGHT as f64).into(),
-            )),
-            Some(
-                (
-                    (400. * fit).round() as i32,
-                    (mywm::ui::PANEL_HEIGHT as f64 * fit).round() as i32,
-                )
-                    .into(),
-            ),
-            Kind::Unspecified,
-        ) {
-            overlays.push(e);
-        }
-    }
-
-    if !shell {
-        state.history_cache = Default::default();
-    }
-    if let (true, Some(font)) = (shell, font) {
-        let mut regions = Vec::new();
-        let slot = state
-            .clipboard
-            .current
-            .as_ref()
-            .filter(|(_, image)| *image)
-            .and_then(|(bytes, _)| preview(bytes));
-        let img = slot.as_ref().and_then(|s| s.get()).and_then(|v| v.as_ref());
-        let clip = region(
-            4,
-            (
-                vec![(state.clipboard_generation.to_string(), String::new())],
-                img.is_some(),
-                raster,
-                mywm::ui::CLIP_HEIGHT,
-            ),
-            |_| {
-                let label = state
-                    .clipboard
-                    .current
-                    .as_ref()
-                    .map(|(b, image)| {
-                        if *image {
-                            format!("Image · {} KB", b.len() / 1024)
-                        } else {
-                            String::from_utf8_lossy(&b[..b.len().min(1024)]).into_owned()
-                        }
-                    })
-                    .unwrap_or_default();
-                mywm::ui::clipboard_section(font, raster, &label, img)
-            },
-        );
-        regions.push((
-            clip,
-            drawer.right,
-            mywm::ui::PANEL_HEIGHT as f64 * fit,
-            mywm::ui::CLIP_HEIGHT as f64,
-            400.,
-            fit,
-        ));
-        for expanded in [false, true] {
-            let notifications = !expanded || state.history_notifications;
-            if expanded && !state.history_expanded {
-                continue;
-            }
-            let view_geom = crate::panel::HistoryView::new(size.w, size.h, expanded);
-            let h = view_geom.height;
-            let offset = if expanded == state.history_expanded {
-                state.history_position()
-            } else {
-                0
-            };
-            let notices = state.notices.clone();
-            let layout = state.history_layout(expanded);
-            let total = layout.total;
-            let h = if expanded {
-                h.min((total + 180).min(u32::MAX as usize) as u32)
-            } else {
-                h
-            };
-            let view = h.saturating_sub(mywm::ui::history_header(expanded)) as usize;
-            let offset = offset.min(total.saturating_sub(view));
-            let first = layout.ends.partition_point(|&end| end <= offset);
-            let end = (layout.ends.partition_point(|&end| end < offset + view) + 1)
-                .min(layout.rows.len());
-            let top = if first == 0 {
-                0
-            } else {
-                layout.ends[first - 1]
-            };
-            let icons: Vec<_> = layout.rows[first..end]
-                .iter()
-                .map(|(id, ..)| {
-                    if !notifications {
-                        return None;
+            let buffer = SETTINGS_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                if let Some(((prev, j, r), buf)) = cache.as_ref() {
+                    if *prev == rows && *j == i && *r == raster {
+                        return buf.clone();
                     }
-                    let bytes = notices.as_ref()?.image(*id)?;
-                    preview(&bytes)
-                })
-                .collect();
-            let ready = icons
-                .iter()
-                .map(|slot| if slot.is_some() { '1' } else { '0' })
-                .collect::<String>();
-            let revision = notices.as_ref().map_or(0, |s| s.revision());
-            let mut key_rows: Vec<_> = layout.rows[first..end]
-                .iter()
-                .map(|(_, a, b, _)| (a.clone(), b.clone()))
-                .collect();
-            let query = if expanded {
-                state.dialog_query.as_str()
-            } else {
-                ""
-            };
-            key_rows.push((
-                format!(
-                    "{offset}/{top}/{total}/{revision}/{ready}/{}",
-                    view_geom.width
-                ),
-                query.to_owned(),
-            ));
-            let history = region(
-                if expanded { 3 } else { 0 },
-                (key_rows, notifications, raster, h),
-                |k| {
-                    mywm::ui::history_panel(
-                        view_geom.width,
+                }
+                let pix = mywm::ui::settings(&rows, i, font, raster, pixel_h);
+                let buffer = update_pixels(cache.take().map(|(_, buf)| buf), pix, 1);
+                *cache = Some(((rows, i, raster), buffer.clone()));
+                buffer
+            });
+            let footer = (52. * fit).round() as i32;
+            let split = (dest.1 - footer) as f64 / dest.1 as f64 * pixel_h as f64;
+            for (src_y, src_h, y, h) in [
+                (0., split, 0, dest.1 - footer),
+                (split, pixel_h as f64 - split, size.h - footer, footer),
+            ] {
+                if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    (drawer.settings_x * scale, y as f64 * scale),
+                    &buffer,
+                    None,
+                    Some(Rectangle::new(
+                        (0., src_y).into(),
+                        (raster as f64, src_h).into(),
+                    )),
+                    Some((dest.0, h).into()),
+                    Kind::Unspecified,
+                ) {
+                    overlays.push(e);
+                }
+            }
+        }
+        if state.settings_menu.is_some() {
+            thread_local! {static DIVIDER:MemoryRenderBuffer=MemoryRenderBuffer::from_slice(&[59,64,76,255],smithay::backend::allocator::Fourcc::Abgr8888,(1,1),1,Transform::Normal,None);}
+            DIVIDER.with(|b| {
+                if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    ((drawer.settings_x + 250. * drawer.settings_fit) * scale, 0.),
+                    b,
+                    None,
+                    Some(Rectangle::from_size((1., 1.).into())),
+                    Some((1, size.h).into()),
+                    Kind::Unspecified,
+                ) {
+                    overlays.push(e);
+                }
+            });
+        }
+        if state.timer_menu.is_some()
+            || state.settings_menu.is_some()
+            || state.history_expanded
+            || state.wireless_menu.is_some()
+        {
+            thread_local! {static PAGE:MemoryRenderBuffer=MemoryRenderBuffer::from_slice(&[20,22,27,255],smithay::backend::allocator::Fourcc::Abgr8888,(1,1),1,Transform::Normal,None);}
+            PAGE.with(|b| {
+                if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    (0., 0.),
+                    b,
+                    None,
+                    Some(Rectangle::from_size((1., 1.).into())),
+                    Some((drawer.right.ceil() as i32, size.h).into()),
+                    Kind::Unspecified,
+                ) {
+                    overlays.push(e);
+                }
+            });
+        }
+        if let (Some((query, selected)), Some(font)) = (
+            state
+                .menu
+                .as_ref()
+                .filter(|_| state.settings_menu.is_none() && !state.submenu_open()),
+            &font,
+        ) {
+            let cells = LAUNCHER_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                let key = (
+                    query.clone(),
+                    *selected,
+                    raster,
+                    drawer.cols,
+                    drawer.rows,
+                    state.app_revision,
+                );
+                if let Some((old, b)) = cache.as_ref() {
+                    if *old == key {
+                        return b.clone();
+                    }
+                }
+                let items: Vec<_> = mywm::launcher::matching(&state.apps, query)
+                    .map(|a| (a.name.as_str(), state.app_icons.get(&a.icon)))
+                    .collect();
+                let buffer = |pix: tiny_skia::Pixmap| {
+                    MemoryRenderBuffer::from_slice(
+                        pix.data(),
+                        smithay::backend::allocator::Fourcc::Abgr8888,
+                        (pix.width() as i32, pix.height() as i32),
+                        raster as i32,
+                        Transform::Normal,
+                        None,
+                    )
+                };
+                let mut cells = vec![buffer(mywm::ui::app_search(
+                    query,
+                    items.len(),
+                    font,
+                    raster,
+                ))];
+                for (i, (name, icon)) in items
+                    .into_iter()
+                    .enumerate()
+                    .skip(drawer.offset(*selected))
+                    .take(drawer.cols * drawer.rows)
+                {
+                    if let Some(((q, prev, r, cols, rows, count), buffers)) = cache.as_ref() {
+                        if q == query
+                            && *prev != i
+                            && i != *selected
+                            && *r == raster
+                            && *cols == drawer.cols
+                            && *rows == drawer.rows
+                            && *count == state.app_revision
+                            && drawer.offset(*prev) == drawer.offset(*selected)
+                        {
+                            if let Some(cell) = buffers.get(cells.len()) {
+                                cells.push(cell.clone());
+                                continue;
+                            }
+                        }
+                    }
+                    cells.push(buffer(mywm::ui::app_cell(
+                        name,
+                        icon,
+                        i == *selected,
                         font,
                         raster,
-                        h,
-                        notifications,
-                        &k.0[..k.0.len() - 1],
-                        &icons
-                            .iter()
-                            .map(|slot| slot.as_ref()?.get()?.as_ref())
-                            .collect::<Vec<_>>(),
-                        query,
-                        offset,
-                        expanded,
-                        top,
-                        total,
+                    )));
+                }
+                *cache = Some((key, cells.clone()));
+                cells
+            });
+            for (i, b) in cells.iter().enumerate() {
+                let ((x, y), w, h) = if i == 0 {
+                    (
+                        (
+                            ((size.w as f64 - 640. * fit) / 2.).min(drawer.right - 652. * fit),
+                            drawer.bottom,
+                        ),
+                        640.,
+                        64.,
                     )
+                } else {
+                    (drawer.cell(i - 1), 136., 110.)
+                };
+                if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    (x * scale, y * scale),
+                    b,
+                    None,
+                    Some(Rectangle::from_size((w, h).into())),
+                    Some(((w * fit).round() as i32, (h * fit).round() as i32).into()),
+                    Kind::Unspecified,
+                ) {
+                    overlays.push(e);
+                }
+            }
+        }
+        if let (Some(selected), Some(font)) = (state.clipboard_menu, &font) {
+            let rows: Vec<String> = state
+                .clipboard
+                .matching(&state.history_query)
+                .into_iter()
+                .skip(selected.saturating_sub(9))
+                .take(10)
+                .map(|i| {
+                    let b = &state.clipboard.history[i];
+                    if state.clipboard.is_image(i) {
+                        return format!("Image • {} KB", b.len() / 1024);
+                    }
+                    String::from_utf8_lossy(b)
+                        .chars()
+                        .take(80)
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect()
+                })
+                .collect();
+            let buffer = menu_buffer(
+                (
+                    format!("Clipboard history: {}", state.history_query),
+                    rows,
+                    selected,
+                    raster,
+                    state.clipboard_generation,
+                ),
+                font,
+                |pix| {
+                    let icons: Vec<_> = state
+                        .clipboard
+                        .matching(&state.history_query)
+                        .into_iter()
+                        .skip(selected.saturating_sub(9))
+                        .take(10)
+                        .map(|i| {
+                            if state.clipboard.is_image(i) {
+                                mywm::ui::cached_thumbnail(&state.clipboard.history[i], 26 * raster)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    mywm::ui::menu_icons(pix, &icons, raster);
                 },
             );
-            regions.push((
-                history,
-                view_geom.x,
-                view_geom.y,
-                h as f64,
-                view_geom.width as f64,
-                view_geom.fit,
-            ));
-        }
-        if !state.history_expanded && state.settings_menu.is_none() && !state.submenu_open() {
-            let time = crate::panel::clock();
-            let clock = region(1, (vec![(time, String::new())], false, raster, 64), |k| {
-                mywm::ui::header(font, raster, &[k.0[0].0.clone()], true)
-            });
-            regions.push((clock, size.w as f64 / 2. - 200. * fit, 0., 64., 400., fit));
-            let names = state
-                .running_windows()
-                .into_iter()
-                .map(|(_, label)| (label, String::new()))
-                .collect();
-            let running = region(2, (names, false, raster, 64), |k| {
-                mywm::ui::header(
-                    font,
-                    raster,
-                    &k.0.iter().map(|v| v.0.clone()).collect::<Vec<_>>(),
-                    false,
-                )
-            });
-            regions.push((running, 0., 0., 64., 400., fit));
-        }
-        for (buf, x, y, height, width, fit) in regions {
-            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                (x * scale, y * scale),
-                &buf,
-                None,
-                Some(Rectangle::from_size((width, height).into())),
-                Some(((width * fit).round() as i32, (height * fit).ceil() as i32).into()),
-                Kind::Unspecified,
-            ) {
-                overlays.push(e);
-            }
-        }
-    }
-    if let (Some(i), Some(font)) = (state.settings_menu, font) {
-        let fit = drawer.settings_fit;
-        let dest = ((960. * fit).round() as i32, (620. * fit).round() as i32);
-        let raster = (dest.0 as f64 * scale).round() as u32;
-        let pixel_h = (dest.1 as f64 * scale).round() as u32;
-        let mut rows = state.settings_rows();
-        if let Some(start) = state.mode_list.filter(|_| i == 18) {
-            if let Some(o) = state.space.outputs().next() {
-                while rows.len() < 21 {
-                    rows.push(String::new());
-                }
-                for m in o.modes().iter().skip(start).take(5) {
-                    rows.push(format!(
-                        "mode:{}{} × {}   {:.2} Hz",
-                        if Some(*m) == o.current_mode() {
-                            "• "
-                        } else {
-                            ""
-                        },
-                        m.size.w,
-                        m.size.h,
-                        m.refresh as f64 / 1000.
-                    ));
-                }
-            }
-        }
-        let buffer = SETTINGS_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            if let Some(((prev, j, r), buf)) = cache.as_ref() {
-                if *prev == rows && *j == i && *r == raster {
-                    return buf.clone();
-                }
-            }
-            let pix = mywm::ui::settings(&rows, i, font, raster, pixel_h);
-            let buffer = update_pixels(cache.take().map(|(_, buf)| buf), pix, 1);
-            *cache = Some(((rows, i, raster), buffer.clone()));
-            buffer
-        });
-        let footer = (52. * fit).round() as i32;
-        let split = (dest.1 - footer) as f64 / dest.1 as f64 * pixel_h as f64;
-        for (src_y, src_h, y, h) in [
-            (0., split, 0, dest.1 - footer),
-            (split, pixel_h as f64 - split, size.h - footer, footer),
-        ] {
-            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                (drawer.settings_x * scale, y as f64 * scale),
-                &buffer,
-                None,
-                Some(Rectangle::new(
-                    (0., src_y).into(),
-                    (raster as f64, src_h).into(),
-                )),
-                Some((dest.0, h).into()),
-                Kind::Unspecified,
-            ) {
-                overlays.push(e);
-            }
-        }
-    }
-    if state.settings_menu.is_some() {
-        thread_local! {static DIVIDER:MemoryRenderBuffer=MemoryRenderBuffer::from_slice(&[59,64,76,255],smithay::backend::allocator::Fourcc::Abgr8888,(1,1),1,Transform::Normal,None);}
-        DIVIDER.with(|b| {
-            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                ((drawer.settings_x + 250. * drawer.settings_fit) * scale, 0.),
-                b,
-                None,
-                Some(Rectangle::from_size((1., 1.).into())),
-                Some((1, size.h).into()),
-                Kind::Unspecified,
-            ) {
-                overlays.push(e);
-            }
-        });
-    }
-    if state.timer_menu.is_some()
-        || state.settings_menu.is_some()
-        || state.history_expanded
-        || state.wireless_menu.is_some()
-    {
-        thread_local! {static PAGE:MemoryRenderBuffer=MemoryRenderBuffer::from_slice(&[20,22,27,255],smithay::backend::allocator::Fourcc::Abgr8888,(1,1),1,Transform::Normal,None);}
-        PAGE.with(|b| {
-            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                (0., 0.),
-                b,
-                None,
-                Some(Rectangle::from_size((1., 1.).into())),
-                Some((drawer.right.ceil() as i32, size.h).into()),
-                Kind::Unspecified,
-            ) {
-                overlays.push(e);
-            }
-        });
-    }
-    if let (Some((query, selected)), Some(font)) = (
-        state
-            .menu
-            .as_ref()
-            .filter(|_| state.settings_menu.is_none() && !state.submenu_open()),
-        &font,
-    ) {
-        let cells = LAUNCHER_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            let key = (
-                query.clone(),
-                *selected,
-                raster,
-                drawer.cols,
-                drawer.rows,
-                state.app_revision,
-            );
-            if let Some((old, b)) = cache.as_ref() {
-                if *old == key {
-                    return b.clone();
-                }
-            }
-            let items: Vec<_> = mywm::launcher::matching(&state.apps, query)
-                .map(|a| (a.name.as_str(), state.app_icons.get(&a.icon)))
-                .collect();
-            let buffer = |pix: tiny_skia::Pixmap| {
-                MemoryRenderBuffer::from_slice(
-                    pix.data(),
-                    smithay::backend::allocator::Fourcc::Abgr8888,
-                    (pix.width() as i32, pix.height() as i32),
-                    raster as i32,
-                    Transform::Normal,
-                    None,
-                )
-            };
-            let mut cells = vec![buffer(mywm::ui::app_search(
-                query,
-                items.len(),
-                font,
-                raster,
-            ))];
-            for (i, (name, icon)) in items
-                .into_iter()
-                .enumerate()
-                .skip(drawer.offset(*selected))
-                .take(drawer.cols * drawer.rows)
-            {
-                if let Some(((q, prev, r, cols, rows, count), buffers)) = cache.as_ref() {
-                    if q == query
-                        && *prev != i
-                        && i != *selected
-                        && *r == raster
-                        && *cols == drawer.cols
-                        && *rows == drawer.rows
-                        && *count == state.app_revision
-                        && drawer.offset(*prev) == drawer.offset(*selected)
-                    {
-                        if let Some(cell) = buffers.get(cells.len()) {
-                            cells.push(cell.clone());
-                            continue;
-                        }
-                    }
-                }
-                cells.push(buffer(mywm::ui::app_cell(
-                    name,
-                    icon,
-                    i == *selected,
-                    font,
-                    raster,
-                )));
-            }
-            *cache = Some((key, cells.clone()));
-            cells
-        });
-        for (i, b) in cells.iter().enumerate() {
-            let ((x, y), w, h) = if i == 0 {
-                (
-                    (
-                        ((size.w as f64 - 640. * fit) / 2.).min(drawer.right - 652. * fit),
-                        drawer.bottom,
-                    ),
-                    640.,
-                    64.,
-                )
-            } else {
-                (drawer.cell(i - 1), 136., 110.)
-            };
-            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                (x * scale, y * scale),
-                b,
-                None,
-                Some(Rectangle::from_size((w, h).into())),
-                Some(((w * fit).round() as i32, (h * fit).round() as i32).into()),
-                Kind::Unspecified,
-            ) {
-                overlays.push(e);
-            }
-        }
-    }
-    if let (Some(selected), Some(font)) = (state.clipboard_menu, &font) {
-        let rows: Vec<String> = state
-            .clipboard
-            .matching(&state.history_query)
-            .into_iter()
-            .skip(selected.saturating_sub(9))
-            .take(10)
-            .map(|i| {
-                let b = &state.clipboard.history[i];
-                if state.clipboard.is_image(i) {
-                    return format!("Image • {} KB", b.len() / 1024);
-                }
-                String::from_utf8_lossy(b)
-                    .chars()
-                    .take(80)
-                    .map(|c| if c.is_control() { ' ' } else { c })
-                    .collect()
-            })
-            .collect();
-        let buffer = menu_buffer(
-            (
-                format!("Clipboard history: {}", state.history_query),
-                rows,
-                selected,
-                raster,
-                state.clipboard_generation,
-            ),
-            font,
-            |pix| {
-                let icons: Vec<_> = state
-                    .clipboard
-                    .matching(&state.history_query)
-                    .into_iter()
-                    .skip(selected.saturating_sub(9))
-                    .take(10)
-                    .map(|i| {
-                        if state.clipboard.is_image(i) {
-                            mywm::ui::cached_thumbnail(&state.clipboard.history[i], 26 * raster)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                mywm::ui::menu_icons(pix, &icons, raster);
-            },
-        );
-        if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
-            renderer,
-            (sx * scale, sy * scale),
-            &buffer,
-            None,
-            submenu_src,
-            submenu_size,
-            Kind::Unspecified,
-        ) {
-            overlays.push(element);
-        }
-    }
-    if let (Some(service), Some(font)) = (&state.notices, &font) {
-        let panels = if state.notice_history {
-            let (_, entries) = service.search_visible(
-                state.notice_selected.saturating_sub(9),
-                10,
-                true,
-                &state.history_query,
-            );
-            let rows: Vec<String> = entries
-                .into_iter()
-                .map(|(_, title, body, active)| {
-                    format!("{}{} — {}", if active { "• " } else { "" }, title, body)
-                })
-                .collect();
-            vec![(
-                menu_buffer(
-                    (
-                        format!("Notifications • {}", state.history_query),
-                        rows,
-                        state.notice_selected,
-                        raster,
-                        0,
-                    ),
-                    font,
-                    |_| {},
-                ),
-                (sx.round() as i32, sy.round() as i32),
-            )]
-        } else if drawer_open(state) {
-            vec![]
-        } else {
-            service
-                .visible(
-                    0,
-                    ((size.h - 8).max(0) / mywm::ui::NOTICE_STEP) as usize,
-                    false,
-                )
-                .1
-                .into_iter()
-                .enumerate()
-                .map(|(i, (id, title, body, _))| {
-                    let slot = service.image(id).and_then(|v| preview(&v));
-                    let img = slot.as_ref().and_then(|s| s.get()).and_then(|v| v.as_ref());
-                    (
-                        pixels(
-                            mywm::ui::notice(theme, &title, &body, font, raster, img),
-                            raster,
-                        ),
-                        (size.w - 328, 8 + i as i32 * mywm::ui::NOTICE_STEP),
-                    )
-                })
-                .collect()
-        };
-        for (buffer, (x, y)) in panels {
             if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
-                (x as f64 * scale, y as f64 * scale),
+                (sx * scale, sy * scale),
                 &buffer,
                 None,
-                if state.notice_history {
-                    submenu_src
-                } else {
-                    None
-                },
-                if state.notice_history {
-                    submenu_size
-                } else {
-                    None
-                },
+                submenu_src,
+                submenu_size,
                 Kind::Unspecified,
             ) {
                 overlays.push(element);
             }
         }
-    }
-    if let Some((kind, value, until)) = state.osd {
-        if std::time::Instant::now() < until {
-            let raster = scale.ceil() as u32;
-            let buffer = OSD_CACHE.with(|cache| {
-                let mut cache = cache.borrow_mut();
-                let key = (kind, value, raster, mywm::controls::muted());
-                if let Some((k, b)) = cache.as_ref() {
-                    if *k == key {
-                        return b.clone();
-                    }
-                }
-                let pix = mywm::ui::slider(theme, kind, value, font.as_ref(), raster);
-                let buffer = MemoryRenderBuffer::from_slice(
-                    pix.data(),
-                    smithay::backend::allocator::Fourcc::Abgr8888,
-                    (240 * raster as i32, 36 * raster as i32),
-                    raster as i32,
-                    Transform::Normal,
-                    None,
+        if let (Some(service), Some(font)) = (&state.notices, &font) {
+            let panels = if state.notice_history {
+                let (_, entries) = service.search_visible(
+                    state.notice_selected.saturating_sub(9),
+                    10,
+                    true,
+                    &state.history_query,
                 );
-                *cache = Some((key, buffer.clone()));
-                buffer
-            });
-            if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                (
-                    ((size.w - 240) / 2) as f64 * scale,
-                    (size.h - 48).max(0) as f64 * scale,
-                ),
-                &buffer,
-                None,
-                None,
-                None,
-                Kind::Unspecified,
-            ) {
-                overlays.insert(0, element);
+                let rows: Vec<String> = entries
+                    .into_iter()
+                    .map(|(_, title, body, active)| {
+                        format!("{}{} — {}", if active { "• " } else { "" }, title, body)
+                    })
+                    .collect();
+                vec![(
+                    menu_buffer(
+                        (
+                            format!("Notifications • {}", state.history_query),
+                            rows,
+                            state.notice_selected,
+                            raster,
+                            0,
+                        ),
+                        font,
+                        |_| {},
+                    ),
+                    (sx.round() as i32, sy.round() as i32),
+                )]
+            } else if drawer_open(state) {
+                vec![]
+            } else {
+                service
+                    .visible(
+                        0,
+                        ((size.h - 8).max(0) / mywm::ui::NOTICE_STEP) as usize,
+                        false,
+                    )
+                    .1
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (id, title, body, _))| {
+                        let slot = service.image(id).and_then(|v| preview(&v));
+                        let img = slot.as_ref().and_then(|s| s.get()).and_then(|v| v.as_ref());
+                        (
+                            pixels(
+                                mywm::ui::notice(theme, &title, &body, font, raster, img),
+                                raster,
+                            ),
+                            (size.w - 328, 8 + i as i32 * mywm::ui::NOTICE_STEP),
+                        )
+                    })
+                    .collect()
+            };
+            for (buffer, (x, y)) in panels {
+                if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    (x as f64 * scale, y as f64 * scale),
+                    &buffer,
+                    None,
+                    if state.notice_history {
+                        submenu_src
+                    } else {
+                        None
+                    },
+                    if state.notice_history {
+                        submenu_size
+                    } else {
+                        None
+                    },
+                    Kind::Unspecified,
+                ) {
+                    overlays.push(element);
+                }
             }
-        } else {
-            state.osd = None;
-            OSD_CACHE.with(|c| *c.borrow_mut() = None);
+        }
+        if let Some((kind, value, until)) = state.osd {
+            if std::time::Instant::now() < until {
+                let raster = scale.ceil() as u32;
+                let buffer = OSD_CACHE.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    let key = (kind, value, raster, mywm::controls::muted());
+                    if let Some((k, b)) = cache.as_ref() {
+                        if *k == key {
+                            return b.clone();
+                        }
+                    }
+                    let pix = mywm::ui::slider(theme, kind, value, font.as_ref(), raster);
+                    let buffer = MemoryRenderBuffer::from_slice(
+                        pix.data(),
+                        smithay::backend::allocator::Fourcc::Abgr8888,
+                        (240 * raster as i32, 36 * raster as i32),
+                        raster as i32,
+                        Transform::Normal,
+                        None,
+                    );
+                    *cache = Some((key, buffer.clone()));
+                    buffer
+                });
+                if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    (
+                        ((size.w - 240) / 2) as f64 * scale,
+                        (size.h - 48).max(0) as f64 * scale,
+                    ),
+                    &buffer,
+                    None,
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    overlays.insert(0, element);
+                }
+            } else {
+                state.osd = None;
+                OSD_CACHE.with(|c| *c.borrow_mut() = None);
+            }
         }
     }
-    if state.selecting {
+    if state.selecting && state.frozen.is_some() {
         let rect = state
             .selection_start
             .zip(state.selection_end)
@@ -1040,12 +1042,7 @@ pub fn overlays(
                 Transform::Normal,
                 None,
             );
-            let x = ((l + r) / 2 - 120).clamp(0, (size.w - 240).max(0));
-            let y = if b + 48 <= size.h {
-                b + 8
-            } else {
-                (t - 48).max(0)
-            };
+            let (x, y) = mywm::ui::capture_label_origin(l, t, r, b, size.w, size.h);
             if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 (x as f64 * scale, y as f64 * scale),
@@ -1120,7 +1117,10 @@ pub fn overlays(
     if state.screenshot {
         state.capture_flash = None;
     }
-    if let Some(start) = state.capture_flash {
+    if let Some(start) = state
+        .capture_flash
+        .filter(|_| !state.selecting && state.frozen.is_none())
+    {
         let t = start.elapsed().as_secs_f32() / 0.16;
         if t >= 1. {
             state.capture_flash = None;
@@ -1158,7 +1158,7 @@ pub fn overlays(
     }
     let prompt = state.share.prompt();
     thread_local! {static NOTICE:std::cell::RefCell<Option<(String,u32,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};}
-    if let (Some(font), Some(prompt)) = (font.as_ref(), prompt) {
+    if let (Some(font), Some(prompt)) = (font.as_ref(), prompt.filter(|_| state.frozen.is_none())) {
         let (x, y) = crate::cast::origin(size);
         let b = NOTICE.with(|cell| {
             let mut cache = cell.borrow_mut();
@@ -1187,6 +1187,7 @@ pub fn overlays(
     }
     if cursor
         && !state.screenshot
+        && (!state.selecting || state.frozen.is_some())
         && (state.selecting
             || state.cursor_activity.is_some_and(|t| {
                 state.input_config.cursor_hide_seconds == 0
@@ -1211,7 +1212,7 @@ pub fn overlays(
             overlays.insert(0, element);
         }
     }
-    if tint && drawer_open(state) {
+    if tint && drawer_open(state) && state.frozen.is_none() {
         thread_local! {static DRAWER_BG:MemoryRenderBuffer=MemoryRenderBuffer::from_slice(&[13,16,25,156],smithay::backend::allocator::Fourcc::Abgr8888,(1,1),1,Transform::Normal,None);}
         DRAWER_BG.with(|b| {
             if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
@@ -1308,7 +1309,7 @@ pub fn capture(
                 )
             });
             let Some((x, y, w, h)) = crop else {
-                return Ok(());
+                return Err("invalid capture region".into());
             };
             let frame = if let Some((rgba, fw, fh, _)) = state.frozen.take() {
                 mywm::capture::Frame {
@@ -1318,6 +1319,7 @@ pub fn capture(
                     flipped: false,
                     crop: (x, y, w, h),
                     copies: 1,
+                    remote: state.ipc_capture.take(),
                 }
             } else {
                 let (rgba, flipped) = read_pixels(
@@ -1344,6 +1346,7 @@ pub fn capture(
                     flipped,
                     crop: (0, 0, w, h),
                     copies: state.full_shots.max(1),
+                    remote: state.ipc_capture.take(),
                 }
             };
             match state.capture_jobs.try_send(frame) {
@@ -1360,6 +1363,10 @@ pub fn capture(
             Ok(())
         })();
         if let Err(e) = result {
+            if let Some(id) = state.ipc_capture.take() {
+                state.ipc_capture_inflight = false;
+                state.ipc_capture_result = Some((id, Err(e.to_string())));
+            }
             eprintln!("Screenshot: {e}");
         }
     }

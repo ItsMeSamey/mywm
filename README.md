@@ -22,7 +22,7 @@ For native use, select **mywm** in a session manager or run `mywm --native` from
 
 ## Desktop
 
-- **Super+G** joins the focused window to another tile or explicitly detaches it. **Super+Tab** cycles group members.
+- **Super+G** toggles group mode on the focused window. New windows opened under the pointer join that group; existing neighbors stay separate. A group remains active with one member. **Super+Tab** cycles group members.
 - **Super+Space**, Super-drag, resize, fullscreen, minimise and workspace moves apply to the group.
 - **Super+A** opens the launcher and controls. Type to search apps.
 - Select the clock for timers, alarms and the stopwatch.
@@ -60,3 +60,41 @@ notification_history_limit = 500
 ```
 
 Clipboard data, notifications and timers live under `$XDG_STATE_HOME/mywm` (normally `~/.local/state/mywm`). Keep this directory private. After unlock, the last text or PNG selection is available to paste. Clearing the selection leaves history intact. Active notifications stay until dismissed unless the app sets an explicit timeout. Dismissed and expired notifications remain in history up to the configured limit.
+
+### Control socket
+
+Run `mywm ctl '{"action":"windows"}'` with the session's WAYLAND_DISPLAY and XDG_RUNTIME_DIR.
+The private socket accepts one newline-terminated JSON request per connection and returns
+`{"ok":true,"result":...}` or `{"ok":false,"error":"..."}`.
+Window IDs are stable for the compositor lifetime. Workspace numbers are zero-based.
+
+Examples:
+
+```sh
+mywm ctl '{"action":"launch","program":"kitty","args":[],"workspace":2}'
+mywm ctl '{"action":"move_workspace","id":1,"workspace":2}'
+mywm ctl '{"action":"geometry","id":1,"x":100,"y":100,"width":800,"height":600}'
+mywm ctl '{"action":"pointer","x":400,"y":300}'
+mywm ctl '{"action":"key","code":30,"pressed":true}'
+mywm ctl '{"action":"key","code":30,"pressed":false}'
+```
+
+Actions: status, windows, workspace, focus (also restores minimized windows), close,
+minimize, fullscreen, maximize, group, join, swap, move_workspace, geometry, tile,
+launch, pointer, button, key, scroll, screenshot, lock.
+Fullscreen, maximize and group take an enabled boolean; join and swap take a target ID.
+Button codes and key codes use Linux evdev numbers; scroll takes x and y deltas.
+Input uses the same compositor handler as physical devices, including shortcuts and overlays.
+Only status is available while locked. Launch workspace routing applies to new processes
+that inherit the launch environment, not existing single-instance applications.
+Run `integrations/layout-test/run.sh` for isolated protocol acceptance tests.
+Additional actions: outputs, pointer_position, settings, adjust_setting (index and delta),
+control (name: volume, brightness or contrast; value: 0-100, volume up to 200).
+The input_sequence action accepts up to 128 input events in an events array.
+The screenshot action returns a capture_id; screenshot_result accepts that ID
+and returns pending or the saved PNG path. Only one remote capture is in flight.
+
+Run `mywm --mcp` as a stdio MCP server with WAYLAND_DISPLAY and XDG_RUNTIME_DIR
+set to the target session. The server exposes typed schemas for each control action.
+The subscribe action accepts the previous result as since and waits for a changed
+layout or a 20-second timeout. At most three subscriptions can wait concurrently.

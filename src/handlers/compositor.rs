@@ -90,7 +90,8 @@ impl CompositorHandler for MyWm {
                 }
             }
             if let Some(window) = mapped {
-                let empty = window.geometry().size.is_empty();
+                let previous_geometry = window.geometry();
+                let empty = previous_geometry.size.is_empty();
                 window.on_commit();
                 if empty && surface == &root {
                     use smithay::{
@@ -178,6 +179,9 @@ impl CompositorHandler for MyWm {
                     for w in self.space.elements() {
                         w.toplevel().unwrap().send_pending_configure();
                     }
+                }
+                if window.geometry() != previous_geometry {
+                    self.refresh_hover_focus();
                 }
             }
         };

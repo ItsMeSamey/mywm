@@ -16,6 +16,9 @@ mod wireless;
 mod control_queue;
 mod grabs;
 mod input;
+mod ipc;
+mod ipc_input;
+mod ipc_mcp;
 mod layout;
 mod logind;
 mod native;
@@ -64,6 +67,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Usage: mywm [--native] [--command PROGRAM [ARGS...]]\n       mywm --diagnostics | --gpu-info | --notification-service | --version");
             return Ok(());
         }
+        Some("--mcp") => return Ok(ipc_mcp::run()?),
+        Some("ctl") => return ipc::cli(&std::env::args().nth(2).ok_or("expected JSON request")?),
         Some("--diagnostics") => return diagnostics::report(),
         Some("-V" | "--version") => {
             println!("mywm {}", env!("CARGO_PKG_VERSION"));
@@ -127,6 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(e) = diagnostics::listen(&event_loop, &data.state) {
         eprintln!("diagnostics: {e}");
     }
+    ipc::listen(&event_loop, &data.state)?;
     let _portal_connection = if std::env::args().any(|a| a == "--native" || a == "--with-portal") {
         Some(portal::serve(data.state.share.portal.clone())?)
     } else {
@@ -220,6 +226,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| e.error)?;
     event_loop.run(None, &mut data, move |data| {
         data.state.stats.wakeups += 1;
+        ipc::publish(&mut data.state);
         if let Some(mut wake) = data.state.native_wakeup.take() {
             wake(data);
             data.state.native_wakeup = Some(wake);
@@ -264,3 +271,6 @@ fn trim_heap() {
         }
     }
 }
+
+#[cfg(test)]
+include!("../integrations/layout-test/test.rs");

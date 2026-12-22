@@ -40,6 +40,10 @@ impl SessionLockHandler for MyWm {
         self.frozen = None;
         self.screenshot = false;
         self.full_shots = 0;
+        self.ipc_capture = None;
+        self.ipc_capture_inflight = false;
+        self.ipc_capture_next += 1;
+        self.ipc_capture_result = None;
         self.pending_frame = None;
         self.capture_flash = None;
         self.selection_drag = None;
@@ -121,6 +125,10 @@ impl MyWm {
         self.frozen = None;
         self.screenshot = false;
         self.full_shots = 0;
+        self.ipc_capture = None;
+        self.ipc_capture_inflight = false;
+        self.ipc_capture_next += 1;
+        self.ipc_capture_result = None;
         self.pending_frame = None;
         self.capture_flash = None;
         self.selection_drag = None;
@@ -163,8 +171,15 @@ impl MyWm {
             && self.last_activity.elapsed()
                 >= std::time::Duration::from_secs(self.input_config.idle_lock_seconds)
         {
+            let activity = self.last_activity;
             self.request_lock();
+            self.last_activity = activity;
         }
+    }
+    pub fn screen_off_due(&self) -> bool {
+        self.input_config.idle_screen_off_seconds != 0
+            && self.last_activity.elapsed()
+                >= std::time::Duration::from_secs(self.input_config.idle_screen_off_seconds)
     }
 }
 

@@ -95,6 +95,13 @@ pub struct MyWm {
     pub restore_rects: Vec<(Window, smithay::utils::Rectangle<i32, Logical>)>,
     pub floating: Vec<Window>,
     pub window_order: Vec<Window>,
+    pub ipc_ids: Vec<(Window, u64)>,
+    pub ipc_next_id: u64,
+    pub ipc_subscribers: Vec<(
+        std::time::Instant,
+        serde_json::Value,
+        std::sync::mpsc::SyncSender<serde_json::Value>,
+    )>,
     pub notices: Option<mywm::notifications::NotificationService>,
     pub notice_buttons: u8,
     pub notice_history: bool,
@@ -124,6 +131,10 @@ pub struct MyWm {
     pub last_activity: std::time::Instant,
     pub screenshot: bool,
     pub full_shots: usize,
+    pub ipc_capture: Option<u64>,
+    pub ipc_capture_inflight: bool,
+    pub ipc_capture_result: Option<(u64, Result<std::path::PathBuf, String>)>,
+    pub ipc_capture_next: u64,
     pub selecting: bool,
     pub frozen: Option<(
         Vec<u8>,
@@ -277,12 +288,23 @@ impl MyWm {
         // Get the loop signal, used to stop the event loop
         let loop_signal = event_loop.get_signal();
 
-        let (screenshot_tx, screenshot_rx) =
-            smithay::reexports::calloop::channel::channel::<Vec<u8>>();
+        let (screenshot_tx, screenshot_rx) = smithay::reexports::calloop::channel::channel::<(
+            Vec<u8>,
+            Option<(u64, Result<std::path::PathBuf, String>)>,
+        )>();
         event_loop
             .handle()
             .insert_source(screenshot_rx, |event, _, data| {
-                if let smithay::reexports::calloop::channel::Event::Msg(png) = event {
+                if let smithay::reexports::calloop::channel::Event::Msg((png, remote)) = event {
+                    if let Some(result) = remote {
+                        if result.0 + 1 == data.state.ipc_capture_next {
+                            data.state.ipc_capture_inflight = false;
+                            if !data.state.locked {
+                                data.state.ipc_capture_result = Some(result);
+                            }
+                        }
+                        return;
+                    }
                     if !data.state.locked {
                         data.state.clipboard_generation =
                             data.state.clipboard_generation.wrapping_add(1);
@@ -326,6 +348,15 @@ impl MyWm {
         std::thread::spawn(move || {
             while let Ok(frame) = jobs.recv() {
                 let count = frame.copies;
+                let remote = frame.remote;
+                if let Some(id) = remote {
+                    let result = frame
+                        .encode()
+                        .and_then(|png| mywm::capture::save_png(&png))
+                        .map_err(|e| e.to_string());
+                    let _ = screenshot_tx.send((Vec::new(), Some((id, result))));
+                    continue;
+                }
                 match frame.encode() {
                     Ok(png) => {
                         for _ in 0..count {
@@ -334,7 +365,7 @@ impl MyWm {
                                 Err(e) => eprintln!("Screenshot save: {e}"),
                             }
                         }
-                        let _ = screenshot_tx.send(png);
+                        let _ = screenshot_tx.send((png, None));
                     }
                     Err(e) => eprintln!("Screenshot: {e}"),
                 }
@@ -721,6 +752,9 @@ impl MyWm {
             restore_rects: vec![],
             floating: Vec::new(),
             window_order: Vec::new(),
+            ipc_ids: Vec::new(),
+            ipc_next_id: 1,
+            ipc_subscribers: Vec::new(),
             notices: None,
             notice_buttons: 0,
             notice_history: false,
@@ -747,6 +781,10 @@ impl MyWm {
             last_activity: std::time::Instant::now(),
             screenshot: false,
             full_shots: 0,
+            ipc_capture: None,
+            ipc_capture_inflight: false,
+            ipc_capture_result: None,
+            ipc_capture_next: 1,
             selecting: false,
             frozen: None,
             selection_pointer: None,
@@ -884,6 +922,7 @@ impl MyWm {
             focus,
             smithay::utils::SERIAL_COUNTER.next_serial(),
         );
+        self.refresh_hover_focus();
     }
 
     pub fn surface_under(

@@ -35,4 +35,8 @@ cc = "1"
 pkg-config = "0.3"
 
 [profile.release]
-lto = "thin"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+strip = "symbols"

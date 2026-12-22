@@ -132,7 +132,10 @@ pub fn init_winit(
 
                     {
                         let (renderer, mut framebuffer) = backend.bind().unwrap();
-                        if state.internal_lock {
+                        if state.screen_off_due() {
+                            let elements: Vec<smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<GlesRenderer>>=Vec::new();
+                            damage_tracker.render_output(renderer,&mut framebuffer,0,&elements,[0.,0.,0.,1.]).unwrap();
+                        } else if state.internal_lock {
                             let elements =
                                 crate::render::lock_overlay(state, renderer, &output, &font);
                             damage_tracker

@@ -600,16 +600,7 @@ impl MyWm {
                         }
                         Some(0x67) => {
                             if let Some(w) = self.focused_window() {
-                                if self.groups.iter().any(|g| g.contains(&w)) {
-                                    self.detach(&w);
-                                    self.retile();
-                                } else {
-                                    let target =
-                                        self.space.elements().rev().find(|v| *v != &w).cloned();
-                                    if let Some(target) = target {
-                                        self.join(w, target);
-                                    }
-                                }
+                                self.toggle_group(&w);
                             }
                         }
                         Some(0x71) => self.launch_app("kitty"),
@@ -725,9 +716,7 @@ impl MyWm {
                 } else {
                     self.surface_under(pos)
                 };
-                if under.is_some() && !pointer.is_grabbed() {
-                    self.focus_hovered_window(pos);
-                }
+                self.focus_hovered_window(pos);
                 pointer.motion(
                     self,
                     under,
@@ -773,9 +762,7 @@ impl MyWm {
                     self.surface_under(pos)
                 };
 
-                if under.is_some() && !pointer.is_grabbed() {
-                    self.focus_hovered_window(pos);
-                }
+                self.focus_hovered_window(pos);
                 pointer.motion(
                     self,
                     under,
@@ -796,6 +783,69 @@ impl MyWm {
                 let button = event.button_code();
 
                 let button_state = event.state();
+                if self.selecting {
+                    if button == 273 && button_state == ButtonState::Pressed {
+                        self.selecting = false;
+                        self.frozen = None;
+                        self.selection_drag = None;
+                        return;
+                    }
+                    if button == 272 {
+                        let pos = self
+                            .selection_pointer
+                            .unwrap_or_else(|| pointer.current_location());
+                        if button_state == ButtonState::Pressed {
+                            if self.frozen.is_some() {
+                                if let Some((a, b)) = self.selection_start.zip(self.selection_end) {
+                                    if let Some(g) = self
+                                        .space
+                                        .outputs()
+                                        .next()
+                                        .and_then(|o| self.space.output_geometry(o))
+                                    {
+                                        let origin = mywm::ui::capture_label_origin(
+                                            a.x.min(b.x) as i32,
+                                            a.y.min(b.y) as i32,
+                                            a.x.max(b.x) as i32,
+                                            a.y.max(b.y) as i32,
+                                            g.size.w,
+                                            g.size.h,
+                                        );
+                                        if let Some(accept) =
+                                            mywm::ui::capture_label_hit(pos.x, pos.y, origin)
+                                        {
+                                            if accept
+                                                && (a.x - b.x).abs() >= 1.
+                                                && (a.y - b.y).abs() >= 1.
+                                            {
+                                                self.capture_region = Some((a, b));
+                                                self.screenshot = true;
+                                                self.selecting = false;
+                                            } else if !accept {
+                                                self.selecting = false;
+                                                self.frozen = None;
+                                            }
+                                            self.selection_drag = None;
+                                            self.notice_buttons |= 1;
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            let rect = self
+                                .selection_start
+                                .zip(self.selection_end)
+                                .map(|(a, b)| (a.x, a.y, b.x, b.y));
+                            self.selection_drag =
+                                Some(mywm::capture::Drag::begin((pos.x, pos.y), rect));
+                            self.update_capture_pointer(pos);
+                        } else {
+                            self.selection_drag = None;
+                        }
+                    }
+                    return;
+                }
+
                 if button == 272
                     && button_state == ButtonState::Released
                     && std::mem::take(&mut self.share.pressed)
@@ -879,6 +929,7 @@ impl MyWm {
                             );
                         }
                         self.finish_drag(pos);
+                        self.focus_hovered_window(pos);
                         let under = self.surface_under(pos);
                         pointer.motion(
                             self,
@@ -1017,7 +1068,7 @@ impl MyWm {
                         if let Some(start) = self
                             .mode_list
                             .take()
-                            .filter(|_| self.settings_menu == Some(18))
+                            .filter(|_| self.settings_menu == Some(19))
                         {
                             if (525.0..900.).contains(&x) && (338.0..548.).contains(&y) {
                                 let target = start + ((y - 338.) / 42.) as usize;
@@ -1057,10 +1108,10 @@ impl MyWm {
                                 return;
                             }
                             match i {
-                                18 => self.mode_list = Some(0),
-                                20 if d != 0 => self.adjust_setting(i, d),
+                                19 => self.mode_list = Some(0),
+                                21 if d != 0 => self.adjust_setting(i, d),
                                 4..=6 => self.adjust_setting(i, 1),
-                                0..=3 | 7..=17 | 19 if x >= 615. => {
+                                0..=3 | 7..=18 | 20 if x >= 615. => {
                                     self.panel_drag = Some(PanelDrag::Setting(i));
                                     self.setting_at(i, x);
                                 }
@@ -1075,31 +1126,6 @@ impl MyWm {
                                 *selected = offset + row;
                                 self.activate_launcher();
                             }
-                        }
-                    }
-                    return;
-                }
-                if self.selecting {
-                    if button == 273 && button_state == ButtonState::Pressed {
-                        self.selecting = false;
-                        self.frozen = None;
-                        self.selection_drag = None;
-                        return;
-                    }
-                    if button == 272 {
-                        let pos = self
-                            .selection_pointer
-                            .unwrap_or_else(|| pointer.current_location());
-                        if button_state == ButtonState::Pressed {
-                            let rect = self
-                                .selection_start
-                                .zip(self.selection_end)
-                                .map(|(a, b)| (a.x, a.y, b.x, b.y));
-                            self.selection_drag =
-                                Some(mywm::capture::Drag::begin((pos.x, pos.y), rect));
-                            self.update_capture_pointer(pos);
-                        } else {
-                            self.selection_drag = None;
                         }
                     }
                     return;
@@ -1816,13 +1842,39 @@ impl MyWm {
         self.switch_workspace(target);
     }
 
-    fn focus_hovered_window(&mut self, pos: smithay::utils::Point<f64, smithay::utils::Logical>) {
+    pub(crate) fn refresh_hover_focus(&mut self) {
+        if let Some(pointer) = self.seat.get_pointer() {
+            self.focus_hovered_window(pointer.current_location());
+        }
+    }
+
+    pub(crate) fn focus_hovered_window(
+        &mut self,
+        pos: smithay::utils::Point<f64, smithay::utils::Logical>,
+    ) {
+        if self.locked
+            || self.selecting
+            || self.share.prompt().is_some()
+            || self.submenu_open()
+            || self.drag.is_some()
+            || self.dnd.is_some()
+            || self.panel_drag.is_some()
+            || self.menu.is_some()
+            || self.settings_menu.is_some()
+            || self.quick_panel.is_some()
+            || self.seat.get_pointer().is_some_and(|p| p.is_grabbed())
+        {
+            return;
+        }
         let Some(window) = self.space.element_under(pos).map(|(w, _)| w.clone()) else {
             return;
         };
         let keyboard = self.seat.get_keyboard().unwrap();
-        let focus = window.toplevel().map(|t| t.wl_surface().clone());
-        if keyboard.is_grabbed() || keyboard.current_focus() == focus {
+        let focus = window
+            .toplevel()
+            .filter(|t| t.alive())
+            .map(|t| t.wl_surface().clone());
+        if focus.is_none() || keyboard.is_grabbed() || keyboard.current_focus() == focus {
             return;
         }
         self.space.elements().for_each(|w| {
@@ -1965,7 +2017,7 @@ impl MyWm {
             self.adjust_setting(i, delta);
         }
     }
-    fn adjust_setting(&mut self, i: usize, d: i32) {
+    pub(crate) fn adjust_setting(&mut self, i: usize, d: i32) {
         let n = self.input_config.rows().len();
         if i >= n {
             self.adjust_display(i - n, d);

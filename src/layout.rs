@@ -67,6 +67,26 @@ impl Splits {
         }
         result
     }
+    fn insert_at_cursor(
+        &mut self,
+        area: Rectangle<i32, Logical>,
+        count: usize,
+        cursor: Point<i32, Logical>,
+    ) -> Option<(usize, bool)> {
+        let tiles = self.tiles(area, count);
+        let slot = tiles.iter().position(|r| r.contains(cursor))?;
+        let rect = tiles[slot];
+        let vertical = count > 1 && rect.size.h > rect.size.w;
+        let cut = Cut {
+            count: count + 1,
+            slot,
+            vertical,
+            ratio: 0.5,
+        };
+        let before = cut.halves(rect)[0].contains(cursor);
+        self.cuts.push(cut);
+        Some((slot, before))
+    }
     pub(crate) fn adjust(
         &mut self,
         area: Rectangle<i32, Logical>,
@@ -122,6 +142,13 @@ impl Splits {
         }
     }
 }
+fn retain_group_members<T>(groups: &mut Vec<Vec<T>>, mut keep: impl FnMut(&T) -> bool) {
+    for group in groups.iter_mut() {
+        group.retain(&mut keep);
+    }
+    groups.retain(|g| !g.is_empty());
+}
+
 impl crate::MyWm {
     pub fn retile(&mut self) {
         // A hidden client may have committed a new SHM buffer while another
@@ -162,11 +189,9 @@ impl crate::MyWm {
                 }
             }
         }
-        for g in &mut self.groups {
-            g.retain(|w| self.window_order.contains(w));
-        }
-        self.groups.retain(|g| g.len() > 1);
+        retain_group_members(&mut self.groups, |w| self.window_order.contains(w));
         let slots = self.tiled_slots();
+        let mut moved = false;
         for (slot, r) in slots
             .iter()
             .zip(self.splits[self.active_workspace].tiles(area, slots.len()))
@@ -200,6 +225,7 @@ impl crate::MyWm {
                     t.send_pending_configure();
                 }
                 if self.space.element_location(w) != Some(r.loc) {
+                    moved = true;
                     self.space.map_element(w.clone(), r.loc, false);
                     for f in &self.floating {
                         if self.space.element_location(f).is_some() {
@@ -209,11 +235,24 @@ impl crate::MyWm {
                 }
             }
         }
+        if moved {
+            self.refresh_hover_focus();
+        }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn group_mode_survives_until_last_member_leaves() {
+        let mut groups = vec![vec![1], vec![2, 3]];
+        retain_group_members(&mut groups, |w| *w != 2);
+        assert_eq!(groups, vec![vec![1], vec![3]]);
+        retain_group_members(&mut groups, |w| *w != 1);
+        assert_eq!(groups, vec![vec![3]]);
+        retain_group_members(&mut groups, |_| false);
+        assert!(groups.is_empty());
+    }
     #[test]
     fn divider_resize() {
         let mut splits = Splits::default();
@@ -253,6 +292,48 @@ mod tests {
         assert_eq!(u[3], original[1]);
         assert_eq!(s.tiles(area, 2), original);
         assert!(s.cuts.is_empty());
+    }
+    #[test]
+    fn cursor_insertion_splits_pointed_tile() {
+        let area = Rectangle::from_size((1920, 1080).into());
+        for (x, before) in [(100, true), (1800, false)] {
+            let mut s = Splits::default();
+            assert_eq!(
+                s.insert_at_cursor(area, 1, (x, 500).into()),
+                Some((0, before))
+            );
+            assert!(s.tiles(area, 2)[usize::from(!before)].contains((x, 500)));
+            let old = s.tiles(area, 2);
+            assert_eq!(
+                s.insert_at_cursor(area, 2, (100, 900).into()),
+                Some((0, false))
+            );
+            let new = s.tiles(area, 3);
+            assert_eq!(new[2], old[1]);
+            assert!(new[1].contains((100, 900)));
+        }
+    }
+    #[test]
+    fn repeated_cursor_insertions_preserve_coverage() {
+        let area = Rectangle::new((50, 30).into(), (1919, 1079).into());
+        let mut s = Splits::default();
+        for (count, cursor) in [
+            (1, (100, 100)),
+            (2, (1900, 100)),
+            (3, (100, 1000)),
+            (4, (1900, 1000)),
+        ] {
+            let old = s.tiles(area, count);
+            let (slot, before) = s.insert_at_cursor(area, count, cursor.into()).unwrap();
+            let new = s.tiles(area, count + 1);
+            assert!(new[slot + usize::from(!before)].contains(cursor));
+            assert_eq!(&new[..slot], &old[..slot]);
+            assert_eq!(&new[slot + 2..], &old[slot + 1..]);
+            assert_eq!(
+                new.iter().map(|r| r.size.w * r.size.h).sum::<i32>(),
+                1919 * 1079
+            );
+        }
     }
     #[test]
     fn exact_coverage() {
@@ -329,11 +410,53 @@ impl crate::MyWm {
         }
     }
 
-    pub fn detach(&mut self, w: &Window) {
-        for g in &mut self.groups {
-            g.retain(|v| v != w);
+    pub fn toggle_group(&mut self, w: &Window) {
+        if self.groups.iter().any(|g| g.contains(w)) {
+            self.detach(w);
+            self.retile();
+        } else {
+            self.groups.push(vec![w.clone()]);
         }
-        self.groups.retain(|g| g.len() > 1);
+    }
+
+    pub(crate) fn hovered_group(&self) -> Option<Window> {
+        let pos = self.seat.get_pointer()?.current_location();
+        let (window, _) = self.space.element_under(pos)?;
+        self.groups
+            .iter()
+            .any(|g| g.contains(window))
+            .then(|| window.clone())
+    }
+
+    pub(crate) fn spawn_in_group(&mut self, window: Window, target: &Window) -> bool {
+        let Some(rect) = self.space.element_geometry(target) else {
+            return false;
+        };
+        let Some(group) = self.groups.iter_mut().find(|g| g.contains(target)) else {
+            return false;
+        };
+        group.push(window.clone());
+        let index = self
+            .window_order
+            .iter()
+            .position(|w| group.contains(w))
+            .unwrap()
+            + 1;
+        self.window_order.insert(index, window.clone());
+        if self.floating.contains(target) {
+            self.floating.push(window.clone());
+            window
+                .toplevel()
+                .unwrap()
+                .with_pending_state(|s| s.size = Some(rect.size));
+        }
+        self.space.map_element(window, rect.loc, false);
+        self.retile();
+        true
+    }
+
+    pub fn detach(&mut self, w: &Window) {
+        retain_group_members(&mut self.groups, |v| v != w);
     }
     pub fn join(&mut self, w: Window, target: Window) {
         let floating = self
@@ -358,6 +481,31 @@ impl crate::MyWm {
         }
         self.retile();
         self.space.raise_element(&w, true);
+    }
+    pub(crate) fn insert_tiled_window(&mut self, window: Window) {
+        let slots = self.tiled_slots();
+        let placement = self
+            .space
+            .outputs()
+            .next()
+            .and_then(|o| self.space.output_geometry(o))
+            .zip(self.seat.get_pointer())
+            .and_then(|(area, pointer)| {
+                self.splits[self.active_workspace].insert_at_cursor(
+                    area,
+                    slots.len(),
+                    pointer.current_location().to_i32_floor(),
+                )
+            });
+        let index = placement
+            .and_then(|(slot, before)| {
+                self.window_order
+                    .iter()
+                    .position(|w| slots[slot].contains(w))
+                    .map(|i| if before { i } else { i + 1 })
+            })
+            .unwrap_or(self.window_order.len());
+        self.window_order.insert(index, window);
     }
     fn tiled_slots(&self) -> Vec<Vec<Window>> {
         let windows: Vec<_> = self

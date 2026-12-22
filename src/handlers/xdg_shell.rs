@@ -44,11 +44,44 @@ impl XdgShellHandler for MyWm {
             .and_then(|c| c.get_credentials(&self.display_handle).ok())
             .and_then(|cred| std::fs::read_link(format!("/proc/{}/exe", cred.pid)).ok())
             .is_some_and(|path| path.ends_with("xdg-desktop-portal-gtk"));
+        let group = (!portal && surface.parent().is_none())
+            .then(|| self.hovered_group())
+            .flatten();
+        let workspace = surface
+            .wl_surface()
+            .client()
+            .and_then(|c| c.get_credentials(&self.display_handle).ok())
+            .and_then(|c| std::fs::read(format!("/proc/{}/environ", c.pid)).ok())
+            .and_then(|env| {
+                env.split(|b| *b == 0).find_map(|e| {
+                    std::str::from_utf8(e.strip_prefix(b"MYWM_LAUNCH_WORKSPACE=")?)
+                        .ok()?
+                        .parse::<usize>()
+                        .ok()
+                })
+            })
+            .filter(|ws| *ws < self.workspaces.len());
         let window = Window::new_wayland_window(surface);
+        self.ipc_ids.push((window.clone(), self.ipc_next_id));
+        self.ipc_next_id += 1;
+        if let Some(ws) = workspace.filter(|ws| *ws != self.active_workspace) {
+            self.window_order.push(window.clone());
+            self.workspaces[ws].push((window.clone(), (0, 0).into()));
+            if portal {
+                self.floating.push(window.clone());
+            }
+            window.toplevel().unwrap().send_configure();
+            return;
+        }
+        if group.is_some_and(|target| self.spawn_in_group(window.clone(), &target)) {
+            return;
+        }
         if portal {
             self.floating.push(window.clone());
+            self.window_order.push(window.clone());
+        } else {
+            self.insert_tiled_window(window.clone());
         }
-        self.window_order.push(window.clone());
         self.space.map_element(window, (0, 0), false);
         self.retile();
     }
@@ -61,6 +94,7 @@ impl XdgShellHandler for MyWm {
             .cloned();
         let Some(w) = closed else { return };
         self.stats.closed += 1;
+        self.ipc_ids.retain(|(v, _)| v != &w);
         if self.drag.as_ref().is_some_and(|d| d.window == w) {
             self.drag = None;
         }
@@ -91,6 +125,7 @@ impl XdgShellHandler for MyWm {
                 smithay::utils::SERIAL_COUNTER.next_serial(),
             );
         }
+        self.refresh_hover_focus();
     }
 
     fn fullscreen_request(

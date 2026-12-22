@@ -13,6 +13,7 @@ pub struct InputConfig {
     pub repeat_rate: i32,
     pub repeat_delay: i32,
     pub idle_lock_seconds: u64,
+    pub idle_screen_off_seconds: u64,
     pub cursor_hide_seconds: u64,
     pub osd_seconds: u64,
     pub swipe_threshold: u32,
@@ -35,6 +36,7 @@ impl Default for InputConfig {
             repeat_rate: 40,
             repeat_delay: 190,
             idle_lock_seconds: 300,
+            idle_screen_off_seconds: 0,
             cursor_hide_seconds: 5,
             osd_seconds: 2,
             swipe_threshold: 60,
@@ -95,6 +97,7 @@ impl InputConfig {
                 "repeat_rate" => set!(repeat_rate),
                 "repeat_delay" => set!(repeat_delay),
                 "idle_lock_seconds" => set!(idle_lock_seconds),
+                "idle_screen_off_seconds" => set!(idle_screen_off_seconds),
                 "cursor_hide_seconds" => set!(cursor_hide_seconds),
                 "osd_seconds" => set!(osd_seconds),
                 "swipe_threshold" => set!(swipe_threshold),
@@ -133,6 +136,7 @@ impl InputConfig {
             .any(|v| !(0.01..=20.).contains(v))
             || !(0..=100).contains(&self.repeat_rate)
             || !(50..=2000).contains(&self.repeat_delay)
+            || self.idle_screen_off_seconds > 86400
             || self.idle_lock_seconds > 86400
             || self.cursor_hide_seconds > 3600
             || !(1..=60).contains(&self.osd_seconds)
@@ -171,6 +175,7 @@ impl InputConfig {
                 "notification_history_limit = {}",
                 self.notification_history_limit
             ),
+            format!("idle_screen_off_seconds = {}", self.idle_screen_off_seconds),
         ]
     }
     pub fn adjust(&mut self, i: usize, d: i32) {
@@ -233,6 +238,10 @@ impl InputConfig {
                     .notification_history_limit
                     .saturating_add_signed(d as isize * 100)
                     .clamp(1, 100000)
+            }
+            18 => {
+                self.idle_screen_off_seconds =
+                    (self.idle_screen_off_seconds as i64 + d as i64 * 30).clamp(0, 86400) as u64
             }
             _ => {}
         }
