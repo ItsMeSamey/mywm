@@ -1,11 +1,12 @@
 pkgname=mywm
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 license=('MIT')
-depends=('libinput' 'systemd' 'pipewire' 'libpipewire' 'libdrm' 'mesa' 'libglvnd' 'libxkbcommon' 'wayland' 'pam' 'fontconfig' 'dbus' 'wireplumber' 'networkmanager' 'bluez' 'glib2' 'librsvg' 'libcanberra' 'xdg-desktop-portal')
-optdepends=('xdg-desktop-portal-gtk: GTK file chooser' 'xdg-desktop-portal-kde: KDE file chooser')
+options=(!debug !strip)
+depends=('glibc' 'gcc-libs' 'kbd' 'ttf-dejavu' 'libinput' 'systemd' 'pipewire' 'libpipewire' 'libdrm' 'mesa' 'libglvnd' 'libxkbcommon' 'wayland' 'pam' 'fontconfig' 'dbus' 'wireplumber' 'networkmanager' 'bluez' 'glib2' 'librsvg' 'libcanberra' 'xdg-desktop-portal')
+optdepends=('xdg-desktop-portal-gtk: GTK file chooser' 'xdg-desktop-portal-kde: KDE file chooser' 'efibootmgr: UEFI boot selection' 'sudo: privileged UEFI boot selection' 'sddm: graphical login manager' 'gdm: graphical login manager')
 makedepends=('rust' 'pkgconf' 'gcc')
 build() {
   cd "$startdir"
@@ -20,9 +21,10 @@ package() {
   install -Dm755 target/release/mywm "$pkgdir/usr/bin/mywm"
   install -Dm644 /dev/stdin "$pkgdir/usr/share/wayland-sessions/mywm.desktop" <<'EOF'
 [Desktop Entry]
-Name=mywm
+Name=MyWM
 Comment=Minimal Wayland compositor
-Exec=mywm --native
+Exec=/usr/bin/mywm --native
+TryExec=/usr/bin/mywm
 Type=Application
 DesktopNames=mywm
 EOF

@@ -6,6 +6,14 @@ A tiling Wayland compositor and desktop shell for Linux, written in Rust with Sm
 
 Install Rust, a C compiler, pkgconf and the development libraries listed in [PKGBUILD](PKGBUILD). On Arch Linux, run `makepkg -si` from the checkout to install the binary, Wayland session, portal definitions and DDC rules.
 
+Build an installable package with `makepkg -s`, then install the resulting
+`mywm-*.pkg.tar.zst` with `sudo pacman -U <package>`. The package registers
+MyWM in `/usr/share/wayland-sessions/mywm.desktop`. Select MyWM in a Wayland-capable
+display manager (such as SDDM or GDM) before signing in. No getty override is
+needed. The display manager must provide a normal local logind session.
+The package does not enable a display manager or change existing login settings.
+
+
 ```sh
 cargo test --locked
 cargo build --release --locked
