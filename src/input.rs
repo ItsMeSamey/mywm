@@ -2335,11 +2335,8 @@ impl MyWm {
                 self.power_action = i;
                 if i == 15 {
                     self.boot_index = 0;
-                    self.boots = std::process::Command::new("/usr/bin/efibootmgr")
-                        .output()
-                        .ok()
-                        .map(|o| crate::panel::boot_entries(&String::from_utf8_lossy(&o.stdout)))
-                        .unwrap_or_default();
+                    self.boots.clear();
+                    let _ = self.boot_refresh.try_send(());
                 }
                 self.quick_panel = None;
                 self.logout_confirm = true;

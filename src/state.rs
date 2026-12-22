@@ -39,6 +39,7 @@ pub struct MyWm {
     pub mode_list: Option<usize>,
     pub power_action: usize,
     pub boots: Vec<(String, String)>,
+    pub boot_refresh: std::sync::mpsc::SyncSender<()>,
     pub boot_index: usize,
     pub settings_menu: Option<usize>,
     pub quick_panel: Option<usize>,
@@ -647,6 +648,32 @@ impl MyWm {
             })
             .unwrap();
         let apps = mywm::launcher::apps();
+        let (boot_refresh, boot_requests) = std::sync::mpsc::sync_channel::<()>(1);
+        let (boot_tx, boot_rx) = smithay::reexports::calloop::channel::channel();
+        std::thread::spawn(move || {
+            while boot_requests.recv().is_ok() {
+                let entries = std::process::Command::new("/usr/bin/efibootmgr")
+                    .output()
+                    .ok()
+                    .map(|o| crate::panel::boot_entries(&String::from_utf8_lossy(&o.stdout)))
+                    .unwrap_or_default();
+                if boot_tx.send(entries).is_err() {
+                    break;
+                }
+            }
+        });
+        event_loop
+            .handle()
+            .insert_source(boot_rx, |event, _, data| {
+                if let smithay::reexports::calloop::channel::Event::Msg(entries) = event {
+                    data.state.boots = entries;
+                    data.state.boot_index = data
+                        .state
+                        .boot_index
+                        .min(data.state.boots.len().saturating_sub(1));
+                }
+            })
+            .unwrap();
         let (refresh_apps, requests) = std::sync::mpsc::sync_channel(1);
         let (tx, rx) = smithay::reexports::calloop::channel::channel();
         event_loop
@@ -702,6 +729,7 @@ impl MyWm {
             mode_list: None,
             power_action: 10,
             boots: vec![],
+            boot_refresh,
             boot_index: 0,
             settings_menu: None,
             quick_panel: None,
