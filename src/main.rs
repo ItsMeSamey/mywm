@@ -37,6 +37,22 @@ pub struct CalloopData {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // tty1 grants the compositor CAP_WAKE_ALARM. Keep it effective here,
+    // but never pass ambient privileges to exec'd clients. Otherwise the
+    // unprivileged portal cannot inspect their /proc/<pid>/root.
+    // SAFETY: PR_CAP_AMBIENT_CLEAR_ALL takes no pointer arguments.
+    if unsafe {
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL,
+            0,
+            0,
+            0,
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
     if let Ok(env_filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
         tracing_subscriber::fmt().with_env_filter(env_filter).init();
     } else {

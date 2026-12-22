@@ -124,6 +124,24 @@ fn path(display: &str) -> io::Result<PathBuf> {
 // Account for the driver's host allocations and client mappings separately.
 // Run on demand outside the event loop, even when the caller cannot read smaps.
 fn mapping_stats(out: &mut Value) {
+    // Multiple planes and duplicated descriptors can reference one allocation.
+    // These are shared buffer capacities, independent of GPU residency.
+    if let Ok(entries) = fs::read_dir("/proc/self/fdinfo") {
+        let mut buffers = std::collections::HashMap::new();
+        for entry in entries.flatten() {
+            let Ok(info) = fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            if info.lines().any(|line| line.starts_with("exp_name:")) {
+                let inode = memory(&info, "ino:");
+                if inode != 0 {
+                    buffers.insert(inode, memory(&info, "size:"));
+                }
+            }
+        }
+        out["dmabuf_count"] = json!(buffers.len());
+        out["dmabuf_capacity_bytes"] = json!(buffers.values().sum::<u64>());
+    }
     if let Ok(text) = fs::read_to_string("/proc/self/smaps_rollup") {
         out["pss_kib"] = json!(memory(&text, "Pss:"));
         out["private_dirty_kib"] = json!(memory(&text, "Private_Dirty:"));

@@ -1128,6 +1128,7 @@ dependencies = [
  "cc",
  "fontdue",
  "jpeg-decoder",
+ "libc",
  "pkg-config",
  "png",
  "serde",
