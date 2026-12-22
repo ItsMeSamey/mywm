@@ -8,10 +8,20 @@ Install Rust, a C compiler, pkgconf and the development libraries listed in [PKG
 
 Build an installable package with `makepkg -s`, then install the resulting
 `mywm-*.pkg.tar.zst` with `sudo pacman -U <package>`. The package registers
-MyWM in `/usr/share/wayland-sessions/mywm.desktop`. Select MyWM in a Wayland-capable
-display manager (such as SDDM or GDM) before signing in. No getty override is
-needed. The display manager must provide a normal local logind session.
-The package does not enable a display manager or change existing login settings.
+MyWM in `/usr/share/wayland-sessions/mywm.desktop` and installs its native
+`mywm-display@.service` startup unit. To start MyWM at boot for a chosen
+local account, disable any existing display manager and run:
+
+```sh
+sudo systemctl enable mywm-display@"$(id -un)".service
+sudo systemctl set-default graphical.target
+```
+
+MyWM starts the selected user's PAM session and locks before its first frame.
+No getty override or separate display manager is needed. This is a fixed-user
+startup lock screen, not a multi-user login selector. The package does not
+automatically enable the service. Use a systemd instance drop-in for optional
+environment settings such as GPU_PRIMARY.
 
 
 ```sh

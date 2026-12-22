@@ -1,0 +1,25 @@
+[Unit]
+Description=MyWM graphical session for %I
+After=systemd-user-sessions.service systemd-logind.service getty@tty1.service
+Conflicts=getty@tty1.service
+PartOf=graphical.target
+
+[Service]
+Type=simple
+User=%I
+PAMName=login
+WorkingDirectory=~
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+Environment=XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=mywm XDG_SESSION_DESKTOP=mywm
+ExecStart=/usr/bin/mywm --native
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical.target

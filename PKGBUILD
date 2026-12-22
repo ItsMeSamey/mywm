@@ -1,6 +1,6 @@
 pkgname=mywm
 pkgver=0.1.0
-pkgrel=3
+pkgrel=5
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 license=('MIT')
@@ -19,6 +19,7 @@ check() {
 package() {
   cd "$startdir"
   install -Dm755 target/release/mywm "$pkgdir/usr/bin/mywm"
+  install -Dm644 packaging/mywm-display@.service "$pkgdir/usr/lib/systemd/system/mywm-display@.service"
   install -Dm644 /dev/stdin "$pkgdir/usr/share/wayland-sessions/mywm.desktop" <<'EOF'
 [Desktop Entry]
 Name=MyWM
