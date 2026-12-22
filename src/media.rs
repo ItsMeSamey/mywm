@@ -87,6 +87,23 @@ pub fn players() -> Vec<Media> {
     players.sort_by(|a, b| b.playing.cmp(&a.playing).then(a.bus.cmp(&b.bus)));
     players
 }
+pub fn send_action(c: &Connection, bus: &str, method: &str) -> zbus::Result<()> {
+    let p = zbus::blocking::proxy::Builder::<Proxy>::new(c)
+        .destination(bus)?
+        .path("/org/mpris/MediaPlayer2")?
+        .interface("org.mpris.MediaPlayer2.Player")?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()?;
+    if let Some(n) = method
+        .strip_prefix("Seek:")
+        .and_then(|s| s.parse::<i64>().ok())
+    {
+        p.call_noreply("Seek", &(n,))
+    } else {
+        p.call_noreply(method, &())
+    }
+}
+#[cfg(test)]
 pub fn action(bus: &str, method: &str) {
     if let Ok(c) = Connection::session() {
         if let Ok(p) = Proxy::new(
@@ -218,6 +235,44 @@ mod tests {
         fn seek(&self, offset: i64) {
             self.0.store(offset, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+    #[test]
+    fn fast_action_does_not_wait_for_player() {
+        if std::env::var_os("MY_WM_TEST_MPRIS").is_none() {
+            return;
+        }
+        struct Slow(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
+        impl Slow {
+            fn pause(&self) {
+                std::thread::sleep(std::time::Duration::from_millis(750));
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bus = "org.mpris.MediaPlayer2.mywm_slow_test";
+        let _service = zbus::blocking::connection::Builder::session()
+            .unwrap()
+            .name(bus)
+            .unwrap()
+            .serve_at("/org/mpris/MediaPlayer2", Slow(done.clone()))
+            .unwrap()
+            .build()
+            .unwrap();
+        let c = Connection::session().unwrap();
+        let start = std::time::Instant::now();
+        send_action(&c, bus, "Pause").unwrap();
+        let elapsed = start.elapsed();
+        eprintln!("MPRIS dispatch: {:?}", elapsed);
+        assert!(elapsed < std::time::Duration::from_millis(200));
+        assert!(!done.load(std::sync::atomic::Ordering::SeqCst));
+        for _ in 0..100 {
+            if done.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("pause was not delivered");
     }
     #[test]
     fn mpris_integration() {

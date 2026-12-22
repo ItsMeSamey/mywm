@@ -350,10 +350,7 @@ impl Native {
             if state
                 .media_checked
                 .is_none_or(|last| last.elapsed() >= interval)
-                && state
-                    .media_jobs
-                    .try_send((String::new(), String::new()))
-                    .is_ok()
+                && state.media_refresh.try_send(()).is_ok()
             {
                 state.media_checked = Some(std::time::Instant::now());
             }

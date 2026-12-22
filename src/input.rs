@@ -2114,6 +2114,7 @@ impl MyWm {
         }
     }
     pub fn refresh_panel_controls(&self) {
+        let _ = self.media_refresh.try_send(());
         let _ = self.radio_refresh.try_send(());
         let output = self
             .space
@@ -2317,7 +2318,16 @@ impl MyWm {
                         2 => "Next",
                         _ => "PlayPause",
                     };
-                    let _ = self.media_jobs.try_send((m.bus.clone(), method.into()));
+                    if self
+                        .media_jobs
+                        .try_send((m.bus.clone(), method.into()))
+                        .is_ok()
+                        && method == "PlayPause"
+                    {
+                        if let Some(m) = self.media.as_mut() {
+                            m.playing = !m.playing;
+                        }
+                    }
                 }
             }
             9 => self.request_lock(),

@@ -69,6 +69,7 @@ pub struct MyWm {
     pub media_players: Vec<crate::media::Media>,
     pub media_selected: Option<String>,
     pub media_jobs: std::sync::mpsc::SyncSender<(String, String)>,
+    pub media_refresh: std::sync::mpsc::SyncSender<()>,
     pub panel_values: [Option<u8>; 3],
     pub panel_drag: Option<PanelDrag>,
     pub display_request: Option<smithay::output::Mode>,
@@ -398,17 +399,29 @@ impl MyWm {
                 }
             })
             .unwrap();
-        let (media_jobs, media_rx) = std::sync::mpsc::sync_channel::<(String, String)>(4);
+        let (media_jobs, media_rx) = std::sync::mpsc::sync_channel::<(String, String)>(32);
+        let (media_refresh, refresh_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (media_tx, media_results) = smithay::reexports::calloop::channel::channel();
-        std::thread::spawn(move || loop {
-            let Ok((bus, method)) = media_rx.recv() else {
-                break;
-            };
-            if !bus.is_empty() {
-                crate::media::action(&bus, &method);
+        let refresh = media_refresh.clone();
+        std::thread::spawn(move || {
+            let mut connection = zbus::blocking::Connection::session().ok();
+            while let Ok((bus, method)) = media_rx.recv() {
+                if connection.is_none() {
+                    connection = zbus::blocking::Connection::session().ok();
+                }
+                if let Some(c) = &connection {
+                    if crate::media::send_action(c, &bus, &method).is_err() {
+                        connection = None;
+                    }
+                }
+                let _ = refresh.try_send(());
             }
-            if media_tx.send(crate::media::players()).is_err() {
-                break;
+        });
+        std::thread::spawn(move || {
+            while refresh_rx.recv().is_ok() {
+                if media_tx.send(crate::media::players()).is_err() {
+                    break;
+                }
             }
         });
         event_loop
@@ -719,6 +732,7 @@ impl MyWm {
             media_players: vec![],
             media_selected: None,
             media_jobs,
+            media_refresh,
             panel_values: [None; 3],
             panel_drag: None,
             display_request: None,
