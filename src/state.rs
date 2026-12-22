@@ -584,6 +584,7 @@ impl MyWm {
                         break result;
                     }
                 };
+                jobs.complete(kind, job.revision);
                 let _ = control_tx.send((kind, result, read_only, job.revision));
             });
         }
