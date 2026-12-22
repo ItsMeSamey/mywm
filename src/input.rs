@@ -616,7 +616,7 @@ impl MyWm {
                         Some(0x62) => self.launch_app("brave"),
                         Some(0x65) => self.launch_app("dolphin"),
                         Some(0x76) => self.launch_app("mpv"),
-                        Some(0x6e) => self.launch_app("subl"),
+                        Some(0x6e) => self.launch_app("myted"),
                         Some(0x66) => self.toggle_fullscreen(),
                         Some(0x20) => self.toggle_float(),
                         Some(0xff09) => self.cycle_window(),
