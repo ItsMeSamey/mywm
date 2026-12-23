@@ -671,7 +671,7 @@ fn notification_activation_private_dbus() {
     let second=post(&pb,first,"Other sender");
     assert_ne!(first,second);
     let _:()=pb.call("CloseNotification",&(first,)).unwrap();
-    assert_eq!(service.active_count(),2);
+    assert_eq!(service.snapshot().active.len(),2);
     assert_eq!(service.snapshot().active[0].body,"actual body");
     service.activate(first.into(),||Some("first-capability".into()));
     let verify=|iter:&mut zbus::blocking::MessageIterator, connection:&Connection, id:u32, token:&str| {
@@ -693,5 +693,5 @@ fn notification_activation_private_dbus() {
     service.activate(second.into(),||Some("second-capability".into()));
     // If the first capability leaked via broadcast, B's first message is wrong.
     verify(&mut bsig,&b,second,"second-capability");
-    assert_eq!(service.active_count(),0);
+    assert_eq!(service.snapshot().active.len(),0);
 }
