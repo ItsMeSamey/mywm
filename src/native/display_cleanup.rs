@@ -32,7 +32,7 @@ mod tests {
     #[test]
     #[ignore = "requires explicitly provided MYWM_TEST_RENDER_NODE; no KMS modeset"]
     fn dpms_retired_gbm_targets_are_drained_without_touching_live_owner() -> Result<(),Box<dyn std::error::Error>> {
-        use smithay::{backend::{allocator::{Allocator, AsDmabuf, Fourcc, Modifier, gbm::{GbmAllocator,GbmBufferFlags,GbmDevice}}, drm::DrmDeviceFd, egl::{EGLContext,EGLDisplay}, renderer::{Bind,Renderer,gles::GlesRenderer}},utils::DeviceFd};
+        use smithay::{backend::{allocator::{Allocator, dmabuf::AsDmabuf, Fourcc, Modifier, gbm::{GbmAllocator,GbmBufferFlags,GbmDevice}}, drm::DrmDeviceFd, egl::{EGLContext,EGLDisplay}, renderer::{Bind,Renderer,gles::GlesRenderer}},utils::DeviceFd};
         let node=std::fs::canonicalize(std::env::var("MYWM_TEST_RENDER_NODE")?)?;
         let name=node.file_name().and_then(|n|n.to_str()).ok_or("invalid render node")?;
         if node.parent()!=Some(std::path::Path::new("/dev/dri"))
