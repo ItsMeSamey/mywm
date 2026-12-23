@@ -210,10 +210,10 @@ fn blur_gpu_matches_baseline() -> Result<(), Box<dyn std::error::Error>> {
 const SOURCE_STEP:usize=24;
 const CW:usize=24;
 const CH:usize=20;
-const GAUSS:[f64;10]=[.0160549133,.0436417791,.0923896470,.1523247763,.1955888843,.1955888843,.1523247763,.0923896470,.0436417791,.0160549133];
+const GAUSS:[f64;10]=[0.0160549133,0.0436417791,0.0923896470,0.1523247763,0.1955888843,0.1955888843,0.1523247763,0.0923896470,0.0436417791,0.0160549133];
 fn shader_points()->Vec<(f64,f64)>{
     let points:Vec<_>=include_str!("../backdrop_downsample.frag").lines().filter_map(|line|{
-        let tup=line.trim().strip_prefix("sum += sample_texel(vec2(")?.split_once("),phase)")?.0;
+        let tup=line.trim().strip_prefix("sum += sample_texel(vec2(")?.split_once("),phase)")?0.0;
         let (a,b)=tup.split_once(',')?;Some((a.parse().ok()?,b.parse().ok()?))
     }).collect();
     assert_eq!(points.len(),16);
@@ -271,7 +271,7 @@ fn spatial_r2_reduces_scrolling_text_grid_and_chroma_alias(){
     for kind in 0..5{
         let mut baseline_error=0.;let mut aa_error=0.;let mut max_aa=0f64;let mut samples=0;
         for frame in 0..9{
-            let shift=(frame as f64*.5,frame as f64*.75);
+            let shift=(frame as f64*0.5,frame as f64*0.75);
             // Rasterize the source first, so both shader models receive the
             // same actual pixels, including subpixel-translated glyph edges.
             let raster:Vec<_>=(0..rh).flat_map(|y|(0..rw).map(move|x|
@@ -289,12 +289,12 @@ fn spatial_r2_reduces_scrolling_text_grid_and_chroma_alias(){
                 for py in 0..SOURCE_STEP{for px in 0..SOURCE_STEP{
                     let v=raster[(sy+py+1)*rw+sx+px+1];for n in 0..3{exact[i][n]+=v[n]/denom;}
                 }}
-                baseline[i]=sample(sx as f64+SOURCE_STEP as f64*.5-.5,sy as f64+SOURCE_STEP as f64*.5-.5);
+                baseline[i]=sample(sx as f64+SOURCE_STEP as f64*0.5-0.5,sy as f64+SOURCE_STEP as f64*0.5-0.5);
                 let (px,py)=(x as f64,y as f64);
-                let phase=(frac(px*.754877666+py*.569840296),frac(px*.438579+py*.321979));
+                let phase=(frac(px*0.754877666+py*0.569840296),frac(px*0.438579+py*0.321979));
                 for &(u,v) in &points{
-                    let sx=sx as f64+SOURCE_STEP as f64*frac(u+phase.0)-.5;
-                    let sy=sy as f64+SOURCE_STEP as f64*frac(v+phase.1)-.5;
+                    let sx=sx as f64+SOURCE_STEP as f64*frac(u+phase.0)-0.5;
+                    let sy=sy as f64+SOURCE_STEP as f64*frac(v+phase.1)-0.5;
                     let value=sample(sx.clamp(0.,(CW*SOURCE_STEP-1)as f64),sy.clamp(0.,(CH*SOURCE_STEP-1)as f64));
                     for n in 0..3{aa[i][n]+=value[n]/16.;}
                 }
@@ -312,7 +312,180 @@ fn spatial_r2_reduces_scrolling_text_grid_and_chroma_alias(){
             }}
         }
         let old=(baseline_error/samples as f64).sqrt();let new=(aa_error/samples as f64).sqrt();
-        eprintln!("SPATIAL_BLUR_MODEL pattern={kind} rms {old:.3}->{new:.3}, max {max_aa:.3}");
+        eprintln!("SPATIAL_BLUR_MODEL pattern={kind} rms {old:0.3}->{new:0.3}, max {max_aa:0.3}");
         assert!(new < old*0.2 && new<4.0 && max_aa<12.0,"kind {kind}: {old}->{new}, max {max_aa}");
     }
+}
+
+fn draw_spatial_scene(
+    renderer:&mut GlesRenderer, source:&GlesTexture,target:&mut GlesTexture,
+    crop:Rectangle<f64,smithay::utils::Buffer>,transform:Transform,
+    sampling:Option<&GlesTexProgram>,
+)->Result<(),smithay::backend::renderer::gles::GlesError>{
+    use smithay::backend::renderer::{Frame,Renderer};
+    let size=target.size();
+    let dst=Rectangle::from_size((size.w,size.h).into());
+    let mut target=renderer.bind(target)?;
+    let mut frame=renderer.render(&mut target,(size.w,size.h).into(),Transform::Normal)?;
+    frame.clear([0.045,0.055,0.08,1.].into(),&[dst])?;
+    if let Some(program)=sampling{
+        frame.override_default_region_sampling_program(program.clone());
+    }
+    frame.render_texture_from_to(source,crop,dst,&[dst],&[],transform,1.,None,&[])?;
+    let _=frame.finish()?;
+    Ok(())
+}
+fn finish_spatial(
+    renderer:&mut GlesRenderer,source:&GlesTexture,target:&mut GlesTexture,
+    finish:&GlesTexProgram,lock_mode:f32,
+)->Result<(),smithay::backend::renderer::gles::GlesError>{
+    use smithay::backend::renderer::{Frame,Renderer};
+    let size=target.size();let src=source.size();
+    let dst=Rectangle::from_size((size.w,size.h).into());
+    let crop=Rectangle::new((0.5,0.5).into(),((src.w-1)as f64,(src.h-1)as f64).into());
+    let mut target=renderer.bind(target)?;
+    let mut frame=renderer.render(&mut target,(size.w,size.h).into(),Transform::Normal)?;
+    frame.render_texture_from_to(source,crop,dst,&[dst],&[dst],Transform::Normal,1.,
+        Some(finish),&[Uniform::new("lock_mode",lock_mode)])?;
+    let _=frame.finish()?;
+    Ok(())
+}
+fn rgba_error(expected:&[u8],actual:&[u8])->(f64,u8){
+    assert_eq!(expected.len(),actual.len());
+    let mut sum=0.;let mut max=0;let mut n=0;
+    for (a,b) in expected.chunks_exact(4).zip(actual.chunks_exact(4)){
+        assert_eq!(a[3],b[3]);
+        for c in 0..3{let e=a[c].abs_diff(b[c]);sum+=f64::from(e).powi(2);max=max.max(e);n+=1;}
+    }
+    ((sum/n as f64).sqrt(),max)
+}
+
+#[test]
+#[ignore = "requires private idle-safe MYWM_TEST_RENDER_NODE; no live KMS or desktop"]
+fn spatial_blur_gpu_roi_and_cost()->Result<(),Box<dyn std::error::Error>>{
+    let fd:std::os::fd::OwnedFd=std::fs::File::options().read(true).write(true)
+        .open(std::env::var("MYWM_TEST_RENDER_NODE")?)?.into();
+    let device=GbmDevice::new(DrmDeviceFd::new(DeviceFd::from(fd)))?;
+    let display=unsafe{EGLDisplay::new(device.clone())?};
+    let mut renderer=unsafe{GlesRenderer::new(EGLContext::new(&display)?)?};
+    let sampling=Blur::compile_scene_antialias(&mut renderer).ok_or("spatial shader unsupported")?;
+    let mut blur=Blur::new(&mut renderer)?;
+    let finish=renderer.compile_custom_texture_shader(include_str!("../lock_finish.frag"),
+        &[UniformName::new("lock_mode",UniformType::_1f)])?;
+
+    // Poison crop exterior. A valid filter must never expose neighboring
+    // atlas texels, nor change the existing premultiplied compositing rules.
+    let (sw,sh)=(96,120);let (cx,cy,cw,ch)=(24,24,48,72);
+    let mut data=vec![0u8;sw*sh*4];
+    for y in 0..sh{for x in 0..sw{
+        let px=if (cx..cx+cw).contains(&x)&&(cy..cy+ch).contains(&y){[40,60,80,128]}else{[255,0,255,255]};
+        data[(y*sw+x)*4..(y*sw+x+1)*4].copy_from_slice(&px);
+    }}
+    let source=renderer.import_memory(&data,Fourcc::Abgr8888,(sw as i32,sh as i32).into(),false)?;
+    let crop=Rectangle::new((cx as f64,cy as f64).into(),(cw as f64,ch as f64).into());
+    for ratio in [1,4,24]{for transform in [Transform::Normal,Transform::_90,Transform::Flipped]{
+        let size=if transform==Transform::_90{(ch/ratio,cw/ratio)}else{(cw/ratio,ch/ratio)};
+        let mut dest:GlesTexture=renderer.create_buffer(Fourcc::Abgr8888,(size.0 as i32,size.1 as i32).into())?;
+        draw_spatial_scene(&mut renderer,&source,&mut dest,crop,transform,Some(&sampling))?;
+        let actual=bytes(&mut renderer,&mut dest);
+        // RGB premultiplied source + background*(1-alpha), alpha remains opaque.
+        let expected=[46u8,67,90,255];
+        for px in actual.chunks_exact(4){
+            assert!(px.iter().zip(expected).all(|(a,b)|a.abs_diff(b)<=2),
+                "crop/alpha/transform bleed {ratio} {transform:?}: {px:?}");
+        }
+    }}
+    drop(source);
+    eprintln!("SPATIAL_GPU_CROP_ALPHA_ROTATION_PASS");
+
+    // Exact per-footprint box reduction, followed by the production Gaussian
+    // and finish/dither shaders, is the reference for moving source content.
+    let (w,h)=(CW,CH);
+    let (sw,sh)=(w*SOURCE_STEP+48,h*SOURCE_STEP+48);
+    let crop=Rectangle::new((24.,24.).into(),((w*SOURCE_STEP)as f64,(h*SOURCE_STEP)as f64).into());
+    let mut scene:GlesTexture=renderer.create_buffer(Fourcc::Abgr8888,(w as i32,h as i32).into())?;
+    let mut output:GlesTexture=renderer.create_buffer(Fourcc::Abgr8888,((w*4)as i32,(h*4)as i32).into())?;
+    for kind in 0..5{
+        let mut old_sum=0.;let mut new_sum=0.;let mut max_new=0u8;
+        for phase in 0..5{
+            let shift=(phase as f64*0.5,phase as f64*0.75);
+            let mut rgba=vec![0u8;sw*sh*4];
+            let mut area=vec![0u32;w*h*3];
+            for y in 0..sh{for x in 0..sw{
+                let inside=(24..sw-24).contains(&x)&&(24..sh-24).contains(&y);
+                let pixel=if inside{
+                    let color=shifted_pattern(kind,(x-24)as f64,(y-24)as f64,shift);
+                    let color=color.map(|v|(v*255.).round()as u8);
+                    let i=((y-24)/SOURCE_STEP*w+(x-24)/SOURCE_STEP)*3;
+                    for n in 0..3{area[i+n]+=u32::from(color[n]);}
+                    [color[0],color[1],color[2],255]
+                }else{[255,0,255,255]};
+                rgba[(y*sw+x)*4..(y*sw+x+1)*4].copy_from_slice(&pixel);
+            }}
+            let denom=(SOURCE_STEP*SOURCE_STEP)as u32;let mut exact=Vec::with_capacity(w*h*4);
+            for c in area.chunks_exact(3){exact.extend(c.iter().map(|v|((v+denom/2)/denom)as u8));exact.push(255);}
+            let source=renderer.import_memory(&rgba,Fourcc::Abgr8888,(sw as i32,sh as i32).into(),false)?;
+            let reference=renderer.import_memory(&exact,Fourcc::Abgr8888,(w as i32,h as i32).into(),false)?;
+            let filtered=blur.filter(&mut renderer,&reference)?;
+            finish_spatial(&mut renderer,&filtered,&mut output,&finish,0.)?;
+            let expected=bytes(&mut renderer,&mut output);drop(filtered);drop(reference);
+            let mut results=[(0.,0);2];
+            for (variant,shader) in [None,Some(&sampling)].into_iter().enumerate(){
+                draw_spatial_scene(&mut renderer,&source,&mut scene,crop,Transform::Normal,shader)?;
+                let filtered=blur.filter(&mut renderer,&scene)?;
+                finish_spatial(&mut renderer,&filtered,&mut output,&finish,0.)?;
+                results[variant]=rgba_error(&expected,&bytes(&mut renderer,&mut output));
+            }
+            old_sum+=results[0].0;new_sum+=results[1].0;max_new=max_new.max(results[1].1);
+        }
+        let old=old_sum/5.;let new=new_sum/5.;
+        eprintln!("SPATIAL_GPU_MOVING pattern={kind} final rgba RMS {old:.3}->{new:.3}, max {max_new}");
+        assert!(new<old*0.3+0.5&&new<3.0,"pattern {kind}: {old}->{new}");
+    }
+    drop(scene);drop(output);
+
+    // Fully offscreen 4K frame composite, same buffers and finish pass on both
+    // variants, alternating sample order; no KMS modeset or user session.
+    let (ow,oh)=(3840,2160);let extra=24;
+    let mut pixels=vec![0u8;(ow+extra)*oh*4];
+    for y in 0..oh{for x in 0..ow+extra{
+        let c=pattern(4,x as i32,y as i32);
+        pixels[(y*(ow+extra)+x)*4..(y*(ow+extra)+x+1)*4]
+            .copy_from_slice(&[(c[0]*255.)as u8,(c[1]*255.)as u8,(c[2]*255.)as u8,255]);
+    }}
+    let source=renderer.import_memory(&pixels,Fourcc::Abgr8888,((ow+extra)as i32,oh as i32).into(),false)?;
+    drop(pixels);
+    let (bw,bh)=backdrop_size(ow as i32,oh as i32);
+    let mut small:GlesTexture=renderer.create_buffer(Fourcc::Abgr8888,(bw*2,bh*2).into())?;
+    let mut target:GlesTexture=renderer.create_buffer(Fourcc::Abgr8888,(ow as i32,oh as i32).into())?;
+    let mut times:[Vec<f64>;2]=Default::default();let mut coarse:[Vec<f64>;2]=Default::default();
+    let mut filter_id=None;
+    for frame in 0..128{
+        for variant in [frame%2,1-frame%2]{
+            let crop=Rectangle::new((((frame%extra)as f64),0.).into(),(ow as f64,oh as f64).into());
+            renderer.with_context(|g|unsafe{g.Finish()})?;
+            let start=std::time::Instant::now();
+            draw_spatial_scene(&mut renderer,&source,&mut small,crop,Transform::Normal,
+                (variant==1).then_some(&sampling))?;
+            let filtered=blur.filter(&mut renderer,&small)?;
+            if let Some(id)=filter_id{assert_eq!(filtered.tex_id(),id,"output texture failed reuse");}
+            filter_id=Some(filtered.tex_id());
+            renderer.with_context(|g|unsafe{g.Finish()})?;
+            let coarse_done=start.elapsed();
+            finish_spatial(&mut renderer,&filtered,&mut target,&finish,0.)?;
+            renderer.with_context(|g|unsafe{g.Finish()})?;
+            let done=start.elapsed();
+            if frame>=8{coarse[variant].push(coarse_done.as_secs_f64()*1000.);times[variant].push(done.as_secs_f64()*1000.);}
+        }
+    }
+    let percentile=|v:&mut Vec<f64>,p:usize|{v.sort_by(f64::total_cmp);v[(v.len()-1)*p/100]};
+    for variant in 0..2{
+        eprintln!("SPATIAL_GPU_4K variant={variant} coarse p95/p99 {:.3}/{:.3}ms full composite p95/p99 {:.3}/{:.3}ms",
+            percentile(&mut coarse[variant],95),percentile(&mut coarse[variant],99),
+            percentile(&mut times[variant],95),percentile(&mut times[variant],99));
+    }
+    let classes=smithay::backend::resource_stats::snapshot();
+    eprintln!("SPATIAL_GPU_LOGICAL_STORAGE bytes={} handles={} coarse={}x{} result={}x{} (driver physical VRAM separate)",
+        classes.iter().map(|r|r.bytes).sum::<u64>(),classes.iter().map(|r|r.live).sum::<u64>(),bw*2,bh*2,bw,bh);
+    Ok(())
 }
