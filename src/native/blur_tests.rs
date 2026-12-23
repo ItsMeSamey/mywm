@@ -398,6 +398,33 @@ fn spatial_blur_gpu_roi_and_cost()->Result<(),Box<dyn std::error::Error>>{
     drop(source);
     eprintln!("SPATIAL_GPU_CROP_ALPHA_ROTATION_PASS");
 
+    // Four distinguishable quadrants with an aligned crop: at exact 4:1
+    // the old center fetch and true 2x2 bilinear box agree inside each
+    // region. Rotated/mirrored culling must preserve those actual pixels.
+    let mut oriented=vec![0u8;96*120*4];
+    for y in 0..120{for x in 0..96{
+        let color=if (24..72).contains(&x)&&(24..96).contains(&y){
+            match (x<48,y<60){(true,true)=>[25,40,230,255],(false,true)=>[220,40,25,255],
+                (true,false)=>[25,220,40,255],_=>[220,200,25,255]}
+        }else{[255,0,255,255]};
+        oriented[(y*96+x)*4..(y*96+x+1)*4].copy_from_slice(&color);
+    }}
+    let source=renderer.import_memory(&oriented,Fourcc::Abgr8888,(96,120).into(),false)?;
+    for transform in [Transform::Normal,Transform::_90,Transform::_180,Transform::Flipped270]{
+        let size=if matches!(transform,Transform::_90|Transform::Flipped270){(18,12)}else{(12,18)};
+        let mut target:GlesTexture=renderer.create_buffer(Fourcc::Abgr8888,size.into())?;
+        draw_spatial_scene(&mut renderer,&source,&mut target,crop,transform,None)?;
+        let expected=bytes(&mut renderer,&mut target);
+        draw_spatial_scene(&mut renderer,&source,&mut target,crop,transform,Some(&sampling))?;
+        let actual=bytes(&mut renderer,&mut target);
+        let (rms,max)=rgba_error(&expected,&actual);
+        assert!(max<=2,"oriented crop {transform:?}: RMS {rms}, max {max}");
+        let unique:std::collections::HashSet<_>=actual.chunks_exact(4).collect();
+        assert!(unique.len()>=4,"orientation fixture did not exercise four colors");
+    }
+    drop(source);
+    eprintln!("SPATIAL_GPU_ORIENTED_CROP_PIXEL_PARITY_PASS");
+
     // Exact per-footprint box reduction, followed by the production Gaussian
     // and finish/dither shaders, is the reference for moving source content.
     let (w,h)=(CW,CH);
@@ -460,22 +487,38 @@ fn spatial_blur_gpu_roi_and_cost()->Result<(),Box<dyn std::error::Error>>{
     let mut target:GlesTexture=renderer.create_buffer(Fourcc::Abgr8888,(ow as i32,oh as i32).into())?;
     let mut times:[Vec<f64>;2]=Default::default();let mut coarse:[Vec<f64>;2]=Default::default();
     let mut filter_id=None;
-    for frame in 0..128{
-        for variant in [frame%2,1-frame%2]{
-            let crop=Rectangle::new((((frame%extra)as f64),0.).into(),(ow as f64,oh as f64).into());
-            renderer.with_context(|g|unsafe{g.Finish()})?;
-            let start=std::time::Instant::now();
-            draw_spatial_scene(&mut renderer,&source,&mut small,crop,Transform::Normal,
-                (variant==1).then_some(&sampling))?;
-            let filtered=blur.filter(&mut renderer,&small)?;
-            if let Some(id)=filter_id{assert_eq!(filtered.tex_id(),id,"output texture failed reuse");}
-            filter_id=Some(filtered.tex_id());
-            renderer.with_context(|g|unsafe{g.Finish()})?;
-            let coarse_done=start.elapsed();
-            finish_spatial(&mut renderer,&filtered,&mut target,&finish,0.)?;
-            renderer.with_context(|g|unsafe{g.Finish()})?;
-            let done=start.elapsed();
-            if frame>=8{coarse[variant].push(coarse_done.as_secs_f64()*1000.);times[variant].push(done.as_secs_f64()*1000.);}
+    let memory=||{
+        let classes=smithay::backend::resource_stats::snapshot();
+        (classes.iter().map(|r|r.bytes).sum::<u64>(),classes.iter().map(|r|r.live).sum::<u64>(),
+         classes.iter().map(|r|r.allocations).sum::<u64>())
+    };
+    let mut stable_memory=None;
+    for full in [false,true]{
+        let frames=if full{128}else{72};
+        for frame in 0..frames{
+            for variant in [frame%2,1-frame%2]{
+                let crop=Rectangle::new(((frame%extra)as f64,0.).into(),(ow as f64,oh as f64).into());
+                renderer.with_context(|g|unsafe{g.Finish()})?;
+                let start=std::time::Instant::now();
+                draw_spatial_scene(&mut renderer,&source,&mut small,crop,Transform::Normal,
+                    (variant==1).then_some(&sampling))?;
+                let filtered=blur.filter(&mut renderer,&small)?;
+                if let Some(id)=filter_id{assert_eq!(filtered.tex_id(),id,"output texture failed reuse");}
+                filter_id=Some(filtered.tex_id());
+                if full{finish_spatial(&mut renderer,&filtered,&mut target,&finish,0.)?;}
+                renderer.with_context(|g|unsafe{g.Finish()})?;
+                let elapsed=start.elapsed().as_secs_f64()*1000.;
+                drop(filtered);
+                if frame>=8{
+                    let value=memory();
+                    if let Some(before)=stable_memory {
+                        // No allocations or capacity growth in either path
+                        // once the same production-sized targets are warm.
+                        assert_eq!(value,before,"variant {variant} added texture storage/churn");
+                    }else{stable_memory=Some(value);}
+                    if full{times[variant].push(elapsed);}else{coarse[variant].push(elapsed);}
+                }
+            }
         }
     }
     let percentile=|v:&mut Vec<f64>,p:usize|{v.sort_by(f64::total_cmp);v[(v.len()-1)*p/100]};
@@ -484,8 +527,8 @@ fn spatial_blur_gpu_roi_and_cost()->Result<(),Box<dyn std::error::Error>>{
             percentile(&mut coarse[variant],95),percentile(&mut coarse[variant],99),
             percentile(&mut times[variant],95),percentile(&mut times[variant],99));
     }
-    let classes=smithay::backend::resource_stats::snapshot();
-    eprintln!("SPATIAL_GPU_LOGICAL_STORAGE bytes={} handles={} coarse={}x{} result={}x{} (driver physical VRAM separate)",
-        classes.iter().map(|r|r.bytes).sum::<u64>(),classes.iter().map(|r|r.live).sum::<u64>(),bw*2,bh*2,bw,bh);
+    let (bytes,handles,allocations)=stable_memory.unwrap();
+    eprintln!("SPATIAL_GPU_LOGICAL_STORAGE stable both variants bytes={bytes} handles={handles} allocations={allocations} coarse={}x{} result={}x{} (driver physical VRAM separate)",
+        bw*2,bh*2,bw,bh);
     Ok(())
 }
