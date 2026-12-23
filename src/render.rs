@@ -225,6 +225,26 @@ pub(crate) mod cache_tests {
     }
 
     #[test]
+    fn clipboard_region_cache_hit_never_allocates() {
+        let key=ClipboardRegionKey{generation:123,image_present:false,raster:1,height:90};
+        let pix=||tiny_skia::Pixmap::new(1,1).unwrap();
+        drop(clipboard_region(key,pix));
+        let hit=count_allocations(||for _ in 0..100 {
+            drop(black_box(clipboard_region(black_box(key),||panic!("redraw on hit"))));
+        });
+        assert_eq!(hit,[0;3]);
+        let old=count_allocations(||drop(black_box((vec![(black_box(key.generation).to_string(),String::new())],key.image_present,key.raster,key.height))));
+        assert!(old[0]>=2 && old[2]>=2,"{old:?}");
+        for miss in [ClipboardRegionKey{generation:124,..key},ClipboardRegionKey{image_present:true,..key},ClipboardRegionKey{raster:2,..key},ClipboardRegionKey{height:91,..key}] {
+            drop(clipboard_region(key,pix));let mut draws=0;
+            drop(clipboard_region(miss,||{draws+=1;pix()}));assert_eq!(draws,1);
+            drop(clipboard_region(miss,||panic!("redraw on updated hit")));
+        }
+        REGIONS.with(|c|c.borrow_mut()[4]=None);
+        eprintln!("clipboard cache hit={hit:?}; previous={old:?}");
+    }
+
+    #[test]
     fn launcher_cache_hit_keeps_shared_cells_without_allocating() {
         let key = ("Launch terminal".to_owned(), 1, 2, 3, 4, 5);
         let cells: LauncherCells = vec![MemoryRenderBuffer::from_slice(
@@ -696,15 +716,9 @@ pub fn overlays(
                 .filter(|(_, image)| *image)
                 .and_then(|(bytes, _)| preview(bytes));
             let img = slot.as_ref().and_then(|s| s.get()).and_then(|v| v.as_ref());
-            let clip = region(
-                4,
-                (
-                    vec![(state.clipboard_generation.to_string(), String::new())],
-                    img.is_some(),
-                    raster,
-                    mywm::ui::CLIP_HEIGHT,
-                ),
-                |_| {
+            let clip = clipboard_region(
+                ClipboardRegionKey{generation:state.clipboard_generation,image_present:img.is_some(),raster,height:mywm::ui::CLIP_HEIGHT},
+                || {
                     let label = state
                         .clipboard
                         .current
@@ -1755,8 +1769,10 @@ type RegionKey = (Vec<(String, String)>, bool, u32, u32);
 #[derive(Clone,Copy,PartialEq,Eq)]
 struct HistoryMeta { notifications:bool, expanded:bool, raster:u32, height:u32, width:u32, offset:usize, top:usize, total:usize, revision:u64 }
 struct HistoryRegionKey { meta:HistoryMeta, query:String, rows:Vec<(String,String)>, ready:Vec<bool> }
-enum CachedRegionKey { Generic(RegionKey), History(HistoryRegionKey) }
-impl CachedRegionKey { fn raster(&self)->u32 { match self { Self::Generic(k)=>k.2,Self::History(k)=>k.meta.raster } } }
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct ClipboardRegionKey {generation:u64,image_present:bool,raster:u32,height:u32}
+enum CachedRegionKey { Generic(RegionKey), History(HistoryRegionKey), Clipboard(ClipboardRegionKey) }
+impl CachedRegionKey { fn raster(&self)->u32 { match self { Self::Generic(k)=>k.2,Self::History(k)=>k.meta.raster,Self::Clipboard(k)=>k.raster } } }
 type HistoryRow=(u64,String,String,bool);
 fn history_region_matches(key:&HistoryRegionKey,meta:HistoryMeta,query:&str,rows:&[HistoryRow],mut ready:impl FnMut(u64)->bool)->bool {
     key.meta==meta && key.query.as_str()==query && key.rows.len()==rows.len() && key.ready.len()==rows.len()
@@ -1777,29 +1793,25 @@ fn history_region(index:usize,meta:HistoryMeta,query:&str,rows:&[HistoryRow],mut
     })
 }
 thread_local! {static REGIONS:std::cell::RefCell<[Option<(CachedRegionKey,MemoryRenderBuffer)>;5]>=Default::default();}
-fn region(
-    index: usize,
-    key: RegionKey,
-    draw: impl FnOnce(&RegionKey) -> tiny_skia::Pixmap,
-) -> MemoryRenderBuffer {
-    REGIONS.with(|c| {
-        let mut slots = c.borrow_mut();
-        if let Some((CachedRegionKey::Generic(prev), b)) = &slots[index] {
-            if *prev == key {
-                return b.clone();
-            }
-        }
-        let buf = update_pixels(
-            slots[index]
-                .take()
-                .filter(|(prev, _)| prev.raster() == key.2)
-                .map(|(_, b)| b),
-            draw(&key),
-            key.2,
-        );
-        slots[index] = Some((CachedRegionKey::Generic(key), buf.clone()));
-        buf
+fn cached_region<K>(index:usize,raster:u32,mut input:K,
+    hit:impl FnOnce(&CachedRegionKey,&mut K)->bool,
+    build:impl FnOnce(K)->(CachedRegionKey,tiny_skia::Pixmap))->MemoryRenderBuffer {
+    REGIONS.with(|c|{
+        let mut slots=c.borrow_mut();
+        if let Some((old,b))=&slots[index]{if hit(old,&mut input){return b.clone();}}
+        let (key,pix)=build(input);
+        let b=update_pixels(slots[index].take().filter(|(old,_)|old.raster()==raster).map(|(_,b)|b),pix,raster);
+        slots[index]=Some((key,b.clone()));b
     })
+}
+fn region(index:usize,key:RegionKey,draw:impl FnOnce(&RegionKey)->tiny_skia::Pixmap)->MemoryRenderBuffer {
+    cached_region(index,key.2,key,|old,new|matches!(old,CachedRegionKey::Generic(prev) if prev==&*new),|key|{
+        let pix=draw(&key);(CachedRegionKey::Generic(key),pix)
+    })
+}
+fn clipboard_region(key:ClipboardRegionKey,draw:impl FnOnce()->tiny_skia::Pixmap)->MemoryRenderBuffer {
+    cached_region(4,key.raster,key,|old,new|matches!(old,CachedRegionKey::Clipboard(prev) if *prev==*new),
+        |key|(CachedRegionKey::Clipboard(key),draw()))
 }
 
 // Weak references let clipboard eviction release the original PNG immediately.
