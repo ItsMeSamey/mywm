@@ -88,6 +88,7 @@ pub fn init_winit(
                         Some(Scale::Fractional(scale_factor)),
                         None,
                     );
+                    state.reconfigure_lock_surface(&output);
                     for window in state.space.elements() {
                         if let Some(toplevel) = window.toplevel() {
                             state.update_surface_scale(toplevel.wl_surface());
@@ -106,6 +107,7 @@ pub fn init_winit(
                                 Some(Scale::Fractional(scale)),
                                 None,
                             );
+                            state.reconfigure_lock_surface(&output);
                             state.frozen = None;
                             state.selecting = false;
                             for w in state.space.elements() {

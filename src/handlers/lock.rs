@@ -129,6 +129,7 @@ impl SessionLockHandler for MyWm {
             &mut self.internal_lock,&mut self.lock_allow_snapshot){return}
         self.lock_confirmation=None;
         self.lock_surface=None;
+        self.lock_surface_output=None;
         self.lock_pointer=self.seat.get_pointer().unwrap().current_location();
         self.auth_pending=false;
         self.auth_failed=false;
@@ -150,6 +151,7 @@ impl SessionLockHandler for MyWm {
         self.lock_allow_snapshot=false;
         self.locked = false;
         self.lock_surface = None;
+        self.lock_surface_output = None;
         self.lock_confirmation = None;
         self.restore_lock_focus();
         self.last_activity = std::time::Instant::now();
@@ -158,19 +160,44 @@ impl SessionLockHandler for MyWm {
         if !self.locked || self.internal_lock {
             return;
         }
-        if let Some(size) = smithay::output::Output::from_resource(&output)
-            .and_then(|o| self.space.output_geometry(&o))
-            .map(|r| r.size)
-        {
-            surface.with_pending_state(|s| s.size = Some((size.w as u32, size.h as u32).into()));
-            surface.send_configure();
-            self.lock_surface = Some(surface);
-        }
+        let Some(output)=smithay::output::Output::from_resource(&output) else{return;};
+        if self.space.output_geometry(&output).is_none(){return}
+        self.lock_surface=Some(surface);
+        self.lock_surface_output=Some(output.clone());
+        self.reconfigure_lock_surface(&output);
     }
 }
 smithay::delegate_session_lock!(MyWm);
 
+/// ext-session-lock requires a real nonzero logical output size. A
+/// temporarily invalid mode cannot be converted into a huge unsigned configure.
+fn lock_configure_size(w:i32,h:i32)->Option<(u32,u32)>{
+    if w<=0 || h<=0{return None}
+    Some((u32::try_from(w).ok()?,u32::try_from(h).ok()?))
+}
+#[test]
+fn external_lock_configure_uses_exact_positive_logical_size(){
+    for (w,h) in [(1,1),(1,32768),(32768,1),(24,16),(7680,4320),(i32::MAX,1)]{
+        assert_eq!(lock_configure_size(w,h),Some((w as u32,h as u32)));
+    }
+    for (w,h) in [(0,1),(1,0),(-1,480),(640,-1),(i32::MIN,i32::MAX)]{
+        assert_eq!(lock_configure_size(w,h),None);
+    }
+}
+
 impl MyWm {
+    /// Reconfigure only the accepted external lock surface attached to the
+    /// changed output. Smithay compares against the previous pending/acked
+    /// state, so identical size notifications do not enqueue configure serials.
+    pub(crate) fn reconfigure_lock_surface(&self, output:&smithay::output::Output){
+        if !self.locked || self.internal_lock || self.lock_surface_output.as_ref()!=Some(output){return}
+        let Some(surface)=self.lock_surface.as_ref().filter(|s|s.alive())else{return;};
+        let Some(rect)=self.space.output_geometry(output)else{return;};
+        let Some(size)=lock_configure_size(rect.size.w,rect.size.h)else{return;};
+        self.update_surface_scale(surface.wl_surface());
+        surface.with_pending_state(|s|s.size=Some(size.into()));
+        surface.send_configure();
+    }
     fn clear_lock_client_focus(&mut self){
         let serial=SERIAL_COUNTER.next_serial();
         if let Some(pointer)=self.seat.get_pointer(){
@@ -197,6 +224,7 @@ impl MyWm {
     pub(crate) fn lock_surface_retired(&mut self,surface:&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface){
         if self.lock_surface.as_ref().is_some_and(|s|s.wl_surface()==surface){
             self.lock_surface=None;
+            self.lock_surface_output=None;
             if self.locked{self.clear_lock_client_focus();}
         }
     }

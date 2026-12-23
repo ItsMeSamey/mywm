@@ -840,6 +840,7 @@ impl Native {
                 changed = true;
             }
             if changed {
+                state.reconfigure_lock_surface(&self.output);
                 state.retile();
                 self.last_desktop_valid = false;
                 self.last_desktop.clear();
