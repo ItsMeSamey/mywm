@@ -192,6 +192,7 @@ pub struct MyWm {
     pub output_manager_state: OutputManagerState,
     pub seat_state: SeatState<MyWm>,
     pub data_device_state: DataDeviceState,
+    pub primary_selection_state: smithay::wayland::selection::primary_selection::PrimarySelectionState,
     pub data_control_state: smithay::wayland::selection::wlr_data_control::DataControlState,
     pub popups: PopupManager,
     pub(crate) active_popup_grab: Option<smithay::desktop::PopupGrab<MyWm>>,
@@ -253,6 +254,8 @@ impl MyWm {
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&dh);
+        // Standard focused selection, independent from clipboard history.
+        let primary_selection_state = smithay::wayland::selection::primary_selection::PrimarySelectionState::new::<Self>(&dh);
         let test_control = std::env::args().any(|a| a == "--test-data-control")
             && !std::env::args().any(|a| a == "--native");
         let data_control_state =
@@ -886,6 +889,7 @@ impl MyWm {
             output_manager_state,
             seat_state,
             data_device_state,
+            primary_selection_state,
             data_control_state,
             popups,
             active_popup_grab: None,

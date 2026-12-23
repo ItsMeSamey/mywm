@@ -64,7 +64,11 @@ impl SeatHandler for MyWm {
         } else {
             focused.and_then(|s| dh.get_client(s.id()).ok())
         };
-        set_data_device_focus(dh, seat, client);
+        set_data_device_focus(dh, seat, client.clone());
+        // Primary selection is only offered to the focused, unlocked
+        // desktop client. Never expose it to the lock surface or data
+        // control clients that don't have an ordinary keyboard focus.
+        smithay::wayland::selection::primary_selection::set_primary_focus(dh, seat, client);
     }
 }
 
@@ -175,6 +179,15 @@ impl ClientDndGrabHandler for MyWm {
 impl ServerDndGrabHandler for MyWm {}
 
 delegate_data_device!(MyWm);
+
+impl smithay::wayland::selection::primary_selection::PrimarySelectionHandler for MyWm {
+    fn primary_selection_state(
+        &self,
+    ) -> &smithay::wayland::selection::primary_selection::PrimarySelectionState {
+        &self.primary_selection_state
+    }
+}
+smithay::delegate_primary_selection!(MyWm);
 
 //
 // Wl Output & Xdg Output

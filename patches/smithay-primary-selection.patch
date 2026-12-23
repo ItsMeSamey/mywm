@@ -1,0 +1,303 @@
+--- a/src/wayland/selection/seat_data.rs
++++ b/src/wayland/selection/seat_data.rs
+@@ -1,6 +1,6 @@
+ use wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::EVT_PRIMARY_SELECTION_SINCE;
+ use wayland_server::protocol::wl_data_device::WlDataDevice;
+-use wayland_server::{Client, DisplayHandle, Resource};
++use wayland_server::{backend::ClientId, Client, DisplayHandle, Resource};
+ 
+ use crate::utils::IsAlive;
+ 
+@@ -17,6 +17,10 @@
+     clipboard_selection_focus: Option<Client>,
+     primary_selection: Option<OfferReplySource<U>>,
+     primary_selection_focus: Option<Client>,
++    // A primary offer is valid only for the exact focus and selection
++    // generation in which it was issued. Previously focused clients
++    // must not be able to reuse an old offer after refocus or lock.
++    primary_selection_epoch: u64,
+ }
+ 
+ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
+@@ -84,11 +88,58 @@
+         D: SelectionHandler<SelectionUserData = U> + 'static,
+     {
+         if self.primary_selection_focus != new_focus {
++            self.primary_selection_epoch = self.primary_selection_epoch.wrapping_add(1);
++            if let Some(old) = self.primary_selection_focus.as_ref() {
++                // Primary-selection-v1 requires an explicit null offer
++                // for the previously focused client on keyboard leave.
++                for device in &self.known_devices {
++                    if matches!(device, SelectionDevice::Primary(_))
++                        && dh.get_client(device.id()).ok().as_ref() == Some(old)
++                    {
++                        device.unset_primary_selection();
++                    }
++                }
++            }
+             self.primary_selection_focus = new_focus;
+             self.send_selection::<D>(dh, SelectionTarget::Primary, None, false)
+         }
+     }
+ 
++    pub(crate) fn primary_focused(&self, client: &Client) -> bool {
++        self.primary_selection_focus.as_ref() == Some(client)
++    }
++
++    pub(crate) fn primary_offer_valid(&self, client: &ClientId, epoch: u64) -> bool {
++        self.primary_selection_epoch == epoch
++            && self
++                .primary_selection_focus
++                .as_ref()
++                .is_some_and(|c| &c.id() == client)
++            && self.primary_selection.as_ref().is_some_and(|s| match s {
++                OfferReplySource::Client(source) => source.alive(),
++                OfferReplySource::Compositor(_) => true,
++            })
++    }
++
++    pub(crate) fn primary_source_destroyed<D>(
++        &mut self,
++        dh: &DisplayHandle,
++        resource: &wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
++    ) where
++        D: SelectionHandler<SelectionUserData = U> + 'static,
++    {
++        use super::source::SelectionSourceProvider;
++        if matches!(&self.primary_selection, Some(OfferReplySource::Client(SelectionSourceProvider::Primary(source))) if source == resource)
++        {
++            // The source has already gone away; do not send cancelled to
++            // that dead object. Revoke the offer on the currently focused
++            // peer immediately, including while it is still focused.
++            self.primary_selection = None;
++            self.primary_selection_epoch = self.primary_selection_epoch.wrapping_add(1);
++            self.send_selection::<D>(dh, SelectionTarget::Primary, None, true);
++        }
++    }
++
+     /// Set the primary selection to the `new_selection`, providing `None` will clear the
+     /// selection.
+     pub fn set_primary_selection<D>(&mut self, dh: &DisplayHandle, new_selection: Option<OfferReplySource<U>>)
+@@ -102,6 +153,7 @@
+             }
+         }
+         self.primary_selection = new_selection;
++        self.primary_selection_epoch = self.primary_selection_epoch.wrapping_add(1);
+         self.send_selection::<D>(dh, SelectionTarget::Primary, None, true)
+     }
+ 
+@@ -152,6 +204,9 @@
+             // Trigger data-control reload when selection is gone.
+             update_data_control |= true;
+             *selection = None;
++            if ty == SelectionTarget::Primary {
++                self.primary_selection_epoch = self.primary_selection_epoch.wrapping_add(1);
++            }
+ 
+             // NOTE when selection provider dies, we need to refresh the state in each data device.
+             restrict_to = None;
+@@ -215,7 +270,13 @@
+                         None => continue,
+                     };
+ 
+-                    let offer = SelectionOffer::new::<D>(dh, device, client_id, selection.clone());
++                    let offer = SelectionOffer::new::<D>(
++                        dh,
++                        device,
++                        client_id,
++                        selection.clone(),
++                        self.primary_selection_epoch,
++                    );
+ 
+                     device.offer(&offer);
+ 
+@@ -241,6 +302,7 @@
+             clipboard_selection_focus: None,
+             primary_selection: None,
+             primary_selection_focus: None,
++            primary_selection_epoch: 0,
+         }
+     }
+ }
+--- a/src/wayland/selection/offer.rs
++++ b/src/wayland/selection/offer.rs
+@@ -1,3 +1,4 @@
++use std::cell::RefCell;
+ use std::os::unix::io::OwnedFd;
+ use std::sync::Arc;
+ 
+@@ -26,6 +27,7 @@
+ 
+ use super::device::{DataDeviceKind, SelectionDevice};
+ use super::private::selection_dispatch;
++use super::seat_data::SeatData;
+ use super::source::{CompositorSelectionProvider, SelectionSourceProvider};
+ use super::SelectionHandler;
+ 
+@@ -70,6 +72,7 @@
+         device: &SelectionDevice,
+         client_id: ClientId,
+         data: OfferReplySource<D::SelectionUserData>,
++        primary_epoch: u64,
+     ) -> Self
+     where
+         D: SelectionHandler + 'static,
+@@ -82,6 +85,7 @@
+             device_kind,
+             seat: device.seat(),
+             source: data,
++            primary_epoch,
+         });
+         let backend = dh.backend_handle();
+ 
+@@ -117,6 +121,7 @@
+     device_kind: DataDeviceKind,
+     source: OfferReplySource<U>,
+     seat: WlSeat,
++    primary_epoch: u64,
+ }
+ 
+ impl<D> ObjectData<D> for OfferReplyData<D::SelectionUserData>
+@@ -127,7 +132,7 @@
+         self: Arc<Self>,
+         dh: &Handle,
+         handle: &mut D,
+-        _: ClientId,
++        client_id: ClientId,
+         msg: Message<ObjectId, OwnedFd>,
+     ) -> Option<Arc<dyn ObjectData<D>>> {
+         let dh = DisplayHandle::from(dh.clone());
+@@ -174,6 +179,20 @@
+             }
+         };
+ 
++        // A focused recipient may finish already-dispatched transfers,
++        // but new receive requests from revoked primary offers must not
++        // start an I/O transfer, even if that client regained focus.
++        // Data-control offers are a distinct privileged protocol.
++        if self.device_kind == DataDeviceKind::Primary {
++            let valid = Seat::<D>::from_resource(&self.seat).is_some_and(|seat| {
++                seat.user_data()
++                    .get::<RefCell<SeatData<D::SelectionUserData>>>()
++                    .is_some_and(|data| data.borrow().primary_offer_valid(&client_id, self.primary_epoch))
++            });
++            if !valid {
++                return None; // dropping the received fd delivers EOF
++            }
++        }
+         if !self.source.contains_mime_type(&mime_type) {
+             debug!("Denying a {object_name}.receive with invalid mime type");
+         } else {
+--- a/src/wayland/selection/primary_selection/device.rs
++++ b/src/wayland/selection/primary_selection/device.rs
+@@ -4,7 +4,9 @@
+ use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1::{
+     self as primary_device, ZwpPrimarySelectionDeviceV1 as PrimaryDevice,
+ };
+-use wayland_server::{protocol::wl_seat::WlSeat, Client, DataInit, Dispatch, DisplayHandle, Resource};
++use wayland_server::{
++    backend::ClientId, protocol::wl_seat::WlSeat, Client, DataInit, Dispatch, DisplayHandle, Resource,
++};
+ 
+ use crate::{
+     input::{Seat, SeatHandler},
+@@ -66,6 +68,12 @@
+                     }
+                 };
+ 
++                // The embedder can suppress primary focus independently
++                // of a keyboard's focused lock surface. Never allow that
++                // client to replace the desktop primary selection.
++                if !seat_data.borrow().primary_focused(client) {
++                    return;
++                }
+                 let source = source.map(SelectionSourceProvider::Primary);
+ 
+                 handler.new_selection(
+@@ -91,4 +99,15 @@
+             _ => unreachable!(),
+         }
+     }
++
++    fn destroyed(handler: &mut D, _: ClientId, resource: &PrimaryDevice, _: &PrimaryDeviceUserData) {
++        // A client disconnect does not issue the explicit Destroy request.
++        // Remove the dead device even if the client's wl_seat has died.
++        for seat in &handler.seat_state().seats {
++            if let Some(data) = seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>() {
++                data.borrow_mut()
++                    .retain_devices(|device| !matches!(device, SelectionDevice::Primary(d) if d == resource));
++            }
++        }
++    }
+ }
+--- a/src/wayland/selection/primary_selection/source.rs
++++ b/src/wayland/selection/primary_selection/source.rs
+@@ -1,3 +1,4 @@
++use std::cell::RefCell;
+ use std::sync::Mutex;
+ 
+ use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::{
+@@ -8,6 +9,7 @@
+ use crate::utils::{alive_tracker::AliveTracker, IsAlive};
+ 
+ use super::{PrimarySelectionHandler, PrimarySelectionState};
++use crate::wayland::selection::seat_data::SeatData;
+ 
+ /// The metadata describing a data source
+ #[derive(Debug, Default, Clone)]
+@@ -59,8 +61,16 @@
+         }
+     }
+ 
+-    fn destroyed(_state: &mut D, _client: ClientId, _resource: &PrimarySource, data: &PrimarySourceUserData) {
++    fn destroyed(state: &mut D, _client: ClientId, resource: &PrimarySource, data: &PrimarySourceUserData) {
+         data.alive_tracker.destroy_notify();
++        if let Some(handle) = resource.handle().upgrade() {
++            let dh = DisplayHandle::from(handle);
++            for seat in &state.seat_state().seats {
++                if let Some(data) = seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>() {
++                    data.borrow_mut().primary_source_destroyed::<D>(&dh, resource);
++                }
++            }
++        }
+     }
+ }
+ 
+--- a/src/wayland/selection/primary_selection/mod.rs
++++ b/src/wayland/selection/primary_selection/mod.rs
+@@ -302,7 +302,7 @@
+ 
+     use crate::{
+         input::{Seat, SeatHandler},
+-        wayland::selection::{device::SelectionDevice, seat_data::SeatData},
++        wayland::selection::{device::SelectionDevice, seat_data::SeatData, SelectionTarget},
+     };
+ 
+     use super::{
+@@ -350,7 +350,7 @@
+             _resource: &PrimaryDeviceManager,
+             request: primary_device_manager::Request,
+             _data: &(),
+-            _dhandle: &DisplayHandle,
++            dhandle: &DisplayHandle,
+             data_init: &mut wayland_server::DataInit<'_, D>,
+         ) {
+             match request {
+@@ -372,7 +372,16 @@
+                                 .get::<RefCell<SeatData<D::SelectionUserData>>>()
+                                 .unwrap();
+ 
+-                            seat_data.borrow_mut().add_device(device);
++                            let mut seat_data = seat_data.borrow_mut();
++                            seat_data.add_device(device.clone());
++                            // A focused client may bind the primary device
++                            // lazily after the selection was already offered.
++                            seat_data.send_selection::<D>(
++                                dhandle,
++                                SelectionTarget::Primary,
++                                Some(&device),
++                                false,
++                            );
+                         }
+                         None => {
+                             error!(
