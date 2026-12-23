@@ -208,7 +208,8 @@ mod tests {
 
 // Directory watches survive the atomic rename pattern used by desktop
 // settings editors. No timer, background thread, or per-frame stat calls.
-use std::os::{fd::{AsFd,AsRawFd,BorrowedFd,FromRawFd,OwnedFd},unix::ffi::OsStrExt};
+use std::{mem::MaybeUninit,os::fd::{AsFd,BorrowedFd,OwnedFd}};
+use rustix::fs::inotify::{self,CreateFlags,ReadFlags,WatchFlags};
 #[derive(Clone,Copy,Debug)]
 enum WatchArea{Config,Gtk,Data,Scheme}
 pub struct ThemeWatch{
@@ -221,20 +222,15 @@ impl AsFd for ThemeWatch{fn as_fd(&self)->BorrowedFd<'_>{self.fd.as_fd()}}
 impl ThemeWatch{
     pub fn new()->std::io::Result<Self>{Self::with_paths(config_dir(),data_dirs())}
     fn with_paths(config:Option<PathBuf>,data:Vec<PathBuf>)->std::io::Result<Self>{
-        // The fd is uniquely owned and closed when the event source is removed.
-        let fd=unsafe{libc::inotify_init1(libc::IN_CLOEXEC|libc::IN_NONBLOCK)};
-        if fd<0{return Err(std::io::Error::last_os_error())}
-        let mut watch=Self{fd:unsafe{OwnedFd::from_raw_fd(fd)},config,data,watches:Default::default()};
+        let fd=inotify::init(CreateFlags::CLOEXEC|CreateFlags::NONBLOCK)?;
+        let mut watch=Self{fd,config,data,watches:Default::default()};
         watch.attach();Ok(watch)
     }
     fn attach(&mut self){
-        const MASK:u32=libc::IN_CLOSE_WRITE|libc::IN_MOVED_TO|libc::IN_MOVED_FROM|libc::IN_CREATE|
-            libc::IN_DELETE|libc::IN_DELETE_SELF|libc::IN_MOVE_SELF|libc::IN_ATTRIB|libc::IN_ONLYDIR;
-        let fd=self.fd.as_raw_fd();
+        let mask=WatchFlags::CLOSE_WRITE|WatchFlags::MOVED_TO|WatchFlags::MOVED_FROM|WatchFlags::CREATE|
+            WatchFlags::DELETE|WatchFlags::DELETE_SELF|WatchFlags::MOVE_SELF|WatchFlags::ATTRIB|WatchFlags::ONLYDIR;
         let mut add=|path:&Path,area|{
-            let Ok(name)=std::ffi::CString::new(path.as_os_str().as_bytes())else{return};
-            let wd=unsafe{libc::inotify_add_watch(fd,name.as_ptr(),MASK)};
-            if wd>=0{self.watches.insert(wd,area);}
+            if let Ok(wd)=inotify::add_watch(&self.fd,path,mask){self.watches.insert(wd,area);}
         };
         if let Some(dir)=&self.config{
             add(dir,WatchArea::Config);
@@ -248,43 +244,32 @@ impl ThemeWatch{
     }
     fn drain(&mut self)->std::io::Result<bool>{
         let mut relevant=false;
-        let mut bytes=[0u8;8192];
-        let header=std::mem::size_of::<libc::inotify_event>();
+        let mut bytes=[MaybeUninit::uninit();8192];
+        let mut reader=inotify::Reader::new(&self.fd,&mut bytes);
         loop{
-            let n=unsafe{libc::read(self.fd.as_raw_fd(),bytes.as_mut_ptr().cast(),bytes.len())};
-            if n<0 {
-                let err=std::io::Error::last_os_error();
-                if err.kind()==std::io::ErrorKind::WouldBlock{break}
-                if err.kind()==std::io::ErrorKind::Interrupted{continue}
-                return Err(err)
-            }
-            if n==0{break}
-            let n=n as usize;
-            let mut offset=0;
-            while offset+header<=n{
-                let event=unsafe{std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<libc::inotify_event>())};
-                let end=offset+header+event.len as usize;
-                if end>n{break}
-                let raw=&bytes[offset+header..end];
-                let name=&raw[..raw.iter().position(|&b|b==0).unwrap_or(raw.len())];
-                if event.mask&(libc::IN_Q_OVERFLOW|libc::IN_DELETE_SELF|libc::IN_MOVE_SELF|libc::IN_IGNORED)!=0 {
-                    relevant=true;
-                    if event.mask&libc::IN_IGNORED!=0{self.watches.remove(&event.wd);}
-                    else if event.mask&libc::IN_MOVE_SELF!=0{
-                        // The renamed directory may remain alive elsewhere;
-                        // stop watching that old inode before attaching the new path.
-                        self.watches.remove(&event.wd);
-                        unsafe{libc::inotify_rm_watch(self.fd.as_raw_fd(),event.wd);}
-                    }
-                }else if let Some(area)=self.watches.get(&event.wd){
-                    relevant|=match area{
-                        WatchArea::Config=>matches!(name,b"kdeglobals"|b"gtk-3.0"|b"gtk-4.0"),
-                        WatchArea::Gtk=>name==b"settings.ini",
-                        WatchArea::Data=>name==b"color-schemes",
-                        WatchArea::Scheme=>name.ends_with(b".colors"),
-                    };
+            let event=match reader.next(){
+                Ok(event)=>event,
+                Err(rustix::io::Errno::AGAIN)=>break,
+                Err(rustix::io::Errno::INTR)=>continue,
+                Err(err)=>return Err(err.into()),
+            };
+            let mask=event.events();
+            let wd=event.wd();
+            let name=event.file_name().map_or(&[][..],|name|name.to_bytes());
+            if mask.intersects(ReadFlags::QUEUE_OVERFLOW|ReadFlags::DELETE_SELF|ReadFlags::MOVE_SELF|ReadFlags::IGNORED) {
+                relevant=true;
+                if mask.contains(ReadFlags::IGNORED){self.watches.remove(&wd);}
+                else if mask.contains(ReadFlags::MOVE_SELF){
+                    self.watches.remove(&wd);
+                    let _=inotify::remove_watch(&self.fd,wd);
                 }
-                offset=end;
+            }else if let Some(area)=self.watches.get(&wd){
+                relevant|=match area{
+                    WatchArea::Config=>matches!(name,b"kdeglobals"|b"gtk-3.0"|b"gtk-4.0"),
+                    WatchArea::Gtk=>name==b"settings.ini",
+                    WatchArea::Data=>name==b"color-schemes",
+                    WatchArea::Scheme=>name.ends_with(b".colors"),
+                };
             }
         }
         if relevant{self.attach()}
