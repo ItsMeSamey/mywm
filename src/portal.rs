@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use zbus::zvariant::OwnedValue;
 struct Settings;
-fn setting(namespace: &str, key: &str) -> Option<OwnedValue> {
+fn setting(theme:mywm::theme::SystemTheme, namespace: &str, key: &str) -> Option<OwnedValue> {
     match (namespace, key) {
-        ("org.freedesktop.appearance", "color-scheme") => Some(1u32.into()),
+        ("org.freedesktop.appearance", "color-scheme") => Some(match theme.mode {mywm::policy::Theme::Dark=>1u32,mywm::policy::Theme::Light=>2u32}.into()),
         ("org.freedesktop.appearance", "contrast") => Some(0u32.into()),
         ("org.freedesktop.appearance", "accent-color") => {
-            OwnedValue::try_from(zbus::zvariant::Value::from((136. / 255., 197. / 255., 1.0))).ok()
+            let [r,g,b,_]=theme.accent;
+            OwnedValue::try_from(zbus::zvariant::Value::from((f64::from(r)/255.,f64::from(g)/255.,f64::from(b)/255.))).ok()
         }
         _ => None,
     }
@@ -18,11 +19,14 @@ impl Settings {
         2
     }
     fn read(&self, namespace: &str, key: &str) -> zbus::fdo::Result<OwnedValue> {
-        setting(namespace, key)
+        setting(mywm::theme::snapshot(),namespace, key)
             .ok_or_else(|| zbus::fdo::Error::UnknownProperty(format!("{namespace}.{key}")))
     }
+    #[zbus(signal)]
+    async fn setting_changed(emitter:&zbus::object_server::SignalEmitter<'_>, namespace:&str,key:&str,value:OwnedValue)->zbus::Result<()>;
     fn read_all(&self, namespaces: Vec<String>) -> HashMap<String, HashMap<String, OwnedValue>> {
         let ns = "org.freedesktop.appearance";
+        let theme=mywm::theme::snapshot();
         if namespaces.is_empty()
             || namespaces.iter().any(|n| {
                 n == ns || n == "*" || n.strip_suffix('*').is_some_and(|p| ns.starts_with(p))
@@ -32,7 +36,7 @@ impl Settings {
                 ns.into(),
                 ["color-scheme", "contrast", "accent-color"]
                     .into_iter()
-                    .filter_map(|key| setting(ns, key).map(|value| (key.into(), value)))
+                    .filter_map(|key| setting(theme,ns, key).map(|value| (key.into(), value)))
                     .collect(),
             )])
         } else {
@@ -48,6 +52,30 @@ pub fn serve(cast: crate::cast::Portal) -> zbus::Result<zbus::blocking::Connecti
         .build()
 }
 
+/// A bounded coalescing publisher on the existing zbus executor. The
+/// compositor never blocks on a bus write or creates a polling timer.
+pub fn theme_publisher(connection:&zbus::blocking::Connection)->async_channel::Sender<()>{
+    let (tx,rx)=async_channel::bounded(1);
+    let bus=connection.inner().clone();
+    connection.inner().executor().spawn(async move {
+        let mut old=mywm::theme::snapshot();
+        while rx.recv().await.is_ok(){
+            let new=mywm::theme::snapshot();
+            let ns="org.freedesktop.appearance";
+            for (key,changed) in [("color-scheme",old.mode!=new.mode),("accent-color",old.accent!=new.accent)]{
+                if changed {
+                    if let Some(value)=setting(new,ns,key){
+                        let _=bus.emit_signal(None::<&str>,"/org/freedesktop/portal/desktop",
+                            "org.freedesktop.impl.portal.Settings","SettingChanged",&(ns,key,value)).await;
+                    }
+                }
+            }
+            old=new;
+        }
+    },"mywm-theme-settings").detach();
+    tx
+}
+
 #[test]
 fn appearance_matches_panel() {
     let values = Settings.read_all(vec!["org.freedesktop.*".into()]);
@@ -55,9 +83,11 @@ fn appearance_matches_panel() {
     let accent = values[ns]["accent-color"].try_clone().unwrap();
     assert_eq!(
         <(f64, f64, f64)>::try_from(accent).unwrap(),
-        (136. / 255., 197. / 255., 1.)
+        {let [r,g,b,_]=mywm::theme::snapshot().accent;
+            (f64::from(r)/255.,f64::from(g)/255.,f64::from(b)/255.)}
     );
-    assert_eq!(u32::try_from(&values[ns]["color-scheme"]).unwrap(), 1);
+    assert_eq!(u32::try_from(&values[ns]["color-scheme"]).unwrap(),
+        if mywm::theme::system_theme()==mywm::policy::Theme::Dark{1}else{2});
 }
 
 // A private dbus-run-session must never change the live desktop's user units.
@@ -80,6 +110,7 @@ pub fn activate() {
     let result = update
         .args(["WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"])
         .args(crate::SESSION_THEME.iter().map(|(key, _)| key))
+        .args(["QT_QPA_PLATFORMTHEME","QT_STYLE_OVERRIDE","GTK_THEME"].into_iter().filter(|key|env::var_os(key).is_some()))
         .status();
     if !matches!(result,Ok(s) if s.success()) {
         eprintln!("portal environment update failed: {result:?}");

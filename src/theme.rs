@@ -249,6 +249,12 @@ impl ThemeWatch{
                 if event.mask&(libc::IN_Q_OVERFLOW|libc::IN_DELETE_SELF|libc::IN_MOVE_SELF|libc::IN_IGNORED)!=0 {
                     relevant=true;
                     if event.mask&libc::IN_IGNORED!=0{self.watches.remove(&event.wd);}
+                    else if event.mask&libc::IN_MOVE_SELF!=0{
+                        // The renamed directory may remain alive elsewhere;
+                        // stop watching that old inode before attaching the new path.
+                        self.watches.remove(&event.wd);
+                        unsafe{libc::inotify_rm_watch(self.fd.as_raw_fd(),event.wd);}
+                    }
                 }else if let Some(area)=self.watches.get(&event.wd){
                     relevant|=match area{
                         WatchArea::Config=>matches!(name,b"kdeglobals"|b"gtk-3.0"|b"gtk-4.0"),

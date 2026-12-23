@@ -134,7 +134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::set_var("XDG_CURRENT_DESKTOP", "mywm");
         std::env::set_var("XDG_SESSION_TYPE", "wayland");
         for (key, value) in SESSION_THEME {
-            std::env::set_var(key, value);
+            if std::env::var_os(key).is_none(){std::env::set_var(key, value);}
         }
         if std::env::var_os("XCURSOR_THEME").is_none(){
             std::env::set_var("XCURSOR_THEME","breeze_cursors");
@@ -160,6 +160,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    // Initialize the desktop palette before any UI cache or portal read.
+    let _ = mywm::theme::snapshot();
+    let theme_signals=_portal_connection.as_ref().map(portal::theme_publisher);
+    if let Ok(watch)=mywm::theme::ThemeWatch::new(){
+        use smithay::reexports::calloop::{generic::Generic,Interest,Mode,PostAction};
+        if let Err(e)=event_loop.handle().insert_source(Generic::new(watch,Interest::READ,Mode::Level),move |_,watch,_data|{
+            // SAFETY: refresh mutates only the watch table; it never replaces
+            // or drops the registered inotify file descriptor.
+            match unsafe{watch.get_mut()}.refresh(){
+                Ok(true)=>{
+                    crate::render::invalidate_theme();
+                    if let Some(tx)=&theme_signals{let _=tx.try_send(());}
+                }
+                Ok(false)=>{},
+                Err(e)=>{eprintln!("theme watcher: {e}");return Ok(PostAction::Remove);}
+            }
+            Ok(PostAction::Continue)
+        }){eprintln!("theme watcher: {}",e.error);}
+    }
     let _notification_connection =
         if std::env::args().any(|a| a == "--with-notifications" || a == "--native") {
             let service = mywm::notifications::NotificationService::new(
@@ -285,11 +304,8 @@ const SESSION_THEME: &[(&str, &str)] = &[
     ("XDG_SESSION_DESKTOP", "mywm"),
     ("QT_QPA_PLATFORM", "wayland"),
     ("QT_WAYLAND_DISABLE_WINDOWDECORATION", "1"),
-    ("QT_QPA_PLATFORMTHEME", "gtk3"),
-    ("QT_STYLE_OVERRIDE", "Fusion"),
     ("KDE_SESSION_VERSION", "6"),
     ("GDK_BACKEND", "wayland"),
-    ("GTK_THEME", "Breeze-Dark"),
 ];
 
 // Large transient icon and UI allocations can leave free pages in glibc arenas.
