@@ -90,7 +90,9 @@ impl CompositorHandler for MyWm {
                 {
                     self.shm_dirty = true;
                 } else {
-                    crate::shm::release(surface);
+                    if crate::shm::release(surface) && self.screen_off_due() {
+                        self.retired_buffers = true;
+                    }
                 }
             }
             if surface == &root {

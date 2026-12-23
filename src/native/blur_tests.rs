@@ -586,11 +586,18 @@ fn claimed_idle_import_retirement_preserves_live_owner_and_pixels()->Result<(),B
     assert!(expected.chunks_exact(4).all(|p|p==[51,102,153,255]||p==[153,102,51,255]));
     renderer.cleanup_texture_cache()?;
     assert_eq!(renderer.idle_import_stats().0,0);
+    // Simulate a capture owner surviving successful display clear. It
+    // must prevent the lease even when no more frames will be rendered.
+    let capture=first.clone();let first_id=first.tex_id();
+    drop(first);
+    let mut cleanup=super::display_cleanup::DisplayCleanup::default();
+    cleanup.request();
+    assert!(cleanup.drain(||renderer.cleanup_texture_cache())?);
+    assert!(renderer.validation_deadline().is_none());
     // Model the actual production output-off owner-release event: no
     // subsequent render frame is needed to observe cache-only ownership.
-    drop(first);
+    drop(capture);
     let mut retired=true;
-    let mut cleanup=super::display_cleanup::DisplayCleanup::default();
     cleanup.observe_retired(&mut retired);assert!(!retired);
     assert!(cleanup.drain(||->Result<(),&str>{Err("context inactive")}).is_err());
     assert!(renderer.validation_deadline().is_none());
@@ -598,7 +605,16 @@ fn claimed_idle_import_retirement_preserves_live_owner_and_pixels()->Result<(),B
     assert!(!cleanup.drain(||->Result<(),&str>{panic!("periodic cleanup")})?);
     assert_eq!(renderer.idle_import_stats().0,1);
     assert_eq!(renderer.diagnostic_cache_counts().0,2);
-    let due=renderer.validation_deadline().ok_or("cache-only deadline not armed")?;
+    let first_due=renderer.validation_deadline().ok_or("cache-only deadline not armed")?;
+    // Reacquisition before the deadline is a warm reuse, not a miss.
+    let warm=renderer.import_dmabuf(&a,None)?;
+    assert_eq!(warm.tex_id(),first_id);assert_eq!(renderer.idle_import_stats().2,0);
+    assert_eq!(renderer.validation_deadline(),None);
+    renderer.expire_validation_imports(first_due)?;
+    assert_eq!(renderer.diagnostic_cache_counts().0,2);
+    drop(warm);retired=true;cleanup.observe_retired(&mut retired);
+    assert!(cleanup.drain(||renderer.cleanup_texture_cache())?);
+    let due=renderer.validation_deadline().ok_or("second owner release did not arm")?;
     let mut wake=super::WakePlan::new(std::time::Instant::now());
     wake.import_deadline(renderer.validation_deadline());
     assert_eq!(wake.next,due);

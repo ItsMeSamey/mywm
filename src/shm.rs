@@ -97,12 +97,10 @@ pub fn mapped_bytes(surface: &WlSurface) -> usize {
     })
 }
 
-pub fn release(surface: &WlSurface) {
+pub fn release(surface: &WlSurface) -> bool {
     with_states(surface, |s| {
-        if let Some(cache) = s.data_map.get::<Cached>() {
-            cache.take();
-        }
-    });
+        s.data_map.get::<Cached>().is_some_and(|cache| cache.take().is_some())
+    })
 }
 
 /// Reclaim only compositor-owned imports. The retained Wayland buffer
