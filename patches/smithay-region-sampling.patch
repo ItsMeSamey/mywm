@@ -1,0 +1,201 @@
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -28,6 +28,7 @@
+ mod uniform;
+ mod validation_leases;
+ mod dma_import_order;
++mod region_sampling;
+ mod version;
+ 
+ pub use error::*;
+@@ -338,6 +339,7 @@
+     transform: Transform,
+     size: Size<i32, Physical>,
+     tex_program_override: Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
++    tex_program_region_sampling: bool,
+     finished: AtomicBool,
+ 
+     span: EnteredSpan,
+@@ -2259,6 +2261,7 @@
+             transform,
+             size: output_size,
+             tex_program_override: None,
++            tex_program_region_sampling: false,
+             finished: AtomicBool::new(false),
+ 
+             span,
+@@ -2515,11 +2518,22 @@
+         additional_uniforms: Vec<Uniform<'static>>,
+     ) {
+         self.tex_program_override = Some((program, additional_uniforms));
++        self.tex_program_region_sampling = false;
++    }
++
++    /// Opt-in texture override for source-region-aware spatial downsampling.
++    /// Supplies sample_dx/dy, sample_min/max and sample_taps uniforms from the
++    /// exact transformed crop and destination geometry, without new storage.
++    /// Calls without a source rectangle retain the ordinary texture shader.
++    pub fn override_default_region_sampling_program(&mut self, program:GlesTexProgram) {
++        self.tex_program_override=Some((program,Vec::new()));
++        self.tex_program_region_sampling=true;
+     }
+ 
+     /// Resets a texture shader override previously set by [`GlesFrame::override_default_tex_program`].
+     pub fn clear_tex_program_override(&mut self) {
+         self.tex_program_override = None;
++        self.tex_program_region_sampling = false;
+     }
+ 
+     /// Draw a solid color to the current target at the specified destination with the specified color.
+@@ -2676,6 +2690,25 @@
+             tex_mat = Matrix3::new(1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0) * tex_mat;
+         }
+ 
++        // The optional scene-only filter uses exact per-draw source texel
++        // footprint and crop bounds. Keep five uniforms on the stack, do not
++        // allocate per texture or alter other render passes.
++        let sampling = if program.is_none() && self.tex_program_region_sampling {
++            self.tex_program_override.as_ref().and_then(|(p,_)|
++                region_sampling::sampling_region(
++                    [tex_mat.z.x,tex_mat.z.y],
++                    [tex_mat.x.x,tex_mat.x.y],[tex_mat.y.x,tex_mat.y.y],
++                    [dest.size.w,dest.size.h],[tex_size.w,tex_size.h])
++                .map(|region|(p.clone(),region)))
++        } else {None};
++        let region_uniforms=sampling.as_ref().map(|(_,r)|[
++            Uniform::new("sample_dx",r.dx),Uniform::new("sample_dy",r.dy),
++            Uniform::new("sample_min",r.lo),Uniform::new("sample_max",r.hi),
++            Uniform::new("sample_taps",r.taps),
++        ]);
++        let program=sampling.as_ref().map(|(program,_)|program).or(program);
++        let additional_uniforms=region_uniforms.as_ref().map(|u|&u[..]).unwrap_or(additional_uniforms);
++
+         let render_texture = |renderer: &mut Self, damage: &[Rectangle<i32, Physical>]| {
+             let instances = damage.iter().flat_map(|rect| {
+                 let dest_size = dest.size;
+@@ -2845,7 +2878,9 @@
+         };
+         let (tex_program, additional_uniforms) = program
+             .map(|p| (p, additional_uniforms))
+-            .or_else(|| self.tex_program_override.as_ref().map(|(p, a)| (p, &**a)))
++            .or_else(|| if self.tex_program_region_sampling {None} else {
++                self.tex_program_override.as_ref().map(|(p, a)| (p, &**a))
++            })
+             .unwrap_or((&self.renderer.tex_program, &[]));
+         let program_variant = tex_program.variant_for_format(
+             if !tex.0.is_external { tex.0.format } else { None },
+--- a/src/backend/renderer/element/utils/elements.rs
++++ b/src/backend/renderer/element/utils/elements.rs
+@@ -15,6 +15,7 @@
+     element: E,
+     origin: Point<i32, Physical>,
+     scale: Scale<f64>,
++    conservative_opaque:bool,
+ }
+ 
+ impl<E: Element> RescaleRenderElement<E> {
+@@ -28,8 +29,15 @@
+             element,
+             origin,
+             scale: scale.into(),
++            conservative_opaque:false,
+         }
+     }
++
++    /// Preserve full-surface opacity but keep partially opaque source
++    /// boundaries conservative when a minification shader samples a footprint.
++    pub fn with_conservative_opaque(mut self,enabled:bool)->Self{
++        self.conservative_opaque=enabled;self
++    }
+ }
+ 
+ impl<E: Element> Element for RescaleRenderElement<E> {
+@@ -76,11 +84,17 @@
+     }
+ 
+     fn opaque_regions(&self, scale: crate::utils::Scale<f64>) -> OpaqueRegions<i32, Physical> {
+-        self.element
+-            .opaque_regions(scale)
+-            .into_iter()
+-            .map(|rect| rect.to_f64().upscale(self.scale).to_i32_round())
+-            .collect::<OpaqueRegions<_, _>>()
++        let whole=Rectangle::from_size(self.element.geometry(scale).size);
++        self.element.opaque_regions(scale).into_iter().filter_map(|rect|{
++            if !self.conservative_opaque || rect==whole {
++                return Some(rect.to_f64().upscale(self.scale).to_i32_round());
++            }
++            // One destination-pixel margin protects the sampling footprint,
++            // rounding of the element origin and interpolation at alpha edges.
++            let r:Rectangle<i32,Physical>=rect.to_f64().upscale(self.scale).to_i32_down();
++            if r.size.w<=2 || r.size.h<=2{return None}
++            Some(Rectangle::new((r.loc.x+1,r.loc.y+1).into(),(r.size.w-2,r.size.h-2).into()))
++        }).collect::<OpaqueRegions<_, _>>()
+     }
+ 
+     fn alpha(&self) -> f32 {
+--- /dev/null
++++ b/src/backend/renderer/gles/region_sampling.rs
+@@ -0,0 +1,63 @@
++//! Per-draw normalized source footprints for optional spatial minification.
++//! Independent of GLES and testable without allocating GPU resources.
++#[derive(Debug,Clone,Copy,PartialEq)]
++pub(crate) struct SamplingRegion {
++    pub(crate) dx:[f32;2],
++    pub(crate) dy:[f32;2],
++    pub(crate) lo:[f32;2],
++    pub(crate) hi:[f32;2],
++    pub(crate) taps:i32,
++}
++pub(crate) fn sampling_region(origin:[f32;2],dx:[f32;2],dy:[f32;2],
++                               dst:[i32;2],texture:[i32;2])->Option<SamplingRegion>{
++    if dst.into_iter().any(|v|v<=0)||texture.into_iter().any(|v|v<=0)
++        || origin.into_iter().chain(dx).chain(dy).any(|v|!v.is_finite()){return None}
++    let mut lo=[0.;2];let mut hi=[0.;2];
++    for axis in 0..2{
++        let a=origin[axis];
++        let b=a+dx[axis]*dst[0]as f32;
++        let c=a+dy[axis]*dst[1]as f32;
++        let d=b+c-a;
++        if ![a,b,c,d].into_iter().all(f32::is_finite){return None}
++        let min=a.min(b).min(c).min(d);
++        let max=a.max(b).max(c).max(d);
++        let half=0.5/texture[axis]as f32;
++        lo[axis]=min+half;hi[axis]=max-half;
++        if lo[axis]>hi[axis]{let mid=(min+max)*0.5;lo[axis]=mid;hi[axis]=mid;}
++    }
++    let pixels=|v:[f32;2]|(v[0]*texture[0]as f32).hypot(v[1]*texture[1]as f32);
++    let ratio=pixels(dx).max(pixels(dy));
++    let taps=if ratio<=2.001{1}else if ratio<=4.001{4}else{16};
++    Some(SamplingRegion{dx,dy,lo,hi,taps})
++}
++
++#[cfg(test)]
++mod tests{
++    use super::*;
++    fn close(a:f32,b:f32){assert!((a-b).abs()<1e-6,"{a} != {b}");}
++    #[test]
++    fn bounds_keep_bilinear_fetch_inside_fractional_crop(){
++        let r=sampling_region([0.13,0.27],[0.024,0.],[0.,0.048],[10,5],[1000,500]).unwrap();
++        close(r.lo[0],0.1305);close(r.hi[0],0.3695);
++        close(r.lo[1],0.271);close(r.hi[1],0.509);
++        assert_eq!(r.taps,16);
++        // 90-degree rotation and reflection: clamp source axes, not destination axes.
++        let r=sampling_region([0.37,0.27],[0.,0.024],[-0.048,0.],[10,5],[1000,500]).unwrap();
++        close(r.lo[0],0.1305);close(r.hi[0],0.3695);
++        close(r.lo[1],0.271);close(r.hi[1],0.509);
++        assert_eq!(r.dx,[0.,0.024]);assert_eq!(r.dy,[-0.048,0.]);
++        // Negative UV orientation is kept, not forcibly wrapped to zero.
++        let r=sampling_region([0.1,-0.2],[0.02,0.],[0.,-0.02],[10,10],[100,100]).unwrap();
++        close(r.lo[1],-0.395);close(r.hi[1],-0.205);
++    }
++    #[test]
++    fn genuine_minification_and_tiny_regions_choose_bounded_work(){
++        for (ratio,taps) in [(0.5,1),(1.,1),(2.,1),(2.5,4),(4.,4),(4.1,16),(24.,16),(48.,16)]{
++            let r=sampling_region([0.,0.],[ratio/256.,0.],[0.,ratio/256.],[1,1],[256,256]).unwrap();
++            assert_eq!(r.taps,taps);
++            assert!(r.lo[0]<=r.hi[0]&&r.lo[1]<=r.hi[1]);
++        }
++        assert!(sampling_region([0.,0.],[0.,0.],[0.,0.],[0,1],[256,256]).is_none());
++        assert!(sampling_region([f32::NAN,0.],[0.,0.],[0.,0.],[1,1],[256,256]).is_none());
++    }
++}

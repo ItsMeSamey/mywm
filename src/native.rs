@@ -149,6 +149,8 @@ fn blur_texture(
 struct Blur {
     direct: GlesTexProgram,
     compute: Option<crate::blur_compute::ComputeBlur>,
+    // Opt-in only until the actual frame-cost/memory benchmark passes.
+    scene_antialias:Option<GlesTexProgram>,
     scratch: BlurScratch,
 }
 impl Blur {
@@ -159,11 +161,25 @@ impl Blur {
             include_str!("backdrop.frag"),
             &[UniformName::new("step_uv", UniformType::_2f)],
         )?;
+        let scene_antialias=std::env::var_os("MY_WM_SPATIAL_BLUR").is_some()
+            .then(||Self::compile_scene_antialias(renderer)).flatten();
         Ok(Self {
             direct,
+            scene_antialias,
             compute: crate::blur_compute::ComputeBlur::new(renderer),
             scratch: BlurScratch::default(),
         })
+    }
+    fn compile_scene_antialias(renderer:&mut GlesRenderer)->Option<GlesTexProgram>{
+        renderer.compile_custom_texture_shader(
+            include_str!("backdrop_downsample.frag"),
+            &[
+                UniformName::new("sample_dx",UniformType::_2f),
+                UniformName::new("sample_dy",UniformType::_2f),
+                UniformName::new("sample_min",UniformType::_2f),
+                UniformName::new("sample_max",UniformType::_2f),
+                UniformName::new("sample_taps",UniformType::_1i),
+            ]).ok()
     }
     fn pass(
         renderer: &mut GlesRenderer,
@@ -249,6 +265,12 @@ impl Blur {
             let mut frame = renderer.render(&mut target, (w, h).into(), Transform::Normal)?;
             let damage = [Rectangle::from_size((w, h).into())];
             frame.clear(mywm::theme::snapshot().background().into(), &damage)?;
+            let antialias=self.scene_antialias.is_some() && (w<size.w || h<size.h);
+            if antialias{
+                if let Some(program)=self.scene_antialias.as_ref(){
+                    frame.override_default_region_sampling_program(program.clone());
+                }
+            }
             let small: Vec<_> = scene
                 .iter()
                 .map(|e| {
@@ -256,7 +278,7 @@ impl Blur {
                         e,
                         (0, 0).into(),
                         (w as f64 / size.w as f64, h as f64 / size.h as f64),
-                    )
+                    ).with_conservative_opaque(antialias)
                 })
                 .collect();
             draw_render_elements::<GlesRenderer, _, _>(&mut frame, scale, &small, &damage)?;
