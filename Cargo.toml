@@ -40,3 +40,6 @@ lto = "fat"
 codegen-units = 1
 incremental = false
 strip = "symbols"
+
+[patch.crates-io]
+smithay = { path = ".tmp/smithay-0.7.0" }

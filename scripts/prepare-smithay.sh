@@ -1,0 +1,30 @@
+#!/bin/sh
+# Build-time patch of a pinned crate; no edits to Cargo's shared registry.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+work="$root/.tmp"
+crate=smithay-0.7.0
+archive="$work/$crate.crate"
+sha=740cea6927892bc182d5bf70c8f79806c8bc9f68f2fb96e55a30be171b63af98
+patch="$root/patches/smithay-reuse-swapchain.patch"
+key=$(sha256sum "$patch" | cut -d' ' -f1)
+mkdir -p "$work"
+if [ -f "$work/$crate/.mywm-patch" ] && [ "$(cat "$work/$crate/.mywm-patch")" = "$key" ]; then exit 0; fi
+valid() { [ -f "$1" ] && printf '%s  %s\n' "$sha" "$1" | sha256sum -c --status -; }
+if ! valid "$archive"; then
+    temp=$(mktemp "$work/$crate.download.XXXXXX")
+    found=0
+    for f in "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/"$crate.crate"; do
+        if valid "$f"; then cp "$f" "$temp"; found=1; break; fi
+    done
+    if [ "$found" = 0 ]; then curl -fL --retry 2 "https://static.crates.io/crates/smithay/$crate.crate" -o "$temp"; fi
+    valid "$temp" || { rm -f "$temp"; echo 'Smithay checksum mismatch' >&2; exit 1; }
+    mv "$temp" "$archive"
+fi
+stage=$(mktemp -d "$work/$crate.stage.XXXXXX")
+tar -xzf "$archive" --no-same-owner --no-same-permissions -C "$stage"
+patch -d "$stage/$crate" --batch -p1 < "$patch"
+printf '%s\n' "$key" > "$stage/$crate/.mywm-patch"
+if [ -e "$work/$crate" ]; then mv "$work/$crate" "$work/$crate.old.$$"; fi
+mv "$stage/$crate" "$work/$crate"
+rmdir "$stage"

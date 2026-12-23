@@ -40,6 +40,19 @@ pub struct CalloopData {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_env = "gnu")]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none()
+        && std::env::var_os("GLIBC_TUNABLES").is_none()
+    {
+        unsafe extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        // Many service threads spend their time blocked. Four arenas limit
+        // virtual reservations without serializing active renderer workers.
+        unsafe {
+            mallopt(-8, 4);
+        } // glibc M_ARENA_MAX
+    }
     // tty1 grants the compositor CAP_WAKE_ALARM. Keep it effective here,
     // but never pass ambient privileges to exec'd clients. Otherwise the
     // unprivileged portal cannot inspect their /proc/<pid>/root.
@@ -217,15 +230,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     data.state.publish_clipboard();
     use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-    let interval = std::time::Duration::from_millis(500);
-    event_loop
-        .handle()
-        .insert_source(Timer::from_duration(interval), move |_, _, data| {
-            data.state.reap();
-            diagnostics::tick(&mut data.state);
-            TimeoutAction::ToDuration(interval)
-        })
-        .map_err(|e| e.error)?;
+    // The native backend already has a housekeeping deadline; avoid a second
+    // timer waking the compositor and reconstructing the same scene.
+    if !std::env::args().any(|a| a == "--native") {
+        let interval = std::time::Duration::from_millis(500);
+        event_loop
+            .handle()
+            .insert_source(Timer::from_duration(interval), move |_, _, data| {
+                data.state.reap();
+                diagnostics::tick(&mut data.state);
+                TimeoutAction::ToDuration(interval)
+            })
+            .map_err(|e| e.error)?;
+    }
     event_loop.run(None, &mut data, move |data| {
         data.state.stats.wakeups += 1;
         ipc::publish(&mut data.state);

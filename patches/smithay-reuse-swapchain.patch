@@ -1,0 +1,15 @@
+--- a/src/backend/allocator/swapchain.rs
++++ b/src/backend/allocator/swapchain.rs
+@@ -248,8 +248,7 @@
+     pub fn reset_buffer_ages(&mut self) {
+-        for slot in &mut self.slots {
+-            match Arc::get_mut(slot) {
+-                Some(slot) => slot.age = AtomicU8::new(0),
+-                None => *slot = Default::default(),
+-            }
++        // Age is already atomic. Mark retained and currently displayed
++        // buffers invalid for incremental damage without allocating new BOs.
++        for slot in &self.slots {
++            slot.age.store(0, Ordering::SeqCst);
+         }
+     }

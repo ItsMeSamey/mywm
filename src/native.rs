@@ -295,7 +295,7 @@ type SceneKey = Vec<(
     smithay::backend::renderer::utils::CommitCounter,
     smithay::utils::Rectangle<i32, smithay::utils::Physical>,
 )>;
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone)]
 struct VisibleElement {
     id: smithay::backend::renderer::element::Id,
     commit: smithay::backend::renderer::utils::CommitCounter,
@@ -304,10 +304,101 @@ struct VisibleElement {
     transform: Transform,
     alpha: f32,
 }
+// A new frame soon after reclaim means the workload was only briefly quiet.
+// Back off repeated release/reallocate cycles, but still reclaim after real idle.
+fn next_trim_delay(delay: Duration, since_trim: Duration) -> Duration {
+    if since_trim < Duration::from_secs(15) {
+        (delay * 2).min(Duration::from_secs(30))
+    } else {
+        Duration::from_secs(4)
+    }
+}
+#[cfg(test)]
+#[test]
+fn trim_delay_backs_off_repeated_buffer_churn() {
+    let mut delay = Duration::from_secs(4);
+    for seconds in [8, 16, 30, 30] {
+        delay = next_trim_delay(delay, Duration::from_secs(1));
+        assert_eq!(delay, Duration::from_secs(seconds));
+    }
+    assert_eq!(
+        next_trim_delay(delay, Duration::from_secs(16)),
+        Duration::from_secs(4)
+    );
+}
+#[cfg(test)]
+#[test]
+fn reset_damage_ages_keeps_held_scanout_storage() {
+    use smithay::backend::allocator::{Allocator, Buffer, Format, Fourcc, Modifier, Swapchain};
+    struct FakeBuffer {
+        serial: usize,
+        size: smithay::utils::Size<i32, smithay::utils::Buffer>,
+        format: Format,
+    }
+    impl Buffer for FakeBuffer {
+        fn size(&self) -> smithay::utils::Size<i32, smithay::utils::Buffer> {
+            self.size
+        }
+        fn format(&self) -> Format {
+            self.format
+        }
+    }
+    #[derive(Default)]
+    struct FakeAllocator(usize);
+    impl Allocator for FakeAllocator {
+        type Buffer = FakeBuffer;
+        type Error = std::convert::Infallible;
+        fn create_buffer(
+            &mut self,
+            w: u32,
+            h: u32,
+            code: Fourcc,
+            _: &[Modifier],
+        ) -> Result<FakeBuffer, Self::Error> {
+            self.0 += 1;
+            Ok(FakeBuffer {
+                serial: self.0,
+                size: (w as i32, h as i32).into(),
+                format: Format {
+                    code,
+                    modifier: Modifier::Linear,
+                },
+            })
+        }
+    }
+    let mut chain = Swapchain::new(
+        FakeAllocator::default(),
+        3840,
+        2160,
+        Fourcc::Argb8888,
+        vec![Modifier::Linear],
+    );
+    let front = chain.acquire().unwrap().unwrap();
+    chain.submitted(&front);
+    assert_eq!(front.serial, 1);
+    assert_eq!(front.age(), 1);
+    let spare = chain.acquire().unwrap().unwrap();
+    assert_eq!(spare.serial, 2);
+    chain.reset_buffer_ages();
+    assert_eq!(front.age(), 0);
+    chain.submitted(&spare);
+    drop(front);
+    let reused = chain.acquire().unwrap().unwrap();
+    assert_eq!(reused.serial, 1);
+    assert_eq!(reused.age(), 0);
+    assert_eq!(chain.allocator.0, 2);
+    drop(reused);
+    drop(spare);
+    chain.reset_buffers();
+    assert_eq!(chain.acquire().unwrap().unwrap().serial, 3);
+}
 struct Native {
     shm_device: GbmDevice<DrmDeviceFd>,
-    last_desktop: Option<Vec<VisibleElement>>,
+    last_desktop: Vec<VisibleElement>,
+    last_desktop_valid: bool,
     last_render: Option<std::time::Instant>,
+    last_trim: Option<std::time::Instant>,
+    trim_delay: Duration,
     scene_key: SceneKey,
     ui_scene: SceneKey,
     frost: Vec<TextureShaderElement>,
@@ -363,7 +454,8 @@ impl Native {
             }
             if changed {
                 state.retile();
-                self.last_desktop = None;
+                self.last_desktop_valid = false;
+                self.last_desktop.clear();
                 self.backdrop = None;
                 state.selecting = false;
                 state.frozen = None;
@@ -392,7 +484,8 @@ impl Native {
                     c.lock();
                 }
                 self.screen_off = true;
-                self.last_desktop = None;
+                self.last_desktop_valid = false;
+                self.last_desktop.clear();
                 self.surface.reset_buffers();
                 self.backdrop = None;
                 self.frost.clear();
@@ -404,7 +497,8 @@ impl Native {
         if self.screen_off {
             self.screen_off = false;
             self.surface.reset_buffer_ages();
-            self.last_desktop = None;
+            self.last_desktop_valid = false;
+            self.last_desktop.clear();
         }
         let cast_size = self.output.current_mode().unwrap().size;
         if state.locked || self.font.is_none() || state.selecting && !state.share.active() {
@@ -560,12 +654,17 @@ impl Native {
                 .collect();
                 if !regions.is_empty() {
                     use smithay::backend::renderer::element::Element;
-                    let key: SceneKey = scene
-                        .iter()
-                        .map(|e| (e.id().clone(), e.current_commit(), e.geometry(scale.into())))
-                        .collect();
-                    if key != self.scene_key || self.backdrop.is_none() {
-                        self.scene_key = key;
+                    let keys = || {
+                        scene
+                            .iter()
+                            .map(|e| (e.id().clone(), e.current_commit(), e.geometry(scale.into())))
+                    };
+                    let changed = !keys().eq(self.scene_key.iter().cloned());
+                    if changed || self.backdrop.is_none() {
+                        if changed {
+                            self.scene_key.clear();
+                            self.scene_key.extend(keys());
+                        }
                         self.frost.clear();
                         self.backdrop = None;
                         self.backdrop =
@@ -641,63 +740,66 @@ impl Native {
         // Repaint every swapchain slot from the same UI revision. Cursor motion
         // alone can still use the hardware cursor and incremental damage.
         use smithay::backend::renderer::element::{Element, Kind};
-        let ui_scene: SceneKey = elements
-            .iter()
-            .filter_map(|element| {
+        let ui_keys = || {
+            elements.iter().filter_map(|element| {
                 let NativeElement::Memory(e) = element else {
                     return None;
                 };
                 (e.kind() != Kind::Cursor)
                     .then(|| (e.id().clone(), e.current_commit(), e.geometry(scale.into())))
             })
-            .collect();
-        state.stats.ui = ui_scene.len();
+        };
+        let ui_changed = !ui_keys().eq(self.ui_scene.iter().cloned());
+        let ui_empty = if ui_changed {
+            ui_keys().next().is_none()
+        } else {
+            self.ui_scene.is_empty()
+        };
         state.stats.frost = self.frost.len();
         let retired = std::mem::take(&mut state.retired_buffers);
-        if retired || (ui_scene.is_empty() && !self.ui_scene.is_empty()) {
+        if retired || (ui_empty && !self.ui_scene.is_empty()) {
             use smithay::backend::renderer::Renderer;
             self.renderer.cleanup_texture_cache()?;
-            if !self.ui_scene.is_empty() && ui_scene.is_empty() {
-                crate::trim_heap();
-            }
+            // Do not trim heap on every short-lived menu/OSD close. Spare
+            // allocations will be reclaimed once the desktop is quiet.
         }
-        if ui_scene != self.ui_scene
-            || state.screenshot
-            || (state.selecting && state.frozen.is_none())
-        {
+        if ui_changed || state.screenshot || (state.selecting && state.frozen.is_none()) {
             self.surface.reset_buffer_ages();
-            self.ui_scene = ui_scene;
         }
-        // Empty commits (including frame callback requests) need no DRM plane test.
-        // Keep callbacks flowing, but leave scanout untouched until pixels change.
-        let desktop = (!state.locked
+        if ui_changed {
+            self.ui_scene.clear();
+            self.ui_scene.extend(ui_keys());
+        }
+        state.stats.ui = self.ui_scene.len();
+        // Stable notifications and OSDs are cacheable too. Their rendered
+        // element IDs/commits change when actual visible pixels change.
+        let cacheable = !state.locked
             && !drawer
             && !state.selecting
             && !state.screenshot
             && !state.share.active()
-            && self.ui_scene.is_empty()
-            && self.frost.is_empty()
-            && self.composite_clients)
-            .then(|| {
-                elements
-                    .iter()
-                    .map(|e| VisibleElement {
-                        id: e.id().clone(),
-                        commit: e.current_commit(),
-                        rect: e.geometry(scale.into()),
-                        src: e.src(),
-                        transform: e.transform(),
-                        alpha: e.alpha(),
-                    })
-                    .collect::<Vec<_>>()
-            });
-        if desktop.is_some() && desktop == self.last_desktop {
+            && state.dnd.is_none()
+            && state.drag.is_none()
+            && self.composite_clients;
+        let visible = || {
+            elements.iter().map(|e| VisibleElement {
+                id: e.id().clone(),
+                commit: e.current_commit(),
+                rect: e.geometry(scale.into()),
+                src: e.src(),
+                transform: e.transform(),
+                alpha: e.alpha(),
+            })
+        };
+        if cacheable && self.last_desktop_valid && visible().eq(self.last_desktop.iter().cloned()) {
             state.stats.skipped += 1;
             // The current DRM frame owns its scanout slot through the next
             // page flip. Drop spare slots only once, after motion has stopped.
-            if self
-                .last_render
-                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1250))
+            if self.ui_scene.is_empty()
+                && self.frost.is_empty()
+                && self
+                    .last_render
+                    .is_some_and(|t| t.elapsed() >= self.trim_delay)
             {
                 state.stats.trims += 1;
                 self.last_render = None;
@@ -707,6 +809,7 @@ impl Native {
                 // Submit pending deletions even if there is no next draw.
                 self.renderer.with_context(|gl| unsafe { gl.Flush() })?;
                 crate::trim_heap();
+                self.last_trim = Some(std::time::Instant::now());
             }
             crate::drag::frame(state, &self.output);
             for w in state.space.elements() {
@@ -719,7 +822,11 @@ impl Native {
             }
             return Ok(());
         }
-        self.last_desktop = None;
+        self.last_desktop_valid = false;
+        self.last_desktop.clear();
+        if cacheable {
+            self.last_desktop.extend(visible());
+        }
         state.stats.renders += 1;
         let window_cast = state.share.window().is_some();
         let flags = if (state.share.active() && !window_cast)
@@ -829,6 +936,9 @@ impl Native {
             }
         } else {
             self.surface.queue_frame(state.locked)?;
+            if let Some(trimmed) = self.last_trim.take() {
+                self.trim_delay = next_trim_delay(self.trim_delay, trimmed.elapsed());
+            }
             state.stats.queued += 1;
             if let Some(t) = opening {
                 eprintln!("drawer composition to queue {:?}", t.elapsed());
@@ -839,7 +949,7 @@ impl Native {
             self.pending = true;
         }
         self.last_render = Some(std::time::Instant::now());
-        self.last_desktop = desktop;
+        self.last_desktop_valid = cacheable;
         Ok(())
     }
 }
@@ -977,8 +1087,11 @@ pub fn init(
         shm_device: gbm,
         scene_key: vec![],
         ui_scene: vec![],
-        last_desktop: None,
+        last_desktop: Vec::new(),
+        last_desktop_valid: false,
         last_render: None,
+        last_trim: None,
+        trim_delay: Duration::from_secs(4),
         frost: vec![],
         regions: vec![],
         backdrop: None,
@@ -1108,7 +1221,8 @@ pub fn init(
                     if n.drm.activate(false).is_ok() {
                         let _ = input.resume();
                         let _ = n.surface.reset_state();
-                        n.last_desktop = None;
+                        n.last_desktop_valid = false;
+                        n.last_desktop.clear();
                         n.surface.reset_buffers();
                         n.active = true;
                         n.screen_off = false;
@@ -1128,11 +1242,17 @@ pub fn init(
             eprintln!("DRM dispatch: {e}");
         }
     }));
+    let mut housekeeping = std::time::Instant::now();
     event_loop
         .handle()
         .insert_source(
             smithay::reexports::calloop::timer::Timer::from_duration(Duration::from_millis(100)),
             move |_, _, data| {
+                if housekeeping.elapsed() >= Duration::from_millis(500) {
+                    data.state.reap();
+                    crate::diagnostics::tick(&mut data.state);
+                    housekeeping = std::time::Instant::now();
+                }
                 data.state.repeat_control();
                 if crate::render::drawer_open(&data.state)
                     && data.state.radio_checked.elapsed() >= Duration::from_secs(4)

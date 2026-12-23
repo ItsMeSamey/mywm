@@ -26,7 +26,11 @@ automatically enable the service. Use a systemd service drop-in for optional
 environment settings such as GPU_PRIMARY.
 
 
+The pinned Smithay patch retains scanout buffer storage when resetting damage ages.
+Build-time preparation verifies the crate checksum and never modifies the shared Cargo cache.
+
 ```sh
+./scripts/prepare-smithay.sh
 cargo test --locked
 cargo build --release --locked
 target/release/mywm --gpu-info
