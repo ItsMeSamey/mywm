@@ -25,6 +25,9 @@ pub struct Stats {
     pub commits: u64,
     pub queued: u64,
     pub presented: u64,
+    pub pending_flip_ms: u64,
+    pub flip_stalls: u64,
+    pub late_flips: u64,
     pub skipped: u64,
     pub renders: u64,
     pub created: u64,
@@ -82,6 +85,9 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
         "mapped_gbm_bytes":s.window_order.iter().filter_map(|w|w.toplevel()).map(|t|crate::shm::mapped_bytes(t.wl_surface())).sum::<usize>()
     });
     out["presented"] = json!(a.presented);
+    out["pending_flip_ms"] = json!(a.pending_flip_ms);
+    out["flip_stalls"] = json!(a.flip_stalls);
+    out["late_flips"] = json!(a.late_flips);
     out["interval_presented"] = json!(a.presented.saturating_sub(a.last_presented));
     out["allocation_failures"] = json!(a.allocation_failures);
     out["allocation_retry_skips"] = json!(a.allocation_retry_skips);

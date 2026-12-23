@@ -376,6 +376,9 @@ pub struct HistoryLayout {
     pub ends: Vec<usize>,
     pub total: usize,
 }
+impl HistoryLayout {
+    pub(crate) fn query(&self) -> &str { self.key.3.as_str() }
+}
 fn history_key_matches(
     key: &(bool, bool, u64, String),
     notifications: bool,

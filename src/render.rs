@@ -196,6 +196,35 @@ pub(crate) mod cache_tests {
     }
 
     #[test]
+    fn history_region_hit_is_allocation_free_and_tracks_finished_previews() {
+        let meta=HistoryMeta{notifications:true,expanded:true,raster:1,height:20,width:30,offset:0,top:0,total:20,revision:4};
+        let rows=vec![(1,"title".into(),"body".into(),false),(2,"other".into(),"body2".into(),false)];
+        let failed=Preview::default();
+        assert!(failed.set(None).is_ok());
+        let ready=Preview::default();
+        assert!(ready.set(Some(tiny_skia::Pixmap::new(1,1).unwrap())).is_ok());
+        let probe=|id| Some(if id==1 {failed.clone()} else {ready.clone()});
+        let draw=|_:&[(String,String)],icons:&[Option<Preview>]|{
+            assert!(icons[0].as_ref().unwrap().get().unwrap().is_none());
+            assert!(icons[1].as_ref().unwrap().get().unwrap().is_some());
+            tiny_skia::Pixmap::new(1,1).unwrap()
+        };
+        REGIONS.with(|c|c.borrow_mut()[3]=None);
+        history_region(3,meta,"filter",&rows,probe,draw);
+        let hit=count_allocations(||for _ in 0..100 {
+            drop(black_box(history_region(3,meta,"filter",&rows,probe,|_,_|panic!("redraw on hit"))));
+        });
+        assert_eq!(hit,[0;3]);
+        REGIONS.with(|c|{
+            let mut slots=c.borrow_mut();
+            if let Some((CachedRegionKey::History(k),_))=&mut slots[3] {k.ready.fill(false)}
+        });
+        history_region(3,meta,"filter",&rows,probe,draw);
+        assert!(REGIONS.with(|c| matches!(&c.borrow()[3],Some((CachedRegionKey::History(k),_)) if k.ready==[true,true])));
+        REGIONS.with(|c|c.borrow_mut()[3]=None);
+    }
+
+    #[test]
     fn launcher_cache_hit_keeps_shared_cells_without_allocating() {
         let key = ("Launch terminal".to_owned(), 1, 2, 3, 4, 5);
         let cells: LauncherCells = vec![MemoryRenderBuffer::from_slice(
@@ -729,60 +758,16 @@ pub fn overlays(
                 } else {
                     layout.ends[first - 1]
                 };
-                let icons: Vec<_> = layout.rows[first..end]
-                    .iter()
-                    .map(|(id, ..)| {
-                        if !notifications {
-                            return None;
-                        }
-                        let bytes = notices.as_ref()?.image(*id)?;
-                        preview(&bytes)
-                    })
-                    .collect();
-                let ready = icons
-                    .iter()
-                    .map(|slot| if slot.is_some() { '1' } else { '0' })
-                    .collect::<String>();
-                let revision = notices.as_ref().map_or(0, |s| s.revision());
-                let mut key_rows: Vec<_> = layout.rows[first..end]
-                    .iter()
-                    .map(|(_, a, b, _)| (a.clone(), b.clone()))
-                    .collect();
-                let query = if expanded {
-                    state.dialog_query.as_str()
-                } else {
-                    ""
-                };
-                key_rows.push((
-                    format!(
-                        "{offset}/{top}/{total}/{revision}/{ready}/{}",
-                        view_geom.width
-                    ),
-                    query.to_owned(),
-                ));
-                let history = region(
-                    if expanded { 3 } else { 0 },
-                    (key_rows, notifications, raster, h),
-                    |k| {
-                        mywm::ui::history_panel(
-                            view_geom.width,
-                            font,
-                            raster,
-                            h,
-                            notifications,
-                            &k.0[..k.0.len() - 1],
-                            &icons
-                                .iter()
-                                .map(|slot| slot.as_ref()?.get()?.as_ref())
-                                .collect::<Vec<_>>(),
-                            query,
-                            offset,
-                            expanded,
-                            top,
-                            total,
-                        )
-                    },
-                );
+                let revision=notices.as_ref().map_or(0,|s|s.revision());
+                let query=layout.query();
+                let meta=HistoryMeta{notifications,expanded,raster,height:h,width:view_geom.width,offset,top,total,revision};
+                let history=history_region(if expanded{3}else{0},meta,query,&layout.rows[first..end],|id| {
+                    if !notifications{return None;}
+                    let bytes=notices.as_ref()?.image(id)?;
+                    preview(&bytes)
+                },|rows,icons|mywm::ui::history_panel(view_geom.width,font,raster,h,notifications,rows,
+                    &icons.iter().map(|slot|slot.as_ref()?.get()?.as_ref()).collect::<Vec<_>>(),
+                    query,offset,expanded,top,total));
                 regions.push((
                     history,
                     view_geom.x,
@@ -1767,7 +1752,31 @@ pub fn drawer_open(state: &MyWm) -> bool {
 }
 
 type RegionKey = (Vec<(String, String)>, bool, u32, u32);
-thread_local! {static REGIONS:std::cell::RefCell<[Option<(RegionKey,MemoryRenderBuffer)>;5]>=Default::default();}
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct HistoryMeta { notifications:bool, expanded:bool, raster:u32, height:u32, width:u32, offset:usize, top:usize, total:usize, revision:u64 }
+struct HistoryRegionKey { meta:HistoryMeta, query:String, rows:Vec<(String,String)>, ready:Vec<bool> }
+enum CachedRegionKey { Generic(RegionKey), History(HistoryRegionKey) }
+impl CachedRegionKey { fn raster(&self)->u32 { match self { Self::Generic(k)=>k.2,Self::History(k)=>k.meta.raster } } }
+type HistoryRow=(u64,String,String,bool);
+fn history_region_matches(key:&HistoryRegionKey,meta:HistoryMeta,query:&str,rows:&[HistoryRow],mut ready:impl FnMut(u64)->bool)->bool {
+    key.meta==meta && key.query.as_str()==query && key.rows.len()==rows.len() && key.ready.len()==rows.len()
+        && key.rows.iter().zip(rows).all(|((a,b),(_,x,y,_))|a==x && b==y)
+        && key.ready.iter().zip(rows).all(|(&old,(id,..))|old==ready(*id))
+}
+fn history_region(index:usize,meta:HistoryMeta,query:&str,rows:&[HistoryRow],mut preview_for:impl FnMut(u64)->Option<Preview>,draw:impl FnOnce(&[(String,String)],&[Option<Preview>])->tiny_skia::Pixmap)->MemoryRenderBuffer {
+    REGIONS.with(|c| {
+        let mut slots=c.borrow_mut();
+        if let Some((CachedRegionKey::History(key),b))=&slots[index] {
+            if history_region_matches(key,meta,query,rows,|id|preview_for(id).is_some()){return b.clone();}
+        }
+        let icons:Vec<_>=rows.iter().map(|(id,..)|preview_for(*id)).collect();
+        let key=HistoryRegionKey {meta,query:query.to_owned(),rows:rows.iter().map(|(_,a,b,_)|(a.clone(),b.clone())).collect(),ready:icons.iter().map(Option::is_some).collect()};
+        let pix=draw(&key.rows,&icons);
+        let b=update_pixels(slots[index].take().filter(|(old,_)|old.raster()==meta.raster).map(|(_,b)|b),pix,meta.raster);
+        slots[index]=Some((CachedRegionKey::History(key),b.clone()));b
+    })
+}
+thread_local! {static REGIONS:std::cell::RefCell<[Option<(CachedRegionKey,MemoryRenderBuffer)>;5]>=Default::default();}
 fn region(
     index: usize,
     key: RegionKey,
@@ -1775,7 +1784,7 @@ fn region(
 ) -> MemoryRenderBuffer {
     REGIONS.with(|c| {
         let mut slots = c.borrow_mut();
-        if let Some((prev, b)) = &slots[index] {
+        if let Some((CachedRegionKey::Generic(prev), b)) = &slots[index] {
             if *prev == key {
                 return b.clone();
             }
@@ -1783,12 +1792,12 @@ fn region(
         let buf = update_pixels(
             slots[index]
                 .take()
-                .filter(|(prev, _)| prev.2 == key.2)
+                .filter(|(prev, _)| prev.raster() == key.2)
                 .map(|(_, b)| b),
             draw(&key),
             key.2,
         );
-        slots[index] = Some((key, buf.clone()));
+        slots[index] = Some((CachedRegionKey::Generic(key), buf.clone()));
         buf
     })
 }

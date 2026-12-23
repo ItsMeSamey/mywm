@@ -494,6 +494,8 @@ struct FrameReceipt {
 struct FrameSubmission {
     serial: u64,
     expected: Option<u64>,
+    queued_at: Option<std::time::Instant>,
+    stall_reported: bool,
 }
 impl FrameSubmission {
     fn pending(&self) -> bool {
@@ -504,19 +506,56 @@ impl FrameSubmission {
         FrameReceipt { serial: self.serial, protected }
     }
     fn queued(&mut self, receipt: FrameReceipt) {
+        self.queued_at(receipt, std::time::Instant::now());
+    }
+    fn queued_at(&mut self, receipt: FrameReceipt, now: std::time::Instant) {
         debug_assert!(!self.pending());
         self.expected = Some(receipt.serial);
+        self.queued_at = Some(now);
+        self.stall_reported = false;
+    }
+    fn pending_age(&self, now: std::time::Instant) -> Option<Duration> {
+        self.queued_at.map(|at| now.saturating_duration_since(at))
+    }
+    fn stall_once(&mut self, now: std::time::Instant) -> Option<Duration> {
+        let age = self.pending_age(now)?;
+        if age < Duration::from_secs(1) || self.stall_reported { return None; }
+        self.stall_reported = true;
+        Some(age)
     }
     fn completed(&mut self, receipt: FrameReceipt) -> bool {
         if self.expected != Some(receipt.serial) {
             return false;
         }
-        self.expected = None;
+        self.cancel();
         true
     }
     fn cancel(&mut self) -> bool {
+        self.queued_at = None;
+        self.stall_reported = false;
         self.expected.take().is_some()
     }
+}
+
+#[test]
+fn pending_receipt_watchdog_warns_once_and_never_completes_stale() {
+    let now = std::time::Instant::now();
+    let mut f = FrameSubmission::default();
+    let stale = f.receipt(false);
+    let good = f.receipt(true);
+    f.queued_at(good, now);
+    assert_eq!(f.stall_once(now+Duration::from_millis(999)),None);
+    assert_eq!(f.stall_once(now+Duration::from_secs(1)),Some(Duration::from_secs(1)));
+    assert_eq!(f.stall_once(now+Duration::from_secs(5)),None);
+    assert!(!f.completed(stale));
+    assert!(f.pending()&&f.stall_reported);
+    assert!(f.completed(good));
+    assert!(!f.pending()&&!f.stall_reported);
+    let next=f.receipt(false);
+    f.queued_at(next,now+Duration::from_secs(10));
+    assert_eq!(f.stall_once(now+Duration::from_secs(11)),Some(Duration::from_secs(1)));
+    f.cancel();
+    assert_eq!(f.pending_age(now+Duration::from_secs(12)),None);
 }
 
 // Prefer a supported mode whose scanout memory is at most half the current
@@ -670,10 +709,21 @@ impl Native {
         result
     }
     fn draw_inner(&mut self, data: &mut CalloopData) -> Result<(), Box<dyn std::error::Error>> {
-        if !self.active || self.frames.pending() {
+        if !self.active { return Ok(()); }
+        let state = &mut data.state;
+        if self.frames.pending() {
+            let now = std::time::Instant::now();
+            state.stats.pending_flip_ms = self.frames.pending_age(now)
+                .map_or(0, |age| age.as_millis().min(u128::from(u64::MAX)) as u64);
+            if let Some(age) = self.frames.stall_once(now) {
+                state.stats.flip_stalls += 1;
+                eprintln!("DRM receipt still pending after {} ms; retaining scanout storage", age.as_millis());
+            }
+            // A clock or framebuffer query cannot prove the outstanding
+            // receipt completed. Retain ownership and keep dispatching input.
             return Ok(());
         }
-        let state = &mut data.state;
+        state.stats.pending_flip_ms = 0;
         if self.allocation_recovery.waiting(std::time::Instant::now()) {
             state.stats.allocation_retry_skips += 1;
             return Ok(());
@@ -1421,7 +1471,13 @@ pub fn init(
                     // Completing an old receipt can initiate a newer flip; do
                     // not clear the newer pending reservation or confirm its
                     // lock until the actual matching flip completes.
+                    let was_stalled = n.frames.stall_reported;
                     if !n.active || !n.frames.completed(receipt) { return; }
+                    data.state.stats.pending_flip_ms = 0;
+                    if was_stalled {
+                        data.state.stats.late_flips += 1;
+                        eprintln!("DRM delayed receipt completed");
+                    }
                     data.state.stats.presented += 1;
                     if let Some(failures) = n.allocation_recovery.completed_flip() {
                         data.state.stats.allocation_recoveries += 1;
@@ -1455,6 +1511,7 @@ pub fn init(
                     }
                 } else {
                     if n.frames.cancel() { n.allocation_recovery.defer(std::time::Instant::now()); }
+                    data.state.stats.pending_flip_ms = 0;
                     if let Err(e) = completion { eprintln!("DRM frame completion: {e}"); }
                 }
             }
@@ -1522,6 +1579,7 @@ pub fn init(
                     n.lock_image = None;
                     n.active = false;
                     n.frames.cancel();
+                    data.state.stats.pending_flip_ms = 0;
                     n.allocation_recovery.defer(std::time::Instant::now());
                     input.suspend();
                     n.drm.pause();
