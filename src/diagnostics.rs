@@ -42,6 +42,10 @@ pub struct Stats {
     pub trims: u64,
     pub validation_import_evictions: u64,
     pub validation_pending_imports: usize,
+    pub idle_import_pending: usize,
+    pub idle_import_evictions: u64,
+    pub idle_import_misses: u64,
+    pub idle_import_grace_seconds: u64,
     pub hidden_import_evictions: u64,
     pub hidden_import_scans: u64,
     pub hidden_dma_history_evictions: u64,
@@ -111,6 +115,10 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
     out["presented"] = json!(a.presented);
     out["validation_import_evictions"] = json!(a.validation_import_evictions);
     out["validation_pending_imports"] = json!(a.validation_pending_imports);
+    out["idle_import_pending"] = json!(a.idle_import_pending);
+    out["idle_import_evictions"] = json!(a.idle_import_evictions);
+    out["idle_import_misses"] = json!(a.idle_import_misses);
+    out["idle_import_grace_seconds"] = json!(a.idle_import_grace_seconds);
     out["hidden_import_evictions"] = json!(a.hidden_import_evictions);
     out["hidden_import_scans"] = json!(a.hidden_import_scans);
     out["hidden_dma_history_evictions"] = json!(a.hidden_dma_history_evictions);

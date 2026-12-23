@@ -1,0 +1,283 @@
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -29,0 +30 @@
++mod idle_imports;
+@@ -40 +41 @@
+-use self::{validation_leases::ValidationLeases, version::GlVersion};
++use self::{idle_imports::{IdleImports, IdleLease}, validation_leases::ValidationLeases, version::GlVersion};
+@@ -308 +309,2 @@
+-    dmabuf_cache: HashMap<WeakDmabuf, GlesTexture>,
++    dmabuf_cache: HashMap<WeakDmabuf, CachedDmaTexture>,
++    idle_imports: IdleImports<WeakDmabuf>,
+@@ -402,0 +405,7 @@
++#[derive(Debug)]
++struct CachedDmaTexture {
++    texture: GlesTexture,
++    claimed: bool,
++    idle: Option<IdleLease>,
++}
++
+@@ -407,2 +416,2 @@
+-        if self.dmabuf_cache.get(&key).is_some_and(|t| Arc::strong_count(&t.0) == 1) {
+-            self.dmabuf_cache.remove(&key);
++        if self.dmabuf_cache.get(&key).is_some_and(|t| Arc::strong_count(&t.texture.0) == 1) {
++            if self.dmabuf_cache.remove(&key).is_some_and(|entry| entry.idle.is_some()) { self.idle_imports.claim(); }
+@@ -429 +438,2 @@
+-    /// Earliest pending validation-cache expiry; no timer if none are pending.
++    /// Earliest pending DMA import expiry (unclaimed or cache-sole claimed).
++    /// No idle timer when there are no retained inactive handles.
+@@ -431 +441,6 @@
+-        self.validation_leases.deadline()
++        self.validation_leases.deadline().into_iter().chain(self.idle_imports.deadline()).min()
++    }
++
++    /// (pending cache-only imports, retired imports, subsequent reimports, grace seconds).
++    pub fn idle_import_stats(&self) -> (usize, u64, u64, u64) {
++        self.idle_imports.stats(Instant::now())
+@@ -449 +464,9 @@
+-        if !self.validation_leases.prepare_expiry(now, || unsafe { egl.make_current() })? {
++        if self.idle_imports.deadline().is_some_and(|at| at <= now)
++            && !self.dmabuf_cache.values().any(|entry| entry.idle.is_some_and(|lease| lease.due(now))) {
++            // Earliest slot was claimed. Rebuild metadata only on the one
++            // stale deadline, not on every cache hit or rendered frame.
++            self.idle_imports.repair_minimum(self.dmabuf_cache.values().filter_map(|entry| entry.idle));
++        }
++        let idle_due = self.idle_imports.deadline().is_some_and(|at| at <= now);
++        let validation_due = self.validation_leases.prepare_expiry(now, || unsafe { egl.make_current() })?;
++        if !validation_due && !self.idle_imports.prepare_expiry(now, || unsafe { egl.make_current() })? {
+@@ -454,7 +477,9 @@
+-        self.validation_leases.expire(now, |key| {
+-            if cache.get(key).is_some_and(|texture| Arc::strong_count(&texture.0) == 1) {
+-                cache.remove(key);
+-                retired += 1;
+-            }
+-        });
+-        if retired != 0 {
++        if validation_due {
++            self.validation_leases.expire(now, |key| {
++                if cache.get(key).is_some_and(|entry| Arc::strong_count(&entry.texture.0) == 1) {
++                    cache.remove(key);
++                    retired += 1;
++                }
++            });
++        }
++        if retired != 0 || idle_due {
+@@ -463,2 +488,5 @@
+-            self.cleanup();
+-            unsafe { self.gl.Flush(); }
++            let before = self.idle_imports.stats(now).1;
++            self.cleanup_at(now);
++            if retired != 0 || self.idle_imports.stats(now).1 != before {
++                unsafe { self.gl.Flush(); }
++            }
+@@ -750,0 +779 @@
++            idle_imports: IdleImports::default(),
+@@ -822 +851,3 @@
+-    fn cleanup(&mut self) {
++    fn cleanup(&mut self) { self.cleanup_at(Instant::now()); }
++
++    fn cleanup_at(&mut self, now: Instant) {
+@@ -824,4 +855,14 @@
+-        self.dmabuf_cache.retain(|entry, _tex| {
+-            let live = !entry.is_gone();
+-            if !live {
+-                leases.claim(entry);
++        let idle = &mut self.idle_imports;
++        idle.start_scan();
++        self.dmabuf_cache.retain(|key, entry| {
++            if key.is_gone() {
++                leases.claim(key);
++                return false;
++            }
++            // Surface texture caches, scanout/capture render elements and
++            // custom SHM imports all retain real texture Arc references.
++            // A merely validated buffer has its independent warm lease.
++            let sole = entry.claimed && Arc::strong_count(&entry.texture.0) == 1;
++            if idle.observe(&mut entry.idle, sole, now) {
++                idle.evict(key.clone(), entry.idle.take().unwrap(), now);
++                return false;
+@@ -829 +870 @@
+-            live
++            true
+@@ -1304,2 +1345,8 @@
+-        if result.is_ok() && !self.validation_leases.is_empty() {
+-            self.validation_leases.claim(&buffer.weak());
++        if result.is_ok() {
++            let key = buffer.weak();
++            if !self.validation_leases.is_empty() { self.validation_leases.claim(&key); }
++            if let Some(entry) = self.dmabuf_cache.get_mut(&key) {
++                entry.claimed = true;
++                if entry.idle.take().is_some() { self.idle_imports.claim(); }
++                if self.idle_imports.has_recent() { self.idle_imports.used(&key, Instant::now()); }
++            }
+@@ -1359 +1406 @@
+-            self.dmabuf_cache.insert(buffer.weak(), texture.clone());
++            self.dmabuf_cache.insert(buffer.weak(), CachedDmaTexture { texture: texture.clone(), claimed: false, idle: None });
+@@ -1366 +1413 @@
+-        let Some(texture) = self.dmabuf_cache.get(&buffer.weak()) else {
++        let Some(entry) = self.dmabuf_cache.get(&buffer.weak()) else {
+@@ -1368,0 +1416 @@
++        let texture = &entry.texture;
+--- /dev/null
++++ b/src/backend/renderer/gles/idle_imports.rs
+@@ -0,0 +1,160 @@
++//! Expire only previously rendered imports left solely in the renderer cache.
++//! The regular cache cleanup traversal supplies ownership observations.
++use std::{collections::HashMap, hash::Hash, time::{Duration, Instant}};
++
++const MIN: u64 = 15;
++const MAX: Duration = Duration::from_secs(30);
++const DECAY: u64 = 300;
++const MAX_RECENT: usize = 64;
++
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct IdleLease { since: Instant, deadline: Instant }
++impl IdleLease { pub(crate) fn due(self, now: Instant) -> bool { self.deadline <= now } }
++
++pub(crate) struct IdleImports<K> {
++    next: Option<Instant>,
++    pending: usize,
++    // Bounded weak identities only, used to detect real quick reimports.
++    // Never keeps a client buffer or EGLImage alive.
++    recent: HashMap<K, Instant>,
++    misses: u8,
++    last_miss: Option<Instant>,
++    total_evictions: u64,
++    total_misses: u64,
++}
++impl<K> Default for IdleImports<K> {
++    fn default() -> Self {
++        Self { next: None, pending: 0, recent: HashMap::new(), misses: 0,
++            last_miss: None, total_evictions: 0, total_misses: 0 }
++    }
++}
++impl<K: Eq + Hash> IdleImports<K> {
++    fn aged(&self, now: Instant) -> u8 {
++        self.misses.saturating_sub(self.last_miss.map_or(0, |at|
++            (now.saturating_duration_since(at).as_secs() / DECAY).min(3) as u8))
++    }
++    pub(crate) fn grace(&self, now: Instant) -> Duration {
++        Duration::from_secs(MIN + 5 * u64::from(self.aged(now)))
++    }
++    pub(crate) fn start_scan(&mut self) { self.next = None; self.pending = 0; }
++    pub(crate) fn deadline(&self) -> Option<Instant> { self.next }
++    pub(crate) fn repair_minimum(&mut self, leases: impl Iterator<Item=IdleLease>) {
++        self.start_scan();
++        for lease in leases {
++            self.pending += 1;
++            self.next = Some(self.next.map_or(lease.deadline, |old| old.min(lease.deadline)));
++        }
++    }
++    pub(crate) fn prepare_expiry<E>(&self, now: Instant, prepare: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
++        if self.next.is_none_or(|at| at > now) { return Ok(false); }
++        prepare()?;
++        Ok(true)
++    }
++    pub(crate) fn stats(&self, now: Instant) -> (usize, u64, u64, u64) {
++        (self.pending, self.total_evictions, self.total_misses, self.grace(now).as_secs())
++    }
++    /// Called exactly once for each still-live entry in the existing cleanup
++    /// scan. True only for a due, still cache-sole, previously rendered entry.
++    pub(crate) fn observe(&mut self, lease: &mut Option<IdleLease>, sole: bool, now: Instant) -> bool {
++        if !sole { *lease = None; return false; }
++        let current = *lease.get_or_insert_with(|| IdleLease { since: now, deadline: now + self.grace(now) });
++        if current.due(now) { return true; }
++        self.pending += 1;
++        self.next = Some(self.next.map_or(current.deadline, |old| old.min(current.deadline)));
++        false
++    }
++    /// Claiming a cache slot removes its idle lease without rescanning other
++    /// entries. A stale minimum wakes once at most, then the scan repairs it.
++    pub(crate) fn claim(&mut self) {
++        self.pending = self.pending.saturating_sub(1);
++        if self.pending == 0 { self.next = None; }
++    }
++    pub(crate) fn evict(&mut self, key: K, lease: IdleLease, now: Instant) {
++        self.total_evictions += 1;
++        self.recent.retain(|_, since| now.saturating_duration_since(*since) <= MAX);
++        if now.saturating_duration_since(lease.since) >= MAX { return; }
++        if self.recent.len() >= MAX_RECENT {
++            // Bounded metadata. Forgetting a training sample cannot affect
++            // correctness or keep a GPU handle alive.
++            if let Some(old) = self.recent.values().copied().min() {
++                self.recent.retain(|_, since| *since != old);
++            }
++        }
++        self.recent.insert(key, lease.since);
++    }
++    pub(crate) fn has_recent(&self) -> bool { !self.recent.is_empty() }
++    pub(crate) fn used(&mut self, key: &K, now: Instant) {
++        // O(1) lookup only, no scan on normal visible swapchain use.
++        if let Some(since) = self.recent.remove(key) {
++            self.total_misses += 1;
++            if now.saturating_duration_since(since) <= MAX {
++                self.misses = self.aged(now).saturating_add(1).min(3);
++                self.last_miss = Some(now);
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn sole_grace_owner_return_and_one_shot() {
++        let now = Instant::now(); let mut p = IdleImports::<u64>::default(); let mut a = None;
++        p.start_scan(); assert!(!p.observe(&mut a, true, now)); assert_eq!(p.deadline(), Some(now + Duration::from_secs(15)));
++        p.start_scan(); assert!(!p.observe(&mut a, false, now + Duration::from_secs(14))); assert!(a.is_none()); assert!(p.deadline().is_none());
++        let later = now + Duration::from_secs(15);
++        p.start_scan(); assert!(!p.observe(&mut a, true, later));
++        p.start_scan(); assert!(p.observe(&mut a, true, later + Duration::from_secs(15)));
++        p.evict(1, a.take().unwrap(), later + Duration::from_secs(15));
++        assert!(p.deadline().is_none()); assert_eq!(p.stats(later).1, 1);
++        p.start_scan(); assert!(p.deadline().is_none());
++    }
++    #[test]
++    fn last_real_owner_drop_arms_once_on_existing_cleanup_and_releases_only_cache() {
++        use std::sync::Arc;
++        let now=Instant::now();let mut policy=IdleImports::<u64>::default();let mut lease=None;
++        let cache=Arc::new(42u8);let surface=cache.clone();let capture=cache.clone();let weak=Arc::downgrade(&cache);
++        policy.start_scan();assert!(!policy.observe(&mut lease,Arc::strong_count(&cache)==1,now));assert!(policy.deadline().is_none());
++        drop(surface);policy.start_scan();assert!(!policy.observe(&mut lease,Arc::strong_count(&cache)==1,now+Duration::from_secs(2)));assert!(policy.deadline().is_none());
++        drop(capture);let dropped=now+Duration::from_secs(3);policy.start_scan();assert!(!policy.observe(&mut lease,Arc::strong_count(&cache)==1,dropped));
++        let due=policy.deadline().unwrap();assert_eq!(due,dropped+Duration::from_secs(15));
++        policy.start_scan();assert!(!policy.observe(&mut lease,Arc::strong_count(&cache)==1,due-Duration::from_millis(1)));
++        assert_eq!(policy.deadline(),Some(due));policy.start_scan();assert!(policy.observe(&mut lease,Arc::strong_count(&cache)==1,due));
++        policy.evict(7,lease.take().unwrap(),due);drop(cache);assert!(weak.upgrade().is_none());
++        assert!(policy.deadline().is_none());assert_eq!(policy.stats(due).1,1);
++        // No timer is rearmed when the actual cache has no remaining owner.
++        policy.start_scan();assert!(policy.deadline().is_none());
++    }
++    #[test]
++    fn active_claim_disarms_and_adaptive_misses_decay() {
++        let now = Instant::now(); let mut p = IdleImports::<u64>::default(); let mut a = None;
++        p.start_scan(); p.observe(&mut a, true, now); p.claim(); a.take(); assert!(p.deadline().is_none());
++        let mut at = now;
++        for id in 0..3 {
++            p.start_scan(); p.observe(&mut a, true, at); let due = p.deadline().unwrap();
++            p.start_scan(); assert!(p.observe(&mut a, true, due)); p.evict(id, a.take().unwrap(), due);
++            p.used(&id, due); assert_eq!(p.grace(due).as_secs(), 20 + id * 5); at = due;
++        }
++        assert_eq!(p.grace(at + Duration::from_secs(900)).as_secs(), 15);
++    }
++    #[test]
++    fn context_failure_preserves_lease_and_stale_minimum_repairs_without_context() {
++        let now=Instant::now(); let mut p=IdleImports::<u64>::default(); let mut a=None;let mut b=None;
++        p.start_scan();p.observe(&mut a,true,now);p.observe(&mut b,true,now+Duration::from_secs(2));
++        let due=p.deadline().unwrap();p.claim();a.take();p.repair_minimum(b.into_iter());
++        assert!(!p.prepare_expiry(due,||->Result<(),&str>{panic!("stale context acquisition")}).unwrap());
++        let due=p.deadline().unwrap();assert_eq!(p.prepare_expiry(due,||Err("context failed")),Err("context failed"));
++        assert_eq!(p.deadline(),Some(due));assert_eq!(p.stats(due).0,1);
++        assert!(p.prepare_expiry(due,||Ok::<(),&str>(())).unwrap());
++        p.start_scan();assert!(p.observe(&mut b,true,due));p.evict(2,b.take().unwrap(),due);assert!(p.deadline().is_none());
++    }
++    #[test]
++    fn long_absence_does_not_train_and_metadata_stays_bounded() {
++        let now = Instant::now(); let mut p = IdleImports::<u64>::default();
++        let lease = IdleLease {since:now,deadline:now+Duration::from_secs(15)};
++        for id in 0..1000 { p.evict(id, lease, lease.deadline); }
++        assert!(p.recent.len() <= MAX_RECENT);
++        p.used(&999, now + Duration::from_secs(31)); assert_eq!(p.grace(now).as_secs(), 15);
++    }
++}

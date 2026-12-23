@@ -257,6 +257,11 @@ pub fn init_winit(
                         return;
                     }
                     state.stats.validation_pending_imports = backend.renderer().validation_pending_count();
+                    let (pending, evictions, misses, grace) = backend.renderer().idle_import_stats();
+                    state.stats.idle_import_pending = pending;
+                    state.stats.idle_import_evictions = evictions;
+                    state.stats.idle_import_misses = misses;
+                    state.stats.idle_import_grace_seconds = grace;
                     hidden_imports.queued(state);
                     hidden_imports.presented();
                     if std::env::args().any(|a| a == "--test-capture")

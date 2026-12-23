@@ -756,6 +756,11 @@ impl Native {
         let scanout = self.surface.diagnostic_slots();
         let (dmabuf,fbo)=self.renderer.diagnostic_cache_counts();
         data.state.stats.native_cache_sample=Some(crate::diagnostics::NativeCacheSample{scanout,dmabuf,fbo});
+        let (pending, evictions, misses, grace) = self.renderer.idle_import_stats();
+        data.state.stats.idle_import_pending = pending;
+        data.state.stats.idle_import_evictions = evictions;
+        data.state.stats.idle_import_misses = misses;
+        data.state.stats.idle_import_grace_seconds = grace;
         if result.is_err() && !self.frames.pending() {
             self.allocation_recovery.defer(std::time::Instant::now());
         }

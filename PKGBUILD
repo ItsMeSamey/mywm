@@ -27,7 +27,7 @@ check() {
   local policy_dir="$startdir/.tmp/policy-tests"
   mkdir -p "$policy_dir"
   local test
-  for test in validation_leases dma_import_order region_sampling; do
+  for test in validation_leases dma_import_order region_sampling idle_imports; do
     rustc --edition=2021 --test ".tmp/smithay-0.7.0/src/backend/renderer/gles/$test.rs" -o "$policy_dir/$test"
     "$policy_dir/$test"
   done
