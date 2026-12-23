@@ -87,6 +87,15 @@ impl CompositorHandler for MyWm {
                     .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
                 {
                     w.on_commit();
+                    self.hidden_import_dirty = true;
+                } else if let Some(top) = self.popups.find_popup(&root)
+                    .and_then(|popup| smithay::desktop::find_popup_root_surface(&popup).ok())
+                {
+                    // Popup/subsurface buffers belong to their toplevel's
+                    // visibility even when the popup's own root is separate.
+                    self.hidden_import_dirty |= self.window_order.iter().any(|w|
+                        self.space.element_location(w).is_none()
+                            && w.toplevel().is_some_and(|t| t.wl_surface() == &top));
                 }
             }
             if let Some(window) = mapped {

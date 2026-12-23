@@ -113,6 +113,7 @@ pub struct MyWm {
     pub notice_selected: usize,
     pub dmabuf_state: smithay::wayland::dmabuf::DmabufState,
     pub shm_dirty: bool,
+    pub hidden_import_dirty: bool,
     pub retired_surfaces: bool,
     pub retired_buffers: bool,
     pub dmabuf_imports: Vec<(
@@ -811,6 +812,7 @@ impl MyWm {
             notice_selected: 0,
             dmabuf_state: smithay::wayland::dmabuf::DmabufState::new(),
             shm_dirty: false,
+            hidden_import_dirty: false,
             retired_surfaces: false,
             retired_buffers: false,
             dmabuf_imports: Vec::new(),

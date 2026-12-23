@@ -53,3 +53,58 @@
 +        self.swapchain.trim_spare_buffers();
 +    }
 +
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -397,0 +398,52 @@
++    /// Drop a DMA-BUF import only when no other texture owner uses it.
++    pub fn evict_unused_dmabuf_import(&mut self, buffer: &Dmabuf) -> bool {
++        let key = buffer.weak();
++        if self.dmabuf_cache.get(&key).is_some_and(|t| Arc::strong_count(&t.0) == 1) {
++            self.dmabuf_cache.remove(&key);
++            true
++        } else {
++            false
++        }
++    }
++
++    /// Release this renderer's cached surface imports without releasing the
++    /// client's committed buffer or altering its geometry or damage history.
++    /// None means the buffer cannot safely be reimported; retain its snapshot.
++    #[cfg(feature = "wayland_frontend")]
++    pub fn evict_surface_import(
++        &mut self,
++        states: &crate::wayland::compositor::SurfaceData,
++    ) -> Option<bool> {
++        use crate::backend::renderer::utils::RendererSurfaceStateUserData;
++        use crate::wayland::{dmabuf::get_dmabuf, shm::ShmBufferUserData};
++        use wayland_server::Resource;
++        type CacheMap = HashMap<ContextId<GlesTexture>, Arc<GlesTextureInternal>>;
++        let context = self.context_id();
++        let data = states.data_map.get::<RendererSurfaceStateUserData>()?;
++        let (old, dmabuf) = {
++            let mut data = data.lock().unwrap();
++            let buffer = data.buffer()?;
++            if !buffer.is_alive() {
++                return None;
++            }
++            let dmabuf = get_dmabuf(buffer).ok().cloned();
++            if dmabuf.is_none() && buffer.data::<ShmBufferUserData>().is_none() {
++                return None;
++            }
++            let erased = context.clone().erased();
++            data.renderer_seen.remove(&erased);
++            (data.textures.remove(&erased), dmabuf)
++        };
++        let mut changed = old.is_some();
++        drop(old);
++        if let Some(cache) = states.data_map.get::<Arc<Mutex<CacheMap>>>() {
++            let old = cache.lock().unwrap().remove(&context);
++            changed |= old.is_some();
++            drop(old);
++        }
++        if let Some(buffer) = dmabuf {
++            changed |= self.evict_unused_dmabuf_import(&buffer);
++        }
++        Some(changed)
++    }
++

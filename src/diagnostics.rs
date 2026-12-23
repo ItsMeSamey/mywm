@@ -34,6 +34,9 @@ pub struct Stats {
     pub destroyed: u64,
     pub buffers_destroyed: u64,
     pub trims: u64,
+    pub hidden_import_evictions: u64,
+    pub hidden_import_misses: u64,
+    pub hidden_gbm_reclaimed_bytes: u64,
     pub allocation_failures: u64,
     pub allocation_retry_skips: u64,
     pub allocation_fallbacks: u64,
@@ -85,6 +88,9 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
         "mapped_gbm_bytes":s.window_order.iter().filter_map(|w|w.toplevel()).map(|t|crate::shm::mapped_bytes(t.wl_surface())).sum::<usize>()
     });
     out["presented"] = json!(a.presented);
+    out["hidden_import_evictions"] = json!(a.hidden_import_evictions);
+    out["hidden_import_misses"] = json!(a.hidden_import_misses);
+    out["hidden_gbm_reclaimed_bytes"] = json!(a.hidden_gbm_reclaimed_bytes);
     out["pending_flip_ms"] = json!(a.pending_flip_ms);
     out["flip_stalls"] = json!(a.flip_stalls);
     out["late_flips"] = json!(a.late_flips);

@@ -102,6 +102,24 @@ pub fn release(surface: &WlSurface) {
     });
 }
 
+/// Reclaim only compositor-owned imports. The retained Wayland buffer
+/// remains attached, so a later show can reimport it without a client commit.
+pub fn evict_hidden(renderer: &mut GlesRenderer, states: &SurfaceData) -> (bool, usize) {
+    let Some(mut changed) = renderer.evict_surface_import(states) else {
+        return (false, 0);
+    };
+    let linear = states.data_map.get::<Cached>().and_then(|cache| cache.take());
+    let bytes = if let Some(linear) = linear {
+        let bytes = linear.mapping.length();
+        let buffer = linear.buffer.clone();
+        drop(linear);
+        renderer.evict_unused_dmabuf_import(&buffer);
+        changed = true;
+        bytes
+    } else { 0 };
+    (changed, bytes)
+}
+
 pub fn prepare(renderer: &mut GlesRenderer, device: &Device, surface: &WlSurface) {
     with_states(surface, |states| {
         // On failure the normal render path can still import the buffer.

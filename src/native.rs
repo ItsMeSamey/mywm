@@ -667,6 +667,7 @@ fn stale_flip_receipt_cannot_complete_new_recovery() {
 
 struct Native {
     shm_device: GbmDevice<DrmDeviceFd>,
+    hidden_imports: crate::hidden_imports::HiddenImports,
     last_desktop: Vec<VisibleElement>,
     last_desktop_valid: bool,
     last_render: Option<std::time::Instant>,
@@ -802,6 +803,7 @@ impl Native {
             state.share.stop();
         }
 
+        let new_imports = !state.dmabuf_imports.is_empty();
         for (buffer, notifier) in state.dmabuf_imports.drain(..) {
             if self.renderer.import_dmabuf(&buffer, None).is_ok() {
                 let _ = notifier.successful::<MyWm>();
@@ -809,6 +811,7 @@ impl Native {
                 notifier.failed();
             }
         }
+        self.hidden_imports.reclaim(state, &mut self.renderer, new_imports)?;
         let scale = self.output.current_scale().fractional_scale();
         let drawer = crate::render::drawer_open(state) && !state.locked && state.frozen.is_none();
         if drawer || state.internal_lock {
@@ -1285,6 +1288,7 @@ impl Native {
         } else {
             let receipt = self.frames.receipt(state.locked);
             self.surface.queue_frame(receipt)?;
+            self.hidden_imports.queued(state);
             self.frames.queued(receipt);
             self.allocation_recovery.queued();
             if let Some(trimmed) = self.last_trim.take() {
@@ -1437,6 +1441,7 @@ pub fn init(
         shm_device: gbm,
         scene_key: vec![],
         ui_scene: vec![],
+        hidden_imports: Default::default(),
         last_desktop: Vec::new(),
         last_desktop_valid: false,
         last_render: None,
@@ -1476,6 +1481,7 @@ pub fn init(
                     // lock until the actual matching flip completes.
                     let was_stalled = n.frames.stall_reported;
                     if !n.active || !n.frames.completed(receipt) { return; }
+                    n.hidden_imports.presented();
                     data.state.stats.pending_flip_ms = 0;
                     if was_stalled {
                         data.state.stats.late_flips += 1;
@@ -1695,6 +1701,7 @@ impl Native{
             plan.required(state.last_activity+Duration::from_secs(state.input_config.idle_screen_off_seconds));
         }
         if self.screen_off{return plan.next;}
+        if let Some(at)=self.hidden_imports.deadline(){plan.required(at);}
         if state.input_config.cursor_hide_seconds!=0{
             if let Some(at)=state.cursor_activity{plan.boundary(at+Duration::from_secs(state.input_config.cursor_hide_seconds));}
         }

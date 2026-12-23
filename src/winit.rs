@@ -60,6 +60,7 @@ pub fn init_winit(
     let theme = mywm::theme::system_theme();
     let font = mywm::ui::font();
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
+    let mut hidden_imports = crate::hidden_imports::HiddenImports::default();
 
     std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
 
@@ -119,6 +120,7 @@ pub fn init_winit(
                     state.space.refresh();
                     state.retile();
                     state.check_idle();
+                    let new_imports = !state.dmabuf_imports.is_empty();
                     for (buffer, notifier) in state.dmabuf_imports.drain(..) {
                         if backend.renderer().import_dmabuf(&buffer, None).is_ok() {
                             let _ = notifier.successful::<MyWm>();
@@ -133,6 +135,9 @@ pub fn init_winit(
 
                     {
                         let (renderer, mut framebuffer) = backend.bind().unwrap();
+                        if let Err(e) = hidden_imports.reclaim(state, renderer, new_imports) {
+                            eprintln!("hidden import cleanup: {e}");
+                        }
                         if std::env::args().any(|a|a=="--test-cursor"){
                             if let Err(e)=crate::cursor::verify_gpu(state,renderer,&mut framebuffer,&output,size){
                                 eprintln!("CURSOR_GPU_TEST FAIL {e}");std::process::exit(1);
@@ -248,6 +253,8 @@ pub fn init_winit(
                         state.loop_signal.stop();
                         return;
                     }
+                    hidden_imports.queued(state);
+                    hidden_imports.presented();
                     if std::env::args().any(|a| a == "--test-capture")
                         && state.selecting
                         && state.frozen.is_some()

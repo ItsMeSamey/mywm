@@ -25,6 +25,7 @@ mod logind;
 mod native;
 mod render;
 mod shm;
+mod hidden_imports;
 mod state;
 mod typing;
 mod winit;
