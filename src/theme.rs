@@ -184,3 +184,108 @@ mod tests {
         assert!(store.update(SystemTheme::fallback(Theme::Dark)));assert_eq!(store.revision.load(Ordering::Acquire),2);
     }
 }
+
+// Directory watches survive the atomic rename pattern used by desktop
+// settings editors. No timer, background thread, or per-frame stat calls.
+use std::os::{fd::{AsFd,AsRawFd,BorrowedFd,FromRawFd,OwnedFd},unix::ffi::OsStrExt};
+#[derive(Clone,Copy,Debug)]
+enum WatchArea{Config,Gtk,Data,Scheme}
+pub struct ThemeWatch{
+    fd:OwnedFd,
+    config:Option<PathBuf>,
+    data:Vec<PathBuf>,
+    watches:std::collections::HashMap<i32,WatchArea>,
+}
+impl AsFd for ThemeWatch{fn as_fd(&self)->BorrowedFd<'_>{self.fd.as_fd()}}
+impl ThemeWatch{
+    pub fn new()->std::io::Result<Self>{Self::with_paths(config_dir(),data_dirs())}
+    fn with_paths(config:Option<PathBuf>,data:Vec<PathBuf>)->std::io::Result<Self>{
+        // The fd is uniquely owned and closed when the event source is removed.
+        let fd=unsafe{libc::inotify_init1(libc::IN_CLOEXEC|libc::IN_NONBLOCK)};
+        if fd<0{return Err(std::io::Error::last_os_error())}
+        let mut watch=Self{fd:unsafe{OwnedFd::from_raw_fd(fd)},config,data,watches:Default::default()};
+        watch.attach();Ok(watch)
+    }
+    fn attach(&mut self){
+        const MASK:u32=libc::IN_CLOSE_WRITE|libc::IN_MOVED_TO|libc::IN_MOVED_FROM|libc::IN_CREATE|
+            libc::IN_DELETE|libc::IN_DELETE_SELF|libc::IN_MOVE_SELF|libc::IN_ATTRIB|libc::IN_ONLYDIR;
+        let fd=self.fd.as_raw_fd();
+        let mut add=|path:&Path,area|{
+            let Ok(name)=std::ffi::CString::new(path.as_os_str().as_bytes())else{return};
+            let wd=unsafe{libc::inotify_add_watch(fd,name.as_ptr(),MASK)};
+            if wd>=0{self.watches.insert(wd,area);}
+        };
+        if let Some(dir)=&self.config{
+            add(dir,WatchArea::Config);
+            add(&dir.join("gtk-3.0"),WatchArea::Gtk);
+            add(&dir.join("gtk-4.0"),WatchArea::Gtk);
+        }
+        for dir in &self.data{
+            add(dir,WatchArea::Data);
+            add(&dir.join("color-schemes"),WatchArea::Scheme);
+        }
+    }
+    fn drain(&mut self)->std::io::Result<bool>{
+        let mut relevant=false;
+        let mut bytes=[0u8;8192];
+        let header=std::mem::size_of::<libc::inotify_event>();
+        loop{
+            let n=unsafe{libc::read(self.fd.as_raw_fd(),bytes.as_mut_ptr().cast(),bytes.len())};
+            if n<0 {
+                let err=std::io::Error::last_os_error();
+                if err.kind()==std::io::ErrorKind::WouldBlock{break}
+                if err.kind()==std::io::ErrorKind::Interrupted{continue}
+                return Err(err)
+            }
+            if n==0{break}
+            let n=n as usize;
+            let mut offset=0;
+            while offset+header<=n{
+                let event=unsafe{std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<libc::inotify_event>())};
+                let end=offset+header+event.len as usize;
+                if end>n{break}
+                let raw=&bytes[offset+header..end];
+                let name=&raw[..raw.iter().position(|&b|b==0).unwrap_or(raw.len())];
+                if event.mask&(libc::IN_Q_OVERFLOW|libc::IN_DELETE_SELF|libc::IN_MOVE_SELF|libc::IN_IGNORED)!=0 {
+                    relevant=true;
+                    if event.mask&libc::IN_IGNORED!=0{self.watches.remove(&event.wd);}
+                }else if let Some(area)=self.watches.get(&event.wd){
+                    relevant|=match area{
+                        WatchArea::Config=>matches!(name,b"kdeglobals"|b"gtk-3.0"|b"gtk-4.0"),
+                        WatchArea::Gtk=>name==b"settings.ini",
+                        WatchArea::Data=>name==b"color-schemes",
+                        WatchArea::Scheme=>name.ends_with(b".colors"),
+                    };
+                }
+                offset=end;
+            }
+        }
+        if relevant{self.attach()}
+        Ok(relevant)
+    }
+    pub fn refresh(&mut self)->std::io::Result<bool>{
+        if !self.drain()?{return Ok(false)}
+        Ok(store().update(load(self.config.as_deref(),&self.data)))
+    }
+}
+
+#[test]
+fn watcher_ignores_unrelated_writes_and_sees_atomic_replacement(){
+    let root=tempfile::tempdir().unwrap();
+    let config=root.path().join("config");std::fs::create_dir(&config).unwrap();
+    let file=config.join("kdeglobals");
+    std::fs::write(&file,"[Colors:Window]\nBackgroundNormal=11,22,33\n").unwrap();
+    let mut watch=ThemeWatch::with_paths(Some(config.clone()),vec![]).unwrap();
+    assert!(!watch.drain().unwrap());
+    std::fs::write(config.join("unrelated"),"other settings").unwrap();
+    assert!(!watch.drain().unwrap());
+    let replacement=config.join("new");std::fs::write(&replacement,"[Colors:Window]\nBackgroundNormal=220,221,222\n").unwrap();
+    std::fs::rename(&replacement,&file).unwrap();
+    assert!(watch.drain().unwrap());
+    assert_eq!(load(Some(&config),&[]).window,rgb(220,221,222));
+    assert!(!watch.drain().unwrap());
+    std::fs::create_dir(config.join("gtk-3.0")).unwrap();
+    assert!(watch.drain().unwrap());
+    std::fs::write(config.join("gtk-3.0/settings.ini"),"[Settings]\ngtk-theme-name=BreezeDark\n").unwrap();
+    assert!(watch.drain().unwrap());
+}
