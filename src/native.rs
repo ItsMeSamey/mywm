@@ -1250,7 +1250,9 @@ impl Native {
         let direct = matches!(result.primary_element, PrimaryPlaneElement::Element(_));
         state.stats.direct = direct;
         if direct != self.direct {
-            eprintln!("Direct scanout: {direct}");
+            if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
+                eprintln!("Direct scanout: {direct}");
+            }
             self.direct = direct;
         }
         if !state.locked
