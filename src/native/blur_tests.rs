@@ -216,7 +216,7 @@ fn shader_points()->Vec<(f64,f64)>{
         let tup=line.trim().strip_prefix("sum += sample_texel(vec2(")?.split_once("),phase)")?.0;
         let (a,b)=tup.split_once(',')?;Some((a.parse().ok()?,b.parse().ok()?))
     }).collect();
-    assert_eq!(points.len(),16);
+    assert_eq!(points.len(),9);
     points
 }
 // Combinations of sharp text-like glyphs, neutral and chromatic screens.
@@ -296,7 +296,7 @@ fn spatial_r2_reduces_scrolling_text_grid_and_chroma_alias(){
                     let sx=sx as f64+SOURCE_STEP as f64*frac(u+phase.0)-0.5;
                     let sy=sy as f64+SOURCE_STEP as f64*frac(v+phase.1)-0.5;
                     let value=sample(sx.clamp(0.,(CW*SOURCE_STEP-1)as f64),sy.clamp(0.,(CH*SOURCE_STEP-1)as f64));
-                    for n in 0..3{aa[i][n]+=value[n]/16.;}
+                    for n in 0..3{aa[i][n]+=value[n]/points.len()as f64;}
                 }
             }}
             let (exact,baseline,aa)=(gauss_coarse(&exact),gauss_coarse(&baseline),gauss_coarse(&aa));

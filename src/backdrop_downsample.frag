@@ -56,14 +56,7 @@ void main() {
         sum += sample_texel(vec2(0.284143662,0.988882072),phase);
         sum += sample_texel(vec2(0.039021328,0.558722368),phase);
         sum += sample_texel(vec2(0.793898994,0.128562664),phase);
-        sum += sample_texel(vec2(0.548776660,0.698402960),phase);
-        sum += sample_texel(vec2(0.303654326,0.268243256),phase);
-        sum += sample_texel(vec2(0.058531992,0.838083552),phase);
-        sum += sample_texel(vec2(0.813409658,0.407923848),phase);
-        sum += sample_texel(vec2(0.568287324,0.977764144),phase);
-        sum += sample_texel(vec2(0.323164990,0.547604440),phase);
-        sum += sample_texel(vec2(0.078042656,0.117444736),phase);
-        color=sum*.0625;
+        color=sum*(1./9.);
     }
     // The default Smithay texture shader's premultiplied alpha and opacity
     // semantics are unchanged, including external texture variants.
