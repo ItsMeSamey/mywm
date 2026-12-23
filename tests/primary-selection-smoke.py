@@ -1,10 +1,12 @@
 """Private native Wayland primary selection, Qt middle click and stale-offer guard."""
-import json,os,pathlib,queue,re,shutil,socket,subprocess,sys,threading,time
+import ctypes as C,json,os,pathlib,queue,re,select,shutil,socket,subprocess,sys,threading,time
 binary,root=map(pathlib.Path,sys.argv[1:3]);runtime=root/"runtime";home=root/"home"
 for p in (runtime,home,root/"config",root/"data",root/"cache"):
     p.mkdir(mode=0o700,exist_ok=True)
+private_xvfb=os.getenv("MYWM_TEST_XVFB")
 prefix=os.getenv("MYWM_TEST_WESTON_PREFIX")
-if prefix:
+if private_xvfb:pass
+elif prefix:
     base=pathlib.Path(prefix);backend=next((base/"lib").rglob("headless-backend.so"));modules=backend.parent
     weston_bin=base/"bin/weston"
 else:
@@ -37,10 +39,26 @@ def get(q,prefix,timeout=6):
     return line
 try:
     we=dict(env)
-    if prefix:we.update(LD_LIBRARY_PATH=f"{base}/lib:{base}/lib/weston",WESTON_MODULE_MAP=f"headless-backend.so={backend};pixman-renderer.so={modules}/pixman-renderer.so;kiosk-shell.so={base}/lib/weston/kiosk-shell.so")
-    weston=launch([weston_bin,"--backend=headless","--renderer=pixman","--shell=kiosk","--socket=primary-parent","--width=1280","--height=720","--no-config","--idle-time=0",f"--log={root}/weston.log"],we,stdout=open(root/"weston-start.log","w"),stderr=subprocess.STDOUT)
-    wait(lambda:(runtime/"primary-parent").is_socket())
-    wm=launch([binary],dict(env,WAYLAND_DISPLAY="primary-parent"),stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
+    if private_xvfb:
+        # Separate X server with no device/audio access. XTest is used only
+        # for the real parent keyboard event while MyWM IPC is locked.
+        rd,wr=os.pipe()
+        if os.getenv("MYWM_TEST_XVFB_LIBS"):we["LD_LIBRARY_PATH"]=os.environ["MYWM_TEST_XVFB_LIBS"]
+        launch([private_xvfb,"-displayfd",str(wr),"-screen","0","1280x800x24","-nolisten","tcp","-noreset"],we,
+               cwd=os.getenv("MYWM_TEST_XVFB_CWD"),pass_fds=(wr,),stdout=open(root/"xvfb.log","w"),stderr=subprocess.STDOUT)
+        os.close(wr)
+        try:
+            assert select.select([rd],[],[],8)[0],"private Xvfb startup timeout"
+            number=os.read(rd,64).decode().strip();assert number.isdigit()
+        finally:os.close(rd)
+        parent_display=":"+number
+        outer=dict(env,DISPLAY=parent_display)
+    else:
+        if prefix:we.update(LD_LIBRARY_PATH=f"{base}/lib:{base}/lib/weston",WESTON_MODULE_MAP=f"headless-backend.so={backend};pixman-renderer.so={modules}/pixman-renderer.so;kiosk-shell.so={base}/lib/weston/kiosk-shell.so")
+        weston=launch([weston_bin,"--backend=headless","--renderer=pixman","--shell=kiosk","--socket=primary-parent","--width=1280","--height=720","--no-config","--idle-time=0",f"--log={root}/weston.log"],we,stdout=open(root/"weston-start.log","w"),stderr=subprocess.STDOUT)
+        wait(lambda:(runtime/"primary-parent").is_socket())
+        outer=dict(env,WAYLAND_DISPLAY="primary-parent")
+    wm=launch([binary],outer,stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
     def ready():
         m=re.search(r"mywm nested socket: ([^\s]+)",(root/"wm.log").read_text(errors="replace"))
         return m.group(1) if m and (runtime/f"mywm-{m.group(1)}.ctl").is_socket() else None
@@ -70,14 +88,104 @@ try:
     assert get(qr,"QT_PASTED")=="QT_PASTED 1 qt-primary qt-standard"
     print("QT_PRIMARY_MIDDLE_CLICK_PASS separate primary/standard",flush=True)
     stop(receiver);stop(sender);wait(lambda:not windows())
-    def client(old):
-        p=launch([root/"client"],clientenv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=open(root/"raw.err","a"),text=True,bufsize=1)
-        q=lines(p);get(q,"READY");cmd(p,q,"make");return p,q,newwin(old)
+    def client(old,late=False):
+        p=launch([root/"client"],dict(clientenv,MYWM_PRIVATE_LOCK_FIXTURE="1"),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=open(root/"raw.err","a"),text=True,bufsize=1)
+        q=lines(p);get(q,"READY");cmd(p,q,"make-latec" if late else "make");return p,q,newwin(old)
     def cmd(p,q,action):
         p.stdin.write(action+"\n");p.stdin.flush()
         line=get(q,"DONE "+action.split()[0])
         if action.startswith("read"):return line.split(" ",2)[2]
         vals=list(map(int,line.split()[2:]));return dict(zip(["focus","p","c","pnull","cnull","psend","csend","pcancel","ccancel"],vals))
+    # Core selection raw custom MIME bypasses MyWM's intentional
+    # text/image history capture; the provider remains a live client.
+    a,qa,aid=client({});ipc("focus",id=aid);wait(lambda:cmd(a,qa,"status")["focus"])
+    cmd(a,qa,"setc-raw core-A")
+    b,qb,bid=client({aid},late=True);ipc("focus",id=bid);wait(lambda:cmd(b,qb,"status")["focus"])
+    assert cmd(b,qb,"bindc")["c"] and cmd(b,qb,"readc-raw")=="core-A"
+    cmd(b,qb,"save-c")
+    ipc("focus",id=aid);wait(lambda: not cmd(b,qb,"status")["focus"])
+    sent=cmd(a,qa,"status")["csend"]
+    assert cmd(b,qb,"read-stale-c")=="-" and cmd(a,qa,"status")["csend"]==sent
+    cmd(b,qb,"setc-raw background-attempt")
+    ipc("focus",id=bid);wait(lambda:cmd(b,qb,"status")["focus"])
+    assert cmd(b,qb,"readc-raw")=="core-A"
+    sent=cmd(a,qa,"status")["csend"]
+    assert cmd(b,qb,"read-stale-c")=="-" and cmd(a,qa,"status")["csend"]==sent
+    cmd(b,qb,"drop-saved-c")
+    print("RAW_CORE_FOCUS_PASS late bind, focus loss/ABA, background write denied",flush=True)
+    # Same focus replacement and NULL invalidate a still-live source.
+    cmd(b,qb,"setc-raw one");assert cmd(b,qb,"readc-raw")=="one";cmd(b,qb,"save-c")
+    cmd(b,qb,"setc-raw two");assert cmd(b,qb,"readc-raw")=="two"
+    sent=cmd(b,qb,"status")["csend"];assert cmd(b,qb,"read-stale-c")=="-" and cmd(b,qb,"status")["csend"]==sent
+    cmd(b,qb,"drop-saved-c");cmd(b,qb,"save-c");cmd(b,qb,"clear-c")
+    assert not cmd(b,qb,"status")["c"]
+    sent=cmd(b,qb,"status")["csend"];assert cmd(b,qb,"read-stale-c")=="-" and cmd(b,qb,"status")["csend"]==sent
+    cmd(b,qb,"drop-saved-c")
+    print("RAW_CORE_REPLACE_CLEAR_PASS same focus, live source no disclosure",flush=True)
+    ipc("focus",id=aid);wait(lambda:cmd(a,qa,"status")["focus"]);cmd(a,qa,"setc-raw dead-source")
+    ipc("focus",id=bid);wait(lambda:cmd(b,qb,"status")["focus"]);assert cmd(b,qb,"readc-raw")=="dead-source";cmd(b,qb,"save-c")
+    old=cmd(b,qb,"status");cmd(a,qa,"destroy-c")
+    dead=wait(lambda:(v if not (v:=cmd(b,qb,"status"))["c"] else None))
+    assert dead["focus"] and dead["cnull"]>old["cnull"] and cmd(b,qb,"read-stale-c")=="-"
+    cmd(b,qb,"drop-saved-c")
+    print("RAW_CORE_DESTROY_PASS focused peer revoked immediately",flush=True)
+    # The same client keeps keyboard focus through its actual accepted lock
+    # surface, but clipboard focus is deliberately suppressed. A new
+    # source/NULL request must not mutate the desktop clipboard.
+    ipc("focus",id=aid);wait(lambda:cmd(a,qa,"status")["focus"]);cmd(a,qa,"setc-raw before-lock")
+    ipc("focus",id=bid);wait(lambda:cmd(b,qb,"status")["focus"])
+    assert cmd(b,qb,"readc-raw")=="before-lock";cmd(b,qb,"save-c")
+    cmd(b,qb,"take-lock")
+    def lock_state():
+        b.stdin.write("lock-status\n");b.stdin.flush()
+        return get(qb,"DONE lock-status").split()[2:]
+    wait(lambda:lock_state()[:2]==["1","1"]);assert ipc("status")["locked"]
+    if private_xvfb:
+        # The parent is the newly-created, isolated X server. Focus its
+        # sole visible application and send a harmless synthetic F12.
+        x=C.CDLL("libX11.so.6");xt=C.CDLL("libXtst.so.6")
+        V=C.c_void_p;U=C.c_ulong;I=C.c_int;PP=C.POINTER
+        def bind(lib,name,result,args):
+            f=getattr(lib,name);f.restype=result;f.argtypes=args;return f
+        xd=bind(x,"XOpenDisplay",V,[C.c_char_p])(parent_display.encode());assert xd
+        try:
+            xr=bind(x,"XDefaultRootWindow",U,[V])(xd)
+            rr=U();parent=U();children=PP(U)();n=C.c_uint()
+            assert bind(x,"XQueryTree",I,[V,U,PP(U),PP(U),PP(PP(U)),PP(C.c_uint)])(xd,xr,C.byref(rr),C.byref(parent),C.byref(children),C.byref(n))
+            try:
+                # Choose the largest mapped top-level; the private server
+                # contains only the candidate compositor's windows.
+                areas=[]
+                geom=bind(x,"XGetGeometry",I,[V,U,PP(U),PP(I),PP(I),PP(C.c_uint),PP(C.c_uint),PP(C.c_uint),PP(C.c_uint)])
+                for win in list(children[:n.value]):
+                    px=I();py=I();w=C.c_uint();h=C.c_uint();border=C.c_uint();depth=C.c_uint()
+                    if geom(xd,win,C.byref(rr),C.byref(px),C.byref(py),C.byref(w),C.byref(h),C.byref(border),C.byref(depth)):
+                        areas.append((w.value*h.value,win))
+                area,win=max(areas);assert area>=1280*600
+            finally:bind(x,"XFree",I,[V])(children)
+            bind(x,"XSetInputFocus",I,[V,U,I,U])(xd,win,1,0)
+            bind(x,"XRaiseWindow",I,[V,U])(xd,win)
+            sync=bind(x,"XSync",I,[V,I]);sync(xd,0)
+            ks=bind(x,"XStringToKeysym",U,[C.c_char_p])(b"F12")
+            code=bind(x,"XKeysymToKeycode",C.c_ubyte,[V,U])(xd,ks);assert code
+            key=bind(xt,"XTestFakeKeyEvent",I,[V,C.c_uint,I,U])
+            key(xd,code,1,0);key(xd,code,0,0);sync(xd,0)
+            wait(lambda:lock_state()==["1","1","1"])
+        finally:bind(x,"XCloseDisplay",I,[V])(xd)
+        print("RAW_CORE_LOCK_KEYBOARD_FOCUS_PASS actual private lock-surface keyboard focus",flush=True)
+    sent=cmd(a,qa,"status")["csend"]
+    assert cmd(b,qb,"read-stale-c")=="-" and cmd(a,qa,"status")["csend"]==sent
+    cmd(b,qb,"setc-raw locked-write");cmd(b,qb,"clear-c")
+    assert cmd(b,qb,"read-stale-c")=="-" and cmd(a,qa,"status")["csend"]==sent
+    cmd(b,qb,"drop-lock");wait(lambda:not ipc("status")["locked"])
+    ipc("focus",id=bid);wait(lambda:cmd(b,qb,"status")["focus"])
+    assert cmd(b,qb,"readc-raw")=="before-lock"
+    sent=cmd(a,qa,"status")["csend"]
+    assert cmd(b,qb,"read-stale-c")=="-" and cmd(a,qa,"status")["csend"]==sent
+    cmd(b,qb,"drop-saved-c")
+    print("RAW_CORE_LOCK_PASS external lock cannot read or change desktop clipboard; unlock restores source (keyboard focus verified=%d)" % bool(private_xvfb),flush=True)
+    stop(b);stop(a);wait(lambda:not windows())
+    # Existing independent primary protocol regressions remain unchanged.
     a,qa,aid=client({});ipc("focus",id=aid);wait(lambda:cmd(a,qa,"status")["focus"])
     cmd(a,qa,"bindp");cmd(a,qa,"setc standard-A");cmd(a,qa,"setp primary-A")
     b,qb,bid=client({aid});ipc("focus",id=bid);wait(lambda:cmd(b,qb,"status")["focus"])
