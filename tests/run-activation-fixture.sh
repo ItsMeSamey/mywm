@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 binary=$(realpath "${1:-target/debug/mywm}")
 test -x "$binary"
-work=$(mktemp -d "$PWD/.tmp/activation-fixture.XXXXXX")
+work=$(mktemp -d "$PWD/.tmp/act.XXXXXX")
 protocols=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -path '*/wayland-protocols-0.32.13/protocols' -type d -print -quit)
 test -n "$protocols"
 wayland-scanner client-header "$protocols/stable/xdg-shell/xdg-shell.xml" "$work/xdg-shell.h"
