@@ -33,8 +33,13 @@ mod tests {
     #[ignore = "requires explicitly provided MYWM_TEST_RENDER_NODE; no KMS modeset"]
     fn dpms_retired_gbm_targets_are_drained_without_touching_live_owner() -> Result<(),Box<dyn std::error::Error>> {
         use smithay::{backend::{allocator::{Allocator, AsDmabuf, Fourcc, Modifier, gbm::{GbmAllocator,GbmBufferFlags,GbmDevice}}, drm::DrmDeviceFd, egl::{EGLContext,EGLDisplay}, renderer::{Bind,Renderer,gles::GlesRenderer}},utils::DeviceFd};
-        let node=std::env::var("MYWM_TEST_RENDER_NODE")?;
-        if !node.starts_with("/dev/dri/renderD") {return Err("explicit render node required (never a KMS card)".into());}
+        let node=std::fs::canonicalize(std::env::var("MYWM_TEST_RENDER_NODE")?)?;
+        let name=node.file_name().and_then(|n|n.to_str()).ok_or("invalid render node")?;
+        if node.parent()!=Some(std::path::Path::new("/dev/dri"))
+            || !name.strip_prefix("renderD").is_some_and(|n|!n.is_empty()&&n.bytes().all(|b|b.is_ascii_digit()))
+            || std::fs::read_to_string(format!("/sys/class/drm/{name}/device/vendor"))?.trim()!="0x8086"{
+            return Err("private Intel render node required, never a KMS card or NVIDIA GPU".into());
+        }
         let fd:std::os::fd::OwnedFd=std::fs::File::options().read(true).write(true).open(node)?.into();
         let device=GbmDevice::new(DrmDeviceFd::new(DeviceFd::from(fd)))?;
         let display=unsafe{EGLDisplay::new(device.clone())?};
