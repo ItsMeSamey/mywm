@@ -705,6 +705,9 @@ impl Native {
     fn draw(&mut self, data: &mut CalloopData) -> Result<(), Box<dyn std::error::Error>> {
         let result = self.draw_inner(data);
         data.state.stats.validation_pending_imports = self.renderer.validation_pending_count();
+        let (slots,held)=self.surface.diagnostic_slots();
+        let (dmabuf,fbo)=self.renderer.diagnostic_cache_counts();
+        data.state.stats.native_cache_sample=Some([slots,held,dmabuf,fbo]);
         if result.is_err() && !self.frames.pending() {
             self.allocation_recovery.defer(std::time::Instant::now());
         }
@@ -1167,6 +1170,7 @@ impl Native {
                 self.allocation_recovery.failure(std::time::Instant::now(), allocator_rejected);
                 eprintln!("DRM allocation recovery, attempt {}: {e}", self.allocation_recovery.failures);
                 if self.allocation_recovery.failures == 1 {
+                    state.stats.pressure_trims += 1;
                     self.surface.trim_spare_buffers();
                     self.backdrop = None;
                     self.frost.clear();

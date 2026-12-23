@@ -1,0 +1,431 @@
+--- a/src/backend/allocator/dmabuf.rs
++++ b/src/backend/allocator/dmabuf.rs
+@@ -25,7 +25,8 @@
+ use std::sync::atomic::{AtomicBool, Ordering};
+ #[cfg(feature = "backend_drm")]
+ use std::sync::Mutex;
+-use std::sync::{Arc, Weak};
++use std::sync::{Arc, Weak, OnceLock};
++use crate::backend::resource_stats::{Class,Ticket};
+ use std::{error, fmt};
+ 
+ /// Maximum amount of planes this implementation supports
+@@ -45,6 +46,7 @@
+     ///
+     /// This is a bitflag, to be compared with the `Flags` enum re-exported by this module.
+     pub flags: DmabufFlags,
++    owned_copy: OnceLock<Ticket>,
+     /// Presumably compatible device for buffer import
+     ///
+     /// This is inferred from client apis, however there is no kernel api or guarantee this is correct
+@@ -220,10 +222,18 @@
+                 format,
+                 modifier,
+                 flags,
++                owned_copy:OnceLock::new(),
+                 #[cfg(feature = "backend_drm")]
+                 node: Mutex::new(None),
+             },
+         }
++    }
++
++    /// Mark a compositor-created copied-SHM DMA-BUF with its measured
++    /// capacity. Idempotent; lifetime follows all strong DMA-BUF clones,
++    /// including retained early-release snapshots after CPU unmapping.
++    pub fn mark_owned_copy_capacity(&self,bytes:u64){
++        self.0.owned_copy.get_or_init(||Ticket::new(Class::OwnedCopy,Some(bytes)));
+     }
+ 
+     /// The amount of planes this Dmabuf has
+@@ -322,7 +332,7 @@
+             )
+         }
+         .map_err(std::io::Error::from)?;
+-        Ok(DmabufMapping { len, ptr })
++        Ok(DmabufMapping { len, ptr,_accounting:Ticket::new(Class::DmaMapping,Some(len as u64)) })
+     }
+ 
+     /// Synchronize access for the plane at the specified index
+@@ -420,6 +430,7 @@
+ pub struct DmabufMapping {
+     ptr: *mut std::ffi::c_void,
+     len: usize,
++    _accounting:Ticket,
+ }
+ 
+ impl DmabufMapping {
+--- a/src/backend/allocator/gbm.rs
++++ b/src/backend/allocator/gbm.rs
+@@ -9,6 +9,7 @@
+     Allocator, Buffer, Format, Fourcc, Modifier,
+ };
+ use crate::backend::drm::DrmNode;
++use crate::backend::resource_stats::{Class,Ticket};
+ use crate::utils::{Buffer as BufferCoords, Size};
+ use drm::buffer::PlanarBuffer;
+ use gbm::BufferObject;
+@@ -23,6 +24,7 @@
+     bo: BufferObject<()>,
+     size: Size<i32, BufferCoords>,
+     format: Format,
++    _accounting: Ticket,
+ }
+ 
+ impl PlanarBuffer for GbmBuffer {
+@@ -103,6 +105,16 @@
+     /// Gbm might otherwise give us the underlying or a non-sensical modifier,
+     /// which can fail in various other apis.
+     pub fn from_bo_with_node(bo: BufferObject<()>, implicit: bool, drm_node: Option<DrmNode>) -> Self {
++        Self::from_bo_accounted(bo,implicit,drm_node,false)
++    }
++
++    fn from_allocated_bo_with_node(bo:BufferObject<()>,implicit:bool,drm_node:Option<DrmNode>)->Self{
++        Self::from_bo_accounted(bo,implicit,drm_node,true)
++    }
++
++    fn from_bo_accounted(bo:BufferObject<()>,implicit:bool,drm_node:Option<DrmNode>,owned:bool)->Self {
++        let capacity=if owned&&bo.plane_count()==1{Some(u64::from(bo.stride())*u64::from(bo.height()))}else{None};
++        let accounting=Ticket::new(if owned{Class::GbmOwned}else{Class::GbmExternal},capacity);
+         let size = (bo.width() as i32, bo.height() as i32).into();
+         let format = Format {
+             code: bo.format(),
+@@ -117,6 +129,7 @@
+             bo,
+             size,
+             format,
++            _accounting:accounting,
+         }
+     }
+ 
+@@ -199,18 +212,18 @@
+         let result = self
+             .device
+             .create_buffer_object_with_modifiers2(width, height, fourcc, modifiers.iter().copied(), flags)
+-            .map(|bo| GbmBuffer::from_bo_with_node(bo, false, self.drm_node));
++            .map(|bo| GbmBuffer::from_allocated_bo_with_node(bo, false, self.drm_node));
+ 
+         #[cfg(not(feature = "backend_gbm_has_create_with_modifiers2"))]
+         let result = if (flags & !(GbmBufferFlags::SCANOUT | GbmBufferFlags::RENDERING)).is_empty() {
+             self.device
+                 .create_buffer_object_with_modifiers(width, height, fourcc, modifiers.iter().copied())
+-                .map(|bo| GbmBuffer::from_bo_with_node(bo, false, self.drm_node))
++                .map(|bo| GbmBuffer::from_allocated_bo_with_node(bo, false, self.drm_node))
+         } else if modifiers.contains(&Modifier::Invalid) || modifiers.contains(&Modifier::Linear) {
+             return self
+                 .device
+                 .create_buffer_object(width, height, fourcc, flags)
+-                .map(|bo| GbmBuffer::from_bo_with_node(bo, true, self.drm_node));
++                .map(|bo| GbmBuffer::from_allocated_bo_with_node(bo, true, self.drm_node));
+         } else {
+             return Err(std::io::Error::new(
+                 std::io::ErrorKind::Other,
+@@ -224,7 +237,7 @@
+                 if modifiers.contains(&Modifier::Invalid) || modifiers.contains(&Modifier::Linear) {
+                     self.device
+                         .create_buffer_object(width, height, fourcc, flags)
+-                        .map(|bo| GbmBuffer::from_bo_with_node(bo, true, self.drm_node))
++                        .map(|bo| GbmBuffer::from_allocated_bo_with_node(bo, true, self.drm_node))
+                 } else {
+                     Err(err)
+                 }
+--- a/src/backend/allocator/swapchain.rs
++++ b/src/backend/allocator/swapchain.rs
+@@ -245,6 +245,16 @@
+         }
+     }
+ 
++    /// Allocated current-generation slots and held slots (including externally
++    /// referenced scanout/pending slots). Old-size held BOs remain counted
++    /// by the allocator lifetime metrics even when absent from these slots.
++    pub fn diagnostic_slots(&self)->(usize,usize){
++        let allocated=self.slots.iter().filter(|s|s.buffer.is_some()).count();
++        let held=self.slots.iter().filter(|s|s.buffer.is_some()&&
++            (s.acquired.load(Ordering::SeqCst)||Arc::strong_count(s)>1)).count();
++        (allocated,held)
++    }
++
+     /// Release surplus storage while retaining the essential double buffer.
+     /// Held slots are never detached: the display may still scan them out.
+     pub fn trim_spare_buffers(&mut self) {
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -2618,6 +2618,9 @@
+         self.swapchain.reset_buffers();
+     }
+ 
++    /// Current primary scanout swapchain slots (allocated, held).
++    pub fn diagnostic_slots(&self)->(usize,usize){self.swapchain.diagnostic_slots()}
++
+     /// Trim surplus idle scanout buffers without discarding the reusable pair.
+     pub fn trim_spare_buffers(&mut self) {
+         self.swapchain.trim_spare_buffers();
+--- a/src/backend/mod.rs
++++ b/src/backend/mod.rs
+@@ -80,6 +80,7 @@
+ //!
+ 
+ pub mod allocator;
++pub mod resource_stats;
+ pub mod input;
+ pub mod renderer;
+ 
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -32,6 +32,7 @@
+ 
+ pub use error::*;
+ use format::*;
++use crate::backend::resource_stats::{self,Class,Ticket,logical_bytes};
+ pub use shaders::*;
+ pub use texture::*;
+ pub use uniform::*;
+@@ -102,6 +103,7 @@
+ 
+ #[derive(Debug)]
+ struct GlesRenderbufferInternal {
++    _accounting:Ticket,
+     rbo: ffi::types::GLuint,
+     format: ffi::types::GLenum,
+     has_alpha: bool,
+@@ -428,6 +430,10 @@
+     pub fn validation_deadline(&self) -> Option<Instant> {
+         self.validation_leases.deadline()
+     }
++
++    /// Current DMA texture and DMA framebuffer cache entries (wrappers, not
++    /// additional backing bytes). Snapshot at caller's frame boundary.
++    pub fn diagnostic_cache_counts(&self)->(usize,usize){(self.dmabuf_cache.len(),self.buffers.len())}
+ 
+     /// Count only imports that have not been claimed by real rendering.
+     pub fn validation_pending_count(&self) -> usize {
+@@ -841,6 +847,7 @@
+             match resource {
+                 CleanupResource::Texture(texture) => unsafe {
+                     self.gl.DeleteTextures(1, &texture);
++                    resource_stats::note_texture_delete();
+                 },
+                 CleanupResource::EGLImage(image) => unsafe {
+                     ffi_egl::DestroyImageKHR(**self.egl.display().get_display_handle(), image);
+@@ -952,6 +959,7 @@
+                         upload_full = true;
+                         let new = Arc::new(GlesTextureInternal {
+                             texture: tex,
++                            _accounting:Ticket::new(Class::ShmTexture,texture::texture_bytes((width,height).into(),Some(internal_format))),
+                             sync: RwLock::default(),
+                             format: Some(internal_format),
+                             has_alpha,
+@@ -1121,6 +1129,7 @@
+             // new texture, upload in full
+             GlesTextureInternal {
+                 texture: tex,
++                _accounting:Ticket::new(Class::MemoryTexture,texture::texture_bytes(size,Some(internal))),
+                 sync,
+                 format: Some(internal),
+                 has_alpha,
+@@ -1262,6 +1271,7 @@
+ 
+         let texture = GlesTexture(Arc::new(GlesTextureInternal {
+             texture: tex,
++            _accounting:Ticket::new(Class::ImportTexture,None),
+             sync: RwLock::default(),
+             format: match egl.format {
+                 EGLFormat::RGB | EGLFormat::RGBA => Some(ffi::RGBA8),
+@@ -1334,6 +1344,7 @@
+             let has_alpha = has_alpha(buffer.format().code);
+             let texture = GlesTexture(Arc::new(GlesTextureInternal {
+                 texture: tex,
++                _accounting:Ticket::new(Class::ImportTexture,None),
+                 sync: RwLock::default(),
+                 format: Some(format),
+                 has_alpha,
+@@ -1453,6 +1464,7 @@
+ 
+         match err {
+             ffi::NO_ERROR => Ok(GlesMapping {
++                _accounting:Ticket::new(Class::Readback,gl_bpp(format,layout).and_then(|b|logical_bytes(region.size.w,region.size.h,b/8))),
+                 pbo,
+                 format,
+                 layout,
+@@ -1513,6 +1525,7 @@
+ 
+         match err {
+             ffi::NO_ERROR => Ok(GlesMapping {
++                _accounting:Ticket::new(Class::Readback,gl_bpp(format,layout).and_then(|b|logical_bytes(region.size.w,region.size.h,b/8))),
+                 pbo,
+                 format,
+                 layout,
+@@ -1767,6 +1780,7 @@
+             self.gl.BindRenderbuffer(ffi::RENDERBUFFER, 0);
+ 
+             Ok(GlesRenderbuffer(Rc::new(GlesRenderbufferInternal {
++                _accounting:Ticket::new(Class::Renderbuffer,texture::texture_bytes(size,Some(internal))),
+                 rbo,
+                 format: internal,
+                 has_alpha,
+--- a/src/backend/renderer/gles/texture.rs
++++ b/src/backend/renderer/gles/texture.rs
+@@ -2,6 +2,12 @@
+ 
+ use super::*;
+ use std::sync::Arc;
++use crate::backend::resource_stats::{Class,Ticket,logical_bytes};
++
++pub(super) fn texture_bytes(size:Size<i32,BufferCoord>,format:Option<ffi::types::GLenum>)->Option<u64>{
++    let (f,t)=gl_read_for_internal(format?)?;
++    logical_bytes(size.w,size.h,gl_bpp(f,t)?/8)
++}
+ 
+ /// A handle to a GLES texture
+ ///
+@@ -29,6 +35,7 @@
+     ) -> GlesTexture {
+         GlesTexture(Arc::new(GlesTextureInternal {
+             texture: tex,
++            _accounting:Ticket::new(Class::OffscreenTexture,texture_bytes(size,internal_format)),
+             sync: RwLock::default(),
+             format: internal_format,
+             has_alpha: !opaque,
+@@ -123,6 +130,7 @@
+ #[derive(Debug)]
+ pub(super) struct GlesTextureInternal {
+     pub(super) texture: ffi::types::GLuint,
++    pub(super) _accounting:Ticket,
+     pub(super) sync: RwLock<TextureSync>,
+     pub(super) format: Option<ffi::types::GLenum>,
+     pub(super) has_alpha: bool,
+@@ -184,6 +192,7 @@
+ /// Texture mapping of a GLES2 texture
+ #[derive(Debug)]
+ pub struct GlesMapping {
++    pub(super) _accounting:Ticket,
+     pub(super) pbo: ffi::types::GLuint,
+     pub(super) format: ffi::types::GLenum,
+     pub(super) layout: ffi::types::GLenum,
+--- /dev/null
++++ b/src/backend/resource_stats.rs
+@@ -0,0 +1,125 @@
++//! Logical backend resource ownership accounting. No driver queries or
++//! allocations on retain/reuse; these are capacities/format estimates, not
++//! claims about physical VRAM residency or when a driver releases memory.
++use std::sync::atomic::{AtomicU64,Ordering::Relaxed};
++
++/// Mutually exclusive handle classes; bytes have the semantics in name().
++#[derive(Debug,Clone,Copy)]
++#[repr(usize)]
++pub enum Class {
++    /// GBM allocator-created BO, single-plane pitch times requested height.
++    GbmOwned,
++    /// Other GBM wrapper, e.g. imported client DMA-BUF; bytes unknown.
++    GbmExternal,
++    /// Compositor-owned copied-SHM DMA-BUF handle capacity.
++    OwnedCopy,
++    /// CPU mmap span of DMA-BUF; overlaps OwnedCopy, never add it.
++    DmaMapping,
++    /// Compositor texture created for wl_shm upload.
++    ShmTexture,
++    /// Compositor CPU memory/UI texture.
++    MemoryTexture,
++    /// GL raw/offscreen texture object.
++    OffscreenTexture,
++    /// Imported EGL image/DMABUF texture wrapper; no owned byte attribution.
++    ImportTexture,
++    /// Offscreen renderbuffer allocation.
++    Renderbuffer,
++    /// GPU readback pixel-pack buffer.
++    Readback,
++}
++impl Class {
++    /// Count for fixed-size diagnostics arrays.
++    pub const COUNT:usize=10;
++    /// Ordered classes (array index equals discriminant).
++    pub const ALL:[Self;Self::COUNT]=[Self::GbmOwned,Self::GbmExternal,Self::OwnedCopy,
++        Self::DmaMapping,Self::ShmTexture,Self::MemoryTexture,Self::OffscreenTexture,
++        Self::ImportTexture,Self::Renderbuffer,Self::Readback];
++    /// Stable JSON key.
++    pub fn name(self)->&'static str {match self{
++        Self::GbmOwned=>"gbm_allocator_owned",Self::GbmExternal=>"gbm_external_wrapper",
++        Self::OwnedCopy=>"owned_shm_dmabuf",Self::DmaMapping=>"dmabuf_cpu_mapping",
++        Self::ShmTexture=>"gl_shm_upload",Self::MemoryTexture=>"gl_memory_upload",
++        Self::OffscreenTexture=>"gl_offscreen_raw",Self::ImportTexture=>"gl_external_import",
++        Self::Renderbuffer=>"gl_renderbuffer",Self::Readback=>"gl_readback_pbo",
++    }}
++    /// Byte metric meaning, never physical residency.
++    pub fn semantics(self)->&'static str {match self{
++        Self::GbmOwned=>"single-plane pitch*height estimate; not allocated/aligned size",
++        Self::GbmExternal|Self::ImportTexture=>"wrapper count only; backing capacity/residency unknown",
++        Self::OwnedCopy=>"capacity of compositor-created DMA-BUF handle; may overlap mapping and fdinfo",
++        Self::DmaMapping=>"exact CPU virtual mapped span; overlaps owned/shared DMA capacity",
++        Self::Readback=>"requested GL pixel-pack buffer storage bytes",
++        _=>"logical width*height*format bytes; excludes driver padding/residency",
++    }}
++}
++struct Counter {
++    live:AtomicU64, bytes:AtomicU64, unknown:AtomicU64, peak:AtomicU64, peak_bytes:AtomicU64,
++    allocations:AtomicU64, releases:AtomicU64, allocated_bytes:AtomicU64, released_bytes:AtomicU64,
++}
++impl Counter {
++    const fn new()->Self{Self{live:AtomicU64::new(0),bytes:AtomicU64::new(0),unknown:AtomicU64::new(0),
++        peak:AtomicU64::new(0),peak_bytes:AtomicU64::new(0),allocations:AtomicU64::new(0),
++        releases:AtomicU64::new(0),allocated_bytes:AtomicU64::new(0),released_bytes:AtomicU64::new(0)}}
++}
++static COUNTERS:[Counter;Class::COUNT]=[const{Counter::new()};Class::COUNT];
++static TEXTURE_DELETES:AtomicU64=AtomicU64::new(0);
++/// One ticket per actual owned/import wrapper, never per clone or frame.
++#[derive(Debug)]
++pub struct Ticket {class:Class, bytes:Option<u64>}
++impl Ticket {
++    /// Record creation. None means capacity unknown, not zero bytes.
++    pub fn new(class:Class,bytes:Option<u64>)->Self{
++        let c=&COUNTERS[class as usize];
++        c.allocations.fetch_add(1,Relaxed);
++        let live=c.live.fetch_add(1,Relaxed)+1;c.peak.fetch_max(live,Relaxed);
++        if let Some(n)=bytes{
++            c.allocated_bytes.fetch_add(n,Relaxed);
++            let total=c.bytes.fetch_add(n,Relaxed)+n;c.peak_bytes.fetch_max(total,Relaxed);
++        }else{c.unknown.fetch_add(1,Relaxed);}
++        Self{class,bytes}
++    }
++}
++impl Drop for Ticket {
++    fn drop(&mut self){
++        let c=&COUNTERS[self.class as usize];c.releases.fetch_add(1,Relaxed);c.live.fetch_sub(1,Relaxed);
++        if let Some(n)=self.bytes{c.released_bytes.fetch_add(n,Relaxed);c.bytes.fetch_sub(n,Relaxed);}
++        else{c.unknown.fetch_sub(1,Relaxed);}
++    }
++}
++/// Current/peak logical handles and cumulative churn, sampled atomically per
++/// counter (concurrent cross-field snapshots are not a transaction).
++#[derive(Debug,Default,Clone,Copy)]
++#[allow(missing_docs)]
++pub struct Snapshot{
++    pub live:u64,pub bytes:u64,pub unknown:u64,pub peak:u64,pub peak_bytes:u64,
++    pub allocations:u64,pub releases:u64,pub allocated_bytes:u64,pub released_bytes:u64,
++}
++/// Read counters without allocation or driver access.
++pub fn snapshot()->[Snapshot;Class::COUNT]{
++    std::array::from_fn(|i|{let c=&COUNTERS[i];Snapshot{
++        live:c.live.load(Relaxed),bytes:c.bytes.load(Relaxed),unknown:c.unknown.load(Relaxed),
++        peak:c.peak.load(Relaxed),peak_bytes:c.peak_bytes.load(Relaxed),
++        allocations:c.allocations.load(Relaxed),releases:c.releases.load(Relaxed),
++        allocated_bytes:c.allocated_bytes.load(Relaxed),released_bytes:c.released_bytes.load(Relaxed),
++    }})
++}
++/// GL DeleteTextures requests submitted through the renderer cleanup queue.
++/// The driver can retain physical storage after this call.
++pub fn texture_delete_requests()->u64{TEXTURE_DELETES.load(Relaxed)}
++pub(crate) fn note_texture_delete(){TEXTURE_DELETES.fetch_add(1,Relaxed);}
++/// Checked logical byte estimate for a single storage plane.
++pub fn logical_bytes(w:i32,h:i32,bpp:usize)->Option<u64>{
++    if w<=0||h<=0||bpp==0{return None;}
++    (w as u64).checked_mul(h as u64)?.checked_mul(bpp as u64)
++}
++#[test]
++fn ticket_counts_once_and_unknown_not_zero(){
++    let class=Class::OwnedCopy;let before=snapshot()[class as usize];
++    let a=std::sync::Arc::new(Ticket::new(class,Some(4096)));
++    let b=a.clone();drop(a);
++    let now=snapshot()[class as usize];assert_eq!(now.live,before.live+1);assert_eq!(now.bytes,before.bytes+4096);
++    drop(b);let after=snapshot()[class as usize];assert_eq!(after.live,before.live);assert_eq!(after.bytes,before.bytes);
++    assert_eq!(after.allocations,before.allocations+1);assert_eq!(after.releases,before.releases+1);
++    let u=Ticket::new(class,None);assert_eq!(snapshot()[class as usize].unknown,before.unknown+1);drop(u);
++}

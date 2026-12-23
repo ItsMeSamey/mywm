@@ -76,6 +76,9 @@ impl Linear {
         if mapping.length() < bytes as usize {
             return None;
         }
+        // The DMA-BUF Arc, not this CPU mapping, owns the copied snapshot.
+        // A future retained early-release snapshot keeps its capacity counted.
+        buffer.mark_owned_copy_capacity(mapping.length() as u64);
         let texture = renderer.import_dmabuf(&buffer, None).ok()?;
         Some(Self {
             buffer,

@@ -7,7 +7,8 @@ crate=smithay-0.7.0
 archive="$work/$crate.crate"
 sha=740cea6927892bc182d5bf70c8f79806c8bc9f68f2fb96e55a30be171b63af98
 patch="$root/patches/smithay-reuse-swapchain.patch"
-key=$(sha256sum "$patch" | cut -d' ' -f1)
+accounting="$root/patches/smithay-gpu-accounting.patch"
+key=$(sha256sum "$patch" "$accounting" | cut -d' ' -f1 | sha256sum | cut -d' ' -f1)
 mkdir -p "$work"
 if [ -f "$work/$crate/.mywm-patch" ] && [ "$(cat "$work/$crate/.mywm-patch")" = "$key" ]; then exit 0; fi
 valid() { [ -f "$1" ] && printf '%s  %s\n' "$sha" "$1" | sha256sum -c --status -; }
@@ -24,6 +25,7 @@ fi
 stage=$(mktemp -d "$work/$crate.stage.XXXXXX")
 tar -xzf "$archive" --no-same-owner --no-same-permissions -C "$stage"
 patch -d "$stage/$crate" --batch -p1 < "$patch"
+patch -d "$stage/$crate" --batch -p1 < "$accounting"
 printf '%s\n' "$key" > "$stage/$crate/.mywm-patch"
 if [ -e "$work/$crate" ]; then mv "$work/$crate" "$work/$crate.old.$$"; fi
 mv "$stage/$crate" "$work/$crate"
