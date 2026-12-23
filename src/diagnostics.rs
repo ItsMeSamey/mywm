@@ -89,9 +89,9 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
         "ui_elements":a.ui,"blur_regions":a.frost,"locked":s.locked,"sharing":s.share.active(),
         "icons":s.app_icons.len(),"clipboard_entries":s.clipboard.history.len(),
         "clipboard_bytes":s.clipboard.history.iter().map(|b|b.len()).sum::<usize>(),
-        "clipboard_resident_image_bytes":s.clipboard.resident_image_bytes(),
         "mapped_gbm_bytes":s.window_order.iter().filter_map(|w|w.toplevel()).map(|t|crate::shm::mapped_bytes(t.wl_surface())).sum::<usize>()
     });
+    out["clipboard_resident_image_bytes"] = json!(s.clipboard.resident_image_bytes());
     out["presented"] = json!(a.presented);
     out["validation_import_evictions"] = json!(a.validation_import_evictions);
     out["validation_pending_imports"] = json!(a.validation_pending_imports);
