@@ -116,8 +116,20 @@ fn data_dirs()->Vec<PathBuf>{
     let roots=std::env::var_os("XDG_DATA_DIRS").filter(|p|!p.is_empty()).unwrap_or_else(||"/usr/local/share:/usr/share".into());
     dirs.extend(std::env::split_paths(&roots));dirs
 }
+// Desktop configuration should be small. Refuse pathological/truncated
+// settings rather than pinning arbitrary file sizes in the compositor.
+fn read_theme_file(path:&Path)->Option<String>{
+    use std::io::Read;
+    const LIMIT:usize=1024*1024;
+    let file=std::fs::File::open(path).ok()?;
+    let meta=file.metadata().ok()?;
+    if !meta.is_file()||meta.len()>LIMIT as u64{return None}
+    let mut text=String::new();
+    file.take((LIMIT+1)as u64).read_to_string(&mut text).ok()?;
+    (text.len()<=LIMIT).then_some(text)
+}
 fn load(dir:Option<&Path>,roots:&[PathBuf])->SystemTheme{
-    let read=|name:&str|dir.and_then(|d|std::fs::read_to_string(d.join(name)).ok()).unwrap_or_default();
+    let read=|name:&str|dir.and_then(|d|read_theme_file(&d.join(name))).unwrap_or_default();
     let kde=read("kdeglobals");
     let gtk4=read("gtk-4.0/settings.ini");
     let gtk3=read("gtk-3.0/settings.ini");
@@ -127,7 +139,7 @@ fn load(dir:Option<&Path>,roots:&[PathBuf])->SystemTheme{
         || value(gtk,"Settings","gtk-theme-name").is_some_and(|s|s.to_ascii_lowercase().contains("dark"))
         { "BreezeDark" }else{"BreezeLight"};
     let scheme_name=name.unwrap_or(default_scheme);
-    let scheme=roots.iter().find_map(|root|std::fs::read_to_string(root.join("color-schemes").join(format!("{scheme_name}.colors"))).ok()).unwrap_or_default();
+    let scheme=roots.iter().find_map(|root|read_theme_file(&root.join("color-schemes").join(format!("{scheme_name}.colors")))).unwrap_or_default();
     effective(&kde,&scheme,gtk)
 }
 struct ThemeStore {value:RwLock<SystemTheme>,revision:AtomicU64}
@@ -170,6 +182,15 @@ mod tests {
         assert_eq!(t.text,rgb(250,249,248));assert_eq!(t.muted,rgb(101,102,103));
         assert_eq!(t.accent,rgb(41,42,43));assert_eq!(t.positive,rgb(4,8,12));
         assert!(parse_color("256,0,0").is_none());assert!(parse_color("0,0").is_none());
+    }
+    #[test]
+    fn malformed_or_oversized_theme_is_not_retained(){
+        let root=tempfile::tempdir().unwrap();
+        let path=root.path().join("theme");
+        std::fs::write(&path,[0xff,0xfe]).unwrap();
+        assert!(read_theme_file(&path).is_none());
+        std::fs::File::create(&path).unwrap().set_len(1024*1024+1).unwrap();
+        assert!(read_theme_file(&path).is_none());
     }
     #[test]
     fn scheme_file_and_gtk_fallback_and_noop_revision(){
