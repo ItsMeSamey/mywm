@@ -131,6 +131,9 @@ pub struct MyWm {
     pub locked: bool,
     pub prelock_focus: Option<WlSurface>,
     pub internal_lock: bool,
+    // External lock failover must not sample normal clients again.
+    pub lock_allow_snapshot: bool,
+    pub(crate) external_lock_owner: crate::handlers::LockOwner<smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1>,
     pub lock_pointer: Point<f64, Logical>,
     pub lock_password: Vec<u8>,
     pub auth_pending: bool,
@@ -654,10 +657,12 @@ impl MyWm {
             .handle()
             .insert_source(auth_rx, |event, _, data| {
                 if let smithay::reexports::calloop::channel::Event::Msg(ok) = event {
-                    data.state.auth_pending = false;
+                    let pending=std::mem::take(&mut data.state.auth_pending);
+                    if !pending || !data.state.locked || !data.state.internal_lock {return;}
                     data.state.auth_failed = !ok;
-                    if ok && data.state.internal_lock {
+                    if ok {
                         data.state.internal_lock = false;
+                        data.state.lock_allow_snapshot = false;
                         let _ = data.state.refresh_apps.try_send(());
                         data.state.locked = false;
                         if data.state.clipboard_generation == 0 {
@@ -840,6 +845,8 @@ impl MyWm {
             locked: false,
             prelock_focus: None,
             internal_lock: false,
+            lock_allow_snapshot: false,
+            external_lock_owner: Default::default(),
             lock_pointer: (0., 0.).into(),
             lock_password: Vec::new(),
             auth_pending: false,

@@ -883,6 +883,10 @@ impl Native {
         if !state.locked || !state.internal_lock {
             self.lock_image = None;
             self.lock_attempted = false;
+        } else if !state.lock_allow_snapshot {
+            // Recovery from an external locker never samples desktop clients.
+            self.lock_image=None;
+            self.lock_attempted=true;
         }
         if self.composite_clients
             && (!state.locked || (state.internal_lock && !self.lock_attempted))

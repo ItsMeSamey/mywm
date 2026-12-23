@@ -29,6 +29,7 @@ impl CompositorHandler for MyWm {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.stats.destroyed += 1;
+        self.lock_surface_retired(surface);
         if self.dnd.as_ref().and_then(|d| d.surface.as_ref()) == Some(surface) {
             self.dnd = None;
         }

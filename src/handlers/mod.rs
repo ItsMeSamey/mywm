@@ -1,5 +1,6 @@
 mod compositor;
 mod lock;
+pub(crate) use lock::LockOwner;
 mod xdg_shell;
 
 use crate::MyWm;

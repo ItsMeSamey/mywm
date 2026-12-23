@@ -1,0 +1,232 @@
+--- a/src/wayland/session_lock/mod.rs
++++ b/src/wayland/session_lock/mod.rs
+@@ -61,6 +61,7 @@
+ use crate::wayland::session_lock::surface::LockSurfaceConfigure;
+ 
+ mod lock;
++mod ownership;
+ mod surface;
+ 
+ pub use lock::SessionLockState;
+@@ -70,9 +71,7 @@
+ 
+ /// State of the [`ExtSessionLockManagerV1`] Global.
+ #[derive(Debug)]
+-pub struct SessionLockManagerState {
+-    pub(crate) locked_outputs: Vec<WlOutput>,
+-}
++pub struct SessionLockManagerState {}
+ 
+ impl SessionLockManagerState {
+     /// Create new [`ExtSessionLockManagerV1`] global.
+@@ -90,9 +89,7 @@
+         };
+         display.create_global::<D, ExtSessionLockManagerV1, _>(MANAGER_VERSION, data);
+ 
+-        Self {
+-            locked_outputs: Vec::new(),
+-        }
++        Self {}
+     }
+ }
+ 
+@@ -172,6 +169,18 @@
+     /// automatically notify the requesting client about the failure.
+     fn lock(&mut self, confirmation: SessionLocker);
+ 
++    /// Whether this exact lock object was accepted by the compositor.
++    /// Pending accepted lockers may create their surfaces before confirmation;
++    /// rejected or superseded lockers must never affect the active session.
++    fn is_lock_owner(&self, _lock: &ExtSessionLockV1) -> bool { true }
++
++    /// The lock object was destroyed, including on client disconnect.
++    /// This is not an unlock request. Compositors must keep the session locked.
++    fn lock_destroyed(&mut self, _lock: &ExtSessionLockV1) {}
++
++    /// The lock surface role was destroyed (the backing wl_surface can live).
++    fn lock_surface_destroyed(&mut self, _surface: LockSurface) {}
++
+     /// Handle compositor lock removal.
+     fn unlock(&mut self);
+ 
+--- a/src/wayland/session_lock/lock.rs
++++ b/src/wayland/session_lock/lock.rs
+@@ -11,10 +11,11 @@
+ use _session_lock::ext_session_lock_surface_v1::ExtSessionLockSurfaceV1;
+ use _session_lock::ext_session_lock_v1::{Error, ExtSessionLockV1, Request};
+ use wayland_protocols::ext::session_lock::v1::server::{self as _session_lock, ext_session_lock_surface_v1};
+-use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, Resource};
++use wayland_server::{backend::ClientId, protocol::{wl_output::WlOutput,wl_surface::WlSurface}, Client, DataInit, Dispatch, DisplayHandle, Resource, Weak};
+ 
+ use crate::wayland::session_lock::surface::{ExtLockSurfaceUserData, LockSurface, LockSurfaceAttributes};
+ use crate::wayland::session_lock::{SessionLockHandler, SessionLockManagerState};
++use super::ownership::{allows_unlock,occupied_live_slot};
+ 
+ /// Surface role for ext-session-lock surfaces.
+ const LOCK_SURFACE_ROLE: &str = "ext_session_lock_surface_v1";
+@@ -23,12 +24,16 @@
+ #[derive(Debug)]
+ pub struct SessionLockState {
+     pub(crate) lock_status: Arc<AtomicBool>,
++    // Duplicate-output tracking belongs to one lock object, not the global.
++    // Weak roles/surfaces allow replacing a destroyed surface without pinning it.
++    outputs: Mutex<Vec<(Option<crate::output::Output>,WlOutput,Weak<ExtSessionLockSurfaceV1>,Weak<WlSurface>)>>,
+ }
+ 
+ impl SessionLockState {
+     pub(crate) fn new() -> Self {
+         Self {
+             lock_status: Arc::new(AtomicBool::new(false)),
++            outputs: Mutex::new(Vec::new()),
+         }
+     }
+ }
+@@ -58,12 +63,17 @@
+                 }
+ 
+                 // Ensure output is not already locked.
+-                let lock_state = state.lock_state();
+-                if lock_state.locked_outputs.contains(&output) {
+-                    lock.post_error(Error::DuplicateOutput, "Output is already locked.");
+-                    return;
++                let target=crate::output::Output::from_resource(&output);
++                {
++                    let mut outputs=data.outputs.lock().unwrap();
++                    if occupied_live_slot(&mut outputs,
++                        |(_,_,role,surface)|role.upgrade().is_ok()&&surface.upgrade().is_ok(),
++                        |(physical,old,_,_)|old==&output || target.as_ref().is_some_and(|target|
++                            physical.as_ref()==Some(target))) {
++                        lock.post_error(Error::DuplicateOutput, "Output is already locked by this object.");
++                        return;
++                    }
+                 }
+-                lock_state.locked_outputs.push(output.clone());
+ 
+                 // Ensure surface has no existing buffers attached.
+                 let has_buffer = compositor::with_states(&surface, |states| {
+@@ -78,10 +88,11 @@
+                     return;
+                 }
+ 
+-                let data = ExtLockSurfaceUserData {
++                let surface_data = ExtLockSurfaceUserData {
+                     surface: surface.downgrade(),
+                 };
+-                let lock_surface = data_init.init(id, data);
++                let lock_surface = data_init.init(id, surface_data);
++                data.outputs.lock().unwrap().push((target,output.clone(),lock_surface.downgrade(),surface.downgrade()));
+ 
+                 // Initialize surface data.
+                 compositor::with_states(&surface, |states| {
+@@ -173,18 +184,22 @@
+ 
+                 // Call compositor handler.
+                 let lock_surface = LockSurface::new(surface, lock_surface);
+-                state.new_surface(lock_surface.clone(), output);
+-
+-                // Send initial configure when the interface is bound.
+-                lock_surface.send_configure();
++                if state.is_lock_owner(lock) {
++                    state.new_surface(lock_surface.clone(), output);
++                    // A rejected locker can pipeline this request before the
++                    // finished event; initialize its object but never display it.
++                    lock_surface.send_configure();
++                }
+             }
+             Request::UnlockAndDestroy => {
+                 // Ensure session is locked.
+-                if !data.lock_status.load(Ordering::Relaxed) {
+-                    lock.post_error(Error::InvalidUnlock, "Session is not locked.");
++                if !allows_unlock(data.lock_status.load(Ordering::Relaxed), state.is_lock_owner(lock)) {
++                    lock.post_error(Error::InvalidUnlock, "This object did not lock the session.");
++                    // Posting a protocol error does not stop executing this callback.
++                    return;
+                 }
+ 
+-                state.lock_state().locked_outputs.clear();
++                data.lock_status.store(false,Ordering::Relaxed);
+                 state.unlock();
+             }
+             Request::Destroy => {
+@@ -196,4 +211,8 @@
+             _ => unreachable!(),
+         }
+     }
++    fn destroyed(state:&mut D,_client:ClientId,lock:&ExtSessionLockV1,_data:&SessionLockState){
++        state.lock_destroyed(lock);
++    }
++
+ }
+--- a/src/wayland/session_lock/surface.rs
++++ b/src/wayland/session_lock/surface.rs
+@@ -7,7 +7,7 @@
+ use _session_lock::ext_session_lock_surface_v1::{Error, ExtSessionLockSurfaceV1, Request};
+ use wayland_protocols::ext::session_lock::v1::server::{self as _session_lock, ext_session_lock_surface_v1};
+ use wayland_server::protocol::wl_surface::WlSurface;
+-use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, Resource, Weak};
++use wayland_server::{backend::ClientId, Client, DataInit, Dispatch, DisplayHandle, Resource, Weak};
+ 
+ use crate::wayland::session_lock::{SessionLockHandler, SessionLockManagerState};
+ 
+@@ -60,6 +60,12 @@
+             _ => unreachable!(),
+         }
+     }
++    fn destroyed(state:&mut D,_client:ClientId,resource:&ExtSessionLockSurfaceV1,data:&ExtLockSurfaceUserData){
++        if let Ok(surface)=data.surface.upgrade(){
++            state.lock_surface_destroyed(LockSurface::new(surface,resource.clone()));
++        }
++    }
++
+ }
+ 
+ /// Attributes for ext-session-lock surfaces.
+@@ -140,7 +146,7 @@
+     /// Check if the surface is still alive.
+     #[inline]
+     pub fn alive(&self) -> bool {
+-        self.surface.alive()
++        self.surface.alive() && self.shell_surface.is_alive()
+     }
+ 
+     /// Get the current pending configure state.
+--- /dev/null
++++ b/src/wayland/session_lock/ownership.rs
+@@ -0,0 +1,37 @@
++//! Allocation-free lock request policy; generic so its invariants are tested
++//! independently of a display server and actual user session.
++pub(crate) fn allows_unlock(confirmed:bool,current_owner:bool)->bool {
++    confirmed && current_owner
++}
++
++pub(crate) fn occupied_live_slot<T>(slots:&mut Vec<T>,alive:impl FnMut(&T)->bool,
++                                   same_output:impl FnMut(&T)->bool)->bool{
++    slots.retain(alive);
++    slots.iter().any(same_output)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn rejected_pending_retired_and_unconfirmed_cannot_unlock(){
++        for confirmed in [false,true]{
++            for current in [false,true]{
++                assert_eq!(allows_unlock(confirmed,current),confirmed&&current);
++            }
++        }
++    }
++    #[test]
++    fn live_output_duplicate_even_via_alias_dead_role_or_surface_replaced(){
++        // physical output, proxy id, role alive, backing surface alive
++        let mut owner=vec![(1,8,true,true),(2,9,false,true),(3,10,true,false)];
++        assert!(occupied_live_slot(&mut owner,|r|r.2&&r.3,|r|r.0==1));
++        assert_eq!(owner,[(1,8,true,true)]);
++        assert!(!occupied_live_slot(&mut owner,|r|r.2&&r.3,|r|r.0==2));
++        let mut rejected=vec![(1,11,true,true)];
++        assert!(occupied_live_slot(&mut rejected,|r|r.2&&r.3,|r|r.0==1));
++        // Independent rejected lock output list cannot affect active owner.
++        rejected.clear();
++        assert_eq!(owner,[(1,8,true,true)]);
++    }
++}
