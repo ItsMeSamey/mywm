@@ -547,7 +547,7 @@ fn spatial_blur_gpu_roi_and_cost()->Result<(),Box<dyn std::error::Error>>{
 #[test]
 #[ignore = "requires explicitly granted private Intel render node; no KMS"]
 fn claimed_idle_import_retirement_preserves_live_owner_and_pixels()->Result<(),Box<dyn std::error::Error>>{
-    use smithay::backend::{allocator::{Allocator,AsDmabuf,Modifier,gbm::{GbmAllocator,GbmBufferFlags}},renderer::{Frame,ImportDma}};
+    use smithay::backend::{allocator::{Allocator,dmabuf::AsDmabuf,Modifier,gbm::{GbmAllocator,GbmBufferFlags}},renderer::{Frame,ImportDma,Renderer}};
     let node=std::fs::canonicalize(std::env::var("MYWM_TEST_RENDER_NODE")?)?;
     let name=node.file_name().and_then(|n|n.to_str()).ok_or("invalid render node")?;
     if node.parent()!=Some(std::path::Path::new("/dev/dri"))
