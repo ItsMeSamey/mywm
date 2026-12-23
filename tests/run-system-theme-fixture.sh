@@ -2,10 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bin=$(realpath "$1")
-w=$(mktemp -d "$PWD/.tmp/th.XXXXXX")
+repo=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+mkdir -p "$repo/.tmp"
+w=$(mktemp -d "$repo/.tmp/th.XXXXXX")
 mkdir -m700 -p "$w/home" "$w/runtime" "$w/config" "$w/data" "$w/cache" "$w/state"
 if [ -z "${MYWM_TEST_WESTON_PREFIX:-}" ] && ! command -v weston >/dev/null; then
- repo=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
  export MYWM_TEST_WESTON_PREFIX="$(dirname "$repo")/myvid/.tmp/weston/usr"
 fi
 bwrap --ro-bind / / --bind "$w" "$w" --dev /dev --tmpfs /dev/shm --tmpfs /tmp --tmpfs /run/user --proc --unshare-pid --unshare-ipc --unshare-net --die-with-parent \
