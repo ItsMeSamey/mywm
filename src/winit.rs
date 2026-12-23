@@ -57,7 +57,6 @@ pub fn init_winit(
 
     state.space.map_output(&output, (0, 0));
 
-    let theme = mywm::theme::system_theme();
     let font = mywm::ui::font();
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
     let mut hidden_imports = crate::hidden_imports::HiddenImports::default();
@@ -230,7 +229,7 @@ pub fn init_winit(
                                     [&state.space],
                                     &overlays,
                                     &mut damage_tracker,
-                                    theme.background(),
+                                    mywm::theme::snapshot().background(),
                                 )
                                 .unwrap();
                             }

@@ -57,8 +57,8 @@ pub fn serve(cast: crate::cast::Portal) -> zbus::Result<zbus::blocking::Connecti
 pub fn theme_publisher(connection:&zbus::blocking::Connection)->async_channel::Sender<()>{
     let (tx,rx)=async_channel::bounded(1);
     let bus=connection.inner().clone();
+    let mut old=mywm::theme::snapshot();
     connection.inner().executor().spawn(async move {
-        let mut old=mywm::theme::snapshot();
         while rx.recv().await.is_ok(){
             let new=mywm::theme::snapshot();
             let ns="org.freedesktop.appearance";

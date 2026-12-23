@@ -300,11 +300,40 @@ thread_local! {
  static LAUNCHER_CACHE:std::cell::RefCell<Option<(LauncherKey,LauncherCells)>>=const{std::cell::RefCell::new(None)};
  static LOCK_CACHE:std::cell::RefCell<Option<(LockKey,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
  static SETTINGS_CACHE:std::cell::RefCell<Option<((Vec<String>,usize,u32),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
+ static NOTICE:std::cell::RefCell<Option<(String,u32,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
+ static THEME_SOLIDS:std::cell::RefCell<[Option<([u8;4],MemoryRenderBuffer)>;3]>=Default::default();
  static PANEL_CACHE:std::cell::RefCell<Option<(PanelKey,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
 }
 type MenuKey = (String, Vec<String>, usize, u32, u64, u16);
 thread_local! {
  static SUBMENU:std::cell::RefCell<Option<(MenuKey,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
+}
+/// Palette-dependent raster textures are invalidated once per actual
+/// appearance change; decoded client thumbnails/cursors remain intact.
+pub(crate) fn invalidate_theme(){
+    OSD_CACHE.with(|c|c.borrow_mut().take());
+    LAUNCHER_CACHE.with(|c|c.borrow_mut().take());
+    LOCK_CACHE.with(|c|c.borrow_mut().take());
+    SETTINGS_CACHE.with(|c|c.borrow_mut().take());
+    PANEL_CACHE.with(|c|c.borrow_mut().take());
+    SUBMENU.with(|c|c.borrow_mut().take());
+    ACTIVE_NOTICES.with(|c|c.borrow_mut().take());
+    NOTICE.with(|c|c.borrow_mut().take());
+    REGIONS.with(|c|*c.borrow_mut()=Default::default());
+    THEME_SOLIDS.with(|c|*c.borrow_mut()=Default::default());
+}
+fn with_theme_solid(index:usize,color:[u8;4],f:impl FnOnce(&MemoryRenderBuffer)){
+    THEME_SOLIDS.with(|cache|{
+        let mut cache=cache.borrow_mut();
+        let slot=&mut cache[index];
+        if slot.as_ref().is_none_or(|(old,_)|*old!=color){
+            let alpha=u16::from(color[3]);let mut pixel=color;
+            for v in &mut pixel[..3]{*v=((u16::from(*v)*alpha+127)/255)as u8;}
+            *slot=Some((color,MemoryRenderBuffer::from_slice(&pixel,
+                smithay::backend::allocator::Fourcc::Abgr8888,(1,1),1,Transform::Normal,None)));
+        }
+        f(&slot.as_ref().unwrap().1);
+    })
 }
 // Keep a single GPU texture while sliders, progress or the countdown change.
 fn update_pixels(
@@ -889,8 +918,7 @@ pub fn overlays(
             }
         }
         if state.settings_menu.is_some() {
-            thread_local! {static DIVIDER:MemoryRenderBuffer=MemoryRenderBuffer::from_slice(&[59,64,76,255],smithay::backend::allocator::Fourcc::Abgr8888,(1,1),1,Transform::Normal,None);}
-            DIVIDER.with(|b| {
+            with_theme_solid(0,mywm::theme::snapshot().edge(),|b| {
                 if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     ((drawer.settings_x + 250. * drawer.settings_fit) * scale, 0.),
@@ -909,8 +937,7 @@ pub fn overlays(
             || state.history_expanded
             || state.wireless_menu.is_some()
         {
-            thread_local! {static PAGE:MemoryRenderBuffer=MemoryRenderBuffer::from_slice(&[20,22,27,255],smithay::backend::allocator::Fourcc::Abgr8888,(1,1),1,Transform::Normal,None);}
-            PAGE.with(|b| {
+            with_theme_solid(1,mywm::theme::snapshot().window,|b| {
                 if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     (0., 0.),
@@ -1315,7 +1342,6 @@ pub fn overlays(
         }
     }
     let prompt = state.share.prompt();
-    thread_local! {static NOTICE:std::cell::RefCell<Option<(String,u32,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};}
     if let (Some(font), Some(prompt)) = (font.as_ref(), prompt.filter(|_| state.frozen.is_none())) {
         let (x, y) = crate::cast::origin(size);
         let b = NOTICE.with(|cell| {
@@ -1354,8 +1380,8 @@ pub fn overlays(
         }
     }
     if tint && drawer_open(state) && state.frozen.is_none() {
-        thread_local! {static DRAWER_BG:MemoryRenderBuffer=MemoryRenderBuffer::from_slice(&[13,16,25,156],smithay::backend::allocator::Fourcc::Abgr8888,(1,1),1,Transform::Normal,None);}
-        DRAWER_BG.with(|b| {
+        let roles=mywm::theme::snapshot();
+        with_theme_solid(2,roles.tinted(roles.window,156),|b| {
             if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 (0., 0.),
