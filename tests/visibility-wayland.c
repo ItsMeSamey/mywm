@@ -155,7 +155,14 @@ int main(int argc,char**argv){
             if(!strcmp(action,"make"))create(i);
             else if(!strcmp(action,"frame")){
                 if(!v->frame){v->frame=wl_surface_frame(v->surface);wl_callback_add_listener(v->frame,&frame_l,v);wl_surface_commit(v->surface);}
-            }else if(!strcmp(action,"status")){}
+            }
+#ifdef MYWM_TEST_ACTIVATION
+            else if(!strcmp(action,"token"))request_tokens(v,1);
+            else if(!strcmp(action,"burst"))request_tokens(v,128);
+            else if(!strcmp(action,"activate")){if(!saved_token||!v->surface)abort();xdg_activation_v1_activate(activation,saved_token,v->surface);}
+            else if(!strcmp(action,"destroy"))destroy_window(v);
+#endif
+            else if(!strcmp(action,"status")){}
             else if(!strcmp(action,"unmap")){
                 v->unmapping=1;
                 wl_surface_attach(v->surface,NULL,0,0);wl_surface_commit(v->surface);
