@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 binary=$(realpath "${1:?candidate binary}")
 test -x "$binary"
-work=$(mktemp -d "$PWD/.tmp/primary-selection.XXXXXX")
+work=$(mktemp -d "$PWD/.tmp/ps.XXXXXX")
 protocols=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -path '*/wayland-protocols-0.32.13/protocols' -type d -print -quit)
 test -n "$protocols"
 for spec in 'xdg-shell stable/xdg-shell/xdg-shell.xml' 'primary-selection unstable/primary-selection/primary-selection-unstable-v1.xml'; do

@@ -301,3 +301,13 @@
                          }
                          None => {
                              error!(
+--- a/src/input/keyboard/mod.rs
++++ b/src/input/keyboard/mod.rs
+@@ -1364,6 +1364,7 @@
+         } else if let Some((old_focus, _)) = self.inner.focus.take() {
+             trace!("Focus unset");
+             old_focus.leave(self.seat, data, serial);
++            data.focus_changed(self.seat, None);
+         }
+     }
+ }
