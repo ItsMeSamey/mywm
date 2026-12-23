@@ -155,6 +155,12 @@ try:
         final=wait(lambda:(v if (v:=shm_texture())["live_handles"]==0 else None))
         assert final["known_bytes"]==0 and final["allocations"]==final["releases"],final
         print("GPU SHM texture ownership returned to zero after churn",final,flush=True)
+        # Diagnostic reads themselves must not create GL resource handles or
+        # define storage. Observe a quiet compositor without input or clients.
+        idle_before=gpu_stats();time.sleep(1.2);idle_after=gpu_stats()
+        assert idle_before["classes"]["gl_shm_upload"]==idle_after["classes"]["gl_shm_upload"]
+        assert idle_before["gl_storage_requests"]["shm_texture_definitions"]==idle_after["gl_storage_requests"]["shm_texture_definitions"]
+        print("GPU accounting idle SHM allocation and definition counters unchanged",flush=True)
         print("GPU_ACCOUNTING_WAYLAND_PASS",flush=True)
     p.stdin.write("quit\n");p.stdin.flush();p.wait(timeout=3);assert p.returncode==0
     print("SHM_CHURN_PASS",flush=True)
