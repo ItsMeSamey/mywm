@@ -411,6 +411,9 @@ impl crate::MyWm {
     }
 
     pub fn toggle_group(&mut self, w: &Window) {
+        if self.is_transient(w) {
+            return;
+        }
         if self.groups.iter().any(|g| g.contains(w)) {
             self.detach(w);
             self.retile();
@@ -429,6 +432,9 @@ impl crate::MyWm {
     }
 
     pub(crate) fn spawn_in_group(&mut self, window: Window, target: &Window) -> bool {
+        if self.is_transient(&window) || self.is_transient(target) {
+            return false;
+        }
         let Some(rect) = self.space.element_geometry(target) else {
             return false;
         };
@@ -459,6 +465,9 @@ impl crate::MyWm {
         retain_group_members(&mut self.groups, |v| v != w);
     }
     pub fn join(&mut self, w: Window, target: Window) {
+        if self.is_transient(&w) || self.is_transient(&target) {
+            return;
+        }
         let floating = self
             .floating
             .contains(&target)
@@ -533,6 +542,9 @@ impl crate::MyWm {
         slots
     }
     pub fn swap_slots(&mut self, current_group: &[Window], target: &Window) {
+        if self.is_transient(target) || current_group.iter().any(|w| self.is_transient(w)) {
+            return;
+        }
         let other = self.group_members(target);
         let mut order = Vec::with_capacity(self.window_order.len());
         let (mut left, mut right) = (false, false);
@@ -686,6 +698,19 @@ impl crate::MyWm {
         if !d.moved || self.space.element_location(&d.window).is_none() {
             return;
         }
+        // A floating Super-drag is a MOVE, never an implicit mode or group
+        // operation. This includes floating windows that are not dialogs.
+        if self.floating.contains(&d.window)
+            || self.is_transient(&d.window)
+            || d.members
+                .iter()
+                .any(|(w, _)| self.floating.contains(w) || self.is_transient(w))
+        {
+            self.space.raise_element(&d.window, true);
+            self.raise_transient_family(&d.window);
+            self.refresh_hover_focus();
+            return;
+        }
         let mut members: Vec<_> = d
             .members
             .into_iter()
@@ -707,6 +732,10 @@ impl crate::MyWm {
             })
             .cloned();
         if let Some(target) = target {
+            if self.is_transient(&target) {
+                self.retile();
+                return;
+            }
             if self.floating.contains(&target) || self.groups.iter().any(|g| g.contains(&target)) {
                 self.join(d.window, target);
                 return;

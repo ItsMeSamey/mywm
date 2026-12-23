@@ -28,6 +28,7 @@ mod shm;
 mod hidden_imports;
 mod state;
 mod typing;
+mod transient;
 mod winit;
 
 use smithay::reexports::{

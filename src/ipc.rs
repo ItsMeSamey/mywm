@@ -281,7 +281,8 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
             return Ok(json!(s.ipc_ids.iter().filter(|(w,_)|s.window_order.contains(w)).map(|(w,id)|{
                 let rect=s.space.element_geometry(w).map(|r|[r.loc.x,r.loc.y,r.size.w,r.size.h]);
                 let ws=s.workspaces.iter().position(|list|list.iter().any(|(x,_)|x==w)).or_else(||s.minimized.iter().find(|(x,_,_)|x==w).map(|(_,ws,_)|*ws)).unwrap_or(s.active_workspace);
-                json!({"id":id,"workspace":ws,"rect":rect,"floating":s.floating.contains(w),"group":s.groups.iter().position(|g|g.contains(w)),"focused":w.toplevel().is_some_and(|t|Some(t.wl_surface())==focus.as_ref())})
+                let parent=s.parent_window(w).and_then(|p|s.ipc_ids.iter().find_map(|(v,id)|(v==&p).then_some(*id)));
+                json!({"id":id,"workspace":ws,"rect":rect,"floating":s.floating.contains(w),"group":s.groups.iter().position(|g|g.contains(w)),"parent":parent,"modal":s.is_modal_dialog(w),"focused":w.toplevel().is_some_and(|t|Some(t.wl_surface())==focus.as_ref())})
             }).collect::<Vec<_>>()));
         }
         "workspace" => {
@@ -317,6 +318,9 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
         "group" => {
             let w = window(s, v, "id")?;
             let on = boolean(v, "enabled")?;
+            if on && s.is_transient(&w) {
+                return Err("transient windows cannot join groups".into());
+            }
             if s.groups.iter().any(|g| g.contains(&w)) != on {
                 s.toggle_group(&w);
             }
@@ -329,6 +333,9 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
                 || s.space.element_location(&target).is_none()
             {
                 return Err("windows must be distinct and visible".into());
+            }
+            if s.is_transient(&w) || s.is_transient(&target) {
+                return Err("transient windows cannot join or swap tiles".into());
             }
             if action == "join" {
                 s.join(w, target);
@@ -361,6 +368,9 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
         }
         "tile" => {
             let w = window(s, v, "id")?;
+            if s.is_transient(&w) {
+                return Err("transient windows remain floating while parented".into());
+            }
             let members = s.group_members(&w);
             s.floating.retain(|m| !members.contains(m));
             s.retile();
@@ -482,8 +492,8 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
     Ok(Value::Null)
 }
 impl MyWm {
-    fn ipc_move_workspace(&mut self, w: &Window, ws: usize) {
-        for member in self.group_members(w) {
+    pub(crate) fn ipc_move_workspace(&mut self, w: &Window, ws: usize) {
+        for member in self.workspace_members(w) {
             if let Some(entry) = self.minimized.iter_mut().find(|(v, _, _)| v == &member) {
                 entry.1 = ws;
                 continue;

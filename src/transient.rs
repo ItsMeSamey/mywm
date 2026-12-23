@@ -1,0 +1,652 @@
+//! xdg-shell transient placement. A parent is a protocol relationship, not
+//! a window title, application identity, fixed-size hint or modal flag.
+use crate::MyWm;
+use smithay::{
+    backend::renderer::utils::with_renderer_surface_state,
+    desktop::Window,
+    reexports::{
+        wayland_protocols::xdg::shell::server::xdg_toplevel::State,
+        wayland_server::protocol::wl_surface::WlSurface,
+    },
+    utils::{Logical, Point, Rectangle, Serial, Size},
+    wayland::{
+        compositor::with_states,
+        shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData},
+    },
+};
+
+pub(crate) struct PendingToplevel {
+    pub window: Window,
+    pub workspace: usize,
+    pub group: Option<Window>,
+    pub restore_float: Option<Rectangle<i32, Logical>>,
+}
+
+fn protocol_parent(t: &ToplevelSurface) -> Option<WlSurface> {
+    with_states(t.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
+            .and_then(|data| data.lock().ok()?.parent.clone())
+    })
+}
+fn set_parent(t: &ToplevelSurface, parent: Option<WlSurface>) {
+    if !t.alive() {
+        return;
+    }
+    with_states(t.wl_surface(), |states| {
+        if let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>() {
+            data.lock().unwrap().parent = parent;
+        }
+    });
+}
+fn modal(t: &ToplevelSurface) -> bool {
+    with_states(t.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
+            .is_some_and(|data| data.lock().unwrap().modal)
+    })
+}
+fn client_mapped(w: &Window) -> bool {
+    w.toplevel().is_some_and(|t| {
+        t.alive()
+            && with_renderer_surface_state(t.wl_surface(), |s| s.buffer().is_some())
+                .unwrap_or(false)
+    })
+}
+fn preferred_geometry(
+    output: Rectangle<i32, Logical>,
+    anchor: Rectangle<i32, Logical>,
+    size: Size<i32, Logical>,
+) -> Point<i32, Logical> {
+    // Width/height are the client's chosen dimensions, even if larger than
+    // the parent. Keep its origin reachable on the output; no forced size.
+    let axis = |origin: i32, extent: i32, anchor_origin: i32, anchor_extent: i32, chosen: i32| {
+        anchor_origin
+            .saturating_add(anchor_extent.saturating_sub(chosen).max(0) / 2)
+            .clamp(
+                origin,
+                origin.saturating_add(extent.saturating_sub(chosen).max(0)),
+            )
+    };
+    (
+        axis(
+            output.loc.x,
+            output.size.w,
+            anchor.loc.x,
+            anchor.size.w,
+            size.w,
+        ),
+        axis(
+            output.loc.y,
+            output.size.h,
+            anchor.loc.y,
+            anchor.size.h,
+            size.h,
+        ),
+    )
+        .into()
+}
+fn clear_tile_state(t: &ToplevelSurface, bounds: Option<Size<i32, Logical>>, natural: bool) {
+    t.with_pending_state(|s| {
+        for flag in [
+            State::TiledLeft,
+            State::TiledRight,
+            State::TiledTop,
+            State::TiledBottom,
+        ] {
+            s.states.unset(flag);
+        }
+        if natural {
+            s.states.unset(State::Fullscreen);
+            s.states.unset(State::Maximized);
+            s.fullscreen_output = None;
+            s.size = None;
+        }
+        s.bounds = bounds;
+    });
+}
+impl MyWm {
+    fn window_for_surface(&self, surface: &WlSurface) -> Option<Window> {
+        self.window_order
+            .iter()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+            .cloned()
+    }
+    pub(crate) fn parent_window(&self, w: &Window) -> Option<Window> {
+        let p = protocol_parent(w.toplevel()?)?;
+        self.window_for_surface(&p).filter(client_mapped)
+    }
+    pub(crate) fn protocol_transient(&self, t: &ToplevelSurface) -> bool {
+        protocol_parent(t)
+            .and_then(|p| self.window_for_surface(&p))
+            .is_some_and(|p| client_mapped(&p))
+    }
+    pub(crate) fn is_modal_dialog(&self, w: &Window) -> bool {
+        self.is_transient(w) && w.toplevel().is_some_and(modal)
+    }
+    pub(crate) fn is_transient(&self, w: &Window) -> bool {
+        self.parent_window(w).is_some()
+    }
+    fn window_workspace(&self, w: &Window) -> Option<usize> {
+        if self.space.element_location(w).is_some() {
+            Some(self.active_workspace)
+        } else if let Some((_, ws, _)) = self.minimized.iter().find(|(v, _, _)| v == w) {
+            Some(*ws)
+        } else {
+            self.workspaces
+                .iter()
+                .position(|list| list.iter().any(|(v, _)| v == w))
+        }
+    }
+    fn window_rect(&self, w: &Window) -> Option<Rectangle<i32, Logical>> {
+        self.space.element_geometry(w).or_else(|| {
+            let loc = self
+                .workspaces
+                .iter()
+                .flatten()
+                .find_map(|(v, p)| (v == w).then_some(*p))
+                .or_else(|| {
+                    self.minimized
+                        .iter()
+                        .find_map(|(v, _, p)| (v == w).then_some(*p))
+                })?;
+            let size = w.geometry().size;
+            (!size.is_empty()).then_some(Rectangle::new(loc, size))
+        })
+    }
+    fn output_bounds(&self) -> Option<Rectangle<i32, Logical>> {
+        self.space
+            .outputs()
+            .next()
+            .and_then(|o| self.space.output_geometry(o))
+    }
+    /// Defer policy until the first xdg-surface commit. Clients send
+    /// set_parent and decoration requests after creating the toplevel.
+    pub(crate) fn prepare_toplevel(&mut self, surface: &WlSurface) {
+        let Some(i) = self.pending_toplevels.iter().position(|p| {
+            p.window
+                .toplevel()
+                .is_some_and(|t| t.wl_surface() == surface)
+        }) else {
+            return;
+        };
+        let PendingToplevel {
+            window,
+            workspace,
+            group,
+            restore_float,
+        } = self.pending_toplevels.remove(i);
+        let Some(t) = window.toplevel().cloned() else {
+            return;
+        };
+        let parent = self.parent_window(&window);
+        if parent.is_none() && protocol_parent(&t).is_some() {
+            set_parent(&t, None);
+        }
+        let ws = parent
+            .as_ref()
+            .and_then(|p| self.window_workspace(p))
+            .unwrap_or(workspace);
+        if let Some(parent) = &parent {
+            self.floating.push(window.clone());
+            self.center_dialogs.push(window.clone());
+            clear_tile_state(&t, self.output_bounds().map(|r| r.size), true);
+            self.window_order.push(window.clone());
+            if let Some((_, _, loc)) = self.minimized.iter().find(|(v, _, _)| v == parent) {
+                self.minimized.push((window.clone(), ws, *loc));
+            } else if ws == self.active_workspace {
+                self.space.map_element(window.clone(), (0, 0), false);
+                self.retile();
+            } else {
+                self.workspaces[ws].push((window.clone(), (0, 0).into()));
+            }
+        } else if let Some(rect) = restore_float {
+            self.floating.push(window.clone());
+            self.window_order.push(window.clone());
+            t.with_pending_state(|s| {
+                s.size = Some(rect.size);
+            });
+            clear_tile_state(&t, self.output_bounds().map(|r| r.size), false);
+            if ws == self.active_workspace {
+                self.space.map_element(window.clone(), rect.loc, false);
+                self.retile();
+            } else {
+                self.workspaces[ws].push((window.clone(), rect.loc));
+            }
+        } else if ws != self.active_workspace {
+            self.window_order.push(window.clone());
+            self.workspaces[ws].push((window.clone(), (0, 0).into()));
+        } else if !group
+            .as_ref()
+            .is_some_and(|target| self.spawn_in_group(window.clone(), target))
+        {
+            self.insert_tiled_window(window.clone());
+            self.space.map_element(window.clone(), (0, 0), false);
+            self.retile();
+        }
+        if !t.is_initial_configure_sent() {
+            t.send_configure();
+        }
+    }
+    pub(crate) fn sync_transient_parent(&mut self, t: &ToplevelSurface) {
+        // The protocol says an unmapped parent is equivalent to a null parent.
+        let parent = protocol_parent(t)
+            .and_then(|p| self.window_for_surface(&p))
+            .filter(client_mapped);
+        if parent.is_none() {
+            if protocol_parent(t).is_some() {
+                set_parent(t, None);
+            }
+            // Losing a parent removes the relationship/modal constraint, not
+            // the user's current geometry. The now-independent float can tile.
+            if let Some(w) = self.window_for_surface(t.wl_surface()) {
+                self.center_dialogs.retain(|v| v != &w);
+            }
+            return;
+        }
+        // Pending toplevel gets its natural-size initial configure on commit.
+        let Some(w) = self.window_for_surface(t.wl_surface()) else {
+            return;
+        };
+        let parent = parent.unwrap();
+        let natural = !self.floating.contains(&w)
+            || t.with_pending_state(|s| {
+                s.states.contains(State::Fullscreen) || s.states.contains(State::Maximized)
+            });
+        self.detach(&w);
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.window == w || d.members.iter().any(|(v, _)| v == &w))
+        {
+            self.drag = None;
+        }
+        if !self.floating.contains(&w) {
+            self.floating.push(w.clone());
+        }
+        if natural {
+            self.restore_rects.retain(|(v, _)| v != &w);
+            if !self.center_dialogs.contains(&w) {
+                self.center_dialogs.push(w.clone());
+            }
+        }
+        clear_tile_state(t, self.output_bounds().map(|r| r.size), natural);
+        if let Some(ws) = self.window_workspace(&parent) {
+            // A child belongs on the same workspace as its parent.
+            let minimized = self.minimized.iter().any(|(v, _, _)| v == &parent);
+            self.place_transient_workspace(&w, ws, minimized);
+        }
+        self.retile();
+        if t.is_initial_configure_sent() {
+            t.send_pending_configure();
+        }
+        if self.space.element_location(&w).is_some() {
+            self.raise_transient_family(&w);
+            if modal(t) {
+                self.focus_modal_if_related(&w);
+            }
+        }
+    }
+    fn place_transient_workspace(&mut self, w: &Window, ws: usize, minimized: bool) {
+        if let Some(entry) = self.minimized.iter_mut().find(|(v, _, _)| v == w) {
+            entry.1 = ws;
+            return;
+        }
+        if self.window_workspace(w) == Some(ws) && !minimized {
+            return;
+        }
+        let mut loc = self.space.element_location(w);
+        self.space.unmap_elem(w);
+        for list in &mut self.workspaces {
+            if let Some(i) = list.iter().position(|(v, _)| v == w) {
+                loc = Some(list.remove(i).1);
+            }
+        }
+        let loc = loc.unwrap_or_default();
+        if minimized {
+            self.minimized.push((w.clone(), ws, loc));
+        } else if ws == self.active_workspace {
+            self.space.map_element(w.clone(), loc, false);
+        } else {
+            self.workspaces[ws].push((w.clone(), loc));
+        }
+    }
+    /// A client null-buffer unmap is distinct from compositor hiding it on
+    /// another workspace. Preserve only independent float geometry on remap.
+    pub(crate) fn cancel_window_grabs(&mut self, w: &Window) {
+        if let Some(t) = w.toplevel() {
+            crate::grabs::resize_grab::cancel(t.wl_surface());
+        }
+        if let Some(pointer) = self.seat.get_pointer() {
+            let owns = pointer
+                .with_grab(|_, g| {
+                    g.downcast_ref::<crate::grabs::MoveSurfaceGrab>()
+                        .is_some_and(|m| &m.window == w)
+                        || g.downcast_ref::<crate::grabs::ResizeSurfaceGrab>()
+                            .is_some_and(|r| r.owns_window(w))
+                })
+                .unwrap_or(false);
+            if owns {
+                pointer.unset_grab(
+                    self,
+                    smithay::utils::SERIAL_COUNTER.next_serial(),
+                    self.start_time.elapsed().as_millis() as u32,
+                );
+            }
+        }
+    }
+    pub(crate) fn client_unmapped(
+        &mut self,
+        w: &Window,
+        previous: Rectangle<i32, Logical>,
+    ) -> bool {
+        if previous.size.is_empty() || client_mapped(w) {
+            return false;
+        }
+        let Some(t) = w.toplevel().cloned() else {
+            return false;
+        };
+        let ws = self.window_workspace(w).unwrap_or(self.active_workspace);
+        let parent = self.parent_window(w);
+        let restore_float = if parent.is_none() && self.floating.contains(w) {
+            let loc = self
+                .space
+                .element_location(w)
+                .or_else(|| {
+                    self.workspaces
+                        .iter()
+                        .flatten()
+                        .find_map(|(v, p)| (v == w).then_some(*p))
+                })
+                .or_else(|| {
+                    self.minimized
+                        .iter()
+                        .find_map(|(v, _, p)| (v == w).then_some(*p))
+                })
+                .unwrap_or_default();
+            Some(Rectangle::new(loc, previous.size))
+        } else {
+            None
+        };
+        self.cancel_window_grabs(w);
+        self.detach(w);
+        self.space.unmap_elem(w);
+        self.window_order.retain(|v| v != w);
+        self.reparent_children(&t);
+        set_parent(&t, None);
+        t.reset_initial_configure_sent();
+        self.floating.retain(|v| v != w);
+        self.center_dialogs.retain(|v| v != w);
+        self.restore_rects.retain(|(v, _)| v != w);
+        self.minimized.retain(|(v, _, _)| v != w);
+        for list in &mut self.workspaces {
+            list.retain(|(v, _)| v != w);
+        }
+        self.hidden_import_dirty.remove(w);
+        self.dma_history.remove(w);
+        self.retired_surfaces = true;
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.window == *w || d.members.iter().any(|(v, _)| v == w))
+        {
+            self.drag = None;
+        }
+        self.pending_toplevels.push(PendingToplevel {
+            window: w.clone(),
+            workspace: ws,
+            group: None,
+            restore_float,
+        });
+        self.retile();
+        if !self.locked {
+            let keyboard = self.seat.get_keyboard().unwrap();
+            if keyboard.current_focus().as_ref() == Some(t.wl_surface()) {
+                let next = parent
+                    .filter(|p| self.space.element_location(p).is_some())
+                    .or_else(|| self.space.elements().next_back().cloned());
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                if let Some(next) = next {
+                    self.focus_client(&next, serial, true);
+                } else {
+                    keyboard.set_focus(self, None, serial);
+                }
+            }
+        }
+        self.refresh_hover_focus();
+        true
+    }
+    pub(crate) fn center_transient_commit(&mut self, w: &Window) {
+        if !self.center_dialogs.contains(w) {
+            return;
+        }
+        let Some(t) = w.toplevel() else {
+            return;
+        };
+        let size = w.geometry().size;
+        if size.is_empty() {
+            return;
+        }
+        let current = t.current_state();
+        // Wait for the client to acknowledge the natural-size configure,
+        // not its previous tiled commit during a late parent transition.
+        if current.states.contains(State::TiledLeft)
+            || current.states.contains(State::TiledRight)
+            || current.states.contains(State::TiledTop)
+            || current.states.contains(State::TiledBottom)
+            || current.states.contains(State::Fullscreen)
+            || current.states.contains(State::Maximized)
+        {
+            return;
+        }
+        let Some(output) = self.output_bounds() else {
+            return;
+        };
+        let anchor = self
+            .parent_window(w)
+            .and_then(|p| self.window_rect(&p))
+            .unwrap_or(output);
+        let location = preferred_geometry(output, anchor, size);
+        if self.space.element_location(w).is_some() {
+            self.space.map_element(w.clone(), location, false);
+        }
+        for (v, loc) in self.workspaces.iter_mut().flatten() {
+            if v == w {
+                *loc = location;
+            }
+        }
+        for (v, _, loc) in &mut self.minimized {
+            if v == w {
+                *loc = location;
+            }
+        }
+        self.center_dialogs.retain(|v| v != w);
+    }
+    /// xdg-shell requires children of an unmapped parent to move to its
+    /// own parent, or become independent. Never restore the old link on remap.
+    pub(crate) fn reparent_children(&mut self, t: &ToplevelSurface) {
+        let parent = protocol_parent(t)
+            .and_then(|s| self.window_for_surface(&s))
+            .filter(client_mapped)
+            .and_then(|w| w.toplevel().map(|v| v.wl_surface().clone()));
+        let children: smallvec::SmallVec<[ToplevelSurface; 4]> = self
+            .window_order
+            .iter()
+            .chain(self.pending_toplevels.iter().map(|p| &p.window))
+            .filter_map(|w| {
+                w.toplevel()
+                    .filter(|v| v.alive() && protocol_parent(v).as_ref() == Some(t.wl_surface()))
+                    .cloned()
+            })
+            .collect();
+        for child in children {
+            set_parent(&child, parent.clone());
+            self.sync_transient_parent(&child);
+        }
+    }
+    fn descendant_of(&self, w: &Window, parent: &Window) -> bool {
+        let mut next = self.parent_window(w);
+        // Smithay rejects cycles; keep the traversal bounded by live windows
+        // even if a client disconnects during a parent transition.
+        for _ in 0..self.window_order.len() {
+            let Some(v) = next else {
+                return false;
+            };
+            if &v == parent {
+                return true;
+            }
+            next = self.parent_window(&v);
+        }
+        false
+    }
+    fn family_root(&self, w: &Window) -> Window {
+        let mut root = w.clone();
+        for _ in 0..self.window_order.len() {
+            let Some(p) = self.parent_window(&root) else {
+                break;
+            };
+            root = p;
+        }
+        root
+    }
+    pub(crate) fn workspace_members(&self, w: &Window) -> Vec<Window> {
+        let root = self.family_root(w);
+        let mut members = self.group_members(&root);
+        let bases = members.clone();
+        for v in &self.window_order {
+            if !members.contains(v) && bases.iter().any(|p| self.descendant_of(v, p)) {
+                members.push(v.clone());
+            }
+        }
+        members
+    }
+    pub(crate) fn raise_transient_family(&mut self, w: &Window) {
+        let root = self.family_root(w);
+        let mut family: smallvec::SmallVec<[(usize, bool, Window); 8]> = smallvec::SmallVec::new();
+        for v in self.space.elements() {
+            if v == &root {
+                family.push((0, v == w, v.clone()));
+            } else if self.descendant_of(v, &root) {
+                let mut depth = 1;
+                let mut p = self.parent_window(v);
+                for _ in 0..self.window_order.len() {
+                    let Some(parent) = p else {
+                        break;
+                    };
+                    if parent == root {
+                        break;
+                    }
+                    depth += 1;
+                    p = self.parent_window(&parent);
+                }
+                family.push((depth, v == w, v.clone()));
+            }
+        }
+        if family.len() < 2 {
+            return;
+        }
+        family.sort_by_key(|(depth, selected, _)| (*depth, *selected));
+        for (_, _, v) in family {
+            self.space.raise_element(&v, false);
+        }
+    }
+    pub(crate) fn modal_focus(&self, w: &Window) -> Window {
+        self.space
+            .elements()
+            .rev()
+            .find(|v| {
+                *v != w
+                    && client_mapped(v)
+                    && v.toplevel().is_some_and(modal)
+                    && self.descendant_of(v, w)
+            })
+            .cloned()
+            .unwrap_or_else(|| w.clone())
+    }
+    fn focus_modal_if_related(&mut self, w: &Window) {
+        if self.locked || self.space.element_location(w).is_none() {
+            return;
+        }
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if keyboard.is_grabbed() {
+            return;
+        }
+        let focus = keyboard
+            .current_focus()
+            .and_then(|s| self.window_for_surface(&s));
+        if focus
+            .as_ref()
+            .is_some_and(|f| f == w || self.descendant_of(w, f))
+        {
+            self.focus_client(w, smithay::utils::SERIAL_COUNTER.next_serial(), true);
+        }
+    }
+    pub(crate) fn transient_modal_changed(&mut self, t: &ToplevelSurface, is_modal: bool) {
+        // The dialog protocol explicitly has no effect on parentless
+        // toplevels. Modality is focus policy, not an independent float hint.
+        if is_modal {
+            if let Some(w) = self
+                .window_for_surface(t.wl_surface())
+                .filter(|w| self.is_transient(w))
+            {
+                self.focus_modal_if_related(&w);
+            }
+        }
+    }
+    pub(crate) fn focus_client(&mut self, w: &Window, serial: Serial, raise: bool) {
+        let w = self.modal_focus(w);
+        if !client_mapped(&w) {
+            return;
+        }
+        let Some(t) = w.toplevel().filter(|t| t.alive()) else {
+            return;
+        };
+        let focus = t.wl_surface().clone();
+        if raise {
+            self.space.raise_element(&w, true);
+        } else {
+            for v in self.space.elements() {
+                v.set_activated(v == &w);
+            }
+        }
+        let keyboard = self.seat.get_keyboard().unwrap();
+        if keyboard.current_focus().as_ref() == Some(&focus) {
+            self.raise_transient_family(&w);
+        }
+        keyboard.set_focus(self, Some(focus), serial);
+        for v in self.space.elements() {
+            if let Some(t) = v.toplevel() {
+                if t.is_initial_configure_sent() {
+                    t.send_pending_configure();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn natural_dialog_center_is_parent_relative_and_output_safe() {
+        let output = Rectangle::new((100, 200).into(), (800, 600).into());
+        let parent = Rectangle::new((200, 300).into(), (400, 250).into());
+        assert_eq!(
+            preferred_geometry(output, parent, (200, 100).into()),
+            (300, 375).into()
+        );
+        assert_eq!(
+            preferred_geometry(output, parent, (1000, 900).into()),
+            output.loc
+        );
+        let edge = Rectangle::new((800, 700).into(), (100, 100).into());
+        assert_eq!(
+            preferred_geometry(output, edge, (300, 300).into()),
+            (600, 500).into()
+        );
+    }
+}

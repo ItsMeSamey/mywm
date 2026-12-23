@@ -99,6 +99,8 @@ pub struct MyWm {
     pub minimized: Vec<(Window, usize, Point<i32, Logical>)>,
     pub restore_rects: Vec<(Window, smithay::utils::Rectangle<i32, Logical>)>,
     pub floating: Vec<Window>,
+    pub(crate) pending_toplevels: Vec<crate::transient::PendingToplevel>,
+    pub(crate) center_dialogs: Vec<Window>,
     pub window_order: Vec<Window>,
     pub ipc_ids: Vec<(Window, u64)>,
     pub ipc_next_id: u64,
@@ -803,6 +805,8 @@ impl MyWm {
             minimized: vec![],
             restore_rects: vec![],
             floating: Vec::new(),
+            pending_toplevels: Vec::new(),
+            center_dialogs: Vec::new(),
             window_order: Vec::new(),
             ipc_ids: Vec::new(),
             ipc_next_id: 1,
@@ -959,23 +963,10 @@ impl MyWm {
             }
         }
         self.retile();
-        let focus = self
-            .space
-            .elements()
-            .last()
-            .and_then(|w| w.toplevel())
-            .map(|t| t.wl_surface().clone());
-        for w in self.space.elements() {
-            if let Some(t) = w.toplevel() {
-                w.set_activated(focus.as_ref() == Some(t.wl_surface()));
-                t.send_pending_configure();
-            }
-        }
-        self.seat.get_keyboard().unwrap().set_focus(
-            self,
-            focus,
-            smithay::utils::SERIAL_COUNTER.next_serial(),
-        );
+        let focus = self.space.elements().last().cloned();
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        if let Some(w)=focus { self.focus_client(&w,serial,true); }
+        else { self.seat.get_keyboard().unwrap().set_focus(self,None,serial); }
         self.refresh_hover_focus();
     }
 

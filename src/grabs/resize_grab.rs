@@ -50,6 +50,9 @@ pub struct ResizeSurfaceGrab {
 }
 
 impl ResizeSurfaceGrab {
+    pub(crate) fn owns_window(&self, w: &Window) -> bool {
+        &self.window == w
+    }
     pub fn start(
         start_data: PointerGrabStartData<MyWm>,
         window: Window,
@@ -325,6 +328,14 @@ impl ResizeSurfaceState {
             Self::Idle => None,
         }
     }
+}
+
+pub(crate) fn cancel(surface: &WlSurface) {
+    compositor::with_states(surface, |states| {
+        if let Some(state) = states.data_map.get::<RefCell<ResizeSurfaceState>>() {
+            *state.borrow_mut() = ResizeSurfaceState::Idle;
+        }
+    });
 }
 
 /// Should be called on `WlSurface::commit`

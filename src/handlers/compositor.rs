@@ -82,6 +82,9 @@ impl CompositorHandler for MyWm {
                     crate::shm::release(surface);
                 }
             }
+            if surface == &root {
+                self.prepare_toplevel(&root);
+            }
             let mapped = self
                 .space
                 .elements()
@@ -89,22 +92,37 @@ impl CompositorHandler for MyWm {
                 .cloned();
             // A popup's root is separate from its toplevel; synchronized
             // subsurface attachments were collected with their parent commit.
-            let owner = mapped.clone().or_else(|| {
-                self.window_order.iter()
-                    .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
-                    .cloned()
-            }).or_else(|| {
-                let top = self.popups.find_popup(&root)
-                    .and_then(|popup| smithay::desktop::find_popup_root_surface(&popup).ok())?;
-                self.window_order.iter()
-                    .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &top))
-                    .cloned()
-            });
+            let owner = mapped
+                .clone()
+                .or_else(|| {
+                    self.window_order
+                        .iter()
+                        .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+                        .cloned()
+                })
+                .or_else(|| {
+                    let top = self
+                        .popups
+                        .find_popup(&root)
+                        .and_then(|popup| smithay::desktop::find_popup_root_surface(&popup).ok())?;
+                    self.window_order
+                        .iter()
+                        .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &top))
+                        .cloned()
+                });
             if let Some(owner) = owner {
                 let hidden = self.space.element_location(&owner).is_none();
                 if hidden {
                     if owner.toplevel().is_some_and(|t| t.wl_surface() == &root) {
+                        let previous = owner.geometry();
                         owner.on_commit();
+                        if surface == &root && self.client_unmapped(&owner, previous) {
+                            // The pending toplevel will be configured on its
+                            // next initial commit, not this null-buffer unmap.
+                            xdg_shell::handle_commit(&mut self.popups, surface);
+                            return;
+                        }
+                        self.center_transient_commit(&owner);
                     }
                     self.hidden_import_dirty.insert(owner.clone());
                 }
@@ -119,100 +137,28 @@ impl CompositorHandler for MyWm {
                 let previous_geometry = window.geometry();
                 let empty = previous_geometry.size.is_empty();
                 window.on_commit();
-                if empty && surface == &root {
-                    use smithay::{
-                        reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State,
-                        wayland::shell::xdg::SurfaceCachedState,
-                    };
-                    let t = window.toplevel().unwrap();
-                    let requested_float =
-                        smithay::wayland::compositor::with_states(&root, |states| {
-                            let mut data = states.cached_state.get::<SurfaceCachedState>();
-                            let hints = data.current();
-                            (!hints.min_size.is_empty() && hints.min_size == hints.max_size)
-                                || states
-                                    .data_map
-                                    .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
-                                    .is_some_and(|attr| attr.lock().unwrap().modal)
-                        });
-                    let parent = t.parent();
-                    if !self.groups.iter().any(|g| g.contains(&window))
-                        && (parent.is_some() || requested_float)
-                        && !self.floating.contains(&window)
-                        && !t.with_pending_state(|s| {
-                            s.states.contains(State::Fullscreen)
-                                || s.states.contains(State::Maximized)
-                        })
-                    {
-                        self.floating.push(window.clone());
-                        t.with_pending_state(|s| {
-                            for flag in [
-                                State::TiledLeft,
-                                State::TiledRight,
-                                State::TiledTop,
-                                State::TiledBottom,
-                            ] {
-                                s.states.unset(flag);
-                            }
-                            s.size = None;
-                        });
-                        self.retile();
-                        if t.is_initial_configure_sent() {
-                            t.send_pending_configure();
-                        }
-                    }
-                    if !self.groups.iter().any(|g| g.contains(&window))
-                        && self.floating.contains(&window)
-                        && !window.geometry().size.is_empty()
-                    {
-                        let area = parent
-                            .and_then(|p| {
-                                self.space
-                                    .elements()
-                                    .find(|w| w.toplevel().is_some_and(|v| v.wl_surface() == &p))
-                                    .and_then(|w| self.space.element_geometry(w))
-                            })
-                            .or_else(|| {
-                                self.space
-                                    .outputs()
-                                    .next()
-                                    .and_then(|o| self.space.output_geometry(o))
-                            });
-                        if let Some(area) = area {
-                            let size = window.geometry().size;
-                            self.space.map_element(
-                                window.clone(),
-                                (
-                                    area.loc.x + (area.size.w - size.w).max(0) / 2,
-                                    area.loc.y + (area.size.h - size.h).max(0) / 2,
-                                ),
-                                false,
-                            );
-                        }
-                    }
+                if surface == &root && self.client_unmapped(&window, previous_geometry) {
+                    xdg_shell::handle_commit(&mut self.popups, surface);
+                    return;
+                }
+                if surface == &root {
+                    self.center_transient_commit(&window);
                 }
                 if empty
                     && !window.geometry().size.is_empty()
                     && !self.locked
                     && self.drag.is_none()
                 {
-                    self.space.raise_element(&window, true);
-                    self.seat.get_keyboard().unwrap().set_focus(
-                        self,
-                        Some(root),
-                        smithay::utils::SERIAL_COUNTER.next_serial(),
-                    );
-                    for w in self.space.elements() {
-                        w.toplevel().unwrap().send_pending_configure();
-                    }
+                    self.focus_client(&window, smithay::utils::SERIAL_COUNTER.next_serial(), true);
                 }
-                if window.geometry() != previous_geometry {
+                if window.geometry() != previous_geometry && !(empty && self.is_transient(&window))
+                {
                     self.refresh_hover_focus();
                 }
             }
         };
 
-        xdg_shell::handle_commit(&mut self.popups, &self.space, surface);
+        xdg_shell::handle_commit(&mut self.popups, surface);
         resize_grab::handle_commit(self, surface);
     }
 }

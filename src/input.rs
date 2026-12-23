@@ -1157,14 +1157,7 @@ impl MyWm {
                                 moved: false,
                             });
                         }
-                        keyboard.set_focus(
-                            self,
-                            Some(window.toplevel().unwrap().wl_surface().clone()),
-                            serial,
-                        );
-                        self.space.elements().for_each(|window| {
-                            window.toplevel().unwrap().send_pending_configure();
-                        });
+                        self.focus_client(&window,serial,true);
                     } else {
                         self.space.elements().for_each(|window| {
                             window.set_activated(false);
@@ -1775,12 +1768,7 @@ impl MyWm {
             })
             .unwrap_or(0);
         let w = &windows[i];
-        self.space.raise_element(w, true);
-        self.seat.get_keyboard().unwrap().set_focus(
-            self,
-            w.toplevel().map(|t| t.wl_surface().clone()),
-            SERIAL_COUNTER.next_serial(),
-        );
+        self.focus_client(w,SERIAL_COUNTER.next_serial(),true);
     }
     fn directional_window(&mut self, key: u32, swap: bool) {
         let Some(current) = self.focused_window() else {
@@ -1824,12 +1812,7 @@ impl MyWm {
             if swap {
                 self.swap_slots(&current_group, &target);
             } else {
-                self.space.raise_element(&target, true);
-                self.seat.get_keyboard().unwrap().set_focus(
-                    self,
-                    target.toplevel().map(|t| t.wl_surface().clone()),
-                    SERIAL_COUNTER.next_serial(),
-                );
+                self.focus_client(&target,SERIAL_COUNTER.next_serial(),true);
             }
         }
     }
@@ -1869,6 +1852,7 @@ impl MyWm {
         let Some(window) = self.space.element_under(pos).map(|(w, _)| w.clone()) else {
             return;
         };
+        let window=self.modal_focus(&window);
         let keyboard = self.seat.get_keyboard().unwrap();
         let focus = window
             .toplevel()
@@ -1877,11 +1861,7 @@ impl MyWm {
         if focus.is_none() || keyboard.is_grabbed() || keyboard.current_focus() == focus {
             return;
         }
-        self.space.elements().for_each(|w| {
-            w.set_activated(w == &window);
-            w.toplevel().unwrap().send_pending_configure();
-        });
-        keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
+        self.focus_client(&window,SERIAL_COUNTER.next_serial(),false);
     }
 
     fn move_workspace(&mut self, index: usize, follow: bool) {
@@ -1889,12 +1869,7 @@ impl MyWm {
             return;
         }
         if let Some(w) = self.focused_window() {
-            let loc = self.space.element_location(&w).unwrap_or_default();
-            for member in self.group_members(&w) {
-                self.space.unmap_elem(&member);
-                self.workspaces[index].push((member, loc));
-            }
-            self.retile();
+            self.ipc_move_workspace(&w,index);
             self.seat
                 .get_keyboard()
                 .unwrap()
@@ -1968,6 +1943,7 @@ impl MyWm {
             return;
         };
         if self.floating.contains(&w) {
+            if self.is_transient(&w){return;}
             let members = self.group_members(&w);
             self.floating.retain(|v| !members.contains(v));
         } else {

@@ -1,7 +1,7 @@
 use smithay::{
     delegate_xdg_shell,
     desktop::{
-        find_popup_root_surface, get_popup_toplevel_coords, PopupKind, PopupManager, Space, Window,
+        find_popup_root_surface, get_popup_toplevel_coords, PopupKind, PopupManager, Window,
     },
     input::{
         pointer::{Focus, GrabStartData as PointerGrabStartData},
@@ -15,12 +15,8 @@ use smithay::{
         },
     },
     utils::{Rectangle, Serial},
-    wayland::{
-        compositor::with_states,
-        shell::xdg::{
-            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-            XdgToplevelSurfaceData,
-        },
+    wayland::shell::xdg::{
+        PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
     },
 };
 
@@ -36,21 +32,9 @@ impl XdgShellHandler for MyWm {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         self.stats.opened += 1;
-        // Portals also serve clients with no exported parent. Keep those dialogs
-        // out of the tile tree from their first configure, independent of title.
-        let portal = surface
-            .wl_surface()
-            .client()
-            .and_then(|c| c.get_credentials(&self.display_handle).ok())
-            .and_then(|cred| std::fs::read_link(format!("/proc/{}/exe", cred.pid)).ok())
-            .is_some_and(|path| {
-                path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    matches!(n, "xdg-desktop-portal-gtk" | "xdg-desktop-portal-kde")
-                })
-            });
-        let group = (!portal && surface.parent().is_none())
-            .then(|| self.hovered_group())
-            .flatten();
+        // Surface role creation precedes set_parent and the first commit.
+        // Capture placement intent but do not assign tile/group geometry yet.
+        let group = self.hovered_group();
         let workspace = surface
             .wl_surface()
             .client()
@@ -68,26 +52,17 @@ impl XdgShellHandler for MyWm {
         let window = Window::new_wayland_window(surface);
         self.ipc_ids.push((window.clone(), self.ipc_next_id));
         self.ipc_next_id += 1;
-        if let Some(ws) = workspace.filter(|ws| *ws != self.active_workspace) {
-            self.window_order.push(window.clone());
-            self.workspaces[ws].push((window.clone(), (0, 0).into()));
-            if portal {
-                self.floating.push(window.clone());
-            }
-            window.toplevel().unwrap().send_configure();
-            return;
-        }
-        if group.is_some_and(|target| self.spawn_in_group(window.clone(), &target)) {
-            return;
-        }
-        if portal {
-            self.floating.push(window.clone());
-            self.window_order.push(window.clone());
-        } else {
-            self.insert_tiled_window(window.clone());
-        }
-        self.space.map_element(window, (0, 0), false);
-        self.retile();
+        self.pending_toplevels
+            .push(crate::transient::PendingToplevel {
+                window,
+                workspace: workspace.unwrap_or(self.active_workspace),
+                group,
+                restore_float: None,
+            });
+    }
+
+    fn parent_changed(&mut self, surface: ToplevelSurface) {
+        self.sync_transient_parent(&surface);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
@@ -96,7 +71,21 @@ impl XdgShellHandler for MyWm {
             .iter()
             .find(|w| w.toplevel() == Some(&surface))
             .cloned();
-        let Some(w) = closed else { return };
+        let Some(w) = closed else {
+            if let Some(i) = self
+                .pending_toplevels
+                .iter()
+                .position(|p| p.window.toplevel() == Some(&surface))
+            {
+                let pending = self.pending_toplevels.remove(i);
+                self.ipc_ids.retain(|(v, _)| v != &pending.window);
+                self.stats.closed += 1;
+            }
+            return;
+        };
+        let parent = self.parent_window(&w);
+        self.cancel_window_grabs(&w);
+        self.reparent_children(&surface);
         self.stats.closed += 1;
         self.ipc_ids.retain(|(v, _)| v != &w);
         if self.drag.as_ref().is_some_and(|d| d.window == w) {
@@ -109,6 +98,7 @@ impl XdgShellHandler for MyWm {
         self.detach(&w);
         self.window_order.retain(|v| v != &w);
         self.floating.retain(|v| v != &w);
+        self.center_dialogs.retain(|v| v != &w);
         for workspace in &mut self.workspaces {
             workspace.retain(|(v, _)| v != &w);
         }
@@ -119,15 +109,15 @@ impl XdgShellHandler for MyWm {
             return;
         }
         if focused && !self.locked {
-            let next = self.space.elements().next_back().cloned();
-            if let Some(next) = &next {
-                self.space.raise_element(next, true);
+            let next = parent
+                .filter(|p| self.space.element_location(p).is_some())
+                .or_else(|| self.space.elements().next_back().cloned());
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            if let Some(next) = next {
+                self.focus_client(&next, serial, true);
+            } else {
+                keyboard.set_focus(self, None, serial);
             }
-            keyboard.set_focus(
-                self,
-                next.and_then(|v| v.toplevel().map(|t| t.wl_surface().clone())),
-                smithay::utils::SERIAL_COUNTER.next_serial(),
-            );
         }
         self.refresh_hover_focus();
     }
@@ -137,13 +127,47 @@ impl XdgShellHandler for MyWm {
         surface: ToplevelSurface,
         output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
     ) {
+        if self.protocol_transient(&surface) {
+            if surface.is_initial_configure_sent() {
+                surface.send_pending_configure();
+            }
+            return;
+        }
         surface.with_pending_state(|s| s.fullscreen_output = output);
+        if self
+            .pending_toplevels
+            .iter()
+            .any(|p| p.window.toplevel() == Some(&surface))
+        {
+            surface.with_pending_state(|s| {
+                s.states.set(State::Fullscreen);
+                clear_tiles(&mut s.states);
+            });
+            return;
+        }
         self.set_window_mode(&surface, xdg_toplevel::State::Fullscreen, true);
     }
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        if self
+            .pending_toplevels
+            .iter()
+            .any(|p| p.window.toplevel() == Some(&surface))
+        {
+            surface.with_pending_state(|s| {
+                s.states.unset(State::Fullscreen);
+                s.fullscreen_output = None;
+            });
+            return;
+        }
         self.set_window_mode(&surface, xdg_toplevel::State::Fullscreen, false);
     }
     fn maximize_request(&mut self, surface: ToplevelSurface) {
+        if self.protocol_transient(&surface) {
+            if surface.is_initial_configure_sent() {
+                surface.send_pending_configure();
+            }
+            return;
+        }
         // A saved "maximized" preference is not a request to cover existing tiles at launch.
         let mapped = self
             .space
@@ -172,11 +196,11 @@ impl XdgShellHandler for MyWm {
         else {
             return;
         };
-        let Some(loc) = self.space.element_location(&w) else {
+        if self.space.element_location(&w).is_none() {
             return;
-        };
+        }
         let keyboard = self.seat.get_keyboard().unwrap();
-        let members = self.group_members(&w);
+        let members = self.workspace_members(&w);
         let focused = keyboard.current_focus().is_some_and(|f| {
             members
                 .iter()
@@ -190,28 +214,25 @@ impl XdgShellHandler for MyWm {
             self.drag = None;
         }
         for member in members {
+            let Some(member_loc) = self.space.element_location(&member) else {
+                continue;
+            };
             member.set_activated(false);
             self.space.unmap_elem(&member);
             if let Some(t) = member.toplevel() {
                 t.send_pending_configure();
             }
-            self.minimized.push((member, self.active_workspace, loc));
+            self.minimized
+                .push((member, self.active_workspace, member_loc));
         }
         self.retile();
         if focused {
             let next = self.space.elements().next_back().cloned();
-            if let Some(v) = &next {
-                self.space.raise_element(v, true);
-            }
-            keyboard.set_focus(
-                self,
-                next.and_then(|v| v.toplevel().map(|t| t.wl_surface().clone())),
-                smithay::utils::SERIAL_COUNTER.next_serial(),
-            );
-            for v in self.space.elements() {
-                if let Some(t) = v.toplevel() {
-                    t.send_pending_configure();
-                }
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            if let Some(next) = next {
+                self.focus_client(&next, serial, true);
+            } else {
+                keyboard.set_focus(self, None, serial);
             }
         }
     }
@@ -401,28 +422,7 @@ fn check_grab(
 }
 
 /// Should be called on `WlSurface::commit`
-pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: &WlSurface) {
-    // Handle toplevel commits.
-    if let Some(window) = space
-        .elements()
-        .find(|w| w.toplevel().unwrap().wl_surface() == surface)
-        .cloned()
-    {
-        let initial_configure_sent = with_states(surface, |states| {
-            states
-                .data_map
-                .get::<XdgToplevelSurfaceData>()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .initial_configure_sent
-        });
-
-        if !initial_configure_sent {
-            window.toplevel().unwrap().send_configure();
-        }
-    }
-
+pub fn handle_commit(popups: &mut PopupManager, surface: &WlSurface) {
     // Handle popup commits.
     popups.commit(surface);
     if let Some(popup) = popups.find_popup(surface) {
@@ -474,7 +474,11 @@ use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_to
 impl XdgDecorationHandler for MyWm {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
         toplevel.with_pending_state(|state| state.decoration_mode = Some(Mode::ServerSide));
-        toplevel.send_configure();
+        // Do not send an initial configure before initial wl_surface.commit:
+        // set_parent can follow this decoration request.
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        }
     }
     fn request_mode(&mut self, toplevel: ToplevelSurface, _: Mode) {
         XdgDecorationHandler::new_decoration(self, toplevel);
@@ -681,7 +685,7 @@ impl MyWm {
         if let Some(i) = self.minimized.iter().position(|(v, _, _)| v == w) {
             let ws = self.minimized[i].1;
             self.switch_workspace(ws);
-            for member in self.group_members(w) {
+            for member in self.workspace_members(w) {
                 if let Some(i) = self.minimized.iter().position(|(v, _, _)| v == &member) {
                     let (_, _, loc) = self.minimized.remove(i);
                     self.space.map_element(member, loc, false);
@@ -698,13 +702,7 @@ impl MyWm {
         if self.space.element_location(w).is_none() {
             return;
         }
-        self.space.raise_element(w, true);
-        k.set_focus(self, w.toplevel().map(|t| t.wl_surface().clone()), serial);
-        for v in self.space.elements() {
-            if let Some(t) = v.toplevel() {
-                t.send_pending_configure();
-            }
-        }
+        self.focus_client(w, serial, true);
     }
 }
 
@@ -749,7 +747,11 @@ fn fullscreen_over_maximized_restores_in_order() {
     assert!(states.contains(State::Activated));
 }
 
-impl smithay::wayland::shell::xdg::dialog::XdgDialogHandler for MyWm {}
+impl smithay::wayland::shell::xdg::dialog::XdgDialogHandler for MyWm {
+    fn modal_changed(&mut self, toplevel: ToplevelSurface, is_modal: bool) {
+        self.transient_modal_changed(&toplevel, is_modal);
+    }
+}
 smithay::delegate_xdg_dialog!(MyWm);
 
 use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};

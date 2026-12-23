@@ -48,16 +48,16 @@ For native use, select **mywm** in a session manager or run `mywm --native` from
 
 ## Desktop
 
-- **Super+G** toggles group mode on the focused window. New windows opened under the pointer join that group; existing neighbors stay separate. A group remains active with one member. **Super+Tab** cycles group members.
+- **Super+G** toggles group mode on the focused window. New ordinary windows opened under the pointer join that group; existing neighbors stay separate. A group remains active with one member. **Super+Tab** cycles group members.
 - **Super+Space**, Super-drag, resize, fullscreen, minimise and workspace moves apply to the group.
 - **Super+A** opens the launcher and controls. Type to search apps.
-- **Super+Q** launches MyTerm, **Super+V** launches MyVid, and **Super+N** launches MyTed.
+- **Super+Q** launches MyTerm, **Super+E** launches MyFM, **Super+V** launches MyVid, and **Super+N** launches MyTed.
 - Select the clock for timers, alarms and the stopwatch.
 - Use the history buttons beside Clipboard and Notifications to search saved entries. Escape goes back.
 - Select a wireless tile to toggle its radio or its arrow to manage connections.
 - Use **Stop sharing** in the drawer to end a screencast.
 
-The native session publishes its Wayland socket to D-Bus and systemd before reconnecting installed KDE or GTK portal backends and the desktop broker. Install either xdg-desktop-portal-kde or xdg-desktop-portal-gtk for file chooser dialogs; KDE is preferred when both are installed. Other supported portal interfaces fall back to GTK. The compositor provides appearance settings and screen capture. Clients can export a window through xdg-foreign v2 to parent a dialog across processes. Standalone KDE and GTK portal dialogs also float.
+The native session publishes its Wayland socket to D-Bus and systemd before reconnecting installed KDE or GTK portal backends and the desktop broker. Install either xdg-desktop-portal-kde or xdg-desktop-portal-gtk for file chooser dialogs; KDE is preferred when both are installed. Other supported portal interfaces fall back to GTK. The compositor provides appearance settings and screen capture. Clients can export a window through xdg-foreign v2 to parent a dialog across processes. Parented Wayland toplevels float at their chosen size, including xdg-foreign parent relationships; the xdg-dialog modal hint is applied only with a mapped parent. A parentless window follows the ordinary layout, regardless of application name or size hints. Moving a floating window with Super-drag never joins or retile-converts it.
 
 Screen sharing uses PipeWire and the desktop portal. The compositor currently accepts capture requests automatically. Only run trusted clients in the session.
 
@@ -114,7 +114,7 @@ Button codes and key codes use Linux evdev numbers; scroll takes x and y deltas.
 Input uses the same compositor handler as physical devices, including shortcuts and overlays.
 Only status is available while locked. Launch workspace routing applies to new processes
 that inherit the launch environment, not existing single-instance applications.
-Run `integrations/layout-test/run.sh` for isolated protocol acceptance tests.
+Run `integrations/layout-test/run.sh` for isolated protocol acceptance tests. For dialog, float-drag and shortcut regressions, run `tests/run-transient-fixture.sh target/release/mywm` using a private Weston instance (installed Weston or `MYWM_TEST_WESTON_PREFIX` pointing to an extracted Weston), Wayland scanner, C/C++ and Qt6 development tools. The fixture uses private sockets and software rendering; it never attaches to the active desktop.
 Additional actions: outputs, pointer_position, settings, adjust_setting (index and delta),
 control (name: volume, brightness or contrast; value: 0-100, volume up to 200).
 The input_sequence action accepts up to 128 input events in an events array.
