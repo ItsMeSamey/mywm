@@ -346,7 +346,8 @@ fn finish_spatial(
     let mut target=renderer.bind(target)?;
     let mut frame=renderer.render(&mut target,(size.w,size.h).into(),Transform::Normal)?;
     frame.render_texture_from_to(source,crop,dst,&[dst],&[dst],Transform::Normal,1.,
-        Some(finish),&[Uniform::new("lock_mode",lock_mode)])?;
+        Some(finish),&[Uniform::new("lock_mode",lock_mode),
+            Uniform::new("theme_surface",[32./255.,35./255.,38./255.])])?;
     let _=frame.finish()?;
     Ok(())
 }
@@ -363,15 +364,24 @@ fn rgba_error(expected:&[u8],actual:&[u8])->(f64,u8){
 #[test]
 #[ignore = "requires private idle-safe MYWM_TEST_RENDER_NODE; no live KMS or desktop"]
 fn spatial_blur_gpu_roi_and_cost()->Result<(),Box<dyn std::error::Error>>{
+    // This costly fixture must use only an explicitly supplied Intel render
+    // node. Never open a modesetting card or the user's NVIDIA decode GPU.
+    let node=std::fs::canonicalize(std::env::var("MYWM_TEST_RENDER_NODE")?)?;
+    let name=node.file_name().and_then(|n|n.to_str()).ok_or("invalid render node")?;
+    if node.parent()!=Some(std::path::Path::new("/dev/dri"))
+        || !name.strip_prefix("renderD").is_some_and(|n|!n.is_empty()&&n.bytes().all(|b|b.is_ascii_digit()))
+        || std::fs::read_to_string(format!("/sys/class/drm/{name}/device/vendor"))?.trim()!="0x8086"{
+        return Err("spatial fixture requires private Intel render node, not a KMS card or NVIDIA GPU".into());
+    }
     let fd:std::os::fd::OwnedFd=std::fs::File::options().read(true).write(true)
-        .open(std::env::var("MYWM_TEST_RENDER_NODE")?)?.into();
+        .open(node)?.into();
     let device=GbmDevice::new(DrmDeviceFd::new(DeviceFd::from(fd)))?;
     let display=unsafe{EGLDisplay::new(device.clone())?};
     let mut renderer=unsafe{GlesRenderer::new(EGLContext::new(&display)?)?};
     let sampling=Blur::compile_scene_antialias(&mut renderer).ok_or("spatial shader unsupported")?;
     let mut blur=Blur::new(&mut renderer)?;
     let finish=renderer.compile_custom_texture_shader(include_str!("../lock_finish.frag"),
-        &[UniformName::new("lock_mode",UniformType::_1f)])?;
+        &[UniformName::new("lock_mode",UniformType::_1f),UniformName::new("theme_surface",UniformType::_3f)])?;
 
     // Poison crop exterior. A valid filter must never expose neighboring
     // atlas texels, nor change the existing premultiplied compositing rules.
@@ -523,7 +533,7 @@ fn spatial_blur_gpu_roi_and_cost()->Result<(),Box<dyn std::error::Error>>{
     }
     let percentile=|v:&mut Vec<f64>,p:usize|{v.sort_by(f64::total_cmp);v[(v.len()-1)*p/100]};
     for variant in 0..2{
-        eprintln!("SPATIAL_GPU_4K variant={variant} coarse p95/p99 {:.3}/{:.3}ms full composite p95/p99 {:.3}/{:.3}ms",
+        eprintln!("SPATIAL_GPU_4K synchronized wall variant={variant} coarse p95/p99 {:.3}/{:.3}ms full composite p95/p99 {:.3}/{:.3}ms",
             percentile(&mut coarse[variant],95),percentile(&mut coarse[variant],99),
             percentile(&mut times[variant],95),percentile(&mut times[variant],99));
     }
