@@ -204,3 +204,115 @@ fn blur_gpu_matches_baseline() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+// Pure source footprint model: use exactly the shader's R2 sample constants
+// and the current compute filter's two-texel phase and Gaussian weights.
+const SOURCE_STEP:usize=24;
+const CW:usize=24;
+const CH:usize=20;
+const GAUSS:[f64;10]=[.0160549133,.0436417791,.0923896470,.1523247763,.1955888843,.1955888843,.1523247763,.0923896470,.0436417791,.0160549133];
+fn shader_points()->Vec<(f64,f64)>{
+    let points:Vec<_>=include_str!("../backdrop_downsample.frag").lines().filter_map(|line|{
+        let tup=line.trim().strip_prefix("sum += sample_texel(vec2(")?.split_once("),phase)")?.0;
+        let (a,b)=tup.split_once(',')?;Some((a.parse().ok()?,b.parse().ok()?))
+    }).collect();
+    assert_eq!(points.len(),16);
+    points
+}
+// Combinations of sharp text-like glyphs, neutral and chromatic screens.
+fn pattern(kind:usize,x:i32,y:i32)->[f64;3]{
+    let x=x+12000;let y=y+12000;
+    let line_x=(x%6==0)as u8 as f64;
+    let line_y=(y%8==0)as u8 as f64;
+    let checker=(((x/3+y/3)%2)==0)as u8 as f64;
+    let diag=(((x-y+60000)%6)==0)as u8 as f64;
+    let (xx,yy)=(x%9,y%18);
+    let c=(x/9*7+y/18*3)%5;
+    let glyph=(yy>=2&&yy<14&&((xx==1||xx==6&&c!=2)
+        ||(yy==3||yy==8&&c!=1||yy==13&&c!=3)&&xx>=1&&xx<7
+        ||c==4&&xx==3&&yy>8))as u8 as f64;
+    match kind {
+        0=>[glyph;3],
+        1=>[line_x.max(line_y);3],
+        2=>[checker;3],
+        3=>[diag;3],
+        4=>[line_x,checker,glyph],
+        _=>unreachable!(),
+    }
+}
+fn shifted_pattern(kind:usize,x:f64,y:f64,shift:(f64,f64))->[f64;3]{
+    let x=x-shift.0;let y=y-shift.1;
+    let i=x.floor()as i32;let j=y.floor()as i32;
+    let u=x-x.floor();let v=y-y.floor();
+    let a=pattern(kind,i,j);let b=pattern(kind,i+1,j);let c=pattern(kind,i,j+1);let d=pattern(kind,i+1,j+1);
+    std::array::from_fn(|n|(a[n]*(1.-u)+b[n]*u)*(1.-v)+(c[n]*(1.-u)+d[n]*u)*v)
+}
+fn gauss_coarse(scene:&[[f64;3]])->Vec<[f64;3]>{
+    let (w,h)=(CW/2,CH/2);
+    let mut horizontal=vec![[0.;3];w*CH];let mut result=vec![[0.;3];w*h];
+    let clamp=|n:i32,max:usize|n.clamp(0,max as i32-1)as usize;
+    for y in 0..CH{for x in 0..w{for (k,weight) in GAUSS.iter().enumerate(){
+        let p=2*(x as i32+k as i32-4);
+        let a=scene[y*CW+clamp(p-1,CW)];let b=scene[y*CW+clamp(p,CW)];
+        for n in 0..3{horizontal[y*w+x][n]+=(a[n]+b[n])*0.5*weight;}
+    }}}
+    for y in 0..h{for x in 0..w{for (k,weight) in GAUSS.iter().enumerate(){
+        let p=2*(y as i32+k as i32-4);
+        let a=horizontal[clamp(p-1,CH)*w+x];let b=horizontal[clamp(p,CH)*w+x];
+        for n in 0..3{result[y*w+x][n]+=(a[n]+b[n])*0.5*weight;}
+    }}}
+    result
+}
+#[test]
+fn spatial_r2_reduces_scrolling_text_grid_and_chroma_alias(){
+    let points=shader_points();
+    let frac=|x:f64|x-x.floor();
+    let (rw,rh)=(CW*SOURCE_STEP+2,CH*SOURCE_STEP+2);
+    for kind in 0..5{
+        let mut baseline_error=0.;let mut aa_error=0.;let mut max_aa=0f64;let mut samples=0;
+        for frame in 0..9{
+            let shift=(frame as f64*.5,frame as f64*.75);
+            // Rasterize the source first, so both shader models receive the
+            // same actual pixels, including subpixel-translated glyph edges.
+            let raster:Vec<_>=(0..rh).flat_map(|y|(0..rw).map(move|x|
+                shifted_pattern(kind,x as f64-1.,y as f64-1.,shift))).collect();
+            let sample=|x:f64,y:f64|{
+                let x=x+1.;let y=y+1.;let i=x.floor()as usize;let j=y.floor()as usize;
+                let u=x-x.floor();let v=y-y.floor();
+                let (a,b,c,d)=(raster[j*rw+i],raster[j*rw+i+1],raster[(j+1)*rw+i],raster[(j+1)*rw+i+1]);
+                std::array::from_fn::<f64,3,_>(|n|(a[n]*(1.-u)+b[n]*u)*(1.-v)+(c[n]*(1.-u)+d[n]*u)*v)
+            };
+            let mut exact=vec![[0.;3];CW*CH];let mut baseline=exact.clone();let mut aa=exact.clone();
+            for y in 0..CH{for x in 0..CW{
+                let (sx,sy)=(x*SOURCE_STEP,y*SOURCE_STEP);let i=y*CW+x;
+                let denom=(SOURCE_STEP*SOURCE_STEP)as f64;
+                for py in 0..SOURCE_STEP{for px in 0..SOURCE_STEP{
+                    let v=raster[(sy+py+1)*rw+sx+px+1];for n in 0..3{exact[i][n]+=v[n]/denom;}
+                }}
+                baseline[i]=sample(sx as f64+SOURCE_STEP as f64*.5-.5,sy as f64+SOURCE_STEP as f64*.5-.5);
+                let (px,py)=(x as f64,y as f64);
+                let phase=(frac(px*.754877666+py*.569840296),frac(px*.438579+py*.321979));
+                for &(u,v) in &points{
+                    let sx=sx as f64+SOURCE_STEP as f64*frac(u+phase.0)-.5;
+                    let sy=sy as f64+SOURCE_STEP as f64*frac(v+phase.1)-.5;
+                    let value=sample(sx.clamp(0.,(CW*SOURCE_STEP-1)as f64),sy.clamp(0.,(CH*SOURCE_STEP-1)as f64));
+                    for n in 0..3{aa[i][n]+=value[n]/16.;}
+                }
+            }}
+            let (exact,baseline,aa)=(gauss_coarse(&exact),gauss_coarse(&baseline),gauss_coarse(&aa));
+            // Interior includes a complete set of moving glyph/grid phases;
+            // edges are covered separately by the per-crop shader test.
+            for y in 2..CH/2-2{for x in 2..CW/2-2{
+                let i=y*(CW/2)+x;
+                for n in 0..3{
+                    let old=(exact[i][n]-baseline[i][n])*255.;
+                    let new=(exact[i][n]-aa[i][n])*255.;
+                    baseline_error+=old*old;aa_error+=new*new;max_aa=max_aa.max(new.abs());samples+=1;
+                }
+            }}
+        }
+        let old=(baseline_error/samples as f64).sqrt();let new=(aa_error/samples as f64).sqrt();
+        eprintln!("SPATIAL_BLUR_MODEL pattern={kind} rms {old:.3}->{new:.3}, max {max_aa:.3}");
+        assert!(new < old*0.2 && new<4.0 && max_aa<12.0,"kind {kind}: {old}->{new}, max {max_aa}");
+    }
+}
