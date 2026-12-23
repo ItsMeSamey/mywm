@@ -17,4 +17,4 @@ bwrap --ro-bind / / --bind "$work" "$work" --dev /dev --dir /dev/dri --dev-bind 
   HOME="$work/home" XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$work/data" XDG_STATE_HOME="$work/state" XDG_CACHE_HOME="$work/cache" XDG_RUNTIME_DIR="$work/runtime" \
   DBUS_SESSION_BUS_ADDRESS="unix:path=$work/runtime/no-dbus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$work/runtime/no-system" \
   MYWM_TEST_RENDER_NODE="$node" __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
-  sh -c '[ "$(find /dev/dri -type c | wc -l)" = 1 ] && [ ! -e /dev/nvidiactl ] && [ ! -e /dev/snd ] && exec "$1" native::blur_tests::spatial_blur_gpu_roi_and_cost --exact --ignored --nocapture --test-threads=1' sh "$binary"
+  sh -c 'binary="$1"; set -- /dev/dri/*; [ "$#" = 1 ] && [ "$1" = "$MYWM_TEST_RENDER_NODE" ] && [ -c "$1" ] && [ ! -e /dev/nvidiactl ] && [ ! -e /dev/snd ] && exec "$binary" native::blur_tests::spatial_blur_gpu_roi_and_cost --exact --ignored --nocapture --test-threads=1' sh "$binary"
