@@ -213,7 +213,7 @@ const CH:usize=20;
 const GAUSS:[f64;10]=[0.0160549133,0.0436417791,0.0923896470,0.1523247763,0.1955888843,0.1955888843,0.1523247763,0.0923896470,0.0436417791,0.0160549133];
 fn shader_points()->Vec<(f64,f64)>{
     let points:Vec<_>=include_str!("../backdrop_downsample.frag").lines().filter_map(|line|{
-        let tup=line.trim().strip_prefix("sum += sample_texel(vec2(")?.split_once("),phase)")?0.0;
+        let tup=line.trim().strip_prefix("sum += sample_texel(vec2(")?.split_once("),phase)")?.0;
         let (a,b)=tup.split_once(',')?;Some((a.parse().ok()?,b.parse().ok()?))
     }).collect();
     assert_eq!(points.len(),16);
