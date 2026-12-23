@@ -88,13 +88,18 @@ impl Splits {
         if area.size.w<2 || (area.size.h as usize)<n {return tiny_tiles(area,count);}
         let left = ((area.size.w as f64 * self.master.unwrap_or(0.5)).floor() as i32).clamp(1,area.size.w-1);
         let mut result = vec![Rectangle::new(area.loc, (left, area.size.h).into())];
-        for pair in self.edges.windows(2) {
-            let y = ((area.size.h as f64 * pair[0]).round() as i32).clamp(0,area.size.h-1);
-            let end = ((area.size.h as f64 * pair[1]).round() as i32).clamp(y+1,area.size.h);
+        let mut y=0;
+        for (index,pair) in self.edges.windows(2).enumerate() {
+            // Existing user ratios may collapse after a drastic output
+            // shrink. Reserve one pixel for every remaining row, avoiding
+            // overlap whenever the stack has enough physical rows.
+            let remaining=(n-index-1) as i32;
+            let end=((area.size.h as f64*pair[1]).round() as i32).clamp(y+1,area.size.h-remaining);
             result.push(Rectangle::new(
                 (area.loc.x.saturating_add(left), area.loc.y.saturating_add(y)).into(),
-                (area.size.w - left, end - y).into(),
+                (area.size.w-left,end-y).into(),
             ));
+            y=end;
         }
         result
     }
@@ -293,6 +298,13 @@ mod tests {
             if count<=(w*h) as usize {assert!(seen.iter().all(|v|*v==1),"{w}x{h} count={count}");}
             else {assert!(seen.iter().all(|v|*v>=1));}
         }}}
+    }
+    #[test]
+    fn shrunken_output_reserves_distinct_rows_with_skewed_saved_ratios() {
+        let mut splits=Splits{master:Some(0.01),cuts:Vec::new(),edges:vec![0.,0.01,0.99,1.]};
+        let area=Rectangle::new((0,0).into(),(2,3).into());let rects=splits.tiles(area,4);
+        assert_eq!(rects[0].size,(1,3).into());
+        for (i,r) in rects[1..].iter().enumerate(){assert_eq!(r.loc,(1,i as i32).into());assert_eq!(r.size,(1,1).into());}
     }
     #[test]
     fn tiny_split_uses_other_axis_before_duplicating_exhausted_pixel() {
