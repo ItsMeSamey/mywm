@@ -221,13 +221,15 @@ pub fn load_timers() -> Vec<u64> {
     timers.truncate(100);
     timers
 }
-pub fn save_timers(t: &Vec<u64>) -> std::io::Result<()> {
+pub fn save_timers(t: &[u64]) -> std::io::Result<()> {
     mywm::storage::save(&mywm::storage::state_path("timers.json")?, t)
 }
 
-pub fn due_timers(timers: &[u64], now: u64) -> (usize, Vec<u64>) {
-    let remaining: Vec<_> = timers.iter().copied().filter(|t| *t > now).collect();
-    (timers.len() - remaining.len(), remaining)
+// Timers are sorted by load, insertion and deletion. Borrow the
+// remaining suffix instead of cloning every scheduled timer on every frame.
+pub fn due_timers(timers: &[u64], now: u64) -> (usize, &[u64]) {
+    let due = timers.partition_point(|t| *t <= now);
+    (due, &timers[due..])
 }
 #[test]
 fn timer_restart_and_expiry() {
@@ -237,12 +239,29 @@ fn timer_restart_and_expiry() {
     let restored: Vec<u64> = mywm::storage::load(&path).unwrap();
     let (due, remaining) = due_timers(&restored, 101);
     assert_eq!(due, 2);
-    assert_eq!(remaining, vec![200]);
-    mywm::storage::save(&path, &remaining).unwrap();
+    assert_eq!(remaining, &[200]);
+    mywm::storage::save(&path, remaining).unwrap();
     let restored: Vec<u64> = mywm::storage::load(&path).unwrap();
-    assert_eq!(due_timers(&restored, 101), (0, vec![200]));
+    assert_eq!(due_timers(&restored, 101), (0, &[200][..]));
     mywm::storage::save(&path, &Vec::<u64>::new()).unwrap();
     assert!(mywm::storage::load::<Vec<u64>>(&path).unwrap().is_empty());
+}
+
+#[test]
+fn timer_poll_borrows_sorted_suffix_and_preserves_duplicate_deadlines() {
+    let timers = [100,100,101,200];
+    assert_eq!(due_timers(&timers,99),(0,&timers[..]));
+    let (due,rest)=due_timers(&timers,100);
+    assert_eq!(due,2);
+    assert_eq!(rest.as_ptr(),timers[2..].as_ptr());
+    assert_eq!(due_timers(&timers,200),(4,&timers[4..]));
+    assert_eq!(due_timers(&[],0),(0,&[][..]));
+    let budget=crate::render::cache_tests::count_allocations(|| {
+        for _ in 0..1000 {
+            std::hint::black_box(due_timers(std::hint::black_box(&timers),99));
+        }
+    });
+    assert_eq!(budget,[0,0,0]);
 }
 
 #[derive(Clone, Copy, PartialEq)]

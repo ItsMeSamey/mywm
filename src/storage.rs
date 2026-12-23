@@ -14,7 +14,7 @@ pub fn load<T: DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
     }
 }
 
-pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+pub fn save<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("missing parent"))?;

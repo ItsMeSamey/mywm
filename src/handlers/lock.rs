@@ -152,10 +152,13 @@ impl MyWm {
         self.last_activity = std::time::Instant::now();
     }
     pub fn check_idle(&mut self) {
-        let now = crate::panel::epoch();
-        let (due, next) = crate::panel::due_timers(&self.timers, now);
-        if due > 0 && crate::panel::save_timers(&next).is_ok() {
-            self.timers = next;
+        let (due, next) = if self.timers.is_empty() {
+            (0, &self.timers[..])
+        } else {
+            crate::panel::due_timers(&self.timers, crate::panel::epoch())
+        };
+        if due > 0 && crate::panel::save_timers(next).is_ok() {
+            self.timers.drain(..due);
             if let Some(n) = &self.notices {
                 let _ = n.post(
                     "Alarm / timer finished",
@@ -167,7 +170,7 @@ impl MyWm {
             );
         }
 
-        if self.input_config.idle_lock_seconds != 0
+        if !self.locked && self.input_config.idle_lock_seconds != 0
             && self.last_activity.elapsed()
                 >= std::time::Duration::from_secs(self.input_config.idle_lock_seconds)
         {
