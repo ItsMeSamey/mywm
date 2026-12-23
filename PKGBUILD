@@ -2,7 +2,7 @@ pkgname=itsmesamey.mywm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('mywm')
 pkgver=0.1.0
-pkgrel=28
+pkgrel=29
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 license=('MIT')
@@ -33,6 +33,7 @@ check() {
   done
   rustc --edition=2021 --test .tmp/smithay-0.7.0/src/backend/resource_stats.rs -o "$policy_dir/resource_stats"
   "$policy_dir/resource_stats"
+  tests/run-lock-owner-policy.sh
 }
 package() {
   cd "$startdir"

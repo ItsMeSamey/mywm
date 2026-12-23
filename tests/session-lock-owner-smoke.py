@@ -67,6 +67,13 @@ try:
         p,q=pair;p.stdin.write(action+"\n");p.stdin.flush()
         values=get(q,"DONE "+action,8);return list(map(int,values[2:]))
     a=client()
+    if os.environ.get("MYWM_LOCK_TEST_PENDING")=="1":
+        # Both requests are flushed together, before a protected-frame
+        # confirmation, so a pending accepted owner is retired deterministically.
+        command(a,"pending_destroy")
+        assert ipc("status")["locked"]
+        print("PENDING_OWNER_DESTROY_STAYS_LOCKED",flush=True)
+        sys.exit(0)
     command(a,"lock")
     wait(lambda:command(a,"status")[0]==1)
     assert ipc("status")["locked"]

@@ -89,6 +89,9 @@ int main(void){
             line[strcspn(line,"\r\n")]=0;
             if(!strcmp(line,"lock"))new_lock();
             else if(!strcmp(line,"pipeline")){new_lock();new_surface();}
+            else if(!strcmp(line,"pending_destroy")){
+                new_lock();ext_session_lock_v1_destroy(lock);lock=NULL;
+            }
             else if(!strcmp(line,"surface"))new_surface();
             else if(!strcmp(line,"same_pipeline")){
                 if(bad_lock||bad_role)abort();
