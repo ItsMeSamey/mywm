@@ -23,9 +23,218 @@ struct PanelKey {
     players: (usize, usize),
     media: Option<(String, String, String, bool, i64, i64, u64)>,
 }
+// The cached key owns its strings; incoming frame state only borrows them.
+#[derive(Clone, Copy, PartialEq)]
+struct PanelKeyRef<'a> {
+    sharing: bool,
+    muted: bool,
+    radios: [(bool, &'a str); 2],
+    raster: u32,
+    selected: usize,
+    status: &'a str,
+    values: [Option<u8>; 3],
+    players: (usize, usize),
+    media: Option<(&'a str, &'a str, &'a str, bool, i64, i64, u64)>,
+}
+impl PanelKey {
+    fn borrowed(&self) -> PanelKeyRef<'_> {
+        PanelKeyRef {
+            sharing: self.sharing,
+            muted: self.muted,
+            radios: self.radios.each_ref().map(|(on, label)| (*on, label.as_str())),
+            raster: self.raster,
+            selected: self.selected,
+            status: self.status.as_str(),
+            values: self.values,
+            players: self.players,
+            media: self.media.as_ref().map(|(bus, title, artist, playing, position, duration, artwork_key)| {
+                (bus.as_str(), title.as_str(), artist.as_str(), *playing, *position, *duration, *artwork_key)
+            }),
+        }
+    }
+}
+impl PanelKeyRef<'_> {
+    fn owned(self) -> PanelKey {
+        PanelKey {
+            sharing: self.sharing,
+            muted: self.muted,
+            radios: self.radios.map(|(on, label)| (on, label.to_owned())),
+            raster: self.raster,
+            selected: self.selected,
+            status: self.status.to_owned(),
+            values: self.values,
+            players: self.players,
+            media: self.media.map(|(bus, title, artist, playing, position, duration, artwork_key)| {
+                (bus.to_owned(), title.to_owned(), artist.to_owned(), playing, position, duration, artwork_key)
+            }),
+        }
+    }
+}
+type LauncherKey = (String, usize, u32, usize, usize, usize);
+type LauncherCells = std::rc::Rc<[MemoryRenderBuffer]>;
+fn launcher_matches(
+    old: &LauncherKey, query: &str, selected: usize, raster: u32,
+    cols: usize, rows: usize, revision: usize,
+) -> bool {
+    (old.0.as_str(), old.1, old.2, old.3, old.4, old.5) ==
+        (query, selected, raster, cols, rows, revision)
+}
+#[cfg(test)]
+pub(crate) mod cache_tests {
+    use super::*;
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+        hint::black_box,
+    };
+
+    // The test allocator is process-wide, but observation is thread-local.
+    // Const, no-drop TLS means tracking itself cannot allocate or recurse.
+    thread_local! {
+        static COUNTS: Cell<Option<[usize; 3]>> = const { Cell::new(None) };
+    }
+    struct CountingSystem;
+    fn record(index: usize) {
+        let _ = COUNTS.try_with(|counts| {
+            if let Some(mut values) = counts.get() {
+                values[index] += 1;
+                counts.set(Some(values));
+            }
+        });
+    }
+    unsafe impl GlobalAlloc for CountingSystem {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record(0);
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            record(0);
+            unsafe { System.alloc_zeroed(layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            record(1);
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            record(2);
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingSystem = CountingSystem;
+
+    pub(crate) fn count_allocations(f: impl FnOnce()) -> [usize; 3] {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                COUNTS.with(|counts| counts.set(None));
+            }
+        }
+        COUNTS.with(|counts| {
+            assert!(counts.get().is_none());
+            counts.set(Some([0; 3]));
+        });
+        let reset = Reset;
+        f();
+        let result = COUNTS.with(|counts| counts.get().unwrap());
+        drop(reset);
+        result
+    }
+
+    #[test]
+    fn panel_cache_hit_never_allocates_and_preserves_equality() {
+        let incoming = PanelKeyRef {
+            sharing: true,
+            muted: false,
+            radios: [(true, "Network"), (false, "Updating…")],
+            raster: 2,
+            selected: 3,
+            status: "87% charging",
+            values: [Some(10), None, Some(30)],
+            players: (1, 2),
+            media: Some(("bus", "Title", "Artist", true, 10, 100, 42)),
+        };
+        let key = incoming.owned();
+        let misses = [
+            PanelKeyRef { sharing: false, ..incoming },
+            PanelKeyRef { muted: true, ..incoming },
+            PanelKeyRef { radios: [(false, "Network"), (false, "Updating…")], ..incoming },
+            PanelKeyRef { radios: [(true, "Other"), (false, "Updating…")], ..incoming },
+            PanelKeyRef { radios: [(true, "Network"), (true, "Updating…")], ..incoming },
+            PanelKeyRef { radios: [(true, "Network"), (false, "Other")], ..incoming },
+            PanelKeyRef { raster: 3, ..incoming },
+            PanelKeyRef { selected: 4, ..incoming },
+            PanelKeyRef { status: "86% charging", ..incoming },
+            PanelKeyRef { values: [Some(10), Some(20), Some(30)], ..incoming },
+            PanelKeyRef { players: (0, 2), ..incoming },
+            PanelKeyRef { players: (1, 3), ..incoming },
+            PanelKeyRef { media: None, ..incoming },
+            PanelKeyRef { media: Some(("other", "Title", "Artist", true, 10, 100, 42)), ..incoming },
+            PanelKeyRef { media: Some(("bus", "Other", "Artist", true, 10, 100, 42)), ..incoming },
+            PanelKeyRef { media: Some(("bus", "Title", "Other", true, 10, 100, 42)), ..incoming },
+            PanelKeyRef { media: Some(("bus", "Title", "Artist", false, 10, 100, 42)), ..incoming },
+            PanelKeyRef { media: Some(("bus", "Title", "Artist", true, 11, 100, 42)), ..incoming },
+            PanelKeyRef { media: Some(("bus", "Title", "Artist", true, 10, 101, 42)), ..incoming },
+            PanelKeyRef { media: Some(("bus", "Title", "Artist", true, 10, 100, 43)), ..incoming },
+        ];
+        let hit = count_allocations(|| {
+            for _ in 0..100 {
+                assert!(black_box(&key).borrowed() == black_box(incoming));
+                for miss in misses {
+                    assert!(black_box(&key).borrowed() != black_box(miss));
+                }
+            }
+        });
+        assert_eq!(hit, [0; 3]);
+        // Prior hot path created an owned key on every hit; this is the
+        // conservative cost of its six nonempty strings (excluding its extra
+        // copy of status).
+        let previous = count_allocations(|| drop(black_box(incoming.owned())));
+        assert!(previous[0] >= 6 && previous[2] >= 6, "{previous:?}");
+        eprintln!("panel cache key hit alloc/realloc/free={hit:?}, old owned key={previous:?}");
+    }
+
+    #[test]
+    fn launcher_cache_hit_keeps_shared_cells_without_allocating() {
+        let key = ("Launch terminal".to_owned(), 1, 2, 3, 4, 5);
+        let cells: LauncherCells = vec![MemoryRenderBuffer::from_slice(
+            &[0, 0, 0, 255],
+            smithay::backend::allocator::Fourcc::Abgr8888,
+            (1, 1),
+            1,
+            Transform::Normal,
+            None,
+        )]
+        .into();
+        let hit = count_allocations(|| {
+            for _ in 0..100 {
+                assert!(launcher_matches(black_box(&key), "Launch terminal", 1, 2, 3, 4, 5));
+                let same = black_box(cells.clone());
+                assert!(std::rc::Rc::ptr_eq(&same, &cells));
+            }
+        });
+        assert_eq!(hit, [0; 3]);
+        assert!(!launcher_matches(&key, "Other", 1, 2, 3, 4, 5));
+        assert!(!launcher_matches(&key, "Launch terminal", 0, 2, 3, 4, 5));
+        assert!(!launcher_matches(&key, "Launch terminal", 1, 0, 3, 4, 5));
+        assert!(!launcher_matches(&key, "Launch terminal", 1, 2, 0, 4, 5));
+        assert!(!launcher_matches(&key, "Launch terminal", 1, 2, 3, 0, 5));
+        assert!(!launcher_matches(&key, "Launch terminal", 1, 2, 3, 4, 0));
+        let previous = count_allocations(|| {
+            // Previously the key and the cached Vec were both cloned.
+            let old = black_box(key.clone());
+            let old_cells = black_box(cells.to_vec());
+            drop((old, old_cells));
+        });
+        assert!(previous[0] >= 2 && previous[2] >= 2, "{previous:?}");
+        eprintln!("launcher cache key/cells hit alloc/realloc/free={hit:?}, previous={previous:?}");
+    }
+}
+
 thread_local! {
  static OSD_CACHE:std::cell::RefCell<Option<((mywm::ui::Control,u8,u32,bool),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
- static LAUNCHER_CACHE:std::cell::RefCell<Option<((String,usize,u32,usize,usize,usize),Vec<MemoryRenderBuffer>)>>=const{std::cell::RefCell::new(None)};
+ static LAUNCHER_CACHE:std::cell::RefCell<Option<(LauncherKey,LauncherCells)>>=const{std::cell::RefCell::new(None)};
  static LOCK_CACHE:std::cell::RefCell<Option<((String,usize,bool,bool,u32,[String;2]),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
  static SETTINGS_CACHE:std::cell::RefCell<Option<((Vec<String>,usize,u32),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
  static PANEL_CACHE:std::cell::RefCell<Option<(PanelKey,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
@@ -337,16 +546,18 @@ pub fn overlays(
 
                 // Split the clock texture so the tabs stay at the top while the dial
                 // centres vertically, without allocating a display-sized texture.
+                let timer_parts = [
+                    (0., 0., 640., 64., 0.),
+                    (0., 64., 372., 392., (size.h as f64 - 456. * sfit) / 2.),
+                    (372., 64., 268., h - 64., 0.),
+                ];
+                let menu_parts = [(0., 0., 640., h, 0.)];
                 let parts = if state.timer_menu.is_some() {
-                    vec![
-                        (0., 0., 640., 64., 0.),
-                        (0., 64., 372., 392., (size.h as f64 - 456. * sfit) / 2.),
-                        (372., 64., 268., h - 64., 0.),
-                    ]
+                    &timer_parts[..]
                 } else {
-                    vec![(0., 0., 640., h, 0.)]
+                    &menu_parts[..]
                 };
-                for (x, y, w, h, dy) in parts {
+                for &(x, y, w, h, dy) in parts {
                     if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                         renderer,
                         ((sx + x * sfit) * scale, (sy + y * sfit + dy) * scale),
@@ -367,47 +578,32 @@ pub fn overlays(
             state.quick_panel.is_some() || state.wireless_menu.is_some() || state.logout_confirm;
         if let (true, Some(font)) = (shell, font) {
             let i = state.quick_panel.unwrap_or(99);
-            let status = state.battery.clone();
-            let key = PanelKey {
-                sharing: state.share.active(),
-                muted: mywm::controls::muted(),
-                radios: std::array::from_fn(|j| {
-                    (
-                        state.radios[j].on == Some(true),
-                        if state.radio_pending[j] {
-                            "Updating…".into()
-                        } else {
-                            state.radios[j].label.clone()
-                        },
-                    )
-                }),
-                raster,
-                selected: i,
-                status: status.clone(),
-                values: state.panel_values,
-                players: (state.media_index(), state.media_players.len()),
-                media: state.media.as_ref().map(|m| {
-                    (
-                        m.bus.clone(),
-                        m.title.clone(),
-                        m.artist.clone(),
-                        m.playing,
-                        m.position,
-                        m.duration,
-                        m.artwork_key,
-                    )
-                }),
+            let status = state.battery.as_str();
+            let sharing = state.share.active();
+            let muted = mywm::controls::muted();
+            let radios: [(bool, &str); 2] = std::array::from_fn(|j| (
+                state.radios[j].on == Some(true),
+                if state.radio_pending[j] { "Updating…" } else { state.radios[j].label.as_str() },
+            ));
+            let players = (state.media_index(), state.media_players.len());
+            let values = state.panel_values;
+            let media = state.media.as_ref().map(|m| (
+                m.bus.as_str(),m.title.as_str(),m.artist.as_str(),m.playing,m.position,m.duration,m.artwork_key,
+            ));
+            let incoming = PanelKeyRef {
+                sharing, muted, radios, raster, selected: i, status, values, players, media,
             };
             let buffer = PANEL_CACHE.with(|cache| {
                 let mut cache = cache.borrow_mut();
                 if let Some((k, b)) = cache.as_ref() {
-                    if *k == key {
+                    if k.borrowed() == incoming {
                         return b.clone();
                     }
                 }
+                let key = incoming.owned();
                 let pix = mywm::ui::quick_panel(
                     &crate::panel::ROWS,
-                    &status,
+                    status,
                     &key.radios,
                     key.sharing,
                     key.players,
@@ -736,6 +932,11 @@ pub fn overlays(
         ) {
             let cells = LAUNCHER_CACHE.with(|cell| {
                 let mut cache = cell.borrow_mut();
+                if let Some((old, b)) = cache.as_ref() {
+                    if launcher_matches(old, query, *selected, raster, drawer.cols, drawer.rows, state.app_revision) {
+                        return b.clone();
+                    }
+                }
                 let key = (
                     query.clone(),
                     *selected,
@@ -744,11 +945,6 @@ pub fn overlays(
                     drawer.rows,
                     state.app_revision,
                 );
-                if let Some((old, b)) = cache.as_ref() {
-                    if *old == key {
-                        return b.clone();
-                    }
-                }
                 let items: Vec<_> = mywm::launcher::matching(&state.apps, query)
                     .map(|a| (a.name.as_str(), state.app_icons.get(&a.icon)))
                     .collect();
@@ -798,6 +994,7 @@ pub fn overlays(
                         raster,
                     )));
                 }
+                let cells: LauncherCells = cells.into();
                 *cache = Some((key, cells.clone()));
                 cells
             });

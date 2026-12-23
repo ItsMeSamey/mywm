@@ -24,6 +24,7 @@ pub struct Stats {
     pub wakeups: u64,
     pub commits: u64,
     pub queued: u64,
+    pub presented: u64,
     pub skipped: u64,
     pub renders: u64,
     pub created: u64,
@@ -33,6 +34,7 @@ pub struct Stats {
     pub allocation_failures: u64,
     pub allocation_retry_skips: u64,
     pub allocation_fallbacks: u64,
+    pub allocation_recoveries: u64,
     pub frost: usize,
     pub ui: usize,
     pub direct: bool,
@@ -41,6 +43,7 @@ pub struct Stats {
     last_ms: u64,
     last_cpu: u64,
     last_frames: u64,
+    last_presented: u64,
     last_wakes: u64,
     last_commits: u64,
     last_windows: u64,
@@ -78,9 +81,12 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
         "clipboard_bytes":s.clipboard.history.iter().map(|b|b.len()).sum::<usize>(),
         "mapped_gbm_bytes":s.window_order.iter().filter_map(|w|w.toplevel()).map(|t|crate::shm::mapped_bytes(t.wl_surface())).sum::<usize>()
     });
+    out["presented"] = json!(a.presented);
+    out["interval_presented"] = json!(a.presented.saturating_sub(a.last_presented));
     out["allocation_failures"] = json!(a.allocation_failures);
     out["allocation_retry_skips"] = json!(a.allocation_retry_skips);
     out["allocation_fallbacks"] = json!(a.allocation_fallbacks);
+    out["allocation_recoveries"] = json!(a.allocation_recoveries);
     out["drags"] = json!(a.drags);
     out["drag_active"] = json!(s.dnd.is_some());
     out["drag_icon_frames"] = json!(a.icon_frames);
@@ -115,6 +121,7 @@ pub fn tick(s: &mut MyWm) {
     a.last_ms = v["uptime_ms"].as_u64().unwrap();
     a.last_cpu = v["cpu_us"].as_u64().unwrap();
     a.last_frames = a.queued;
+    a.last_presented = a.presented;
     a.last_wakes = a.wakeups;
     a.last_commits = a.commits;
     a.last_windows = a.opened + a.closed;

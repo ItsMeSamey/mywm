@@ -376,6 +376,37 @@ pub struct HistoryLayout {
     pub ends: Vec<usize>,
     pub total: usize,
 }
+fn history_key_matches(
+    key: &(bool, bool, u64, String),
+    notifications: bool,
+    expanded: bool,
+    revision: u64,
+    query: &str,
+) -> bool {
+    (key.0, key.1, key.2, key.3.as_str()) == (notifications, expanded, revision, query)
+}
+#[test]
+fn history_layout_cache_hit_does_not_allocate_query() {
+    let key = (true, true, 42, "something nonempty".to_owned());
+    let hit = crate::render::cache_tests::count_allocations(|| {
+        for _ in 0..100 {
+            assert!(history_key_matches(
+                std::hint::black_box(&key), true, true, 42, "something nonempty"
+            ));
+            assert!(!history_key_matches(&key, false, true, 42, "something nonempty"));
+            assert!(!history_key_matches(&key, true, false, 42, "something nonempty"));
+            assert!(!history_key_matches(&key, true, true, 43, "something nonempty"));
+            assert!(!history_key_matches(&key, true, true, 42, "something"));
+        }
+    });
+    assert_eq!(hit, [0; 3]);
+    let previous = crate::render::cache_tests::count_allocations(|| {
+        drop(std::hint::black_box(key.3.clone()));
+    });
+    assert!(previous[0] >= 1 && previous[2] >= 1, "{previous:?}");
+    eprintln!("history key hit alloc/realloc/free={hit:?}, previous query clone={previous:?}");
+}
+
 impl crate::MyWm {
     pub fn history_layout(&mut self, expanded: bool) -> &HistoryLayout {
         let revision = if !expanded || self.history_notifications {
@@ -383,20 +414,13 @@ impl crate::MyWm {
         } else {
             self.clipboard_generation
         };
-        let key = (
-            !expanded || self.history_notifications,
-            expanded,
-            revision,
-            if expanded {
-                self.dialog_query.clone()
-            } else {
-                String::new()
-            },
-        );
+        let notifications = !expanded || self.history_notifications;
+        let query = if expanded { self.dialog_query.as_str() } else { "" };
         if self.history_cache[expanded as usize]
             .as_ref()
-            .is_none_or(|cache| cache.key != key)
+            .is_none_or(|cache| !history_key_matches(&cache.key, notifications, expanded, revision, query))
         {
+            let key = (notifications, expanded, revision, query.to_owned());
             let rows = self.history_rows(expanded);
             let mut total = 0;
             let ends = rows

@@ -437,27 +437,85 @@ fn reset_damage_ages_keeps_held_scanout_storage() {
 #[derive(Default)]
 struct AllocationRecovery {
     failures: u32,
+    allocator_failures: u32,
     retry_after: Option<std::time::Instant>,
     fallback_attempted: bool,
+    queued_recovery: bool,
 }
 impl AllocationRecovery {
     fn waiting(&self, now: std::time::Instant) -> bool {
         self.retry_after.is_some_and(|until| now < until)
     }
-    fn failure(&mut self, now: std::time::Instant) {
+    fn active(&self) -> bool { self.failures != 0 }
+    fn defer(&mut self, now: std::time::Instant) {
+        if self.active() {
+            self.queued_recovery = false;
+            let exponent = self.failures.saturating_sub(1).min(4);
+            self.retry_after = Some(now + Duration::from_millis((100u64 << exponent).min(1000)));
+        }
+    }
+    fn failure(&mut self, now: std::time::Instant, allocator_rejected: bool) {
         self.failures = self.failures.saturating_add(1);
-        let exponent = self.failures.saturating_sub(1).min(4);
-        self.retry_after = Some(now + Duration::from_millis((100u64 << exponent).min(1000)));
+        if allocator_rejected {
+            self.allocator_failures = self.allocator_failures.saturating_add(1);
+        }
+        self.defer(now);
+    }
+    fn queued(&mut self) {
+        self.queued_recovery = self.active();
+        self.retry_after = None;
     }
     fn take_fallback(&mut self) -> bool {
-        if self.failures < 4 || self.fallback_attempted {
+        // Occupied swapchain slots are not evidence of GPU allocation pressure.
+        if self.allocator_failures < 4 || self.fallback_attempted {
             return false;
         }
         self.fallback_attempted = true;
         true
     }
-    fn recovered(&mut self) {
+    fn completed_flip(&mut self) -> Option<u32> {
+        if !self.queued_recovery { return None; }
+        let failures = self.failures;
         *self = Self::default();
+        Some(failures)
+    }
+}
+
+// Smithay may keep an old page flip pending over a VT pause. Its receipt
+// can complete and submit a newly queued frame without presenting that new
+// frame. Match receipts, not merely a CRTC event or an external pending bit.
+#[derive(Clone, Copy)]
+struct FrameReceipt {
+    serial: u64,
+    protected: bool,
+}
+
+#[derive(Default)]
+struct FrameSubmission {
+    serial: u64,
+    expected: Option<u64>,
+}
+impl FrameSubmission {
+    fn pending(&self) -> bool {
+        self.expected.is_some()
+    }
+    fn receipt(&mut self, protected: bool) -> FrameReceipt {
+        self.serial = self.serial.wrapping_add(1);
+        FrameReceipt { serial: self.serial, protected }
+    }
+    fn queued(&mut self, receipt: FrameReceipt) {
+        debug_assert!(!self.pending());
+        self.expected = Some(receipt.serial);
+    }
+    fn completed(&mut self, receipt: FrameReceipt) -> bool {
+        if self.expected != Some(receipt.serial) {
+            return false;
+        }
+        self.expected = None;
+        true
+    }
+    fn cancel(&mut self) -> bool {
+        self.expected.take().is_some()
     }
 }
 
@@ -483,20 +541,89 @@ fn allocation_failure_backoff_and_emergency_mode() {
     let start = std::time::Instant::now();
     let mut recovery = AllocationRecovery::default();
     for i in 0..4 {
-        recovery.failure(start);
+        recovery.failure(start, true);
         assert!(recovery.waiting(start));
         assert!(!recovery.waiting(start + Duration::from_secs(1)));
         assert_eq!(recovery.take_fallback(), i == 3);
     }
     assert!(!recovery.take_fallback());
-    recovery.recovered();
+    assert_eq!(recovery.completed_flip(), None);
+    recovery.queued();
+    assert!(recovery.active());
+    recovery.defer(start); // no real flip: failed commit, pause, or empty render
+    assert_eq!(recovery.completed_flip(), None);
+    assert!(!recovery.take_fallback());
+    recovery.queued();
+    assert_eq!(recovery.completed_flip(), Some(4));
     assert!(!recovery.waiting(start));
     assert_eq!(recovery.failures, 0);
+    recovery.queued(); // ordinary successful queue is not a recovery
+    assert_eq!(recovery.completed_flip(), None);
     let mode = |w, h, refresh| Mode { size: (w, h).into(), refresh };
     let full = mode(3840,2160,60000);
     let lower = mode(1920,1080,60000);
     assert_eq!(smaller_scanout_mode(full,[full,mode(1280,720,60000),lower].into_iter()), Some(lower));
     assert_eq!(smaller_scanout_mode(lower,[lower,full].into_iter()),None);
+}
+
+#[cfg(test)]
+#[test]
+fn slot_exhaustion_does_not_count_toward_emergency_mode() {
+    let now = std::time::Instant::now();
+    let mut recovery = AllocationRecovery::default();
+    for _ in 0..6 {
+        recovery.failure(now, false);
+        assert!(recovery.waiting(now));
+        assert!(!recovery.take_fallback());
+    }
+    for allocator_attempt in 1..=4 {
+        recovery.failure(now, true);
+        assert_eq!(recovery.take_fallback(), allocator_attempt == 4);
+        recovery.defer(now); // queue/render error without another allocation refusal
+        assert!(!recovery.take_fallback());
+    }
+    assert_eq!(recovery.failures, 10);
+    assert_eq!(recovery.allocator_failures, 4);
+    recovery.queued();
+    assert_eq!(recovery.completed_flip(), Some(10));
+    assert_eq!(recovery.allocator_failures, 0);
+    assert!(!recovery.take_fallback());
+}
+
+#[cfg(test)]
+#[test]
+fn stale_flip_receipt_cannot_complete_new_recovery() {
+    let now = std::time::Instant::now();
+    let mut recovery = AllocationRecovery::default();
+    let mut frames = FrameSubmission::default();
+    for _ in 0..4 {
+        recovery.failure(now, true);
+    }
+    assert!(recovery.take_fallback());
+    let old = frames.receipt(true);
+    frames.queued(old);
+    recovery.queued();
+    // Pause cancels our expected receipt; Smithay can still return the old
+    // receipt after resume, when it submits a new queued frame.
+    assert!(frames.cancel());
+    recovery.defer(now);
+    assert_eq!(recovery.completed_flip(), None);
+    let failed_queue = frames.receipt(false);
+    // A failed call to queue_frame never makes a receipt expected.
+    assert!(!frames.completed(failed_queue));
+    let current = frames.receipt(false);
+    frames.queued(current);
+    recovery.queued();
+    assert!(!frames.completed(old)); // must not confirm a lock or recovery
+    assert!(frames.pending());
+    assert!(!frames.completed(failed_queue));
+    assert!(recovery.active());
+    assert!(!recovery.take_fallback());
+    assert!(frames.completed(current));
+    assert_eq!(recovery.completed_flip(), Some(4));
+    assert!(!frames.pending());
+    assert!(!frames.completed(current)); // duplicate must not complete anything
+    assert_eq!(recovery.completed_flip(), None);
 }
 
 struct Native {
@@ -521,7 +648,7 @@ struct Native {
     surface: DrmCompositor<
         GbmAllocator<DrmDeviceFd>,
         GbmFramebufferExporter<DrmDeviceFd>,
-        bool,
+        FrameReceipt,
         DrmDeviceFd,
     >,
     renderer: GlesRenderer,
@@ -529,14 +656,21 @@ struct Native {
     modes: Vec<smithay::reexports::drm::control::Mode>,
     composite_clients: bool,
     direct: bool,
-    pending: bool,
+    frames: FrameSubmission,
     screen_off: bool,
     active: bool,
     font: Option<fontdue::Font>,
 }
 impl Native {
     fn draw(&mut self, data: &mut CalloopData) -> Result<(), Box<dyn std::error::Error>> {
-        if !self.active || self.pending {
+        let result = self.draw_inner(data);
+        if result.is_err() && !self.frames.pending() {
+            self.allocation_recovery.defer(std::time::Instant::now());
+        }
+        result
+    }
+    fn draw_inner(&mut self, data: &mut CalloopData) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.active || self.frames.pending() {
             return Ok(());
         }
         let state = &mut data.state;
@@ -885,7 +1019,8 @@ impl Native {
         state.stats.ui = self.ui_scene.len();
         // Stable notifications and OSDs are cacheable too. Their rendered
         // element IDs/commits change when actual visible pixels change.
-        let cacheable = !state.locked
+        let recovering = self.allocation_recovery.active();
+        let cacheable = !recovering && !state.locked
             && !drawer
             && !state.selecting
             && !state.screenshot
@@ -952,22 +1087,22 @@ impl Native {
         } else {
             FrameFlags::DEFAULT
         };
+        // A real flip is required to finish recovery. Invalidate only damage
+        // ages (not storage) so an unchanged scene can actually be queued.
+        if recovering {
+            self.surface.reset_buffer_ages();
+        }
         let result = match self.surface.render_frame(
             &mut self.renderer, &elements, [0., 0., 0., 1.], flags
         ) {
-            Ok(frame) => {
-                if self.allocation_recovery.failures != 0 {
-                    eprintln!("DRM allocation recovered after {} retries", self.allocation_recovery.failures);
-                }
-                self.allocation_recovery.recovered();
-                frame
-            }
+            Ok(frame) => frame,
             Err(e @ RenderFrameError::PrepareFrame(FrameError::Allocator(_) | FrameError::NoFreeSlotsError)) => {
                 // Drop references into the optional cached scene before
                 // reclaiming it. Preserve the last displayed scanout.
                 drop(elements);
                 state.stats.allocation_failures += 1;
-                self.allocation_recovery.failure(std::time::Instant::now());
+                let allocator_rejected = matches!(&e, RenderFrameError::PrepareFrame(FrameError::Allocator(_)));
+                self.allocation_recovery.failure(std::time::Instant::now(), allocator_rejected);
                 eprintln!("DRM allocation recovery, attempt {}: {e}", self.allocation_recovery.failures);
                 if self.allocation_recovery.failures == 1 {
                     self.surface.trim_spare_buffers();
@@ -987,7 +1122,8 @@ impl Native {
                 // should revert immediately, rather than waiting 15 seconds.
                 if state.display_rollback.is_some() {
                     state.revert_display();
-                } else if !state.locked && state.display_request.is_none()
+                } else if allocator_rejected
+                    && !state.locked && state.display_request.is_none()
                     && self.allocation_recovery.take_fallback() {
                     if let Some(mode) = self.output.current_mode().and_then(|current|
                         smaller_scanout_mode(current, self.modes.iter().copied().map(Mode::from))) {
@@ -1071,6 +1207,7 @@ impl Native {
             }
         }
         if result.is_empty {
+            self.allocation_recovery.defer(std::time::Instant::now());
             if state.locked {
                 if let Some(surface) = state.lock_surface.as_ref() {
                     smithay::desktop::utils::send_frames_surface_tree(
@@ -1093,7 +1230,10 @@ impl Native {
                 }
             }
         } else {
-            self.surface.queue_frame(state.locked)?;
+            let receipt = self.frames.receipt(state.locked);
+            self.surface.queue_frame(receipt)?;
+            self.frames.queued(receipt);
+            self.allocation_recovery.queued();
             if let Some(trimmed) = self.last_trim.take() {
                 self.trim_delay = next_trim_delay(self.trim_delay, trimmed.elapsed());
             }
@@ -1104,7 +1244,6 @@ impl Native {
             if state.osd.is_some() && std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
                 eprintln!("OSD queued {:?}", std::time::SystemTime::now());
             }
-            self.pending = true;
         }
         self.last_render = Some(std::time::Instant::now());
         self.last_desktop_valid = cacheable;
@@ -1265,7 +1404,7 @@ pub fn init(
         modes: connector.modes().to_vec(),
         composite_clients: profile == "nvidia",
         direct: false,
-        pending: false,
+        frames: FrameSubmission::default(),
         screen_off: false,
         active: true,
         font: mywm::ui::font(),
@@ -1274,11 +1413,21 @@ pub fn init(
     event_loop
         .handle()
         .insert_source(notifier, move |event, _, data| match event {
-            DrmEvent::VBlank(_) => {
+            DrmEvent::VBlank(crtc) => {
                 let mut n = n.borrow_mut();
-                n.pending = false;
-                if let Ok(Some(protected)) = n.surface.frame_submitted() {
-                    if protected {
+                if crtc != n.surface.crtc() { return; }
+                let completion = n.surface.frame_submitted();
+                if let Ok(Some(receipt)) = completion {
+                    // Completing an old receipt can initiate a newer flip; do
+                    // not clear the newer pending reservation or confirm its
+                    // lock until the actual matching flip completes.
+                    if !n.active || !n.frames.completed(receipt) { return; }
+                    data.state.stats.presented += 1;
+                    if let Some(failures) = n.allocation_recovery.completed_flip() {
+                        data.state.stats.allocation_recoveries += 1;
+                        eprintln!("DRM allocation recovered after {failures} failures and completed flip");
+                    }
+                    if receipt.protected {
                         if let Some(c) = data.state.lock_confirmation.take() {
                             c.lock();
                         }
@@ -1304,6 +1453,9 @@ pub fn init(
                             );
                         }
                     }
+                } else {
+                    if n.frames.cancel() { n.allocation_recovery.defer(std::time::Instant::now()); }
+                    if let Err(e) = completion { eprintln!("DRM frame completion: {e}"); }
                 }
             }
             DrmEvent::Error(e) => eprintln!("DRM event: {e}"),
@@ -1369,7 +1521,8 @@ pub fn init(
                     n.backdrop = None;
                     n.lock_image = None;
                     n.active = false;
-                    n.pending = false;
+                    n.frames.cancel();
+                    n.allocation_recovery.defer(std::time::Instant::now());
                     input.suspend();
                     n.drm.pause();
                     if ack {
