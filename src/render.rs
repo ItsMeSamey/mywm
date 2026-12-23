@@ -302,7 +302,7 @@ thread_local! {
  static SETTINGS_CACHE:std::cell::RefCell<Option<((Vec<String>,usize,u32),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
  static PANEL_CACHE:std::cell::RefCell<Option<(PanelKey,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
 }
-type MenuKey = (String, Vec<String>, usize, u32, u64);
+type MenuKey = (String, Vec<String>, usize, u32, u64, u16);
 thread_local! {
  static SUBMENU:std::cell::RefCell<Option<(MenuKey,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
 }
@@ -587,7 +587,7 @@ pub fn overlays(
                     }
                     h = mywm::ui::clock_height(rows.len()) as f64;
                     menu_buffer(
-                        (format!("Clock:{page}"), rows, c.field, raster, 0),
+                        (format!("Clock:{page}"), rows, c.field, raster, 0, 0),
                         font,
                         |_| {},
                     )
@@ -598,7 +598,7 @@ pub fn overlays(
                         "Power:confirm"
                     };
                     menu_buffer(
-                        (title.into(), vec![state.power_title()], 0, raster, 0),
+                        (title.into(), vec![state.power_title()], 0, raster, 0, 0),
                         font,
                         |_| {},
                     )
@@ -771,6 +771,7 @@ pub fn overlays(
                     0
                 };
                 let notices = state.notices.clone();
+                let clipboard_revision=state.clipboard_generation;
                 let layout = state.history_layout(expanded);
                 let total = layout.total;
                 let h = if expanded {
@@ -788,7 +789,7 @@ pub fn overlays(
                 } else {
                     layout.ends[first - 1]
                 };
-                let revision=notices.as_ref().map_or(0,|s|s.revision());
+                let revision=if notifications{notices.as_ref().map_or(0,|s|s.revision())}else{clipboard_revision};
                 let query=layout.query();
                 let meta=HistoryMeta{notifications,expanded,raster,height:h,width:view_geom.width,offset,top,total,revision};
                 let history=history_region(if expanded{3}else{0},meta,query,&layout.rows[first..end],|id| {
@@ -1025,51 +1026,25 @@ pub fn overlays(
             }
         }
         if let (Some(selected), Some(font)) = (state.clipboard_menu, &font) {
-            let rows: Vec<String> = state
-                .clipboard
-                .matching(&state.history_query)
-                .into_iter()
-                .skip(selected.saturating_sub(9))
-                .take(10)
-                .map(|i| {
-                    let b = &state.clipboard.history[i];
-                    if state.clipboard.is_image(i) {
-                        return format!("Image • {} KB", b.len() / 1024);
-                    }
-                    String::from_utf8_lossy(b)
-                        .chars()
-                        .take(80)
-                        .map(|c| if c.is_control() { ' ' } else { c })
-                        .collect()
-                })
-                .collect();
-            let buffer = menu_buffer(
-                (
-                    format!("Clipboard history: {}", state.history_query),
-                    rows,
-                    selected,
-                    raster,
-                    state.clipboard_generation,
-                ),
-                font,
-                |pix| {
-                    let icons: Vec<_> = state
-                        .clipboard
-                        .matching(&state.history_query)
-                        .into_iter()
-                        .skip(selected.saturating_sub(9))
-                        .take(10)
-                        .map(|i| {
-                            if state.clipboard.is_image(i) {
-                                mywm::ui::cached_thumbnail(&state.clipboard.history[i], 26 * raster)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    mywm::ui::menu_icons(pix, &icons, raster);
-                },
-            );
+            let mut rows=Vec::with_capacity(10);
+            let mut slots:smallvec::SmallVec<[Option<Preview>;10]>=smallvec::SmallVec::new();
+            let mut ready=0u16;
+            for i in state.clipboard.matching(&state.history_query).into_iter().skip(selected.saturating_sub(9)).take(10){
+                let b=&state.clipboard.history[i];
+                let icon=if state.clipboard.is_image(i){
+                    rows.push(format!("Image • {} KB",b.len()/1024));
+                    clipboard_preview(b,26*raster)
+                }else{
+                    rows.push(b.with_hot(|bytes|String::from_utf8_lossy(bytes).chars().take(80).map(|c|if c.is_control(){' '}else{c}).collect()).unwrap_or_default());
+                    None
+                };
+                if icon.is_some(){ready|=1<<slots.len();}
+                slots.push(icon);
+            }
+            let buffer=menu_buffer((format!("Clipboard history: {}",state.history_query),rows,selected,raster,state.clipboard_generation,ready),font,|pix|{
+                let icons:smallvec::SmallVec<[Option<&tiny_skia::Pixmap>;10]>=slots.iter().map(|slot|slot.as_ref()?.get()?.as_ref()).collect();
+                mywm::ui::menu_icons(pix,&icons,raster);
+            });
             if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 (sx * scale, sy * scale),
@@ -1103,6 +1078,7 @@ pub fn overlays(
                             rows,
                             state.notice_selected,
                             raster,
+                            0,
                             0,
                         ),
                         font,
@@ -1831,47 +1807,64 @@ fn active_notice_cache_hit_has_no_allocation(){
     ACTIVE_NOTICES.with(|c|c.borrow_mut().take());
 }
 
-// Weak references let clipboard eviction release the original PNG immediately.
+// Weak references let clipboard/history eviction release original payloads.
+// A bounded worker decodes only visible previews and wakes on completion.
 type Preview = std::sync::Arc<std::sync::OnceLock<Option<tiny_skia::Pixmap>>>;
-type ImageRef = std::sync::Weak<Vec<u8>>;
+#[derive(Clone)]
+enum ImageRef {
+    Raw(std::sync::Weak<Vec<u8>>),
+    History(std::sync::Weak<mywm::clipboard_blob::ClipboardBlob>),
+}
+impl ImageRef {
+    fn ptr_eq(&self,other:&Self)->bool{
+        match(self,other){
+            (Self::Raw(a),Self::Raw(b))=>a.ptr_eq(b),
+            (Self::History(a),Self::History(b))=>a.ptr_eq(b),
+            _=>false,
+        }
+    }
+    fn load(&self)->Option<std::sync::Arc<Vec<u8>>>{
+        match self{Self::Raw(bytes)=>bytes.upgrade(),Self::History(blob)=>blob.upgrade()?.load().ok()}
+    }
+}
 struct Previews {
-    jobs: std::sync::mpsc::SyncSender<(ImageRef, Preview, Option<smithay::reexports::calloop::LoopSignal>)>,
-    entries: std::collections::VecDeque<(ImageRef, Preview)>,
+    jobs: std::sync::mpsc::SyncSender<(ImageRef,u32,Preview,Option<smithay::reexports::calloop::LoopSignal>)>,
+    entries: std::collections::VecDeque<(ImageRef,u32,Preview)>,
 }
 impl Default for Previews {
     fn default() -> Self {
-        let (jobs, rx) = std::sync::mpsc::sync_channel::<(ImageRef, Preview, Option<smithay::reexports::calloop::LoopSignal>)>(32);
-        std::thread::spawn(move || {
-            while let Ok((bytes, slot, wake)) = rx.recv() {
-                if let Some(bytes) = bytes.upgrade() {
-                    let _ = slot.set(mywm::ui::thumbnail(&bytes, 96));
-                    if let Some(wake)=wake{wake.wakeup();}
-                }
+        let (jobs,rx)=std::sync::mpsc::sync_channel::<(ImageRef,u32,Preview,Option<smithay::reexports::calloop::LoopSignal>)>(32);
+        std::thread::spawn(move||{
+            while let Ok((source,size,slot,wake))=rx.recv(){
+                let image=source.load().and_then(|bytes|mywm::ui::thumbnail(&bytes,size));
+                let _=slot.set(image);
+                if let Some(wake)=wake{wake.wakeup();}
             }
         });
-        Self {
-            jobs,
-            entries: Default::default(),
-        }
+        Self{jobs,entries:Default::default()}
     }
 }
 thread_local! {static PREVIEWS:std::cell::RefCell<Previews>=Default::default();}
 thread_local! {static PREVIEW_WAKE:std::cell::RefCell<Option<smithay::reexports::calloop::LoopSignal>>=const{std::cell::RefCell::new(None)};}
-fn preview(bytes: &std::sync::Arc<Vec<u8>>) -> Option<Preview> {
-    PREVIEWS.with(|cache| {
-        let mut c = cache.borrow_mut();
-        let weak = std::sync::Arc::downgrade(bytes);
-        if let Some(i) = c.entries.iter().position(|(k, _)| k.ptr_eq(&weak)) {
-            let entry = c.entries.remove(i)?;
-            let ready = entry.1.get().is_some().then(|| entry.1.clone());
+fn preview_source(weak:ImageRef,size:u32)->Option<Preview>{
+    PREVIEWS.with(|cache|{
+        let mut c=cache.borrow_mut();
+        if let Some(i)=c.entries.iter().position(|(k,s,_)|*s==size&&k.ptr_eq(&weak)){
+            let entry=c.entries.remove(i)?;
+            let ready=entry.2.get().is_some().then(||entry.2.clone());
             c.entries.push_front(entry);
             return ready;
         }
-        let slot = Preview::default();
-        if c.jobs.try_send((weak.clone(), slot.clone(),PREVIEW_WAKE.with(|w|w.borrow().clone()))).is_ok() {
-            c.entries.push_front((weak, slot));
-            c.entries.truncate(64);
+        let slot=Preview::default();
+        if c.jobs.try_send((weak.clone(),size,slot.clone(),PREVIEW_WAKE.with(|w|w.borrow().clone()))).is_ok(){
+            c.entries.push_front((weak,size,slot));c.entries.truncate(64);
         }
         None
     })
+}
+fn preview(bytes:&std::sync::Arc<Vec<u8>>)->Option<Preview>{
+    preview_source(ImageRef::Raw(std::sync::Arc::downgrade(bytes)),96)
+}
+fn clipboard_preview(blob:&mywm::clipboard_blob::Blob,size:u32)->Option<Preview>{
+    preview_source(ImageRef::History(std::sync::Arc::downgrade(blob)),size)
 }

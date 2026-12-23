@@ -1498,7 +1498,7 @@ pub fn thumbnail(bytes: &[u8], size: u32) -> Option<Pixmap> {
     );
     Some(out)
 }
-pub fn menu_icons(p: &mut Pixmap, icons: &[Option<Pixmap>], scale: u32) {
+pub fn menu_icons(p: &mut Pixmap, icons: &[Option<&Pixmap>], scale: u32) {
     for (i, icon) in icons.iter().take(10).enumerate() {
         if let Some(icon) = icon {
             p.draw_pixmap(

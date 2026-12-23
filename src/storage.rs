@@ -88,7 +88,7 @@ pub fn save_clipboard(path: &Path, c: &crate::policy::Clipboard) -> io::Result<(
         for (i, b) in c.history.iter().enumerate() {
             w.write_all(&[c.is_image(i) as u8])?;
             w.write_all(&(b.len() as u64).to_le_bytes())?;
-            w.write_all(b)?;
+            w.write_all(&b.load()?)?;
         }
         w.flush()?;
     }
@@ -122,7 +122,7 @@ pub fn load_clipboard(path: &Path) -> io::Result<crate::policy::Clipboard> {
         }
         let mut b = vec![0; len as usize];
         r.read_exact(&mut b)?;
-        c.history.push_back(std::sync::Arc::new(b));
+        c.history.push_back(crate::clipboard_blob::ClipboardBlob::owned(std::sync::Arc::new(b)));
         c.images.push_back(flag[0] == 1);
     }
     c.prune();
@@ -147,138 +147,162 @@ mod binary_tests {
 }
 
 type BlobRef = (u64, bool);
+use crate::clipboard_blob::{Blob, ClipboardBlob, Disk, Meta};
+type Metadata = std::collections::BTreeMap<u64,Meta>;
 #[derive(Serialize, serde::Deserialize)]
 #[serde(untagged)]
 enum ClipboardIndex {
     Snapshot {
         history: Vec<BlobRef>,
         current: Option<BlobRef>,
+        #[serde(default,skip_serializing_if="Metadata::is_empty")]
+        images: Metadata,
     },
     Legacy(Vec<BlobRef>),
 }
 impl Default for ClipboardIndex {
-    fn default() -> Self {
-        Self::Legacy(Vec::new())
-    }
+    fn default() -> Self { Self::Legacy(Vec::new()) }
 }
 
-/// Incremental blob store. Index replacement commits ordering atomically.
+/// Immutable incremental blob store. Only metadata and weak identity leases
+/// live in the writer after a commit; old PNG payloads need not stay in RAM.
 #[derive(Default)]
 struct BlobStore {
-    entries: Vec<(std::sync::Arc<Vec<u8>>, u64)>,
+    entries: std::collections::HashMap<u64,smallvec::SmallVec<[std::sync::Weak<ClipboardBlob>;1]>>,
     next: u64,
 }
 impl BlobStore {
     fn open(path: &Path) -> io::Result<(Self, crate::policy::Clipboard)> {
-        let (index, current) = match load(&path.join("index.json"))? {
-            ClipboardIndex::Snapshot { history, current } => (history, current),
+        let (index, current, metadata) = match load(&path.join("index.json"))? {
+            ClipboardIndex::Snapshot { history, current, images } => (history, current, images),
             ClipboardIndex::Legacy(history) => {
                 let current = history.first().copied();
-                (history, current)
+                (history, current, Metadata::new())
             }
         };
-        let mut entries = Vec::new();
-        let mut next = 0;
-        let mut clipboard = crate::policy::Clipboard::default();
-        for (id, image) in index {
-            next = next.max(id);
-            let bytes = std::sync::Arc::new(fs::read(path.join(format!("{id}.blob")))?);
-            clipboard.history.push_back(bytes.clone());
-            clipboard.images.push_back(image);
-            entries.push((bytes, id));
+        let mut store=Self::default();
+        let mut entries:std::collections::HashMap<(u64,bool),Blob>=Default::default();
+        let mut clipboard=crate::policy::Clipboard::default();
+        let mut make = |id:u64,image:bool|->io::Result<Blob>{
+            if let Some(blob)=entries.get(&(id,image)){return Ok(blob.clone());}
+            store.next=store.next.max(id);
+            let file=path.join(format!("{id}.blob"));
+            // Legacy image entries have no checksum yet. Keep the original
+            // reference even if a file is missing; a failed cold load is an
+            // unavailable item, not permission to discard the whole history.
+            let meta=metadata.get(&id).cloned().unwrap_or_else(||Meta{
+                len:fs::symlink_metadata(&file).ok().filter(|m|m.is_file()&&!m.file_type().is_symlink())
+                    .and_then(|m|usize::try_from(m.len()).ok()).unwrap_or(0),
+                digest:None,
+            });
+            let hot=if image{None}else{Some(std::sync::Arc::new(fs::read(&file)?))};
+            let blob=ClipboardBlob::stored(Disk{id,path:file,meta},hot);
+            store.track(id,&blob);entries.insert((id,image),blob.clone());
+            Ok(blob)
+        };
+        for (id,image) in index {
+            clipboard.history.push_back(make(id,image)?);clipboard.images.push_back(image);
         }
-        if let Some((id, image)) = current {
-            let bytes = if let Some((bytes, _)) = entries.iter().find(|(_, key)| *key == id) {
-                bytes.clone()
-            } else {
-                let bytes = std::sync::Arc::new(fs::read(path.join(format!("{id}.blob")))?);
-                entries.push((bytes.clone(), id));
-                bytes
-            };
-            clipboard.current = Some((bytes, image));
+        if let Some((id,image))=current{
+            let blob=make(id,image)?;
+            match blob.load(){Ok(bytes)=>clipboard.set_current(blob,bytes,image),Err(e) if image=>eprintln!("clipboard current image unavailable: {e}"),Err(e)=>return Err(e)}
         }
+        drop(make);
         clipboard.prune();
-        // Include orphan IDs from an interrupted commit.
-        if let Ok(files) = fs::read_dir(path) {
-            for f in files.flatten() {
-                if let Some(id) = f
-                    .file_name()
-                    .to_str()
-                    .and_then(|s| s.strip_suffix(".blob"))
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    next = next.max(id);
-                }
-            }
+        // Reserve orphan IDs from an interrupted prior commit without deleting
+        // any files during open/migration.
+        if let Ok(files)=fs::read_dir(path){
+            for f in files.flatten(){if let Some(id)=blob_id(&f.file_name()){store.next=store.next.max(id);}}
         }
-        Ok((Self { entries, next }, clipboard))
+        Ok((store,clipboard))
     }
-    fn commit(&mut self, path: &Path, c: &crate::policy::Clipboard) -> io::Result<()> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)?;
-        let mut entries = Vec::new();
-        let mut index = Vec::new();
-        let mut ids: std::collections::HashMap<*const Vec<u8>, u64> = self
-            .entries
-            .iter()
-            .map(|(b, id)| (std::sync::Arc::as_ptr(b), *id))
-            .collect();
-        let history = c
-            .history
-            .iter()
-            .enumerate()
-            .map(|(i, b)| (b, c.is_image(i)));
-        for (b, image) in history.chain(c.current.iter().map(|(b, image)| (b, *image))) {
-            let id = if let Some(id) = ids.get(&std::sync::Arc::as_ptr(b)) {
-                *id
-            } else if let Some((_, id)) = self
-                .entries
-                .iter()
-                .find(|(old, _)| std::sync::Arc::ptr_eq(old, b) || old.as_ref() == b.as_ref())
-            {
-                *id
-            } else {
-                self.next += 1;
-                let id = self.next;
-                let mut f = tempfile::NamedTempFile::new_in(path)?;
-                f.write_all(b)?;
-                f.as_file().sync_all()?;
-                f.persist(path.join(format!("{id}.blob")))
-                    .map_err(|e| e.error)?;
-                id
-            };
-            ids.insert(std::sync::Arc::as_ptr(b), id);
-            entries.push((b.clone(), id));
-            index.push((id, image));
-        }
-
-        let keep: std::collections::HashSet<_> = index.iter().map(|(id, _)| *id).collect();
-        let current = c.current.as_ref().and_then(|_| index.pop());
-        save(
-            &path.join("index.json"),
-            &ClipboardIndex::Snapshot {
-                history: index,
-                current,
-            },
-        )?;
-        for f in fs::read_dir(path)?.flatten() {
-            if let Some(id) = f
-                .file_name()
-                .to_str()
-                .and_then(|s| s.strip_suffix(".blob"))
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                if !keep.contains(&id) {
-                    let _ = fs::remove_file(f.path());
-                }
+    fn track(&mut self,id:u64,blob:&Blob){
+        let refs=self.entries.entry(id).or_default();
+        let weak=std::sync::Arc::downgrade(blob);
+        refs.retain(|w|w.strong_count()>0);
+        if !refs.iter().any(|w|w.ptr_eq(&weak)){refs.push(weak);}
+    }
+    fn ensure(&mut self,path:&Path,blob:&Blob,image:bool)->io::Result<ArcDisk>{
+        if let Some((disk,committed))=blob.disk(){
+            let hot=blob.hot();
+            // No metadata I/O for the thousands of unchanged cold entries.
+            // Only a pending stage or resident image being committed can
+            // require repair before its in-memory payload is discarded.
+            let same_store=disk.path.parent()==Some(path);
+            if same_store&&committed&&(!image||hot.is_none()||disk.meta.digest.is_some()){
+                self.track(disk.id,blob);return Ok(disk);
+            }
+            let present=same_store&&fs::symlink_metadata(&disk.path).ok().is_some_and(|m|m.is_file()&&!m.file_type().is_symlink()&&m.len()==disk.meta.len as u64);
+            if present{
+                self.track(disk.id,blob);
+                // Enrich legacy image metadata on its first resident use;
+                // do not read old cold images eagerly or rewrite their blob.
+                if image&&disk.meta.digest.is_none(){if let Some(bytes)=hot{
+                    blob.stage(Disk{id:disk.id,path:disk.path.clone(),meta:Meta{len:bytes.len(),digest:Some(crate::clipboard_blob::digest(&bytes))}});
+                    return Ok(blob.disk().unwrap().0);
+                }}
+                return Ok(disk);
             }
         }
-        self.entries = entries;
+        let bytes=blob.load()?;
+        self.next=self.next.checked_add(1).ok_or_else(||io::Error::other("clipboard ID exhausted"))?;
+        let id=self.next;let location=path.join(format!("{id}.blob"));
+        let mut f=tempfile::NamedTempFile::new_in(path)?;
+        f.write_all(&bytes)?;f.as_file().sync_all()?;
+        f.persist_noclobber(&location).map_err(|e|e.error)?;
+        // A successful fsync/persist can be reused on index-write retry,
+        // but is not sufficient to discard the in-memory payload.
+        blob.stage(Disk{id,path:location,meta:Meta{len:bytes.len(),
+            digest:if image{Some(crate::clipboard_blob::digest(&bytes))}else{None}}});
+        self.track(id,blob);
+        Ok(blob.disk().unwrap().0)
+    }
+    fn commit(&mut self,path:&Path,c:&crate::policy::Clipboard)->io::Result<()>{
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        let mut history=Vec::with_capacity(c.history.len());let mut images=Metadata::new();
+        let mut staged=Vec::with_capacity(c.history.len()+1);
+        for (i,blob) in c.history.iter().enumerate(){
+            let image=c.is_image(i);let disk=self.ensure(path,blob,image)?;
+            if image{images.insert(disk.id,disk.meta.clone());}
+            history.push((disk.id,image));staged.push((blob.clone(),disk.id));
+        }
+        let active=c.active_blob();
+        let current=if let Some((blob,image))=&active{
+            let disk=self.ensure(path,blob,*image)?;
+            if *image{images.insert(disk.id,disk.meta.clone());}
+            staged.push((blob.clone(),disk.id));Some((disk.id,*image))
+        }else{None};
+        let keep:std::collections::HashSet<_>=history.iter().chain(current.iter()).map(|(id,_)|*id).collect();
+        save(&path.join("index.json"),&ClipboardIndex::Snapshot{history,current,images})?;
+        // Durability barrier: on any save failure all pending images stay hot
+        // and the previous committed index remains authoritative.
+        for (blob,id) in &staged{blob.commit(*id);}
+        let mut remaining=crate::clipboard_blob::HOT_IMAGE_BYTES;
+        for (i,blob) in c.history.iter().enumerate(){
+            if !c.is_image(i) || active.as_ref().is_some_and(|(b,_)|std::sync::Arc::ptr_eq(b,blob)){continue;}
+            if let Some(bytes)=blob.hot(){
+                if bytes.capacity()<=remaining{remaining-=bytes.capacity();}else{blob.cool();}
+            }
+        }
+        drop(staged);
+        // A removed history item may still be held by a queued preview,
+        // active selection, or later snapshot. Defer unlink while any such
+        // Arc exists; stale files remain harmless and are retried next commit.
+        if let Ok(files)=fs::read_dir(path){for f in files.flatten(){
+            if let Some(id)=blob_id(&f.file_name()){
+                if !keep.contains(&id)&&!self.entries.get(&id).is_some_and(|refs|refs.iter().any(|w|w.strong_count()>0)){
+                    if fs::remove_file(f.path()).is_ok(){self.entries.remove(&id);}
+                }
+            }
+        }}
         Ok(())
     }
 }
+type ArcDisk=std::sync::Arc<Disk>;
+fn blob_id(name:&std::ffi::OsStr)->Option<u64>{
+    name.to_str()?.strip_suffix(".blob")?.parse().ok()
+}
+
 #[cfg(test)]
 fn load_clipboard_blobs(path: &Path) -> io::Result<crate::policy::Clipboard> {
     Ok(BlobStore::open(path)?.1)
@@ -376,14 +400,12 @@ mod incremental_tests {
         c.copy_typed(vec![1; 1024], true);
         store.commit(p, &c).unwrap();
         let (loaded, view) = BlobStore::open(p).unwrap();
-        assert!(std::sync::Arc::ptr_eq(
-            &loaded.entries[0].0,
-            &view.history[0]
-        ));
-        let old = store.entries[0].1;
+        assert!(std::sync::Arc::ptr_eq(&loaded.entries.values().next().unwrap().first().unwrap().upgrade().unwrap(), &view.history[0]));
+        drop(view);drop(loaded);
+        let old = c.history[0].disk().unwrap().0.id;
         c.copy(b"new".to_vec());
         store.commit(p, &c).unwrap();
-        assert_eq!(store.entries[1].1, old);
+        assert_eq!(c.history[1].disk().unwrap().0.id, old);
         assert_eq!(load_clipboard_blobs(p).unwrap().history, c.history);
         c.history.pop_back();
         c.images.pop_back();
@@ -400,7 +422,7 @@ fn active_clipboard_survives_migration_pruning_and_clear() {
     save(&p.join("index.json"), &vec![(1, false)]).unwrap();
     let (mut c, writer) = ClipboardWriter::open(p.into()).unwrap();
     let (text, image) = c.current.as_ref().unwrap();
-    assert!(!image && std::sync::Arc::ptr_eq(text, &c.history[0]));
+    assert!(!image && std::sync::Arc::ptr_eq(text, &c.history[0].load().unwrap()));
     c.copy_typed(vec![137, 80, 78, 71], true);
     writer.submit(&c);
     drop(writer);
@@ -408,7 +430,7 @@ fn active_clipboard_survives_migration_pruning_and_clear() {
     assert_eq!(c.history.len(), 2);
     assert!(std::sync::Arc::ptr_eq(
         &c.current.as_ref().unwrap().0,
-        &c.history[0]
+        &c.history[0].load().unwrap()
     ));
     c.history.pop_front();
     c.images.pop_front();
@@ -419,11 +441,127 @@ fn active_clipboard_survives_migration_pruning_and_clear() {
         c.current,
         Some((std::sync::Arc::new(vec![137, 80, 78, 71]), true))
     );
-    c.current = None;
+    c.clear_current();
     writer.submit(&c);
     drop(writer);
     let c = load_clipboard_blobs(p).unwrap();
     assert!(c.current.is_none());
-    assert_eq!(c.history[0].as_slice(), b"text");
+    assert_eq!(c.history[0].load().unwrap().as_slice(), b"text");
     assert!(!p.join("2.blob").exists());
+}
+
+#[cfg(test)]
+mod cold_clipboard_tests {
+    use super::*;
+    use crate::{clipboard_blob::HOT_IMAGE_BYTES,policy::Clipboard};
+    use std::os::unix::fs::MetadataExt;
+    fn image(n:u8,size:usize)->Vec<u8>{let mut bytes=vec![n;size];bytes[0]=137;bytes}
+    #[test]
+    fn cold_history_is_lazy_exact_and_reuses_blob_files(){
+        let dir=tempfile::tempdir().unwrap();let p=dir.path();
+        let (mut store,_)=BlobStore::open(p).unwrap();let mut c=Clipboard::default();
+        let size=2*1024*1024;
+        for n in 1..=8{c.copy_typed(image(n,size),true);}
+        c.copy(b"Text searchable".to_vec());
+        let before=c.resident_image_bytes();assert_eq!(before,8*size);
+        store.commit(p,&c).unwrap();
+        assert!(c.resident_image_bytes()<=HOT_IMAGE_BYTES);
+        assert!(c.history.back().unwrap().hot().is_none());
+        let old=c.history.back().unwrap().clone();
+        let disk=old.disk().unwrap().0;
+        let m=fs::metadata(&disk.path).unwrap();
+        let id=disk.id;
+        assert_eq!(c.matching("SEARCHABLE"),vec![0]);
+        c.select_history(c.history.len()-1).unwrap();
+        assert_eq!(c.current.as_ref().unwrap().0.as_slice(),&image(1,size));
+        assert!(std::sync::Arc::ptr_eq(&c.history[0],&old));
+        store.commit(p,&c).unwrap();
+        let now=fs::metadata(&disk.path).unwrap();
+        assert_eq!((m.ino(),m.mtime(),m.mtime_nsec()),(now.ino(),now.mtime(),now.mtime_nsec()));
+        assert_eq!(c.history[0].disk().unwrap().0.id,id);
+        let (_,restored)=BlobStore::open(p).unwrap();
+        assert_eq!(restored.history.len(),9);
+        assert_eq!(restored.current.as_ref().unwrap().0.as_slice(),&image(1,size));
+        assert!(restored.resident_image_bytes()<=size);
+        assert_eq!(restored.matching("image"),(0..8).filter(|i|*i!=1).chain(std::iter::once(8)).collect::<Vec<_>>());
+        // Content equality dedup of a truly cold entry retains its original
+        // disk ID and does not append another copy.
+        let cold=restored.history.iter().find(|b|b.hot().is_none()).unwrap().clone();
+        let cold_id=cold.disk().unwrap().0.id;let raw=cold.load().unwrap();
+        let mut restored=restored;restored.copy_shared(raw,true);
+        assert_eq!(restored.history.len(),9);assert_eq!(restored.history[0].disk().unwrap().0.id,cold_id);
+    }
+    #[test]
+    fn failed_index_commit_keeps_hot_payload_and_reuses_staged_blob(){
+        let dir=tempfile::tempdir().unwrap();let p=dir.path();
+        let mut store=BlobStore::default();let mut c=Clipboard::default();
+        c.copy_typed(image(5,HOT_IMAGE_BYTES+1024),true);c.clear_current();
+        fs::create_dir(p.join("index.json")).unwrap();
+        assert!(store.commit(p,&c).is_err());
+        let old=c.history[0].disk().unwrap();assert!(!old.1);
+        assert!(c.history[0].hot().is_some());let m=fs::metadata(&old.0.path).unwrap();
+        fs::remove_dir(p.join("index.json")).unwrap();
+        store.commit(p,&c).unwrap();assert!(c.history[0].hot().is_none());
+        let now=fs::metadata(&old.0.path).unwrap();
+        assert_eq!((m.ino(),m.mtime(),m.mtime_nsec()),(now.ino(),now.mtime(),now.mtime_nsec()));
+        assert_eq!(c.history[0].load().unwrap().as_slice(),&image(5,HOT_IMAGE_BYTES+1024));
+    }
+    #[test]
+    fn corrupted_cold_blob_keeps_current_and_history_across_restart(){
+        use std::{fs::OpenOptions,io::{Seek,SeekFrom}};
+        let dir=tempfile::tempdir().unwrap();let p=dir.path();
+        let (mut store,_)=BlobStore::open(p).unwrap();let mut c=Clipboard::default();
+        c.copy_typed(image(3,HOT_IMAGE_BYTES+1),true);c.copy(b"working selection".to_vec());
+        store.commit(p,&c).unwrap();let old=c.history[1].clone();assert!(old.hot().is_none());
+        let disk=old.disk().unwrap().0;
+        let mut f=OpenOptions::new().write(true).open(&disk.path).unwrap();
+        f.seek(SeekFrom::Start(4)).unwrap();f.write_all(&[55]).unwrap();f.sync_all().unwrap();
+        assert!(c.select_history(1).is_err());assert_eq!(c.current.as_ref().unwrap().0.as_slice(),b"working selection");
+        assert!(std::sync::Arc::ptr_eq(&c.history[1],&old));
+        let (mut store,mut restored)=BlobStore::open(p).unwrap();
+        assert_eq!(restored.history.len(),2);assert!(restored.select_history(1).is_err());
+        assert_eq!(restored.current.as_ref().unwrap().0.as_slice(),b"working selection");
+        store.commit(p,&restored).unwrap();assert!(disk.path.exists());
+    }
+    #[test]
+    fn explicit_history_deletion_defers_unlink_while_reader_owns_blob(){
+        let dir=tempfile::tempdir().unwrap();let p=dir.path();
+        let (mut store,_)=BlobStore::open(p).unwrap();let mut c=Clipboard::default();
+        c.copy_typed(image(9,HOT_IMAGE_BYTES+1),true);c.clear_current();
+        store.commit(p,&c).unwrap();
+        let lease=c.history[0].clone();let disk=lease.disk().unwrap().0;
+        c.history.clear();c.images.clear();store.commit(p,&c).unwrap();
+        assert!(disk.path.exists());assert_eq!(lease.load().unwrap().as_slice(),&image(9,HOT_IMAGE_BYTES+1));
+        drop(lease);store.commit(p,&c).unwrap();assert!(!disk.path.exists());
+    }
+    #[test]
+    fn legacy_index_image_is_cold_and_enriched_without_payload_rewrite(){
+        let dir=tempfile::tempdir().unwrap();let p=dir.path();
+        fs::write(p.join("1.blob"),b"active text").unwrap();
+        fs::write(p.join("2.blob"),image(4,1024*1024)).unwrap();
+        save(&p.join("index.json"),&vec![(1,false),(2,true)]).unwrap();
+        let m=fs::metadata(p.join("2.blob")).unwrap();
+        let (mut store,mut c)=BlobStore::open(p).unwrap();
+        assert!(c.history[1].hot().is_none());
+        assert_eq!(c.current.as_ref().unwrap().0.as_slice(),b"active text");
+        c.select_history(1).unwrap();store.commit(p,&c).unwrap();
+        let d=c.history[0].disk().unwrap().0;assert!(d.meta.digest.is_some());
+        let now=fs::metadata(p.join("2.blob")).unwrap();
+        assert_eq!((m.ino(),m.mtime(),m.mtime_nsec()),(now.ino(),now.mtime(),now.mtime_nsec()));
+    }
+    #[test]
+    #[ignore="synthetic memory benchmark with owned durable 64MiB; run explicitly"]
+    fn large_image_history_rss_measurement(){
+        fn rss()->u64{std::fs::read_to_string("/proc/self/smaps_rollup").unwrap().lines().find_map(|l|l.strip_prefix("Rss:")?.split_whitespace().next()?.parse().ok()).unwrap()}
+        let dir=tempfile::tempdir().unwrap();let p=dir.path();
+        let (mut store,_)=BlobStore::open(p).unwrap();let mut c=Clipboard::default();
+        let empty=rss();
+        for n in 1..=32{c.copy_typed(image(n,2*1024*1024),true);}
+        let before=rss();let logical=c.history.iter().map(|b|b.len()).sum::<usize>();
+        store.commit(p,&c).unwrap();
+        let after=rss();let hot=c.resident_image_bytes();
+        assert!(hot<=HOT_IMAGE_BYTES+2*1024*1024&&c.history.len()==32);
+        println!("clipboard synthetic logical={logical} resident_bytes={hot} rss_kib empty={empty} before={before} after={after}");
+        let oldest=c.history.back().unwrap().load().unwrap();assert_eq!(oldest.as_slice(),&image(1,2*1024*1024));
+    }
 }

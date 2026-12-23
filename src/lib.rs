@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 pub mod capture;
+pub mod clipboard_blob;
 pub mod controls;
 pub mod gpu;
 pub mod launcher;

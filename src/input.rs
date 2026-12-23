@@ -1395,14 +1395,19 @@ impl MyWm {
                         .get(*selected)
                         .copied()
                     {
-                        if let Some(bytes) = self.clipboard.history.get(index).cloned() {
-                            self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
-                            let image = self.clipboard.is_image(index);
-                            self.clipboard.copy_shared(bytes, image);
-                            if let Some(w) = &self.clipboard_writer {
-                                w.submit(&self.clipboard);
+                        if let Some(blob)=self.clipboard.history.get(index).cloned(){
+                            self.clipboard_generation=self.clipboard_generation.wrapping_add(1);
+                            if let Some(bytes)=blob.hot(){
+                                if self.clipboard.select_loaded(&blob,bytes).is_ok(){
+                                    self.history_cache=Default::default();
+                                    if let Some(w)=&self.clipboard_writer{w.submit(&self.clipboard);}
+                                    self.publish_clipboard();
+                                }
+                            }else{
+                                // At most one pending cold selection; rapid
+                                // choices supersede old results by generation.
+                                self.clipboard_loader.submit(&(blob,self.clipboard_generation));
                             }
-                            self.publish_clipboard();
                         }
                     }
                     self.clipboard_menu = None;
@@ -2566,6 +2571,7 @@ impl MyWm {
                         self.history_cache = Default::default();
                         self.clipboard.history.remove(id as usize);
                         self.clipboard.images.remove(id as usize);
+                        self.clipboard_generation=self.clipboard_generation.wrapping_add(1);
                         if let Some(w) = &self.clipboard_writer {
                             w.submit(&self.clipboard);
                         }

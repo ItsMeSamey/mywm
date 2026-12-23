@@ -89,6 +89,7 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
         "ui_elements":a.ui,"blur_regions":a.frost,"locked":s.locked,"sharing":s.share.active(),
         "icons":s.app_icons.len(),"clipboard_entries":s.clipboard.history.len(),
         "clipboard_bytes":s.clipboard.history.iter().map(|b|b.len()).sum::<usize>(),
+        "clipboard_resident_image_bytes":s.clipboard.resident_image_bytes(),
         "mapped_gbm_bytes":s.window_order.iter().filter_map(|w|w.toplevel()).map(|t|crate::shm::mapped_bytes(t.wl_surface())).sum::<usize>()
     });
     out["presented"] = json!(a.presented);

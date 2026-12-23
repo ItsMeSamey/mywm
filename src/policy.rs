@@ -98,58 +98,89 @@ impl Notifications {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Clipboard {
     #[serde(skip)]
-    pub current: Option<(std::sync::Arc<Vec<u8>>, bool)>,
-    pub history: VecDeque<std::sync::Arc<Vec<u8>>>,
+    pub current: Option<(crate::clipboard_blob::Bytes, bool)>,
+    #[serde(skip)]
+    current_owner: Option<(std::sync::Weak<Vec<u8>>, crate::clipboard_blob::Blob)>,
+    pub history: VecDeque<crate::clipboard_blob::Blob>,
     #[serde(default)]
     pub images: VecDeque<bool>,
     #[serde(skip)]
     pub limit: Option<usize>,
 }
 impl Clipboard {
-    pub fn copy(&mut self, bytes: Vec<u8>) {
-        self.copy_typed(bytes, false);
-    }
+    pub fn copy(&mut self, bytes: Vec<u8>) { self.copy_typed(bytes, false); }
     pub fn copy_typed(&mut self, bytes: Vec<u8>, image: bool) {
         self.copy_shared(std::sync::Arc::new(bytes), image);
     }
-    pub fn copy_shared(&mut self, bytes: std::sync::Arc<Vec<u8>>, image: bool) {
-        if bytes.is_empty() || (!image && bytes.len() > HISTORY_BYTES) {
-            return;
+    pub(crate) fn set_current(&mut self, blob: crate::clipboard_blob::Blob, bytes: crate::clipboard_blob::Bytes, image: bool) {
+        blob.remember(&bytes);
+        self.current_owner=Some((std::sync::Arc::downgrade(&bytes),blob));
+        self.current=Some((bytes,image));
+    }
+    pub(crate) fn active_blob(&self)->Option<(crate::clipboard_blob::Blob,bool)>{
+        let (bytes,image)=self.current.as_ref()?;
+        if let Some((owner,blob))=&self.current_owner {
+            if owner.ptr_eq(&std::sync::Arc::downgrade(bytes)){return Some((blob.clone(),*image));}
         }
+        // Legacy callers/migration may supply a current Arc directly.
+        // Recover its stable history identity when available.
+        let blob=self.history.iter().find(|b|b.hot().is_some_and(|v|std::sync::Arc::ptr_eq(&v,bytes)))
+            .cloned().unwrap_or_else(||crate::clipboard_blob::ClipboardBlob::owned(bytes.clone()));
+        Some((blob,*image))
+    }
+    pub fn restore_current_from_history(&mut self,index:usize)->std::io::Result<()>{
+        let blob=self.history.get(index).cloned().ok_or_else(||std::io::Error::other("clipboard entry unavailable"))?;
+        let bytes=blob.load()?;
+        let image=self.is_image(index);self.set_current(blob,bytes,image);Ok(())
+    }
+    pub fn clear_current(&mut self){self.current=None;self.current_owner=None;}
+    pub fn select_loaded(&mut self,blob:&crate::clipboard_blob::Blob,bytes:crate::clipboard_blob::Bytes)->std::io::Result<()>{
+        let index=self.history.iter().position(|b|std::sync::Arc::ptr_eq(b,blob))
+            .ok_or_else(||std::io::Error::other("clipboard entry was removed"))?;
+        if bytes.len()!=blob.len(){return Err(std::io::Error::other("clipboard entry size changed"));}
+        let image=self.is_image(index);self.set_current(blob.clone(),bytes,image);
+        let blob=self.history.remove(index).unwrap();self.images.remove(index);
+        self.history.push_front(blob);self.images.push_front(image);self.prune();Ok(())
+    }
+    pub fn select_history(&mut self,index:usize)->std::io::Result<()>{
+        // A corrupt or missing cold blob must not replace the working
+        // selection or mutate history ordering.
+        let blob=self.history.get(index).cloned().ok_or_else(||std::io::Error::other("clipboard entry unavailable"))?;
+        let bytes=blob.load()?;self.select_loaded(&blob,bytes)
+    }
+    pub fn copy_shared(&mut self, bytes: crate::clipboard_blob::Bytes, image: bool) {
+        if bytes.is_empty() || (!image && bytes.len() > HISTORY_BYTES) {return;}
         self.images.resize(self.history.len(), false);
-        if let Some(i) = self
-            .history
-            .iter()
-            .zip(&self.images)
-            .position(|(b, img)| b == &bytes && *img == image)
-        {
-            self.history.remove(i);
+        let mut candidate_hash=None;
+        let blob=if let Some(i)=self.history.iter().zip(&self.images)
+            .position(|(b,img)|*img==image&&b.matches(&bytes,&mut candidate_hash)) {
             self.images.remove(i);
-        }
-        self.current = Some((bytes.clone(), image));
-        self.images.push_front(image);
-        self.history.push_front(bytes);
-        self.prune();
+            self.history.remove(i).unwrap()
+        }else{crate::clipboard_blob::ClipboardBlob::owned(bytes.clone())};
+        self.set_current(blob.clone(),bytes,image);
+        self.images.push_front(image);self.history.push_front(blob);self.prune();
     }
     pub fn prune(&mut self) {
         self.images.resize(self.history.len(), false);
         self.history.truncate(self.limit.unwrap_or(HISTORY_COUNT));
         self.images.truncate(self.limit.unwrap_or(HISTORY_COUNT));
-        let mut bytes: usize = self
-            .history
-            .iter()
-            .zip(&self.images)
-            .filter(|(_, img)| !**img)
-            .map(|(b, _)| b.len())
-            .sum();
-        while bytes > HISTORY_BYTES {
-            let i = self.images.iter().rposition(|img| !*img).unwrap();
-            bytes -= self.history.remove(i).unwrap().len();
-            self.images.remove(i);
+        let mut bytes:usize=self.history.iter().zip(&self.images)
+            .filter(|(_,img)|!**img).map(|(b,_)|b.len()).sum();
+        while bytes>HISTORY_BYTES{
+            let i=self.images.iter().rposition(|img|!*img).unwrap();
+            bytes-=self.history.remove(i).unwrap().len();self.images.remove(i);
         }
     }
-    pub fn is_image(&self, i: usize) -> bool {
-        self.images.get(i).copied().unwrap_or(false)
+    pub fn is_image(&self,i:usize)->bool{self.images.get(i).copied().unwrap_or(false)}
+    /// Logical history capacity and actual retained image byte capacity are
+    /// different. Count shared current/history Arc allocations only once.
+    pub fn resident_image_bytes(&self)->usize{
+        let mut seen=std::collections::HashSet::new();let mut total=0;
+        for (i,b) in self.history.iter().enumerate(){
+            if self.is_image(i){if let Some(bytes)=b.hot(){if seen.insert(std::sync::Arc::as_ptr(&bytes)){total+=bytes.capacity();}}}
+        }
+        if let Some((bytes,true))=&self.current{if seen.insert(std::sync::Arc::as_ptr(bytes)){total+=bytes.capacity();}}
+        total
     }
 }
 
@@ -205,7 +236,7 @@ mod tests {
         assert_eq!(
             c.history
                 .into_iter()
-                .map(|b| b.as_ref().clone())
+                .map(|b| b.load().unwrap().as_ref().clone())
                 .collect::<Vec<_>>(),
             vec![vec![1], vec![2]]
         );
@@ -244,7 +275,7 @@ mod retention_tests {
     fn count_and_image_exclusion() {
         let mut c = Clipboard::default();
         c.history = (0..HISTORY_COUNT + 1)
-            .map(|i| std::sync::Arc::new(i.to_le_bytes().to_vec()))
+            .map(|i| crate::clipboard_blob::ClipboardBlob::owned(std::sync::Arc::new(i.to_le_bytes().to_vec())))
             .collect();
         c.prune();
         assert_eq!(c.history.len(), HISTORY_COUNT);
@@ -288,7 +319,7 @@ impl Clipboard {
                     || if self.is_image(*i) {
                         "image png".contains(&q)
                     } else {
-                        String::from_utf8_lossy(b).to_lowercase().contains(&q)
+                        b.with_hot(|bytes|String::from_utf8_lossy(bytes).to_lowercase().contains(&q)).unwrap_or(false)
                     }
             })
             .map(|(i, _)| i)

@@ -89,7 +89,7 @@ impl SelectionHandler for MyWm {
             return;
         }
         self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
-        self.clipboard.current = None;
+        self.clipboard.clear_current();
         self.pending_clipboard = None;
         let generation = self.clipboard_generation;
         let Some(source) = source else {
@@ -126,7 +126,7 @@ impl SelectionHandler for MyWm {
                 && bytes.len() <= mywm::policy::HISTORY_BYTES
                 && (image || std::str::from_utf8(&bytes).is_ok())
             {
-                let _ = tx.send((bytes, image, generation));
+                let _ = tx.send(crate::state::ClipboardInput::External(bytes,image,generation));
             }
         });
     }

@@ -492,7 +492,7 @@ impl crate::MyWm {
                         if self.clipboard.is_image(i) {
                             format!("Image · {} KB", b.len() / 1024)
                         } else {
-                            String::from_utf8_lossy(&b[..b.len().min(2048)]).into_owned()
+                            b.with_hot(|bytes|String::from_utf8_lossy(&bytes[..bytes.len().min(2048)]).into_owned()).unwrap_or_default()
                         },
                         String::new(),
                         true,

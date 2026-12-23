@@ -29,6 +29,10 @@ pub enum PanelDrag {
     Setting(usize),
     History,
 }
+pub enum ClipboardInput {
+    External(Vec<u8>,bool,u64),
+    History(mywm::clipboard_blob::Blob,std::io::Result<mywm::clipboard_blob::Bytes>,u64),
+}
 pub struct MyWm {
     pub(crate) visibility: crate::visibility::Visibility,
     pub stats: crate::diagnostics::Stats,
@@ -163,7 +167,8 @@ pub struct MyWm {
     pub clipboard: mywm::policy::Clipboard,
     pub clipboard_menu: Option<usize>,
     pub pending_clipboard: Option<(Seat<Self>, String, std::os::fd::OwnedFd)>,
-    pub clipboard_tx: smithay::reexports::calloop::channel::Sender<(Vec<u8>, bool, u64)>,
+    pub clipboard_tx: smithay::reexports::calloop::channel::Sender<ClipboardInput>,
+    pub clipboard_loader: mywm::storage::SnapshotWriter<(mywm::clipboard_blob::Blob,u64)>,
     pub clipboard_generation: u64,
 
     pub menu: Option<(String, usize)>,
@@ -341,10 +346,7 @@ impl MyWm {
                         }
                         other => other?,
                     };
-                    clipboard.current = clipboard
-                        .history
-                        .front()
-                        .map(|b| (b.clone(), clipboard.is_image(0)));
+                    if !clipboard.history.is_empty(){clipboard.restore_current_from_history(0)?;}
                     writer.submit(&clipboard);
                 }
                 Ok((clipboard, Some(std::sync::Arc::new(writer))))
@@ -382,33 +384,38 @@ impl MyWm {
                 }
             }
         });
-        let (clipboard_tx, clipboard_rx) =
-            smithay::reexports::calloop::channel::channel::<(Vec<u8>, bool, u64)>();
-        event_loop
-            .handle()
-            .insert_source(clipboard_rx, move |event, _, data| {
-                if let smithay::reexports::calloop::channel::Event::Msg((
-                    bytes,
-                    image,
-                    generation,
-                )) = event
-                {
-                    let bytes = std::sync::Arc::new(bytes);
-                    if generation != data.state.clipboard_generation {
-                        return;
+        let (clipboard_tx,clipboard_rx)=smithay::reexports::calloop::channel::channel::<ClipboardInput>();
+        let loader_tx=clipboard_tx.clone();
+        let clipboard_loader=mywm::storage::SnapshotWriter::start(move||move |(blob,generation):&(mywm::clipboard_blob::Blob,u64)|{
+            let result=blob.load();
+            let _=loader_tx.send(ClipboardInput::History(blob.clone(),result,*generation));
+            Ok(())
+        });
+        event_loop.handle().insert_source(clipboard_rx,move |event,_,data|{
+            if let smithay::reexports::calloop::channel::Event::Msg(input)=event{
+                let state=&mut data.state;
+                let publish=match input {
+                    ClipboardInput::External(bytes,image,generation)=>{
+                        if state.locked||generation!=state.clipboard_generation{return;}
+                        state.clipboard.copy_shared(std::sync::Arc::new(bytes),image);false
                     }
-                    {
-                        // Invalidate the preview rendered while the selection was in transit.
-                        data.state.clipboard_generation = generation.wrapping_add(1);
+                    ClipboardInput::History(blob,result,generation)=>{
+                        if state.locked||generation!=state.clipboard_generation{return;}
+                        let result=result.and_then(|bytes|state.clipboard.select_loaded(&blob,bytes));
+                        if let Err(e)=result{
+                            eprintln!("clipboard history image: {e}");
+                            if let Some(notices)=&state.notices{let _=notices.post("Clipboard item unavailable","The stored clipboard item could not be read. The previous selection was kept.");}
+                            return;
+                        }
+                        true
                     }
-                    data.state.history_cache = Default::default();
-                    data.state.clipboard.copy_shared(bytes, image);
-                    if let Some(writer) = &writer {
-                        writer.submit(&data.state.clipboard);
-                    }
-                }
-            })
-            .unwrap();
+                };
+                state.clipboard_generation=state.clipboard_generation.wrapping_add(1);
+                if publish{state.publish_clipboard();}
+                state.history_cache=Default::default();
+                if let Some(writer)=&writer{writer.submit(&state.clipboard);}
+            }
+        }).unwrap();
         let (media_jobs, media_rx) = std::sync::mpsc::sync_channel::<(String, String)>(32);
         let (media_refresh, refresh_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (media_tx, media_results) = smithay::reexports::calloop::channel::channel();
@@ -785,6 +792,7 @@ impl MyWm {
                 clipboard
             },
             clipboard_tx,
+            clipboard_loader,
             clipboard_generation: 0,
 
             clipboard_menu: None,
