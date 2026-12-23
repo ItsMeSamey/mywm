@@ -400,10 +400,42 @@ impl XdgShellHandler for MyWm {
         // Replacing an older popup pointer grab can unset its keyboard grab.
         // Install the new keyboard grab afterwards so a nested popup cannot
         // lose its focus to that cleanup (current/previous serial can coincide).
-        p.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
-        k.set_focus(self, grab.current_grab(), serial);
-        k.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+        replace_popup_grabs(self,
+            |state| p.set_grab(state, PopupPointerGrab::new(&grab), serial, Focus::Keep),
+            |state| {
+                k.set_focus(state, grab.current_grab(), serial);
+                k.set_grab(state, PopupKeyboardGrab::new(&grab), serial);
+            });
         self.active_popup_grab = Some(grab);
+    }
+}
+
+// The pointer setter can synchronously run the previous grab's unset hook,
+// which can clear keyboard ownership and focus. Complete it before publishing
+// the newly focused keyboard grab.
+fn replace_popup_grabs<T>(state: &mut T,
+    pointer: impl FnOnce(&mut T), keyboard: impl FnOnce(&mut T)) {
+    pointer(state);
+    keyboard(state);
+}
+
+#[test]
+fn nested_popup_install_survives_previous_pointer_unset() {
+    #[derive(Default)]
+    struct Fake { pointer: Option<u32>, keyboard: Option<u32>, focus: u32 }
+    for old in [None, Some(1)] {
+        let mut state = Fake { pointer: old, keyboard: old, focus: old.unwrap_or(0) };
+        replace_popup_grabs(&mut state,
+            |s| {
+                if s.pointer.is_some() {
+                    // Model synchronous cleanup for an old popup with the
+                    // same input serial/root/stack, before new focus.
+                    s.keyboard = None; s.focus = 0;
+                }
+                s.pointer = Some(2);
+            },
+            |s| { s.keyboard = Some(2); s.focus = 2; });
+        assert_eq!((state.pointer, state.keyboard, state.focus), (Some(2),Some(2),2));
     }
 }
 
