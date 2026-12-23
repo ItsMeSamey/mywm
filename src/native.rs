@@ -1820,3 +1820,125 @@ fn calloop_idle_timer_rearms_early_and_then_parks(){
     handle.update(&token).unwrap();
     event_loop.dispatch(Some(Duration::from_millis(550)),&mut count).unwrap();assert_eq!(count,1);
 }
+
+#[cfg(test)]
+mod space_refresh_tests {
+    use smithay::{
+        desktop::{Space, space::SpaceElement},
+        output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
+        utils::{IsAlive, Logical, Point, Rectangle, Transform},
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    #[derive(Default)]
+    struct Counters {
+        entered: Cell<usize>,
+        left: Cell<usize>,
+        refreshed: Cell<usize>,
+        last_overlap: Cell<Option<Rectangle<i32, Logical>>>,
+    }
+    #[derive(Clone)]
+    struct Element(Rc<Counters>);
+    impl PartialEq for Element {
+        fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) }
+    }
+    impl IsAlive for Element {
+        fn alive(&self) -> bool { true }
+    }
+    impl SpaceElement for Element {
+        fn bbox(&self) -> Rectangle<i32, Logical> {
+            Rectangle::new((0, 0).into(), (80, 80).into())
+        }
+        fn is_in_input_region(&self, _: &Point<f64, Logical>) -> bool { true }
+        fn set_activate(&self, _: bool) {}
+        fn output_enter(&self, _: &Output, overlap: Rectangle<i32, Logical>) {
+            self.0.entered.set(self.0.entered.get() + 1);
+            self.0.last_overlap.set(Some(overlap));
+        }
+        fn output_leave(&self, _: &Output) {
+            self.0.left.set(self.0.left.get() + 1);
+        }
+        fn refresh(&self) { self.0.refreshed.set(self.0.refreshed.get() + 1); }
+    }
+    fn test_output(index: usize) -> Output {
+        let output = Output::new(format!("refresh-test-{index}"), PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "test".into(),
+            model: "test".into(),
+        });
+        output.change_current_state(
+            Some(Mode { size: (100, 100).into(), refresh: 60_000 }),
+            Some(Transform::Normal),
+            Some(Scale::Integer(1)),
+            Some((0, 0).into()),
+        );
+        output
+    }
+
+    #[test]
+    fn stable_space_refresh_has_no_output_scratch_allocations() {
+        let mut space = Space::<Element>::default();
+        let output = test_output(0);
+        space.map_output(&output, (0, 0));
+        let windows: Vec<_> = (0..8).map(|_| Element(Rc::new(Counters::default()))).collect();
+        for window in &windows {
+            space.map_element(window.clone(), (0, 0), false);
+        }
+        space.refresh();
+        let counts = crate::render::cache_tests::count_allocations(|| {
+            for _ in 0..100 { space.refresh(); }
+        });
+        eprintln!("stable Space::refresh 100 iterations, alloc/realloc/free: {counts:?}");
+        if std::env::var_os("MYWM_EXPECT_REFRESH_BASELINE").is_some() {
+            assert!(counts[0] >= 100 && counts[2] >= 100, "{counts:?}");
+        } else {
+            assert_eq!(counts, [0, 0, 0]);
+        }
+        for window in &windows {
+            assert_eq!(window.0.entered.get(), 1);
+            assert_eq!(window.0.left.get(), 0);
+            assert_eq!(window.0.refreshed.get(), 101);
+        }
+    }
+
+    #[test]
+    fn refresh_preserves_overlap_change_leave_remap_and_many_outputs() {
+        let mut space = Space::<Element>::default();
+        let output = test_output(0);
+        let window = Element(Rc::new(Counters::default()));
+        space.map_output(&output, (0, 0));
+        space.map_element(window.clone(), (0, 0), false);
+        space.refresh();
+        assert_eq!(window.0.entered.get(), 1);
+        let size = window.0.last_overlap.get().unwrap().size;
+        assert_eq!((size.w, size.h), (80, 80));
+
+        space.map_element(window.clone(), (40, 0), false);
+        space.refresh();
+        assert_eq!(window.0.entered.get(), 2);
+        let size = window.0.last_overlap.get().unwrap().size;
+        assert_eq!((size.w, size.h), (60, 80));
+
+        space.map_element(window.clone(), (120, 0), false);
+        space.refresh();
+        assert_eq!(window.0.left.get(), 1);
+        space.map_element(window.clone(), (0, 0), false);
+        space.refresh();
+        assert_eq!(window.0.entered.get(), 3);
+        space.unmap_output(&output);
+        space.refresh();
+        assert_eq!(window.0.left.get(), 2);
+
+        // Inline capacity is an optimization, not a monitor-count cap.
+        let outputs: Vec<_> = (1..=6).map(test_output).collect();
+        for output in &outputs { space.map_output(output, (0, 0)); }
+        space.refresh();
+        assert_eq!(window.0.entered.get(), 9);
+        space.refresh();
+        assert_eq!(window.0.entered.get(), 9);
+        for output in &outputs { space.unmap_output(output); }
+        space.refresh();
+        assert_eq!(window.0.left.get(), 8);
+    }
+}

@@ -497,3 +497,36 @@
 +            Err("allocation failed"));
 +    }
 +}
+--- a/src/desktop/space/mod.rs
++++ b/src/desktop/space/mod.rs
+@@ -333 +333,4 @@
+-        let outputs = self
++        // Output topology is stable in the ordinary refresh path. Keep
++        // common single/multi-monitor geometry on the stack and borrow the
++        // output handles; no per-dispatch allocation or Arc cloning.
++        let outputs: smallvec::SmallVec<[(&Output, Rectangle<i32, Logical>); 4]> = self
+@@ -336,6 +339,2 @@
+-            .cloned()
+-            .map(|o| {
+-                let geo = self.output_geometry(&o).unwrap_or_else(Rectangle::zero);
+-                (o, geo)
+-            })
+-            .collect::<Vec<_>>();
++            .map(|o| (o, self.output_geometry(o).unwrap_or_else(Rectangle::zero)))
++            .collect();
+@@ -345 +344 @@
+-            for (output, output_geometry) in &outputs {
++            for &(output, output_geometry) in &outputs {
+@@ -350,2 +349,7 @@
+-                    let old = e.outputs.insert(output.clone(), overlap);
+-                    if old.is_none() || matches!(old, Some(old_overlap) if old_overlap != overlap) {
++                    if let Some(old_overlap) = e.outputs.get_mut(output) {
++                        if *old_overlap != overlap {
++                            *old_overlap = overlap;
++                            e.element.output_enter(output, overlap);
++                        }
++                    } else {
++                        e.outputs.insert(output.clone(), overlap);
+@@ -359 +363 @@
+-                if !outputs.iter().any(|(o, _)| o == output) {
++                if !outputs.iter().any(|(o, _)| *o == output) {
