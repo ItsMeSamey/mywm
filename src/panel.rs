@@ -699,7 +699,10 @@ impl HistoryView {
         // The history/connection panels use fitted logical geometry. There
         // is no benefit in rasterizing at full output scale when the panel
         // is downscaled; retain enough samples for each actual pixel.
-        let effective=((raster.max(1) as f64*d.fit).ceil() as u32).max(1);
+        // Even a malformed external compositor scale must fit at least
+        // one history row within the hard ceiling. Width never exceeds 960;
+        // 128 samples/axis is already far beyond the supported UI scales.
+        let effective=((raster.max(1) as f64*d.fit).ceil() as u32).clamp(1,128);
         if expanded {
             let fit=d.fit;
             let width=(d.right/fit).floor().min(960.).max(1.) as u32;
@@ -718,7 +721,7 @@ fn extreme_drawer_and_history_geometry_are_positive_bounded_and_finite() {
         let d=Drawer::new(w,h);
         assert!(d.fit.is_finite()&&d.fit>0.&&d.settings_fit.is_finite()&&d.settings_fit>0.,"{w}x{h}");
         assert!(d.settings_x>=0.&&d.cols>0&&d.rows>0&&d.pitch.is_finite(),"{w}x{h}");
-        for raster in [1,2,3,4] {for expanded in [false,true] {
+        for raster in [1,2,3,4,u32::MAX] {for expanded in [false,true] {
             let v=HistoryView::new_scaled(w,h,expanded,raster);
             let pixels=u64::from(v.width)*u64::from(v.height)*u64::from(v.raster).pow(2);
             assert!(v.width>0&&v.height>0&&v.raster>0&&v.raster<=raster&&pixels<=MAX_HISTORY_PIXELS,"{w}x{h} {raster} {expanded}: {pixels}");
