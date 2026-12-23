@@ -159,6 +159,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mywm::storage::state_path("notifications.json")?,
             )?;
             service.set_limit(data.state.input_config.notification_history_limit);
+            let signal=event_loop.get_signal();
+            service.set_wakeup(move || signal.wakeup());
             match service.clone().serve() {
                 Ok(connection) => {
                     data.state.notices = Some(service);

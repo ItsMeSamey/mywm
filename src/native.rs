@@ -1681,3 +1681,19 @@ fn apply_input_config(
 
 #[cfg(test)]
 mod blur_tests;
+
+#[test]
+fn compositor_signal_dispatches_without_an_ordinary_event() {
+    use smithay::reexports::calloop::EventLoop;
+    let mut event_loop=EventLoop::<()>::try_new().unwrap();
+    let signal=event_loop.get_signal();
+    let wake=signal.clone();
+    let worker=std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        wake.wakeup();
+    });
+    let start=std::time::Instant::now();
+    event_loop.run(Some(Duration::from_secs(2)),&mut (),|_|signal.stop()).unwrap();
+    worker.join().unwrap();
+    assert!(start.elapsed()<Duration::from_secs(1),"notification wake must dispatch promptly");
+}

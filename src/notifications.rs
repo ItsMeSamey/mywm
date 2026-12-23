@@ -1,7 +1,8 @@
 use crate::{policy::Notifications, storage};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock, mpsc},
+    time::{Duration, SystemTime},
 };
 use zbus::{blocking::Connection, fdo, zvariant::OwnedValue};
 
@@ -11,6 +12,8 @@ pub struct NotificationService {
     state: Arc<Mutex<Notifications>>,
     revision: Arc<std::sync::atomic::AtomicU64>,
     writer: Arc<storage::SnapshotWriter<Notifications>>,
+    expiry_wake: Arc<OnceLock<mpsc::SyncSender<()>>>,
+    compositor_wake: Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>,
 }
 impl NotificationService {
     pub fn new(path: PathBuf) -> std::io::Result<Self> {
@@ -20,25 +23,49 @@ impl NotificationService {
             bus: Default::default(),
             state: Arc::new(Mutex::new(state)),
             revision: Default::default(),
+            expiry_wake: Default::default(),
+            compositor_wake: Default::default(),
             writer: Arc::new(storage::SnapshotWriter::start(move || {
                 move |n: &Notifications| storage::save(&path, n)
             })),
         })
     }
+    /// The callback only wakes the compositor; call it after publishing
+    /// and releasing the notification state lock.
+    pub fn set_wakeup(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.compositor_wake.set(Box::new(wake));
+        if let Some(wake) = self.compositor_wake.get() { wake(); }
+    }
+    fn changed(&self, reschedule: bool) {
+        if let Some(wake)=self.compositor_wake.get() { wake(); }
+        if reschedule {
+            if let Some(tx)=self.expiry_wake.get() {
+                // A single pending wake is sufficient to observe every mutation.
+                let _=tx.try_send(());
+            }
+        }
+    }
     pub fn set_limit(&self, limit: usize) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.limit == Some(limit) { return; }
         state.limit = Some(limit);
         state.prune();
         self.revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.writer.submit(&state);
+        drop(state);
+        self.changed(true);
     }
     pub fn remove_history(&self, id: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let old_len=state.history.len();
         state.history.retain(|n| n.id != id);
+        if state.history.len()==old_len { return; }
         self.revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.writer.submit(&state);
+        drop(state);
+        self.changed(true);
     }
     pub fn visible(
         &self,
@@ -95,6 +122,8 @@ impl NotificationService {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.writer.submit(&next);
         *state = next;
+        drop(state);
+        self.changed(true);
         Ok(())
     }
     pub fn image(&self, id: u64) -> Option<Arc<Vec<u8>>> {
@@ -177,6 +206,8 @@ impl NotificationService {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.writer.submit(&next);
         *state = next;
+        drop(state);
+        self.changed(true);
         self.signal(id, action, reason);
         Ok(true)
     }
@@ -196,28 +227,50 @@ impl NotificationService {
             self.revision
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
             self.writer.submit(&state);
+            drop(state);
+            self.changed(false);
         }
+    }
+
+    // Only explicit timeouts require a wake. Retain the old 250ms clock
+    // recheck bound *while a timed notice exists* to handle wall-clock jumps,
+    // but park indefinitely with only persistent notices or an empty store.
+    fn next_expiry_wait(&self, now:SystemTime)->Option<Duration>{
+        let state=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        state.active.iter().filter_map(|n|n.expires).min()
+            .map(|t|t.duration_since(now).unwrap_or_default().min(Duration::from_millis(250)))
+    }
+
+    fn start_expiry_worker(&self)->std::io::Result<std::thread::JoinHandle<()>> {
+        let (tx,rx)=mpsc::sync_channel(1);
+        self.expiry_wake.set(tx).map_err(|_|std::io::Error::other("notification expiry worker already started"))?;
+        let bus=self.bus.clone();
+        let state=Arc::downgrade(&self.state);
+        let writer=Arc::downgrade(&self.writer);
+        let expiry=Arc::downgrade(&self.expiry_wake);
+        let revision=self.revision.clone();
+        let compositor_wake=self.compositor_wake.clone();
+        std::thread::Builder::new().name("mywm-notice-expiry".into()).spawn(move || loop {
+            let wait={
+                let (Some(state),Some(writer),Some(expiry_wake))=(state.upgrade(),writer.upgrade(),expiry.upgrade()) else { break };
+                let service=Self{bus:bus.clone(),state,writer,revision:revision.clone(),expiry_wake,compositor_wake:compositor_wake.clone()};
+                service.expire(SystemTime::now());
+                service.next_expiry_wait(SystemTime::now())
+                // All strong state/writer/sender references drop before waiting.
+            };
+            match wait {
+                Some(wait)=>match rx.recv_timeout(wait) {
+                    Ok(())|Err(mpsc::RecvTimeoutError::Timeout)=>{},
+                    Err(mpsc::RecvTimeoutError::Disconnected)=>break,
+                },
+                None=>if rx.recv().is_err(){break},
+            }
+        })
     }
     pub fn serve(self) -> zbus::Result<Arc<Connection>> {
         self.expire(std::time::SystemTime::now());
         let bus = self.bus.clone();
-        let signals = bus.clone();
-        let weak = Arc::downgrade(&self.state);
-        let revision = self.revision.clone();
-        let writer = Arc::downgrade(&self.writer);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            let (Some(state), Some(writer)) = (weak.upgrade(), writer.upgrade()) else {
-                break;
-            };
-            Self {
-                bus: signals.clone(),
-                state,
-                writer,
-                revision: revision.clone(),
-            }
-            .expire(std::time::SystemTime::now());
-        });
+        self.start_expiry_worker()?;
         let connection = Arc::new(
             zbus::blocking::connection::Builder::session()?
                 .name("org.freedesktop.Notifications")?
@@ -302,11 +355,49 @@ impl NotificationService {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.writer.submit(&next);
         *state = next;
+        drop(state);
+        self.changed(true);
         Ok(id)
     }
     fn close_notification(&self, id: u32) {
         let _ = self.finish(id.into(), false, 3);
     }
+}
+
+#[test]
+fn expiry_worker_parks_reschedules_and_wakes_after_publication(){
+    let dir=tempfile::tempdir().unwrap();
+    let service=NotificationService::new(dir.path().join("notices")).unwrap();
+    let state=Arc::downgrade(&service.state);
+    let (tx,rx)=mpsc::channel();
+    service.set_wakeup(move||{
+        let state=state.upgrade().unwrap();
+        let count=state.lock().expect("wake after publication").active.len();
+        let _=tx.send(count);
+    });
+    assert_eq!(rx.recv().unwrap(),0);
+    let worker=service.start_expiry_worker().unwrap();
+    assert_eq!(service.next_expiry_wait(SystemTime::now()),None);
+    let post=|timeout:i32|service.notify("Test".into(),0,String::new(),"T".into(),"B".into(),vec![],Default::default(),timeout).unwrap();
+    let persistent=post(0);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(),1);
+    assert_eq!(service.next_expiry_wait(SystemTime::now()),None);
+    let later=post(10000);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(),2);
+    let soon=post(80);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(),3);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),2);
+    assert!(!service.snapshot().active.iter().any(|n|n.id==u64::from(soon)));
+    assert!(service.dismiss(u64::from(later)).unwrap());
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(),1);
+    assert_eq!(service.next_expiry_wait(SystemTime::now()),None);
+    assert!(service.dismiss(u64::from(persistent)).unwrap());
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(),0);
+    drop(service);
+    let deadline=std::time::Instant::now()+Duration::from_secs(2);
+    while !worker.is_finished() && std::time::Instant::now()<deadline {std::thread::sleep(Duration::from_millis(5));}
+    assert!(worker.is_finished(),"last service drop must unblock worker");
+    worker.join().unwrap();
 }
 
 #[test]
