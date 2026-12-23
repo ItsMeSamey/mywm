@@ -30,6 +30,9 @@ pub struct Stats {
     pub destroyed: u64,
     pub buffers_destroyed: u64,
     pub trims: u64,
+    pub allocation_failures: u64,
+    pub allocation_retry_skips: u64,
+    pub allocation_fallbacks: u64,
     pub frost: usize,
     pub ui: usize,
     pub direct: bool,
@@ -75,6 +78,9 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
         "clipboard_bytes":s.clipboard.history.iter().map(|b|b.len()).sum::<usize>(),
         "mapped_gbm_bytes":s.window_order.iter().filter_map(|w|w.toplevel()).map(|t|crate::shm::mapped_bytes(t.wl_surface())).sum::<usize>()
     });
+    out["allocation_failures"] = json!(a.allocation_failures);
+    out["allocation_retry_skips"] = json!(a.allocation_retry_skips);
+    out["allocation_fallbacks"] = json!(a.allocation_fallbacks);
     out["drags"] = json!(a.drags);
     out["drag_active"] = json!(s.dnd.is_some());
     out["drag_icon_frames"] = json!(a.icon_frames);

@@ -1,7 +1,41 @@
 --- a/src/backend/allocator/swapchain.rs
 +++ b/src/backend/allocator/swapchain.rs
-@@ -248,8 +248,7 @@
-     pub fn reset_buffer_ages(&mut self) {
+@@ -163,5 +163,9 @@
+-        if let Some(free_slot) = self
+-            .slots
+-            .iter_mut()
+-            .find(|s| !s.acquired.swap(true, Ordering::SeqCst))
+-        {
++        // Reuse an existing BO before looking for an empty slot. After a
++        // trim, a lower-index empty slot must never force a new allocation
++        // while an existing buffer is free.
++        let index = self.slots.iter().position(|s|
++            s.buffer.is_some() && !s.acquired.swap(true, Ordering::SeqCst))
++            .or_else(|| self.slots.iter().position(|s|
++                s.buffer.is_none() && !s.acquired.swap(true, Ordering::SeqCst)));
++        if let Some(index) = index {
++            let free_slot = &mut self.slots[index];
+@@ -243,0 +248,19 @@
++    /// Release surplus storage while retaining the essential double buffer.
++    /// Held slots are never detached: the display may still scan them out.
++    pub fn trim_spare_buffers(&mut self) {
++        let held = self.slots.iter().filter(|s| s.buffer.is_some() &&
++            (s.acquired.load(Ordering::SeqCst) || Arc::strong_count(s) > 1)).count();
++        let mut free_to_keep = 2usize.saturating_sub(held);
++        for slot in &mut self.slots {
++            if slot.buffer.is_none() || slot.acquired.load(Ordering::SeqCst)
++                || Arc::strong_count(slot) > 1 {
++                continue;
++            }
++            if free_to_keep > 0 {
++                free_to_keep -= 1;
++            } else {
++                *slot = Default::default();
++            }
++        }
++    }
++
+@@ -249,5 +272,4 @@
 -        for slot in &mut self.slots {
 -            match Arc::get_mut(slot) {
 -                Some(slot) => slot.age = AtomicU8::new(0),
@@ -11,5 +45,11 @@
 +        // buffers invalid for incremental damage without allocating new BOs.
 +        for slot in &self.slots {
 +            slot.age.store(0, Ordering::SeqCst);
-         }
-     }
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -2620,0 +2621,5 @@
++    /// Trim surplus idle scanout buffers without discarding the reusable pair.
++    pub fn trim_spare_buffers(&mut self) {
++        self.swapchain.trim_spare_buffers();
++    }
++

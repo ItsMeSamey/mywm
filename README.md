@@ -63,7 +63,7 @@ Screen sharing uses PipeWire and the desktop portal. The compositor currently ac
 
 Run `mywm --diagnostics` inside the session for a JSON snapshot. The read-only socket is private to the account. The snapshot includes group membership and geometry while unlocked. Window titles, input and clipboard contents are excluded.
 
-Use `journalctl -b -t mywm -g '^mywm[.]stats ' -o cat` for summaries every 30 seconds and after window count changes. Events are batched for at least 2.5 seconds. CPU percentage uses one logical core as 100%. Compare frame, commit and wake counts over `interval_ms`.
+Use `journalctl -b -t mywm -g '^mywm[.]stats ' -o cat` for summaries every 30 seconds and after window count changes. Native scanout retains the essential front/back pair when idle and trims only excess buffers. An allocator failure preserves the current displayed frame, releases optional caches, and retries with bounded backoff. A failed display experiment reverts; persistent allocation failure can request an available lower-resolution mode (without changing saved preferences). The original resolution can be selected in Display settings after memory pressure clears. Events are batched for at least 2.5 seconds. CPU percentage uses one logical core as 100%. Compare frame, commit and wake counts over `interval_ms`.
 
 RAM figures are in KiB. Shared client buffers appear in RSS. Compare `pss_kib` and `private_dirty_kib` with `wayland_shm_kib`, `nvidia_control_kib` and `nvidia_libraries_kib` before and after closing an app. These measurements overlap. The driver mappings are host RAM. `mapped_gbm_bytes` and `hidden_gbm_bytes` track window buffers.
 

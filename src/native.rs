@@ -7,7 +7,7 @@ use smithay::{
             Fourcc,
         },
         drm::{
-            compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement},
+            compositor::{DrmCompositor, FrameError, FrameFlags, PrimaryPlaneElement, RenderFrameError},
             exporter::gbm::GbmFramebufferExporter,
             DrmDevice, DrmDeviceFd, DrmEvent,
         },
@@ -330,6 +330,7 @@ fn trim_delay_backs_off_repeated_buffer_churn() {
 #[test]
 fn reset_damage_ages_keeps_held_scanout_storage() {
     use smithay::backend::allocator::{Allocator, Buffer, Format, Fourcc, Modifier, Swapchain};
+    #[derive(Debug)]
     struct FakeBuffer {
         serial: usize,
         size: smithay::utils::Size<i32, smithay::utils::Buffer>,
@@ -344,10 +345,10 @@ fn reset_damage_ages_keeps_held_scanout_storage() {
         }
     }
     #[derive(Default)]
-    struct FakeAllocator(usize);
+    struct FakeAllocator(usize, bool);
     impl Allocator for FakeAllocator {
         type Buffer = FakeBuffer;
-        type Error = std::convert::Infallible;
+        type Error = std::io::Error;
         fn create_buffer(
             &mut self,
             w: u32,
@@ -355,6 +356,9 @@ fn reset_damage_ages_keeps_held_scanout_storage() {
             code: Fourcc,
             _: &[Modifier],
         ) -> Result<FakeBuffer, Self::Error> {
+            if self.1 {
+                return Err(std::io::Error::from_raw_os_error(12));
+            }
             self.0 += 1;
             Ok(FakeBuffer {
                 serial: self.0,
@@ -387,11 +391,114 @@ fn reset_damage_ages_keeps_held_scanout_storage() {
     assert_eq!(reused.serial, 1);
     assert_eq!(reused.age(), 0);
     assert_eq!(chain.allocator.0, 2);
-    drop(reused);
+    // The display can still swap after the allocator runs out of memory.
     drop(spare);
+    chain.trim_spare_buffers();
+    chain.allocator.1 = true;
+    for _ in 0..8 {
+        chain.reset_buffer_ages();
+        let next = chain.acquire().unwrap().unwrap();
+        assert!(next.serial <= 2);
+        drop(next);
+        chain.trim_spare_buffers();
+    }
+    assert_eq!(chain.allocator.0, 2);
+    drop(reused);
+    chain.allocator.1 = false;
     chain.reset_buffers();
-    assert_eq!(chain.acquire().unwrap().unwrap().serial, 3);
+    let a = chain.acquire().unwrap().unwrap();
+    let b = chain.acquire().unwrap().unwrap();
+    let c = chain.acquire().unwrap().unwrap();
+    let d = chain.acquire().unwrap().unwrap();
+    assert_eq!((a.serial,b.serial,c.serial,d.serial), (3,4,5,6));
+    // Trim from four allocations to two, including held high-index d.
+    // Reacquiring d must prefer that existing buffer over the empty holes.
+    drop(a);
+    drop(b);
+    drop(c);
+    chain.trim_spare_buffers();
+    chain.allocator.1 = true;
+    let back = chain.acquire().unwrap().unwrap();
+    assert_eq!(back.serial,3);
+    drop(d);
+    let next = chain.acquire().unwrap().unwrap();
+    assert_eq!(next.serial,6);
+    assert_eq!(chain.allocator.0,6);
+    drop(back);
+    drop(next);
+    // An actual failed allocate must leave the chain reusable on recovery.
+    chain.reset_buffers();
+    assert_eq!(chain.acquire().unwrap_err().raw_os_error(), Some(12));
+    chain.allocator.1 = false;
+    assert_eq!(chain.acquire().unwrap().unwrap().serial,7);
 }
+// A failed allocation is a recoverable display incident, not a reason to
+// spin in the dispatch callback or tear down the Wayland session.
+#[derive(Default)]
+struct AllocationRecovery {
+    failures: u32,
+    retry_after: Option<std::time::Instant>,
+    fallback_attempted: bool,
+}
+impl AllocationRecovery {
+    fn waiting(&self, now: std::time::Instant) -> bool {
+        self.retry_after.is_some_and(|until| now < until)
+    }
+    fn failure(&mut self, now: std::time::Instant) {
+        self.failures = self.failures.saturating_add(1);
+        let exponent = self.failures.saturating_sub(1).min(4);
+        self.retry_after = Some(now + Duration::from_millis((100u64 << exponent).min(1000)));
+    }
+    fn take_fallback(&mut self) -> bool {
+        if self.failures < 4 || self.fallback_attempted {
+            return false;
+        }
+        self.fallback_attempted = true;
+        true
+    }
+    fn recovered(&mut self) {
+        *self = Self::default();
+    }
+}
+
+// Prefer a supported mode whose scanout memory is at most half the current
+// size. If none exists, even a smaller supported mode can relieve pressure.
+// Never invent a mode or automatically increase resolution during recovery.
+fn smaller_scanout_mode(current: Mode, modes: impl Iterator<Item = Mode>) -> Option<Mode> {
+    let area = |m: Mode| i64::from(m.size.w) * i64::from(m.size.h);
+    let current_area = area(current);
+    modes
+        .filter(|m| m.size.w > 0 && m.size.h > 0 && area(*m) < current_area)
+        .max_by_key(|m| {
+            let pixels = area(*m);
+            let half = pixels <= current_area / 2;
+            (half, if half { pixels } else { -pixels },
+                m.refresh <= current.refresh, -i64::from((m.refresh-current.refresh).abs()))
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn allocation_failure_backoff_and_emergency_mode() {
+    let start = std::time::Instant::now();
+    let mut recovery = AllocationRecovery::default();
+    for i in 0..4 {
+        recovery.failure(start);
+        assert!(recovery.waiting(start));
+        assert!(!recovery.waiting(start + Duration::from_secs(1)));
+        assert_eq!(recovery.take_fallback(), i == 3);
+    }
+    assert!(!recovery.take_fallback());
+    recovery.recovered();
+    assert!(!recovery.waiting(start));
+    assert_eq!(recovery.failures, 0);
+    let mode = |w, h, refresh| Mode { size: (w, h).into(), refresh };
+    let full = mode(3840,2160,60000);
+    let lower = mode(1920,1080,60000);
+    assert_eq!(smaller_scanout_mode(full,[full,mode(1280,720,60000),lower].into_iter()), Some(lower));
+    assert_eq!(smaller_scanout_mode(lower,[lower,full].into_iter()),None);
+}
+
 struct Native {
     shm_device: GbmDevice<DrmDeviceFd>,
     last_desktop: Vec<VisibleElement>,
@@ -399,6 +506,7 @@ struct Native {
     last_render: Option<std::time::Instant>,
     last_trim: Option<std::time::Instant>,
     trim_delay: Duration,
+    allocation_recovery: AllocationRecovery,
     scene_key: SceneKey,
     ui_scene: SceneKey,
     frost: Vec<TextureShaderElement>,
@@ -432,6 +540,10 @@ impl Native {
             return Ok(());
         }
         let state = &mut data.state;
+        if self.allocation_recovery.waiting(std::time::Instant::now()) {
+            state.stats.allocation_retry_skips += 1;
+            return Ok(());
+        }
         state.check_display_timeout();
         {
             let mut changed = false;
@@ -793,8 +905,9 @@ impl Native {
         };
         if cacheable && self.last_desktop_valid && visible().eq(self.last_desktop.iter().cloned()) {
             state.stats.skipped += 1;
-            // The current DRM frame owns its scanout slot through the next
-            // page flip. Drop spare slots only once, after motion has stopped.
+            // Retain an essential front/back pair: reclaiming the back
+            // buffer here can make the next input event depend on a new GPU
+            // allocation, which can fail under unrelated client pressure.
             if self.ui_scene.is_empty()
                 && self.frost.is_empty()
                 && self
@@ -803,7 +916,7 @@ impl Native {
             {
                 state.stats.trims += 1;
                 self.last_render = None;
-                self.surface.reset_buffers();
+                self.surface.trim_spare_buffers();
                 use smithay::backend::renderer::Renderer;
                 self.renderer.cleanup_texture_cache()?;
                 // Submit pending deletions even if there is no next draw.
@@ -839,9 +952,54 @@ impl Native {
         } else {
             FrameFlags::DEFAULT
         };
-        let result =
-            self.surface
-                .render_frame(&mut self.renderer, &elements, [0., 0., 0., 1.], flags)?;
+        let result = match self.surface.render_frame(
+            &mut self.renderer, &elements, [0., 0., 0., 1.], flags
+        ) {
+            Ok(frame) => {
+                if self.allocation_recovery.failures != 0 {
+                    eprintln!("DRM allocation recovered after {} retries", self.allocation_recovery.failures);
+                }
+                self.allocation_recovery.recovered();
+                frame
+            }
+            Err(e @ RenderFrameError::PrepareFrame(FrameError::Allocator(_) | FrameError::NoFreeSlotsError)) => {
+                // Drop references into the optional cached scene before
+                // reclaiming it. Preserve the last displayed scanout.
+                drop(elements);
+                state.stats.allocation_failures += 1;
+                self.allocation_recovery.failure(std::time::Instant::now());
+                eprintln!("DRM allocation recovery, attempt {}: {e}", self.allocation_recovery.failures);
+                if self.allocation_recovery.failures == 1 {
+                    self.surface.trim_spare_buffers();
+                    self.backdrop = None;
+                    self.frost.clear();
+                    self.scene_key.clear();
+                    self.ui_scene.clear();
+                    if !state.locked {
+                        self.lock_image = None;
+                    }
+                    use smithay::backend::renderer::Renderer;
+                    let _ = self.renderer.cleanup_texture_cache();
+                    let _ = self.renderer.with_context(|gl| unsafe { gl.Flush() });
+                    crate::trim_heap();
+                }
+                // A user-initiated mode experiment that cannot allocate
+                // should revert immediately, rather than waiting 15 seconds.
+                if state.display_rollback.is_some() {
+                    state.revert_display();
+                } else if !state.locked && state.display_request.is_none()
+                    && self.allocation_recovery.take_fallback() {
+                    if let Some(mode) = self.output.current_mode().and_then(|current|
+                        smaller_scanout_mode(current, self.modes.iter().copied().map(Mode::from))) {
+                        eprintln!("DRM allocation fallback: temporary {}x{}",mode.size.w,mode.size.h);
+                        state.display_request = Some(mode);
+                        state.stats.allocation_fallbacks += 1;
+                    }
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
         let due = !state.locked && state.share.tick(cast_size, window_cast || !result.is_empty);
         if due && window_cast {
             if let Some(w) = state
@@ -1092,6 +1250,7 @@ pub fn init(
         last_render: None,
         last_trim: None,
         trim_delay: Duration::from_secs(4),
+        allocation_recovery: AllocationRecovery::default(),
         frost: vec![],
         regions: vec![],
         backdrop: None,
