@@ -104,9 +104,21 @@ pub fn release(surface: &WlSurface) {
 
 /// Reclaim only compositor-owned imports. The retained Wayland buffer
 /// remains attached, so a later show can reimport it without a client commit.
-pub fn evict_hidden(renderer: &mut GlesRenderer, states: &SurfaceData) -> (bool, usize) {
-    let Some(mut changed) = renderer.evict_surface_import(states) else {
-        return (false, 0);
+pub fn evict_hidden(
+    renderer: &mut GlesRenderer,
+    states: &SurfaceData,
+    keep_dma: &impl Fn(&smithay::backend::allocator::dmabuf::WeakDmabuf) -> bool,
+) -> (bool, usize, bool) {
+    use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+    let (keep, unreimportable) = states.data_map.get::<RendererSurfaceStateUserData>()
+        .and_then(|data| {
+            let data = data.lock().unwrap();
+            let buffer = data.buffer()?;
+            Some((smithay::wayland::dmabuf::get_dmabuf(buffer).ok()
+                .is_some_and(|dma| keep_dma(&dma.weak())), !buffer.is_alive()))
+        }).unwrap_or((false, false));
+    let Some(mut changed) = renderer.evict_surface_import(states, keep) else {
+        return (false, 0, unreimportable);
     };
     let linear = states.data_map.get::<Cached>().and_then(|cache| cache.take());
     let bytes = if let Some(linear) = linear {
@@ -117,7 +129,7 @@ pub fn evict_hidden(renderer: &mut GlesRenderer, states: &SurfaceData) -> (bool,
         changed = true;
         bytes
     } else { 0 };
-    (changed, bytes)
+    (changed, bytes, unreimportable)
 }
 
 pub fn prepare(renderer: &mut GlesRenderer, device: &Device, surface: &WlSurface) {

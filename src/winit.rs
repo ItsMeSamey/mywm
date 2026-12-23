@@ -120,7 +120,6 @@ pub fn init_winit(
                     state.space.refresh();
                     state.retile();
                     state.check_idle();
-                    let new_imports = !state.dmabuf_imports.is_empty();
                     for (buffer, notifier) in state.dmabuf_imports.drain(..) {
                         if backend.renderer().import_dmabuf(&buffer, None).is_ok() {
                             let _ = notifier.successful::<MyWm>();
@@ -135,7 +134,7 @@ pub fn init_winit(
 
                     {
                         let (renderer, mut framebuffer) = backend.bind().unwrap();
-                        if let Err(e) = hidden_imports.reclaim(state, renderer, new_imports) {
+                        if let Err(e) = hidden_imports.reclaim(state, renderer) {
                             eprintln!("hidden import cleanup: {e}");
                         }
                         if std::env::args().any(|a|a=="--test-cursor"){

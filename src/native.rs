@@ -803,7 +803,6 @@ impl Native {
             state.share.stop();
         }
 
-        let new_imports = !state.dmabuf_imports.is_empty();
         for (buffer, notifier) in state.dmabuf_imports.drain(..) {
             if self.renderer.import_dmabuf(&buffer, None).is_ok() {
                 let _ = notifier.successful::<MyWm>();
@@ -811,7 +810,7 @@ impl Native {
                 notifier.failed();
             }
         }
-        self.hidden_imports.reclaim(state, &mut self.renderer, new_imports)?;
+        self.hidden_imports.reclaim(state, &mut self.renderer)?;
         let scale = self.output.current_scale().fractional_scale();
         let drawer = crate::render::drawer_open(state) && !state.locked && state.frozen.is_none();
         if drawer || state.internal_lock {

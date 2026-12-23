@@ -35,6 +35,8 @@ pub struct Stats {
     pub buffers_destroyed: u64,
     pub trims: u64,
     pub hidden_import_evictions: u64,
+    pub hidden_import_scans: u64,
+    pub hidden_dma_history_evictions: u64,
     pub hidden_import_misses: u64,
     pub hidden_gbm_reclaimed_bytes: u64,
     pub allocation_failures: u64,
@@ -89,6 +91,8 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
     });
     out["presented"] = json!(a.presented);
     out["hidden_import_evictions"] = json!(a.hidden_import_evictions);
+    out["hidden_import_scans"] = json!(a.hidden_import_scans);
+    out["hidden_dma_history_evictions"] = json!(a.hidden_dma_history_evictions);
     out["hidden_import_misses"] = json!(a.hidden_import_misses);
     out["hidden_gbm_reclaimed_bytes"] = json!(a.hidden_gbm_reclaimed_bytes);
     out["pending_flip_ms"] = json!(a.pending_flip_ms);

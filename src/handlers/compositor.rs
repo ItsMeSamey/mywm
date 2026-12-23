@@ -1,6 +1,6 @@
 use crate::{grabs::resize_grab, state::ClientState, MyWm};
 use smithay::{
-    backend::renderer::utils::on_commit_buffer_handler,
+    backend::renderer::utils::on_commit_buffer_handler_with,
     delegate_compositor, delegate_shm,
     reexports::wayland_server::{
         protocol::{wl_buffer, wl_surface::WlSurface},
@@ -45,7 +45,14 @@ impl CompositorHandler for MyWm {
     fn commit(&mut self, surface: &WlSurface) {
         self.stats.commits += 1;
         self.update_surface_scale(surface);
-        on_commit_buffer_handler::<Self>(surface);
+        // Smithay already traverses the committed subtree. Capture DMA
+        // identities there; no extra tree walk for ordinary visible frames.
+        let mut attached = smallvec::SmallVec::<[_; 4]>::new();
+        on_commit_buffer_handler_with::<Self>(surface, |_, buffer| {
+            if let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(buffer) {
+                attached.push(dmabuf.weak());
+            }
+        });
         if let Some(d) = self
             .dnd
             .as_mut()
@@ -80,22 +87,32 @@ impl CompositorHandler for MyWm {
                 .elements()
                 .find(|w| w.toplevel().unwrap().wl_surface() == &root)
                 .cloned();
-            if mapped.is_none() {
-                if let Some(w) = self
-                    .window_order
-                    .iter()
+            // A popup's root is separate from its toplevel; synchronized
+            // subsurface attachments were collected with their parent commit.
+            let owner = mapped.clone().or_else(|| {
+                self.window_order.iter()
                     .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
-                {
-                    w.on_commit();
-                    self.hidden_import_dirty = true;
-                } else if let Some(top) = self.popups.find_popup(&root)
-                    .and_then(|popup| smithay::desktop::find_popup_root_surface(&popup).ok())
-                {
-                    // Popup/subsurface buffers belong to their toplevel's
-                    // visibility even when the popup's own root is separate.
-                    self.hidden_import_dirty |= self.window_order.iter().any(|w|
-                        self.space.element_location(w).is_none()
-                            && w.toplevel().is_some_and(|t| t.wl_surface() == &top));
+                    .cloned()
+            }).or_else(|| {
+                let top = self.popups.find_popup(&root)
+                    .and_then(|popup| smithay::desktop::find_popup_root_surface(&popup).ok())?;
+                self.window_order.iter()
+                    .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &top))
+                    .cloned()
+            });
+            if let Some(owner) = owner {
+                let hidden = self.space.element_location(&owner).is_none();
+                if hidden {
+                    if owner.toplevel().is_some_and(|t| t.wl_surface() == &root) {
+                        owner.on_commit();
+                    }
+                    self.hidden_import_dirty.insert(owner.clone());
+                }
+                if !attached.is_empty() {
+                    let history = self.dma_history.entry(owner).or_default();
+                    for key in attached {
+                        history.record(key);
+                    }
                 }
             }
             if let Some(window) = mapped {

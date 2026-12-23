@@ -3,14 +3,33 @@
 //! desktop until its matching page flip completes.
 use crate::MyWm;
 use smithay::{
-    backend::renderer::{gles::{GlesError, GlesRenderer}, Renderer},
+    backend::{allocator::dmabuf::WeakDmabuf, renderer::{gles::{GlesError, GlesRenderer}, Renderer}},
     desktop::Window,
 };
-use std::{collections::HashMap, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 
 const MIN_GRACE: u64 = 15;
 const MAX_MISSES: u8 = 3;
 const DECAY_SECONDS: u64 = 300;
+
+/// One weak identity per distinct live protocol buffer, never per frame.
+#[derive(Default)]
+pub struct DmaHistory {
+    keys: HashSet<WeakDmabuf>,
+}
+impl DmaHistory {
+    pub fn record(&mut self, key: WeakDmabuf) {
+        if self.keys.contains(&key) { return; }
+        self.keys.retain(|old| !old.is_gone());
+        self.keys.insert(key);
+        self.compact();
+    }
+    fn compact(&mut self) {
+        if self.keys.capacity() > 32 && self.keys.capacity() > self.keys.len().saturating_mul(4) {
+            self.keys.shrink_to_fit();
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Backoff {
@@ -31,6 +50,20 @@ impl Backoff {
     }
 }
 
+
+#[derive(Default)]
+struct Retired {
+    surfaces: u64,
+    history: u64,
+    gbm_bytes: u64,
+}
+impl Retired {
+    fn restore_miss(&self) -> bool {
+        // Historical swapchain slots may never be used again. Only retiring
+        // a currently committed surface can imply a missed restore.
+        self.surfaces != 0
+    }
+}
 
 struct Candidate {
     window: Window,
@@ -65,23 +98,24 @@ impl HiddenImports {
         &mut self,
         state: &mut MyWm,
         renderer: &mut GlesRenderer,
-        new_imports: bool,
     ) -> Result<(), GlesError> {
         self.deadline = None;
         // Selection, freeze, lock and drag scenes may retain additional
         // render elements not represented by the regular mapped window set.
         if state.locked || state.selecting || state.screenshot || state.frozen.is_some()
             || state.drag.is_some() || state.dnd.is_some() {
-            state.hidden_import_dirty |= new_imports;
             return Ok(());
         }
-        let recheck = new_imports | std::mem::take(&mut state.hidden_import_dirty);
         let now = Instant::now();
+        let space = &state.space;
+        let share_window = state.share.window();
+        let presented = &self.presented;
+        let pending = &self.pending;
         let protected = |w: &Window| {
-            state.space.element_location(w).is_some()
-                || self.presented.contains(w)
-                || self.pending.contains(w)
-                || state.share.window() == Some(w)
+            space.element_location(w).is_some()
+                || presented.contains(w)
+                || pending.contains(w)
+                || share_window == Some(w)
         };
         // Keep history only for live windows that actually needed a reimport.
         // Decay lazily on transitions, never wake the compositor just to age it.
@@ -114,25 +148,78 @@ impl HiddenImports {
                 });
             }
         }
-        let (mut count, mut bytes) = (0u64, 0u64);
+        let (mut count, mut bytes, mut dma_count) = (0u64, 0u64, 0u64);
+        // Check only the candidate that received a hidden commit (or its
+        // first deadline). Validation for unrelated visible clients cannot
+        // trigger a traversal of every historical hidden surface.
         for c in &mut self.hidden {
             let at = c.deadline;
             if now < at {
                 self.deadline = Some(self.deadline.map_or(at, |old| old.min(at)));
+                state.hidden_import_dirty.remove(&c.window);
                 continue;
             }
-            if c.processed && !recheck {
+            if c.processed && !state.hidden_import_dirty.remove(&c.window) {
                 continue;
             }
-            let before = count;
+            state.hidden_import_dirty.remove(&c.window);
+            state.stats.hidden_import_scans += 1;
+            let mut retired = Retired::default();
+            let keep_dma = |key: &WeakDmabuf| {
+                state.dma_history.iter().any(|(w, history)| w != &c.window
+                    && protected(w) && history.keys.contains(key))
+            };
+            let mut has_unreimportable = false;
             c.window.with_surfaces(|_, states| {
-                let (changed, freed) = crate::shm::evict_hidden(renderer, states);
-                count += u64::from(changed);
-                bytes = bytes.saturating_add(freed as u64);
+                let (changed, freed, unreimportable) = crate::shm::evict_hidden(renderer, states, &keep_dma);
+                has_unreimportable |= unreimportable;
+                retired.surfaces += u64::from(changed);
+                retired.gbm_bytes = retired.gbm_bytes.saturating_add(freed as u64);
             });
+            // A hidden client may replace A with B before the first deadline.
+            // A's GL import is now cache-only, but the client still owns A.
+            // Retire every associated unused import, not the currently
+            // committed surface alone. Never evict a visible swapchain key.
+            if let Some(history) = state.dma_history.get(&c.window).filter(|_| !has_unreimportable) {
+                for key in &history.keys {
+                    if !keep_dma(key) {
+                        if let Some(buffer) = key.upgrade() {
+                            retired.history += u64::from(renderer.evict_unused_dmabuf_import(&buffer));
+                        }
+                    }
+                }
+            }
+            if let Some(history) = state.dma_history.get_mut(&c.window) {
+                history.keys.retain(|key| !key.is_gone());
+                history.compact();
+            }
             c.processed = true;
-            c.evicted |= count != before;
+            c.evicted |= retired.restore_miss();
+            count += retired.surfaces;
+            dma_count += retired.history;
+            bytes = bytes.saturating_add(retired.gbm_bytes);
         }
+        // Clear stale dirty entries for windows that became visible or died
+        // while reclaim was guarded. Keep weak histories only for live
+        // windows or a still-presented/pending frame.
+        state.hidden_import_dirty.clear();
+        let retired = state.dma_history.keys()
+            .filter(|w| !state.window_order.contains(w) && !protected(w))
+            .cloned().collect::<smallvec::SmallVec<[_; 4]>>();
+        for window in retired {
+            if let Some(history) = state.dma_history.remove(&window) {
+                for key in history.keys {
+                    if state.dma_history.iter().any(|(w, history)| protected(w) && history.keys.contains(&key)) {
+                        continue;
+                    }
+                    if let Some(buffer) = key.upgrade() {
+                        dma_count += u64::from(renderer.evict_unused_dmabuf_import(&buffer));
+                    }
+                }
+            }
+        }
+        state.stats.hidden_dma_history_evictions += dma_count;
+        count += dma_count;
         if count != 0 {
             state.stats.hidden_import_evictions += count;
             state.stats.hidden_gbm_reclaimed_bytes =
@@ -156,4 +243,43 @@ fn adaptive_grace_increases_after_misses_and_decays_without_wakes() {
     assert_eq!(Backoff::miss(Some(&c), now).delay(now), Duration::from_secs(30));
     assert_eq!(c.delay(now + Duration::from_secs(300)), Duration::from_secs(25));
     assert_eq!(c.delay(now + Duration::from_secs(900)), Duration::from_secs(15));
+}
+
+#[test]
+fn dma_history_is_live_identity_bounded_and_does_not_drop_large_pools() {
+    use smithay::backend::allocator::{
+        dmabuf::{Dmabuf, DmabufFlags}, Fourcc, Modifier,
+    };
+    fn buffer() -> Dmabuf {
+        // Identity only: no DRM device, allocation or renderer required.
+        let mut builder = Dmabuf::builder((1, 1), Fourcc::Xrgb8888,
+            Modifier::Linear, DmabufFlags::empty());
+        assert!(builder.add_plane(std::fs::File::open("/dev/null").unwrap().into(), 0, 0, 4));
+        builder.build().unwrap()
+    }
+    let mut history = DmaHistory::default();
+    let mut live: Vec<_> = (0..128).map(|_| buffer()).collect();
+    for b in &live {
+        history.record(b.weak());
+    }
+    assert_eq!(history.keys.len(), 128);
+    let capacity = history.keys.capacity();
+    for _ in 0..4000 {
+        history.record(live[0].weak());
+    }
+    assert_eq!(history.keys.len(), 128);
+    assert_eq!(history.keys.capacity(), capacity);
+    live.truncate(4);
+    history.record(buffer().weak());
+    assert_eq!(history.keys.len(), 5);
+    assert!(history.keys.capacity() < capacity);
+    assert!(live.iter().all(|b| history.keys.contains(&b.weak())));
+}
+
+#[test]
+fn historical_only_retirement_is_not_a_current_restore_miss() {
+    assert!(!Retired { history: 128, ..Retired::default() }.restore_miss());
+    assert!(!Retired::default().restore_miss());
+    assert!(Retired { surfaces: 1, ..Retired::default() }.restore_miss());
+    assert!(Retired { surfaces: 1, history: 128, ..Retired::default() }.restore_miss());
 }

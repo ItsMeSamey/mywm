@@ -108,3 +108,36 @@
 +        Some(changed)
 +    }
 +
+--- a/src/backend/renderer/utils/wayland.rs
++++ b/src/backend/renderer/utils/wayland.rs
+@@ -145 +145 @@
+-    pub(crate) fn update_buffer(&mut self, states: &SurfaceData) {
++    pub(crate) fn update_buffer(&mut self, states: &SurfaceData, mut attached: impl FnMut(&WlBuffer)) {
+@@ -180,0 +181,3 @@
++                if let Some(buffer) = self.buffer() {
++                    attached(buffer);
++                }
+@@ -369,0 +373,9 @@
++    on_commit_buffer_handler_with::<D>(surface, |_, _| {});
++}
++
++/// Like the default commit handler, with a callback for each attached buffer
++/// applied by this transaction (including synchronized descendants).
++pub fn on_commit_buffer_handler_with<D: 'static>(
++    surface: &WlSurface,
++    mut attached: impl FnMut(&WlSurface, &WlBuffer),
++) {
+@@ -389 +401 @@
+-                data.update_buffer(states);
++                data.update_buffer(states, |buffer| attached(surf, buffer));
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -415,0 +416 @@
++        keep_dmabuf: bool,
+@@ -444,2 +445,4 @@
+-        if let Some(buffer) = dmabuf {
+-            changed |= self.evict_unused_dmabuf_import(&buffer);
++        if !keep_dmabuf {
++            if let Some(buffer) = dmabuf {
++                changed |= self.evict_unused_dmabuf_import(&buffer);
++            }
