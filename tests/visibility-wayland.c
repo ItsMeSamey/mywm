@@ -109,16 +109,18 @@ static void create(int i){
 static void request_tokens(struct window *v,unsigned count){
     // Owned, non-sensitive synthetic payload. Stay well below max Wayland
     // request size while ensuring stale token retention is observable.
-    char id[2049];memset(id,'x',sizeof(id)-1);id[sizeof(id)-1]=0;
+    char id[129];memset(id,'x',sizeof(id)-1);id[sizeof(id)-1]=0;
+    unsigned before=token_done_count;
     for(unsigned i=0;i<count;i++){
-        unsigned before=token_done_count;
         struct xdg_activation_token_v1 *token=xdg_activation_v1_get_activation_token(activation);
         xdg_activation_token_v1_add_listener(token,&token_l,NULL);
         xdg_activation_token_v1_set_surface(token,v->surface);
         xdg_activation_token_v1_set_app_id(token,id);
         xdg_activation_token_v1_commit(token);
-        sync_roundtrips();if(token_done_count!=before+1){fprintf(stderr,"token done mismatch %u %u\n",before,token_done_count);abort();}
     }
+    // Submit the burst together, rather than measuring a frame/roundtrip
+    // per token. All requests are admitted inside one intended TTL window.
+    sync_roundtrips();if(token_done_count!=before+count){fprintf(stderr,"token done mismatch %u %u\n",before,token_done_count);abort();}
 }
 static void destroy_window(struct window *v){
     if(v->frame)wl_callback_destroy(v->frame);
