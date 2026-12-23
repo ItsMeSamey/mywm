@@ -151,6 +151,7 @@ fn retain_group_members<T>(groups: &mut Vec<Vec<T>>, mut keep: impl FnMut(&T) ->
 
 impl crate::MyWm {
     pub fn retile(&mut self) {
+        self.visibility.changed();
         // A hidden client may have committed a new SHM buffer while another
         // workspace consumed the dirty flag. Import it before normal rendering.
         self.shm_dirty = true;

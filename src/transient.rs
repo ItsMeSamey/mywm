@@ -226,6 +226,7 @@ impl MyWm {
             self.space.map_element(window.clone(), (0, 0), false);
             self.retile();
         }
+        self.initial_visibility(&window);
         if !t.is_initial_configure_sent() {
             t.send_configure();
         }
@@ -416,6 +417,7 @@ impl MyWm {
         self.window_order.retain(|v| v != w);
         self.reparent_children(&t);
         set_parent(&t, None);
+        self.visibility.forget(w);
         t.reset_initial_configure_sent();
         self.floating.retain(|v| v != w);
         self.center_dialogs.retain(|v| v != w);

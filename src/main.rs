@@ -29,6 +29,7 @@ mod hidden_imports;
 mod state;
 mod typing;
 mod transient;
+mod visibility;
 mod winit;
 
 use smithay::reexports::{
@@ -253,11 +254,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     event_loop.run(None, &mut data, move |data| {
         data.state.stats.wakeups += 1;
+        let configured = data.state.sync_visibility();
         if let Some(mut wake) = data.state.native_wakeup.take() {
             wake(data);
             data.state.native_wakeup = Some(wake);
+            data.state.sync_visibility();
             if let Err(e) = data.display_handle.flush_clients() {
                 eprintln!("Wayland flush: {e}");
+            }
+        } else if configured {
+            if let Err(e) = data.display_handle.flush_clients() {
+                eprintln!("Wayland visibility flush: {e}");
             }
         }
         ipc::publish(&mut data.state);

@@ -1,0 +1,130 @@
+// Native xdg-shell v6 state and actual wl_surface.frame lifecycle fixture.
+#define _GNU_SOURCE
+#include <wayland-client.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "xdg-shell.h"
+static struct wl_display *display;
+static struct wl_compositor *compositor;
+static struct wl_shm *shm;
+static struct xdg_wm_base *wm;
+static unsigned requested_version = 6;
+struct window {
+    struct wl_surface *surface;
+    struct xdg_surface *xdg;
+    struct xdg_toplevel *top;
+    struct wl_buffer *buffer;
+    struct wl_callback *frame;
+    int suspended, activated, configs, changes, frames, releases, attaches, unmapping, w,h,cw,ch;
+    uint32_t color;
+};
+static struct window windows[2];
+static void ping(void *p,struct xdg_wm_base *x,uint32_t serial){xdg_wm_base_pong(x,serial);}
+static const struct xdg_wm_base_listener wm_l={.ping=ping};
+static void global(void *p,struct wl_registry *r,uint32_t name,const char *iface,uint32_t version){
+    if(!strcmp(iface,"wl_compositor"))compositor=wl_registry_bind(r,name,&wl_compositor_interface,4);
+    else if(!strcmp(iface,"wl_shm"))shm=wl_registry_bind(r,name,&wl_shm_interface,1);
+    else if(!strcmp(iface,"xdg_wm_base")){
+        wm=wl_registry_bind(r,name,&xdg_wm_base_interface,version<requested_version?version:requested_version);
+        xdg_wm_base_add_listener(wm,&wm_l,NULL);
+    }
+}
+static void remove_global(void*p,struct wl_registry*r,uint32_t n){}
+static const struct wl_registry_listener reg_l={.global=global,.global_remove=remove_global};
+static void released(void*p,struct wl_buffer*b){((struct window*)p)->releases++;}
+static const struct wl_buffer_listener buffer_l={.release=released};
+static struct wl_buffer *make_buffer(struct window *v,int w,int h){
+    if(w<=0||h<=0||w>4096||h>4096)abort();
+    size_t n=(size_t)w*h*4;
+    int fd=memfd_create("mywm-visibility-fixture",MFD_CLOEXEC);
+    if(fd<0||ftruncate(fd,n))abort();
+    uint32_t *p=mmap(NULL,n,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+    if(p==MAP_FAILED)abort();
+    for(size_t i=0;i<n/4;i++)p[i]=v->color;
+    struct wl_shm_pool*pool=wl_shm_create_pool(shm,fd,n);
+    struct wl_buffer*b=wl_shm_pool_create_buffer(pool,0,w,h,w*4,WL_SHM_FORMAT_ARGB8888);
+    wl_buffer_add_listener(b,&buffer_l,v);
+    wl_shm_pool_destroy(pool);munmap(p,n);close(fd);return b;
+}
+static void top_config(void*p,struct xdg_toplevel*t,int32_t w,int32_t h,struct wl_array*states){
+    struct window*v=p;v->cw=w;v->ch=h;int suspended=0;v->activated=0;
+    uint32_t*s;wl_array_for_each(s,states){if(*s==XDG_TOPLEVEL_STATE_SUSPENDED)suspended=1;if(*s==XDG_TOPLEVEL_STATE_ACTIVATED)v->activated=1;}
+    if(suspended!=v->suspended){v->changes++;v->suspended=suspended;}
+}
+static void top_close(void*p,struct xdg_toplevel*t){}
+static void top_bounds(void*p,struct xdg_toplevel*t,int32_t w,int32_t h){}
+static void top_caps(void*p,struct xdg_toplevel*t,struct wl_array*a){}
+static const struct xdg_toplevel_listener top_l={.configure=top_config,.close=top_close,.configure_bounds=top_bounds,.wm_capabilities=top_caps};
+static void configure(void*p,struct xdg_surface*s,uint32_t serial){
+    struct window*v=p;if(v->unmapping){fprintf(stderr,"premature configure on null-unmap\n");exit(9);}v->configs++;xdg_surface_ack_configure(s,serial);
+    int w=v->cw?v->cw:v->w,h=v->ch?v->ch:v->h;
+    if(w<=0)w=320;if(h<=0)h=220;
+    if(!v->buffer||w!=v->w||h!=v->h){
+        struct wl_buffer*b=make_buffer(v,w,h);
+        wl_surface_attach(v->surface,b,0,0);wl_surface_damage(v->surface,0,0,w,h);
+        if(v->buffer)wl_buffer_destroy(v->buffer);
+        v->buffer=b;v->w=w;v->h=h;v->attaches++;
+    }
+    xdg_surface_set_window_geometry(s,0,0,w,h);
+    wl_surface_commit(v->surface);
+}
+static const struct xdg_surface_listener surf_l={.configure=configure};
+static void frame_done(void*p,struct wl_callback*c,uint32_t time){
+    struct window*v=p;v->frames++;wl_callback_destroy(c);v->frame=NULL;
+}
+static const struct wl_callback_listener frame_l={.done=frame_done};
+static void sync_roundtrips(void){
+    if(wl_display_roundtrip(display)<0||wl_display_roundtrip(display)<0)exit(4);
+}
+static void create(int i){
+    struct window*v=&windows[i];*v=(struct window){.color=i?0xff22dd22:0xffdd2222};
+    v->surface=wl_compositor_create_surface(compositor);
+    v->xdg=xdg_wm_base_get_xdg_surface(wm,v->surface);
+    xdg_surface_add_listener(v->xdg,&surf_l,v);
+    v->top=xdg_surface_get_toplevel(v->xdg);xdg_toplevel_add_listener(v->top,&top_l,v);
+    xdg_toplevel_set_title(v->top,i?"visibility-green":"visibility-red");
+    wl_surface_commit(v->surface);sync_roundtrips();
+    if(!v->configs||!v->buffer)abort();
+}
+static void report(char*action,int i){
+    struct window*v=&windows[i];
+    printf("DONE %s %d %d %d %d %d %d %d %d %d %d\n",action,i,v->suspended,v->activated,v->configs,v->changes,v->frames,v->releases,v->attaches,v->w,v->h);
+    fflush(stdout);
+}
+int main(int argc,char**argv){
+    if(argc==2)requested_version=(unsigned)atoi(argv[1]);
+    display=wl_display_connect(NULL);if(!display)return 1;
+    struct wl_registry*r=wl_display_get_registry(display);wl_registry_add_listener(r,&reg_l,NULL);sync_roundtrips();
+    if(!wm||!shm||!compositor)return 2;
+    printf("READY %u\n",xdg_wm_base_get_version(wm));fflush(stdout);
+    char line[100], action[40];int i;
+    while(1){
+        if(wl_display_dispatch_pending(display)<0||wl_display_flush(display)<0)return 4;
+        struct pollfd p[2]={{wl_display_get_fd(display),POLLIN,0},{STDIN_FILENO,POLLIN,0}};
+        if(poll(p,2,-1)<0)continue;
+        if(p[0].revents&POLLIN)if(wl_display_dispatch(display)<0)return 4;
+        if(p[1].revents&(POLLIN|POLLHUP)){
+            if(!fgets(line,sizeof(line),stdin))break;
+            if(!strncmp(line,"quit",4))break;
+            if(sscanf(line,"%39s %d",action,&i)!=2||i<0||i>1)return 5;
+            struct window*v=&windows[i];
+            if(!strcmp(action,"make"))create(i);
+            else if(!strcmp(action,"frame")){
+                if(!v->frame){v->frame=wl_surface_frame(v->surface);wl_callback_add_listener(v->frame,&frame_l,v);wl_surface_commit(v->surface);}
+            }else if(!strcmp(action,"status")){}
+            else if(!strcmp(action,"unmap")){
+                v->unmapping=1;
+                wl_surface_attach(v->surface,NULL,0,0);wl_surface_commit(v->surface);
+                if(v->buffer)wl_buffer_destroy(v->buffer);v->buffer=NULL;
+            }else if(!strcmp(action,"remap")){v->unmapping=0;wl_surface_commit(v->surface);}
+            else return 6;
+            sync_roundtrips();report(action,i);
+        }
+    }
+    wl_display_disconnect(display);return 0;
+}

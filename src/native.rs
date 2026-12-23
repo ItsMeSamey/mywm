@@ -787,6 +787,7 @@ impl Native {
                     c.lock();
                 }
                 self.screen_off = true;
+                state.visibility.output_active(false);
                 self.last_desktop_valid = false;
                 self.last_desktop.clear();
                 self.surface.reset_buffers();
@@ -799,6 +800,7 @@ impl Native {
         }
         if self.screen_off {
             self.screen_off = false;
+            state.visibility.output_active(true);
             self.surface.reset_buffer_ages();
             self.last_desktop_valid = false;
             self.last_desktop.clear();
@@ -1591,6 +1593,7 @@ pub fn init(
                     n.backdrop = None;
                     n.lock_image = None;
                     n.active = false;
+                    data.state.visibility.output_active(false);
                     n.frames.cancel();
                     data.state.stats.pending_flip_ms = 0;
                     n.allocation_recovery.defer(std::time::Instant::now());
@@ -1608,6 +1611,7 @@ pub fn init(
                         n.last_desktop.clear();
                         n.surface.reset_buffers();
                         n.active = true;
+                        data.state.visibility.output_active(true);
                         n.screen_off = false;
                         if let Err(e) = n.draw(data) {
                             eprintln!("DRM resume: {e}");

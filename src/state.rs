@@ -30,6 +30,7 @@ pub enum PanelDrag {
     History,
 }
 pub struct MyWm {
+    pub(crate) visibility: crate::visibility::Visibility,
     pub stats: crate::diagnostics::Stats,
     pub share: crate::cast::Share,
     pub forwarded_keys: std::collections::HashSet<u32>,
@@ -729,6 +730,7 @@ impl MyWm {
         let share=crate::cast::Share::default();
         share.portal.set_wakeup(loop_signal.clone());
         Self {
+            visibility: Default::default(),
             stats: Default::default(),
             forwarded_keys: Default::default(),
             type_pending: false,

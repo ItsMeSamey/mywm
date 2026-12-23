@@ -120,6 +120,7 @@ pub fn init_winit(
                     state.space.refresh();
                     state.retile();
                     state.check_idle();
+                    state.visibility.output_active(!state.screen_off_due());
                     for (buffer, notifier) in state.dmabuf_imports.drain(..) {
                         if backend.renderer().validate_dmabuf(&buffer).is_ok() {
                             let _ = notifier.successful::<MyWm>();
@@ -293,6 +294,11 @@ pub fn init_winit(
                         return;
                     }
 
+                    if state.screen_off_due() {
+                        let _ = display.flush_clients();
+                        backend.window().request_redraw();
+                        return;
+                    }
                     crate::drag::frame(state, &output);
                     state.space.elements().for_each(|window| {
                         window.send_frame(
