@@ -276,7 +276,7 @@
 +                            let mut seat_data = seat_data.borrow_mut();
 +                            seat_data.add_device(device.clone());
 +                            if seat_data.clipboard_focused(client) {
-+                                seat_data.send_selection::<D>(_dhandle, SelectionTarget::Clipboard, Some(&device), false);
++                                seat_data.send_selection::<D>(_dhandle, crate::wayland::selection::SelectionTarget::Clipboard, Some(&device), false);
 +                            }
                          }
                          None => {
