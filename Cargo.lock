@@ -1138,6 +1138,7 @@ dependencies = [
  "tempfile",
  "tiny-skia",
  "tracing-subscriber",
+ "xcursor",
  "zbus",
 ]
 

@@ -367,7 +367,7 @@ fn protocol_layout_acceptance() {
     )
     .is_err());
     data.state.locked = false;
-    for (_, child) in &mut data.state.children {
+    for (_, child, _) in &mut data.state.children {
         let _ = child.kill();
         let _ = child.wait();
     }

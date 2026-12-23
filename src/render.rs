@@ -1380,31 +1380,14 @@ pub fn overlays(
     } else {
         NOTICE.with(|c| *c.borrow_mut() = None);
     }
-    if cursor
-        && !state.screenshot
-        && (!state.selecting || state.frozen.is_some())
-        && (state.selecting
-            || state.cursor_activity.is_some_and(|t| {
-                state.input_config.cursor_hide_seconds == 0
-                    || t.elapsed()
-                        < std::time::Duration::from_secs(state.input_config.cursor_hide_seconds)
-            }))
-    {
-        let buffer = cursor_buffer(scale.ceil() as u32);
-        let pos = state
-            .selection_pointer
-            .filter(|_| state.selecting)
-            .unwrap_or_else(|| state.seat.get_pointer().unwrap().current_location());
-        if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
-            renderer,
-            (pos.x * scale, pos.y * scale),
-            &buffer,
-            None,
-            None,
-            None,
-            Kind::Cursor,
-        ) {
-            overlays.insert(0, element);
+    if cursor {
+        if let Some(icon)=crate::cursor::shape(state){
+            let pos=state.selection_pointer.filter(|_|state.selecting)
+                .unwrap_or_else(||state.seat.get_pointer().unwrap().current_location());
+            let element=crate::cursor::named(renderer,icon,pos,scale).or_else(||{
+                MemoryRenderBufferRenderElement::from_buffer(renderer,(pos.x*scale,pos.y*scale),&cursor_buffer(scale.ceil() as u32),None,None,None,Kind::Cursor).ok()
+            });
+            if let Some(element)=element{overlays.insert(0,element);}
         }
     }
     if tint && drawer_open(state) && state.frozen.is_none() {
@@ -1640,17 +1623,9 @@ pub fn lock_overlay(
     let x = pos.x.clamp(0., (size.w - 2).max(0) as f64);
     let y = pos.y.clamp(0., (size.h - 2).max(0) as f64);
     let mut elements = Vec::new();
-    if let Ok(cursor) = MemoryRenderBufferRenderElement::from_buffer(
-        renderer,
-        (x * scale, y * scale),
-        &cursor_buffer(raster),
-        None,
-        None,
-        None,
-        Kind::Cursor,
-    ) {
-        elements.push(cursor);
-    }
+    let cursor=crate::cursor::named(renderer,smithay::input::pointer::CursorIcon::Default,(x,y).into(),scale)
+        .or_else(||MemoryRenderBufferRenderElement::from_buffer(renderer,(x*scale,y*scale),&cursor_buffer(raster),None,None,None,Kind::Cursor).ok());
+    if let Some(cursor)=cursor{elements.push(cursor);}
     let Some(font) = font else {
         return elements;
     };

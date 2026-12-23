@@ -7,6 +7,7 @@ mod config;
 mod ddc;
 mod diagnostics;
 mod drag;
+mod cursor;
 mod gesture;
 mod handlers;
 mod media;
@@ -132,6 +133,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (key, value) in SESSION_THEME {
             std::env::set_var(key, value);
         }
+        if std::env::var_os("XCURSOR_THEME").is_none(){
+            std::env::set_var("XCURSOR_THEME","breeze_cursors");
+        }
     }
     let mut event_loop: EventLoop<CalloopData> = EventLoop::try_new()?;
 
@@ -204,7 +208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 65,
                 std::time::Instant::now() + std::time::Duration::from_secs(30),
             ));
-        } else if flag == "--test-data-control" {
+        } else if flag == "--test-data-control" || flag == "--test-cursor" {
         } else if flag == "--preview-panel" {
             data.state.quick_panel = Some(0);
             data.state.refresh_panel_controls();

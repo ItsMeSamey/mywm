@@ -709,6 +709,7 @@ impl Native {
         result
     }
     fn draw_inner(&mut self, data: &mut CalloopData) -> Result<(), Box<dyn std::error::Error>> {
+        crate::cursor::clear_deadline();
         if !self.active { return Ok(()); }
         let state = &mut data.state;
         if self.frames.pending() {
@@ -1016,8 +1017,10 @@ impl Native {
                 true,
                 self.frost.is_empty(),
             );
-            let index = crate::drag::below_cursor(&ui);
-            elements.splice(0..0, ui.into_iter().map(NativeElement::Memory));
+            let client_cursor=crate::cursor::client_elements(state,&mut self.renderer,&self.output);
+            let index=crate::drag::below_cursor(&ui)+client_cursor.len();
+            elements.splice(0..0,ui.into_iter().map(NativeElement::Memory));
+            elements.splice(0..0,client_cursor.into_iter().map(NativeElement::Surface));
             if state.dnd.is_some() || state.drag.is_some() {
                 let preview = crate::drag::preview(state, &mut self.renderer, &self.output);
                 elements.splice(
@@ -1606,57 +1609,62 @@ pub fn init(
         .map_err(|e| e.error)?;
     std::env::set_var("WAYLAND_DISPLAY", &data.state.socket_name);
     native.borrow_mut().draw(data)?;
-    let n = native.clone();
-    data.state.native_wakeup = Some(Box::new(move |data| {
-        if let Err(e) = n.borrow_mut().draw(data) {
-            eprintln!("DRM dispatch: {e}");
+    use smithay::reexports::calloop::{Dispatcher,timer::{Timer,TimeoutAction}};
+    use std::{cell::Cell,time::Instant};
+    let initial=Instant::now()+Duration::from_millis(100);
+    // A cursor-shape transition can introduce a sooner animation deadline
+    // while the idle housekeeping timer is still armed for 500ms.
+    let armed=Rc::new(Cell::new((initial,false)));
+    let fired=armed.clone();
+    let mut housekeeping=Instant::now();
+    let timer=Dispatcher::new(Timer::from_deadline(initial),move |_,_,data:&mut CalloopData|{
+        maintain_native(data,&mut housekeeping);
+        let next=Instant::now()+legacy_native_delay(&data.state);
+        fired.set((next,true));
+        TimeoutAction::ToInstant(next)
+    });
+    let handle=data.state.loop_handle.clone();
+    let token=handle.register_dispatcher(timer.clone())?;
+    let n=native.clone();
+    let mut fallback=false;
+    data.state.native_wakeup=Some(Box::new(move |data|{
+        if let Err(e)=n.borrow_mut().draw(data){eprintln!("DRM dispatch: {e}");}
+        if fallback{return;}
+        let now=Instant::now();
+        let desired=crate::cursor::deadline().map_or(now+legacy_native_delay(&data.state),|t|t.min(now+legacy_native_delay(&data.state))).max(now+Duration::from_millis(1));
+        let (current,was_fired)=armed.get();
+        if was_fired||desired<current{
+            timer.as_source_mut().set_deadline(desired);
+            if let Err(e)=handle.update(&token){
+                eprintln!("Native timer rearm failed; retaining bounded polling: {e}");
+                handle.remove(token);
+                let mut house=Instant::now();
+                let _=handle.insert_source(Timer::from_duration(Duration::from_millis(16)),move |_,_,data|{
+                    maintain_native(data,&mut house);
+                    TimeoutAction::ToDuration(legacy_native_delay(&data.state).min(Duration::from_millis(16)))
+                });
+                fallback=true;
+            }else{armed.set((desired,false));}
         }
     }));
-    let mut housekeeping = std::time::Instant::now();
-    event_loop
-        .handle()
-        .insert_source(
-            smithay::reexports::calloop::timer::Timer::from_duration(Duration::from_millis(100)),
-            move |_, _, data| {
-                if housekeeping.elapsed() >= Duration::from_millis(500) {
-                    data.state.reap();
-                    crate::diagnostics::tick(&mut data.state);
-                    housekeeping = std::time::Instant::now();
-                }
-                data.state.repeat_control();
-                if crate::render::drawer_open(&data.state)
-                    && data.state.radio_checked.elapsed() >= Duration::from_secs(4)
-                {
-                    data.state.radio_checked = std::time::Instant::now();
-                    let _ = data.state.radio_refresh.try_send(());
-                }
-                // The dispatch callback draws once after all ready sources run.
-                smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
-                    if let Some((_, _, _, deadline)) = data.state.held_control {
-                        deadline
-                            .saturating_duration_since(std::time::Instant::now())
-                            .clamp(Duration::from_millis(1), Duration::from_millis(25))
-                    } else if data.state.share.active() {
-                        Duration::from_millis(16)
-                    } else if data.state.capture_flash.is_some() {
-                        Duration::from_millis(16)
-                    } else if crate::render::drawer_open(&data.state)
-                        || data.state.osd.is_some()
-                        || data
-                            .state
-                            .notices
-                            .as_ref()
-                            .is_some_and(|n| n.active_count() > 0)
-                    {
-                        Duration::from_millis(100)
-                    } else {
-                        Duration::from_millis(500)
-                    },
-                )
-            },
-        )
-        .map_err(|e| e.error)?;
     Ok(())
+}
+
+fn maintain_native(data:&mut CalloopData,housekeeping:&mut std::time::Instant){
+    if housekeeping.elapsed()>=Duration::from_millis(500){
+        data.state.reap();crate::diagnostics::tick(&mut data.state);*housekeeping=std::time::Instant::now();
+    }
+    data.state.repeat_control();
+    if crate::render::drawer_open(&data.state)&&data.state.radio_checked.elapsed()>=Duration::from_secs(4){
+        data.state.radio_checked=std::time::Instant::now();let _=data.state.radio_refresh.try_send(());
+    }
+}
+fn legacy_native_delay(state:&MyWm)->Duration{
+    if let Some((_,_,_,deadline))=state.held_control{
+        deadline.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_millis(1),Duration::from_millis(25))
+    }else if state.share.active()||state.capture_flash.is_some(){Duration::from_millis(16)}
+    else if crate::render::drawer_open(state)||state.osd.is_some()||state.notices.as_ref().is_some_and(|n|n.active_count()>0){Duration::from_millis(100)}
+    else {Duration::from_millis(500)}
 }
 
 fn apply_input_config(

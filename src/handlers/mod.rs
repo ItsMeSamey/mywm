@@ -35,7 +35,7 @@ impl SeatHandler for MyWm {
     ) {
         use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
         if self.dnd.is_none() {
-            self.cursor_hotspot = match image {
+            self.cursor_hotspot = match &image {
                 CursorImageStatus::Surface(s) => {
                     smithay::wayland::compositor::with_states(&s, |states| {
                         states
@@ -49,6 +49,7 @@ impl SeatHandler for MyWm {
                 _ => Default::default(),
             };
         }
+        self.cursor_image=image;
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
@@ -63,6 +64,8 @@ impl SeatHandler for MyWm {
 }
 
 delegate_seat!(MyWm);
+impl smithay::wayland::tablet_manager::TabletSeatHandler for MyWm {}
+smithay::delegate_cursor_shape!(MyWm);
 
 //
 // Wl Data Device

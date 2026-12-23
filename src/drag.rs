@@ -52,6 +52,9 @@ smithay::backend::renderer::element::render_elements! {
 }
 
 pub fn frame(state: &MyWm, output: &Output) {
+    if let Some(surface)=crate::cursor::client_surface(state){
+        smithay::desktop::utils::send_frames_surface_tree(surface,output,state.start_time.elapsed(),Some(std::time::Duration::from_millis(16)),|_,_|Some(output.clone()));
+    }
     if let Some(surface) = state
         .dnd
         .as_ref()

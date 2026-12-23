@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.mywm
 	pkgdesc = Minimal integrated Wayland compositor
 	pkgver = 0.1.0
-	pkgrel = 16
+	pkgrel = 17
 	arch = x86_64
 	license = MIT
 	makedepends = rust
@@ -13,6 +13,7 @@ pkgbase = itsmesamey.mywm
 	depends = gcc-libs
 	depends = kbd
 	depends = ttf-dejavu
+	depends = breeze-cursors
 	depends = libinput
 	depends = systemd
 	depends = pipewire

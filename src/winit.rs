@@ -20,6 +20,7 @@ pub fn init_winit(
     let state = &mut data.state;
 
     let (mut backend, winit) = winit::init::<GlesRenderer>()?;
+    backend.window().set_cursor_visible(false);
 
     let formats = backend.renderer().dmabuf_formats();
     if formats.iter().next().is_some() {
@@ -132,6 +133,12 @@ pub fn init_winit(
 
                     {
                         let (renderer, mut framebuffer) = backend.bind().unwrap();
+                        if std::env::args().any(|a|a=="--test-cursor"){
+                            if let Err(e)=crate::cursor::verify_gpu(state,renderer,&mut framebuffer,&output,size){
+                                eprintln!("CURSOR_GPU_TEST FAIL {e}");std::process::exit(1);
+                            }
+                            state.loop_signal.stop();return;
+                        }
                         if state.screen_off_due() {
                             let elements: Vec<smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<GlesRenderer>>=Vec::new();
                             damage_tracker.render_output(renderer,&mut framebuffer,0,&elements,[0.,0.,0.,1.]).unwrap();
@@ -177,7 +184,7 @@ pub fn init_winit(
                                 .unwrap();
                         } else {
                             let mut overlays = crate::render::overlays(
-                                state, renderer, &output, &font, false, true,
+                                state, renderer, &output, &font, true, true,
                             );
                             if let Some(f) = crate::render::frozen_element(state, renderer, &output)
                             {
@@ -192,11 +199,10 @@ pub fn init_winit(
                                     )
                                     .unwrap();
                             } else {
-                                let index = crate::drag::below_cursor(&overlays);
-                                let mut overlays: Vec<_> = overlays
-                                    .into_iter()
-                                    .map(crate::drag::Overlay::Memory)
-                                    .collect();
+                                let client_cursor=crate::cursor::client_elements(state,renderer,&output);
+                                let index=crate::drag::below_cursor(&overlays)+client_cursor.len();
+                                let mut overlays:Vec<_>=client_cursor.into_iter().map(crate::drag::Overlay::Surface)
+                                    .chain(overlays.into_iter().map(crate::drag::Overlay::Memory)).collect();
                                 overlays.splice(
                                     index..index,
                                     crate::drag::preview(state, renderer, &output),

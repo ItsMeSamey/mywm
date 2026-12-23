@@ -17,6 +17,7 @@ fontdue = "0.9.5"
 png = "0.18.1"
 jpeg-decoder = { version = "0.3.2", default-features = false }
 smallvec = "1.16.7"
+xcursor = "0.3.12"
 
 [dependencies.smithay]
 version = "=0.7.0"

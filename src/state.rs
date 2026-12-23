@@ -88,11 +88,14 @@ pub struct MyWm {
     pub swipe: crate::gesture::Swipe,
     pub splits: Vec<crate::layout::Splits>,
     pub active_workspace: usize,
-    pub children: Vec<(std::ffi::OsString, std::process::Child)>,
+    // True means a pidfd source owns exit notification; only unsupported
+    // kernels or failed source registration need housekeeping polling.
+    pub children: Vec<(std::ffi::OsString, std::process::Child, bool)>,
     pub groups: Vec<Vec<Window>>,
     pub drag: Option<crate::layout::Drag>,
     pub dnd: Option<crate::drag::Icon>,
     pub cursor_hotspot: Point<i32, Logical>,
+    pub cursor_image: smithay::input::pointer::CursorImageStatus,
     pub minimized: Vec<(Window, usize, Point<i32, Logical>)>,
     pub restore_rects: Vec<(Window, smithay::utils::Rectangle<i32, Logical>)>,
     pub floating: Vec<Window>,
@@ -219,6 +222,7 @@ impl MyWm {
             smithay::wayland::session_lock::SessionLockManagerState::new::<Self, _>(&dh, |_| true);
 
         let compositor_state = CompositorState::new::<Self>(&dh);
+        let _cursor_shape=smithay::wayland::cursor_shape::CursorShapeManagerState::new::<Self>(&dh);
         let kde_decoration = smithay::wayland::shell::kde::decoration::KdeDecorationState::new::<Self>(&dh, smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode::Server);
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities;
         let activation = smithay::wayland::xdg_activation::XdgActivationState::new::<Self>(&dh);
@@ -791,6 +795,7 @@ impl MyWm {
             drag: None,
             dnd: None,
             cursor_hotspot: Default::default(),
+            cursor_image: smithay::input::pointer::CursorImageStatus::default_named(),
             minimized: vec![],
             restore_rects: vec![],
             floating: Vec::new(),
@@ -1155,24 +1160,57 @@ impl MyWm {
 
 impl MyWm {
     pub fn spawn_client(&mut self, cmd: &mut std::process::Command) -> std::io::Result<()> {
+        use smithay::reexports::calloop::{generic::Generic, Interest, Mode, PostAction};
         let child = cmd.spawn()?;
-        self.children.push((cmd.get_program().into(), child));
+        let pid=child.id();
+        let watched=child_pidfd(pid).ok().is_some_and(|fd|{
+            self.loop_handle.insert_source(Generic::new(fd,Interest::READ,Mode::Level),move |_,_,data|{
+                Ok(if data.state.reap_pid(pid){PostAction::Remove}else{PostAction::Continue})
+            }).is_ok()
+        });
+        self.children.push((cmd.get_program().into(), child, watched));
         Ok(())
     }
-    pub fn reap(&mut self) {
-        self.children
-            .retain_mut(|(name, child)| match child.try_wait() {
-                Ok(None) => true,
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        eprintln!("{name:?} exited with {status}");
-                    }
-                    false
-                }
-                Err(e) => {
-                    eprintln!("wait {name:?}: {e}");
-                    false
-                }
-            });
+    fn reap_pid(&mut self,pid:u32)->bool{
+        let Some(index)=self.children.iter().position(|(_,child,_)|child.id()==pid)else{return true;};
+        let (name,child,_)=&mut self.children[index];
+        if !child_finished(name,child){return false;}
+        self.children.swap_remove(index);
+        true
     }
+    pub fn has_polled_children(&self)->bool{
+        self.children.iter().any(|(_,_,watched)|!*watched)
+    }
+    pub fn reap(&mut self) {
+        self.children.retain_mut(|(name,child,watched)|*watched||!child_finished(name,child));
+    }
+}
+
+
+// Linux pidfds report child exit without process-global SIGCHLD handlers
+// or a polling thread. Failure leaves the ordinary try_wait fallback intact.
+fn child_pidfd(pid:u32)->std::io::Result<std::os::fd::OwnedFd>{
+    use std::os::fd::FromRawFd;
+    let fd=unsafe{libc::syscall(libc::SYS_pidfd_open,pid as libc::pid_t,0u32)};
+    if fd<0{Err(std::io::Error::last_os_error())}else{Ok(unsafe{std::os::fd::OwnedFd::from_raw_fd(fd as i32)})}
+}
+fn child_finished(name:&std::ffi::OsStr,child:&mut std::process::Child)->bool{
+    match child.try_wait(){
+        Ok(None)=>false,
+        Ok(Some(status))=>{if !status.success(){eprintln!("{name:?} exited with {status}");}true},
+        Err(e)=>{eprintln!("wait {name:?}: {e}");true}
+    }
+}
+#[test]
+fn child_pidfd_notifies_without_polling(){
+    use smithay::reexports::calloop::{EventLoop,generic::Generic,Interest,Mode,PostAction};
+    let mut child=std::process::Command::new("/bin/sh").args(["-c","sleep .03; exit 17"]).spawn().unwrap();
+    let fd=match child_pidfd(child.id()){Ok(fd)=>fd,Err(e)=>{let _=child.wait();eprintln!("pidfd unsupported: {e}");return;}};
+    let mut ev=EventLoop::<Option<i32>>::try_new().unwrap();
+    ev.handle().insert_source(Generic::new(fd,Interest::READ,Mode::Level),move |_,_,result|{
+        if let Some(status)=child.try_wait()?{*result=status.code();Ok(PostAction::Remove)}else{Ok(PostAction::Continue)}
+    }).unwrap();
+    let mut result=None;
+    ev.dispatch(Some(std::time::Duration::from_secs(2)),&mut result).unwrap();
+    assert_eq!(result,Some(17));
 }
