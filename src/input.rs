@@ -1222,7 +1222,7 @@ impl MyWm {
                                     .and_then(|o| self.space.output_geometry(o))
                                 {
                                     let count = crate::panel::wireless_rows(
-                                        crate::panel::HistoryView::new(g.size.w, g.size.h, true)
+                                        crate::panel::HistoryView::new_scaled(g.size.w, g.size.h, true, crate::panel::space_raster(&self.space))
                                             .height,
                                     );
                                     m.first = m
@@ -1454,7 +1454,7 @@ impl MyWm {
                 .and_then(|o| self.space.output_geometry(o))
                 .map(|g| {
                     crate::panel::wireless_rows(
-                        crate::panel::HistoryView::new(g.size.w, g.size.h, true).height,
+                        crate::panel::HistoryView::new_scaled(g.size.w, g.size.h, true, crate::panel::space_raster(&self.space)).height,
                     )
                 })
                 .unwrap_or(10)
@@ -1584,9 +1584,9 @@ impl MyWm {
         };
         let p = self.seat.get_pointer().unwrap().current_location() - g.loc.to_f64();
         if let Some(m) = self.wireless_menu.as_mut() {
-            let v = crate::panel::HistoryView::new(g.size.w, g.size.h, true);
+            let v = crate::panel::HistoryView::new_scaled(g.size.w, g.size.h, true, crate::panel::space_raster(&self.space));
             let (x, y, w) = ((p.x - v.x) / v.fit, p.y / v.fit, v.width as f64);
-            if x < 0. || x >= w || (x < 150. && y < 56.) {
+            if x < 0. || x >= w || y<0. || y>=v.height as f64 || (x < 150. && y < 56.) {
                 self.submenu_input(Some(0xff1b));
                 return;
             }
@@ -2141,7 +2141,7 @@ impl MyWm {
             ),
             PanelDrag::History => {
                 let view =
-                    crate::panel::HistoryView::new(g.size.w, g.size.h, self.history_expanded);
+                    crate::panel::HistoryView::new_scaled(g.size.w, g.size.h, self.history_expanded, crate::panel::space_raster(&self.space));
                 self.history_scroll_to((pos.y - g.loc.y as f64 - view.y) / view.fit, view.height);
             }
         }
@@ -2397,7 +2397,7 @@ impl MyWm {
             {
                 return false;
             }
-            let view = crate::panel::HistoryView::new(g.size.w, g.size.h, self.history_expanded);
+            let view = crate::panel::HistoryView::new_scaled(g.size.w, g.size.h, self.history_expanded, crate::panel::space_raster(&self.space));
             let x = (p.x - view.x) / view.fit;
             let y = (p.y - view.y) / view.fit;
             let header = mywm::ui::history_header(self.history_expanded) as f64;
@@ -2530,13 +2530,14 @@ impl MyWm {
         if self.history_expanded && scroll == 0 && p.x >= d.right {
             self.leave_history();
         }
-        let view = crate::panel::HistoryView::new(g.size.w, g.size.h, self.history_expanded);
+        let view = crate::panel::HistoryView::new_scaled(g.size.w, g.size.h, self.history_expanded, crate::panel::space_raster(&self.space));
         let x = (p.x - view.x) / view.fit;
         let y = (p.y - view.y) / view.fit;
         let width = view.width as f64;
-        if !self.history_expanded && (x < 0. || y < 0.) {
+        if !self.history_expanded && (!(0.0..width).contains(&x)||!(0.0..view.height as f64).contains(&y)) {
             return false;
         }
+        if self.history_expanded && scroll != 0 && !(0.0..view.height as f64).contains(&y) {return false;}
         if self.history_expanded
             && scroll == 0
             && (!(0.0..width).contains(&x) || !(0.0..view.height as f64).contains(&y))

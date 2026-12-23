@@ -15,19 +15,48 @@ struct Cut {
     ratio: f64,
 }
 impl Cut {
+    fn vertical_for(&self, area: Rectangle<i32, Logical>) -> bool {
+        // Preserve the intended orientation whenever it can produce two
+        // positive children; a one-pixel axis may still have usable room
+        // along the other axis.
+        if self.vertical && area.size.h < 2 && area.size.w >= 2 { false }
+        else if !self.vertical && area.size.w < 2 && area.size.h >= 2 { true }
+        else { self.vertical }
+    }
     fn halves(&self, area: Rectangle<i32, Logical>) -> [Rectangle<i32, Logical>; 2] {
         let (mut first, mut second) = (area, area);
-        if self.vertical {
-            first.size.h = (area.size.h as f64 * self.ratio).floor() as i32;
-            second.loc.y += first.size.h;
+        if self.vertical_for(area) {
+            if area.size.h < 2 { return [area, area]; }
+            first.size.h = ((area.size.h as f64 * self.ratio).floor() as i32).clamp(1,area.size.h-1);
+            second.loc.y = second.loc.y.saturating_add(first.size.h);
             second.size.h -= first.size.h;
         } else {
-            first.size.w = (area.size.w as f64 * self.ratio).floor() as i32;
-            second.loc.x += first.size.w;
+            if area.size.w < 2 { return [area, area]; }
+            first.size.w = ((area.size.w as f64 * self.ratio).floor() as i32).clamp(1,area.size.w-1);
+            second.loc.x = second.loc.x.saturating_add(first.size.w);
             second.size.w -= first.size.w;
         }
         [first, second]
     }
+}
+/// A master/stack split cannot fit more positive rows than output pixels.
+/// Only in that degenerate case use a compact grid of positive rectangles.
+/// If even one pixel per window is impossible, reuse grid slots rather than
+/// emitting a zero-size xdg configure (which means client-chosen size).
+fn tiny_tiles(area: Rectangle<i32, Logical>, count: usize) -> Vec<Rectangle<i32, Logical>> {
+    if count==0 || area.size.w<=0 || area.size.h<=0{return Vec::new();}
+    let w=area.size.w as usize;let h=area.size.h as usize;
+    let cells=count.min(w.saturating_mul(h));
+    let cols=cells.div_ceil(h).max(1).min(w);
+    let rows=cells.div_ceil(cols);
+    let boundary=|extent:usize,i:usize,n:usize| ((extent as u64*i as u64)/n as u64) as i32;
+    (0..count).map(|i|{
+        let k=i%cells;let row=k/cols;let col=k%cols;
+        let row_cols=cols.min(cells-row*cols);
+        let x=boundary(w,col,row_cols);let end_x=boundary(w,col+1,row_cols);
+        let y=boundary(h,row,rows);let end_y=boundary(h,row+1,rows);
+        Rectangle::new((area.loc.x.saturating_add(x),area.loc.y.saturating_add(y)).into(),(end_x-x,end_y-y).into())
+    }).collect()
 }
 impl Splits {
     fn tiles(
@@ -35,6 +64,7 @@ impl Splits {
         area: Rectangle<i32, Logical>,
         count: usize,
     ) -> Vec<Rectangle<i32, Logical>> {
+        if area.size.w<=0 || area.size.h<=0{return Vec::new();}
         self.cuts.retain(|c| c.count <= count);
         let mut result = self.base_tiles(area, count - self.cuts.len());
         for cut in &self.cuts {
@@ -55,13 +85,14 @@ impl Splits {
         if self.edges.len() != n + 1 {
             self.edges = (0..=n).map(|i| i as f64 / n as f64).collect();
         }
-        let left = (area.size.w as f64 * self.master.unwrap_or(0.5)).floor() as i32;
+        if area.size.w<2 || (area.size.h as usize)<n {return tiny_tiles(area,count);}
+        let left = ((area.size.w as f64 * self.master.unwrap_or(0.5)).floor() as i32).clamp(1,area.size.w-1);
         let mut result = vec![Rectangle::new(area.loc, (left, area.size.h).into())];
         for pair in self.edges.windows(2) {
-            let y = (area.size.h as f64 * pair[0]).round() as i32;
-            let end = (area.size.h as f64 * pair[1]).round() as i32;
+            let y = ((area.size.h as f64 * pair[0]).round() as i32).clamp(0,area.size.h-1);
+            let end = ((area.size.h as f64 * pair[1]).round() as i32).clamp(y+1,area.size.h);
             result.push(Rectangle::new(
-                (area.loc.x + left, area.loc.y + y).into(),
+                (area.loc.x.saturating_add(left), area.loc.y.saturating_add(y)).into(),
                 (area.size.w - left, end - y).into(),
             ));
         }
@@ -104,7 +135,7 @@ impl Splits {
             }
             for (cut, parent) in self.cuts.iter_mut().zip(parents).rev() {
                 if parent.contains(rect.loc) {
-                    let (length, change, min) = if cut.vertical {
+                    let (length, change, min) = if cut.vertical_for(parent) {
                         (parent.size.h, delta.y, 64.)
                     } else {
                         (parent.size.w, delta.x, 96.)
@@ -116,6 +147,7 @@ impl Splits {
                 }
             }
         }
+        if area.size.w<2 || (area.size.h.max(0) as usize)<self.edges.len().saturating_sub(1) {return;}
         let x = rect.loc.x - area.loc.x;
         let split = if x == 0 { rect.size.w } else { x };
         let width = area.size.w.max(1) as f64;
@@ -164,6 +196,7 @@ impl crate::MyWm {
         else {
             return;
         };
+        if area.size.w<=0 || area.size.h<=0 {return;}
         self.floating
             .retain(|w| w.toplevel().is_some_and(|t| t.alive()));
         self.window_order
@@ -244,6 +277,35 @@ impl crate::MyWm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tiny_tiles_never_generate_zero_configures_and_grid_overlaps_only_if_exhausted() {
+        for w in 1..=12 { for h in 1..=12 { for count in 1..=32 {
+            let area=Rectangle::new((3,7).into(),(w,h).into());
+            let mut splits=Splits::default();let tiles=splits.tiles(area,count);assert_eq!(tiles.len(),count);
+            let mut seen=vec![0u8;(w*h) as usize];
+            for tile in tiles {
+                assert!(tile.size.w>0&&tile.size.h>0&&tile.loc.x>=3&&tile.loc.y>=7);
+                assert!(tile.loc.x+tile.size.w<=3+w&&tile.loc.y+tile.size.h<=7+h);
+                for y in tile.loc.y-7..tile.loc.y-7+tile.size.h {for x in tile.loc.x-3..tile.loc.x-3+tile.size.w {
+                    seen[(y*w+x) as usize]+=1;
+                }}
+            }
+            if count<=(w*h) as usize {assert!(seen.iter().all(|v|*v==1),"{w}x{h} count={count}");}
+            else {assert!(seen.iter().all(|v|*v>=1));}
+        }}}
+    }
+    #[test]
+    fn tiny_split_uses_other_axis_before_duplicating_exhausted_pixel() {
+        for vertical in [false,true] {for (w,h) in [(1,1),(1,17),(17,1),(2,2),(7680,4320)] {
+            let area=Rectangle::new((11,19).into(),(w,h).into());
+            for ratio in [0.,0.01,0.5,0.99,1.] {
+                let cut=Cut{count:2,slot:0,vertical,ratio};let [a,b]=cut.halves(area);
+                assert!(a.size.w>0&&a.size.h>0&&b.size.w>0&&b.size.h>0);
+                if w*h>1 {assert_eq!(a.size.w*a.size.h+b.size.w*b.size.h,w*h);}
+                else {assert_eq!(a,area);assert_eq!(b,area);}
+            }
+        }}
+    }
     #[test]
     fn group_mode_survives_until_last_member_leaves() {
         let mut groups = vec![vec![1], vec![2, 3]];

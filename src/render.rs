@@ -299,7 +299,7 @@ thread_local! {
  static OSD_CACHE:std::cell::RefCell<Option<((mywm::ui::Control,u8,u32,bool),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
  static LAUNCHER_CACHE:std::cell::RefCell<Option<(LauncherKey,LauncherCells)>>=const{std::cell::RefCell::new(None)};
  static LOCK_CACHE:std::cell::RefCell<Option<(LockKey,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
- static SETTINGS_CACHE:std::cell::RefCell<Option<((Vec<String>,usize,u32),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
+ static SETTINGS_CACHE:std::cell::RefCell<Option<((Vec<String>,usize,u32,u32),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
  static NOTICE:std::cell::RefCell<Option<(String,u32,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
  static THEME_SOLIDS:std::cell::RefCell<[Option<([u8;4],MemoryRenderBuffer)>;3]>=Default::default();
  static PANEL_CACHE:std::cell::RefCell<Option<(PanelKey,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
@@ -470,18 +470,21 @@ pub fn overlays(
     }
     let theme = mywm::theme::system_theme();
     let scale = output.current_scale().fractional_scale();
-    let raster = scale.ceil() as u32;
-    let size = state.space.output_geometry(output).unwrap().size;
+    let raster = (scale.ceil() as u32).max(1);
+    let Some(geometry)=state.space.output_geometry(output) else {return Vec::new();};
+    let size=geometry.size;
+    if size.w<=0||size.h<=0{return Vec::new();}
     let mut overlays = Vec::new();
     // The first capture frame includes the live drawer; subsequent frames
     // show only selection UI over the already-composited snapshot.
     if state.frozen.is_none() {
         let (sx, sy, sfit) = crate::panel::submenu_geometry(size.w, size.h);
         let submenu_size =
-            Some(((640. * sfit).round() as i32, (456. * sfit).round() as i32).into());
+            Some((((640. * sfit).round() as i32).max(1), ((456. * sfit).round() as i32).max(1)).into());
         let submenu_src = Some(Rectangle::from_size((640., 456.).into()));
         if let (Some(m), Some(font)) = (&state.wireless_menu, font) {
-            let v = crate::panel::HistoryView::new(size.w, size.h, true);
+            let v = crate::panel::HistoryView::new_scaled(size.w, size.h, true, raster);
+            let raster=v.raster;
             let fit = v.fit;
             let on = state.radios[m.bluetooth as usize].on == Some(true);
             let count = crate::panel::wireless_rows(v.height);
@@ -556,8 +559,8 @@ pub fn overlays(
                 )),
                 Some(
                     (
-                        (v.width as f64 * fit).round() as i32,
-                        (drawn_height as f64 * fit).round() as i32,
+                        ((v.width as f64 * fit).round() as i32).max(1),
+                        ((drawn_height as f64 * fit).round() as i32).max(1),
                     )
                         .into(),
                 ),
@@ -667,13 +670,15 @@ pub fn overlays(
                     &menu_parts[..]
                 };
                 for &(x, y, w, h, dy) in parts {
+                    let dest=((w*sfit).round() as i32,(h*sfit).round() as i32);
+                    if dest.0<=0||dest.1<=0||w<=0.||h<=0. {continue;}
                     if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                         renderer,
                         ((sx + x * sfit) * scale, (sy + y * sfit + dy) * scale),
                         &b,
                         None,
                         Some(Rectangle::new((x, y).into(), (w, h).into())),
-                        Some(((w * sfit).round() as i32, (h * sfit).round() as i32).into()),
+                        Some(dest.into()),
                         Kind::Unspecified,
                     ) {
                         overlays.push(e);
@@ -807,7 +812,9 @@ pub fn overlays(
                 if expanded && !state.history_expanded {
                     continue;
                 }
-                let view_geom = crate::panel::HistoryView::new(size.w, size.h, expanded);
+                let view_geom = crate::panel::HistoryView::new_scaled(size.w, size.h, expanded, raster);
+                if (view_geom.width as f64*view_geom.fit).round()<1. {continue;}
+                let history_raster=view_geom.raster;
                 let h = view_geom.height;
                 let offset = if expanded == state.history_expanded {
                     state.history_position()
@@ -835,12 +842,12 @@ pub fn overlays(
                 };
                 let revision=if notifications{notices.as_ref().map_or(0,|s|s.revision())}else{clipboard_revision};
                 let query=layout.query();
-                let meta=HistoryMeta{notifications,expanded,raster,height:h,width:view_geom.width,offset,top,total,revision};
+                let meta=HistoryMeta{notifications,expanded,raster:history_raster,height:h,width:view_geom.width,offset,top,total,revision};
                 let history=history_region(if expanded{3}else{0},meta,query,&layout.rows[first..end],|id| {
                     if !notifications{return None;}
                     let bytes=notices.as_ref()?.image(id)?;
                     preview(&bytes)
-                },|rows,icons|mywm::ui::history_panel(view_geom.width,font,raster,h,notifications,rows,
+                },|rows,icons|mywm::ui::history_panel(view_geom.width,font,history_raster,h,notifications,rows,
                     &icons.iter().map(|slot|slot.as_ref()?.get()?.as_ref()).collect::<Vec<_>>(),
                     query,offset,expanded,top,total));
                 regions[1+expanded as usize]=Some((
@@ -859,13 +866,15 @@ pub fn overlays(
                 regions[4]=Some((running,0.,0.,64.,400.,fit));
             }
             for (buf, x, y, height, width, fit) in regions.into_iter().flatten() {
+                let dest=((width*fit).round() as i32,(height*fit).ceil() as i32);
+                if dest.0<=0||dest.1<=0 {continue;}
                 if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     (x * scale, y * scale),
                     &buf,
                     None,
                     Some(Rectangle::from_size((width, height).into())),
-                    Some(((width * fit).round() as i32, (height * fit).ceil() as i32).into()),
+                    Some(dest.into()),
                     Kind::Unspecified,
                 ) {
                     overlays.push(e);
@@ -874,9 +883,9 @@ pub fn overlays(
         }
         if let (Some(i), Some(font)) = (state.settings_menu, font) {
             let fit = drawer.settings_fit;
-            let dest = ((960. * fit).round() as i32, (620. * fit).round() as i32);
-            let raster = (dest.0 as f64 * scale).round() as u32;
-            let pixel_h = (dest.1 as f64 * scale).round() as u32;
+            let dest = (((960. * fit).round() as i32).max(1), ((620. * fit).round() as i32).max(1));
+            let raster = ((dest.0 as f64 * scale).round() as u32).max(1);
+            let pixel_h = ((dest.1 as f64 * scale).round() as u32).max(1);
             let mut rows = state.settings_rows();
             if let Some(start) = state.mode_list.filter(|_| i == 18) {
                 if let Some(o) = state.space.outputs().next() {
@@ -900,22 +909,23 @@ pub fn overlays(
             }
             let buffer = SETTINGS_CACHE.with(|cell| {
                 let mut cache = cell.borrow_mut();
-                if let Some(((prev, j, r), buf)) = cache.as_ref() {
-                    if *prev == rows && *j == i && *r == raster {
+                if let Some(((prev, j, r, h), buf)) = cache.as_ref() {
+                    if *prev == rows && *j == i && *r == raster && *h==pixel_h {
                         return buf.clone();
                     }
                 }
                 let pix = mywm::ui::settings(&rows, i, font, raster, pixel_h);
                 let buffer = update_pixels(cache.take().map(|(_, buf)| buf), pix, 1);
-                *cache = Some(((rows, i, raster), buffer.clone()));
+                *cache = Some(((rows, i, raster,pixel_h), buffer.clone()));
                 buffer
             });
-            let footer = (52. * fit).round() as i32;
+            let footer = ((52. * fit).round() as i32).clamp(0,dest.1-1);
             let split = (dest.1 - footer) as f64 / dest.1 as f64 * pixel_h as f64;
             for (src_y, src_h, y, h) in [
                 (0., split, 0, dest.1 - footer),
                 (split, pixel_h as f64 - split, size.h - footer, footer),
             ] {
+                if h<=0 || src_h<=0. {continue;}
                 if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     (drawer.settings_x * scale, y as f64 * scale),
@@ -1054,13 +1064,15 @@ pub fn overlays(
                 } else {
                     (drawer.cell(i - 1), 136., 110.)
                 };
+                let dest=((w*fit).round() as i32,(h*fit).round() as i32);
+                if dest.0<=0||dest.1<=0 {continue;}
                 if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     (x * scale, y * scale),
                     b,
                     None,
                     Some(Rectangle::from_size((w, h).into())),
-                    Some(((w * fit).round() as i32, (h * fit).round() as i32).into()),
+                    Some(dest.into()),
                     Kind::Unspecified,
                 ) {
                     overlays.push(e);
@@ -1622,9 +1634,10 @@ pub fn lock_overlay(
 ) -> Vec<MemoryRenderBufferRenderElement<GlesRenderer>> {
     ACTIVE_NOTICES.with(|c|c.borrow_mut().take());
     let scale = output.current_scale().fractional_scale();
-    let raster = scale.ceil() as u32;
-    let g = state.space.output_geometry(output).unwrap();
-    let size = g.size;
+    let raster = (scale.ceil() as u32).max(1);
+    let Some(g)=state.space.output_geometry(output) else {return Vec::new();};
+    let size=g.size;
+    if size.w<=0||size.h<=0{return Vec::new();}
     let pos = state.lock_pointer - g.loc.to_f64();
     let x = pos.x.clamp(0., (size.w - 2).max(0) as f64);
     let y = pos.y.clamp(0., (size.h - 2).max(0) as f64);
@@ -1679,8 +1692,8 @@ pub fn lock_overlay(
         buffer
     });
     let fit = (size.w as f64 / 640.).min(size.h as f64 / 456.).min(1.);
-    let w = (640. * fit).round() as i32;
-    let h = (456. * fit).round() as i32;
+    let w = ((640. * fit).round() as i32).max(1);
+    let h = ((456. * fit).round() as i32).max(1);
     elements.extend(MemoryRenderBufferRenderElement::from_buffer(
         renderer,
         (

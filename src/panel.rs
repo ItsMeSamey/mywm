@@ -280,15 +280,17 @@ pub struct Drawer {
 }
 impl Drawer {
     pub fn new(w: i32, h: i32) -> Self {
+        let (w,h)=(w.max(1),h.max(1));
         let fit = ((w as f64 / 1090.).min(h as f64 / 790.)).min(1.);
         let right = w as f64 - 400. * fit;
-        let width = (right - 24.) / fit;
+        let margin=24f64.min(right*0.5);
+        let width = (right - margin) / fit;
         let cols = ((width / 138.) as usize).max(1);
         let rows = (((h as f64 / fit - 166.) / 110.) as usize).max(1);
-        let settings_fit = ((right - 24.) / 960.).min((h as f64 - 32.) / 620.).min(1.);
+        let settings_fit = ((right - margin) / 960.).min((h as f64 - 32f64.min(h as f64*0.5)) / 620.).min(1.);
         Self {
             bottom: h as f64 - 76. * fit,
-            history_height: (h as f64 / fit).ceil() as u32 - mywm::ui::PANEL_HEIGHT,
+            history_height: ((h as f64 / fit).ceil() as u32).saturating_sub(mywm::ui::PANEL_HEIGHT),
             settings_fit,
             settings_x: (right - 960. * settings_fit) / 2.,
             settings_y: 0.,
@@ -670,33 +672,66 @@ pub struct HistoryView {
     pub width: u32,
     pub height: u32,
     pub fit: f64,
+    pub raster: u32,
+}
+// Keep a single history source raster bounded even for an extremely narrow
+// portrait output. Regular 4K/8K aspect ratios retain their full viewport.
+const MAX_HISTORY_PIXELS: u64 = 16 * 1024 * 1024;
+fn bounded_history_height(width:u32,height:u32,fit:f64,output_raster:u32,raster:u32)->u32 {
+    // Fitted panels can be much smaller than their logical layout. Avoid
+    // a 64MiB allocation for a one-pixel-wide pathological output: allow
+    // up to 4x destination area for rounding/raster quality, with a modest
+    // 1Mi-pixel floor and a hard upper bound.
+    let physical=|n:u32| ((n as f64*fit*output_raster.max(1) as f64).ceil() as u64).max(1);
+    let budget=physical(width).saturating_mul(physical(height)).saturating_mul(4)
+        .clamp(1024*1024,MAX_HISTORY_PIXELS);
+    let pixels_per_row=u64::from(width.max(1)).saturating_mul(u64::from(raster.max(1)).saturating_pow(2)).max(1);
+    let rows=budget/pixels_per_row;
+    height.min(rows.min(u32::MAX as u64) as u32).max(1)
+}
+pub(crate) fn space_raster(space:&smithay::desktop::Space<smithay::desktop::Window>)->u32 {
+    space.outputs().next().map(|o|o.current_scale().fractional_scale().ceil() as u32).unwrap_or(1).max(1)
 }
 impl HistoryView {
-    pub fn new(w: i32, h: i32, expanded: bool) -> Self {
+    pub fn new(w: i32, h: i32, expanded: bool) -> Self { Self::new_scaled(w,h,expanded,1) }
+    pub fn new_scaled(w:i32,h:i32,expanded:bool,raster:u32)->Self {
+        let d=Drawer::new(w,h);
+        // The history/connection panels use fitted logical geometry. There
+        // is no benefit in rasterizing at full output scale when the panel
+        // is downscaled; retain enough samples for each actual pixel.
+        let effective=((raster.max(1) as f64*d.fit).ceil() as u32).max(1);
         if expanded {
-            let d = Drawer::new(w, h);
-            let fit = d.fit;
-            let width = (d.right / fit).floor().min(960.) as u32;
-            Self {
-                x: ((d.right - width as f64 * fit) / 2.).round(),
-                y: 0.,
-                width,
-                height: (h as f64 / fit).floor() as u32,
-                fit,
-            }
+            let fit=d.fit;
+            let width=(d.right/fit).floor().min(960.).max(1.) as u32;
+            Self{x:((d.right-width as f64*fit)/2.).round(),y:0.,width,
+                height:bounded_history_height(width,(h.max(1) as f64/fit).floor() as u32,fit,raster,effective),fit,raster:effective}
         } else {
-            let d = Drawer::new(w, h);
-            Self {
-                x: d.right,
-                y: (mywm::ui::PANEL_HEIGHT + mywm::ui::CLIP_HEIGHT) as f64 * d.fit,
-                width: 400,
-                height: d.history_height.saturating_sub(mywm::ui::CLIP_HEIGHT),
-                fit: d.fit,
-            }
+            Self{x:d.right,y:(mywm::ui::PANEL_HEIGHT+mywm::ui::CLIP_HEIGHT) as f64*d.fit,width:400,
+                height:bounded_history_height(400,d.history_height.saturating_sub(mywm::ui::CLIP_HEIGHT),d.fit,raster,effective),fit:d.fit,raster:effective}
         }
     }
 }
 
+#[test]
+fn extreme_drawer_and_history_geometry_are_positive_bounded_and_finite() {
+    for (w,h) in [(0,0),(1,1),(1,16384),(16384,1),(16,16),(16,8192),(8192,16),(7680,4320),(4320,7680),(16384,16384)] {
+        let d=Drawer::new(w,h);
+        assert!(d.fit.is_finite()&&d.fit>0.&&d.settings_fit.is_finite()&&d.settings_fit>0.,"{w}x{h}");
+        assert!(d.settings_x>=0.&&d.cols>0&&d.rows>0&&d.pitch.is_finite(),"{w}x{h}");
+        for raster in [1,2,3,4] {for expanded in [false,true] {
+            let v=HistoryView::new_scaled(w,h,expanded,raster);
+            let pixels=u64::from(v.width)*u64::from(v.height)*u64::from(v.raster).pow(2);
+            assert!(v.width>0&&v.height>0&&v.raster>0&&v.raster<=raster&&pixels<=MAX_HISTORY_PIXELS,"{w}x{h} {raster} {expanded}: {pixels}");
+            assert!(v.fit.is_finite()&&v.fit>0.&&v.x.is_finite()&&v.y.is_finite());
+            // The same scaled geometry serves painting and hit testing.
+            assert!(v.height as f64*v.fit<=h.max(1) as f64+1.);
+        }}
+    }
+    // A normal 8K landscape at scale 1 keeps the full original history.
+    let v=HistoryView::new_scaled(7680,4320,true,1);assert_eq!(v.height,4320);
+    let thin=HistoryView::new_scaled(1,16384,true,3);assert_eq!(thin.raster,1);
+    assert!(u64::from(thin.width)*u64::from(thin.height)<=1024*1024);
+}
 #[test]
 fn history_dialog_stays_left_of_controls() {
     for (w, h) in [(800, 600), (1366, 768), (1920, 1080), (3840, 2160)] {
