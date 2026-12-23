@@ -14,7 +14,8 @@ lock="$root/patches/smithay-session-lock-ownership.patch"
 clipboard="$root/patches/smithay-core-clipboard-epoch.patch"
 sampling="$root/patches/smithay-region-sampling.patch"
 idle="$root/patches/smithay-idle-imports.patch"
-key=$(sha256sum "$patch" "$accounting" "$popup" "$primary" "$lock" "$clipboard" "$sampling" "$idle" | cut -d' ' -f1 | sha256sum | cut -d' ' -f1)
+dpms="$root/patches/smithay-dpms-cleanup.patch"
+key=$(sha256sum "$patch" "$accounting" "$popup" "$primary" "$lock" "$clipboard" "$sampling" "$idle" "$dpms" | cut -d' ' -f1 | sha256sum | cut -d' ' -f1)
 mkdir -p "$work"
 if [ -f "$work/$crate/.mywm-patch" ] && [ "$(cat "$work/$crate/.mywm-patch")" = "$key" ]; then exit 0; fi
 valid() { [ -f "$1" ] && printf '%s  %s\n' "$sha" "$1" | sha256sum -c --status -; }
@@ -38,6 +39,7 @@ patch -d "$stage/$crate" --batch -p1 < "$lock"
 patch -d "$stage/$crate" --batch -p1 < "$clipboard"
 patch -d "$stage/$crate" --batch -p1 < "$sampling"
 patch -d "$stage/$crate" --batch -p1 < "$idle"
+patch -d "$stage/$crate" --batch -p1 < "$dpms"
 printf '%s\n' "$key" > "$stage/$crate/.mywm-patch"
 if [ -e "$work/$crate" ]; then mv "$work/$crate" "$work/$crate.old.$$"; fi
 mv "$stage/$crate" "$work/$crate"

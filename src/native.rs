@@ -26,6 +26,8 @@ use smithay::{
     utils::{DeviceFd, Transform},
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
+mod display_cleanup;
+use display_cleanup::DisplayCleanup;
 smithay::backend::renderer::element::render_elements! {
  NativeElement<='a,GlesRenderer>;
  LockBlur=&'a TextureShaderElement,
@@ -746,6 +748,7 @@ struct Native {
     direct: bool,
     frames: FrameSubmission,
     screen_off: bool,
+    display_cleanup: DisplayCleanup,
     active: bool,
     font: Option<fontdue::Font>,
 }
@@ -765,6 +768,31 @@ impl Native {
             self.allocation_recovery.defer(std::time::Instant::now());
         }
         result
+    }
+    fn drain_display_cleanup(&mut self, state: &mut MyWm) -> Result<(), Box<dyn std::error::Error>> {
+        use smithay::backend::renderer::Renderer;
+        let renderer = &mut self.renderer;
+        let result = self.display_cleanup.drain(|| -> Result<(), Box<dyn std::error::Error>> {
+            renderer.cleanup_texture_cache()?;
+            renderer.with_context(|gl| unsafe { gl.Flush() })?;
+            Ok(())
+        });
+        match result {
+            Ok(true) => {
+                state.stats.display_cleanup_runs += 1;
+                // The existing backoff deadline was already observed. An
+                // off display has no frame to complete the recovery, so
+                // leave no stale retry wake after this cleanup succeeds.
+                self.allocation_recovery.retry_after = None;
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(err) => {
+                state.stats.display_cleanup_failures += 1;
+                self.allocation_recovery.failure(std::time::Instant::now(), false);
+                Err(err)
+            }
+        }
     }
     fn draw_inner(&mut self, data: &mut CalloopData) -> Result<(), Box<dyn std::error::Error>> {
         crate::cursor::clear_deadline();
@@ -851,7 +879,12 @@ impl Native {
                 self.frost.clear();
                 self.lock_image = None;
                 self.lock_attempted = false;
+                // The KMS clear succeeded and old owned buffers were dropped.
+                // Their EGLImages/FBOs still need explicit renderer cleanup
+                // even when no further frame is ever presented.
+                self.display_cleanup.request();
             }
+            self.drain_display_cleanup(state)?;
             return Ok(());
         }
         if self.screen_off {
@@ -861,6 +894,9 @@ impl Native {
             self.last_desktop_valid = false;
             self.last_desktop.clear();
         }
+        // A wake/resume may arrive before a failed off-screen cleanup retry.
+        // Only touch GL after the active, flip and backoff guards above.
+        self.drain_display_cleanup(state)?;
         let cast_size = self.output.current_mode().unwrap().size;
         if state.locked || self.font.is_none() || state.selecting && !state.share.active() {
             state.share.stop();
@@ -1541,6 +1577,7 @@ pub fn init(
         direct: false,
         frames: FrameSubmission::default(),
         screen_off: false,
+        display_cleanup: DisplayCleanup::default(),
         active: true,
         font: mywm::ui::font(),
     }));

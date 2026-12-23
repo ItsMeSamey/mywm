@@ -53,6 +53,8 @@ pub struct Stats {
     pub hidden_gbm_reclaimed_bytes: u64,
     pub activation_expired: u64,
     pub activation_expiry_wakes: u64,
+    pub display_cleanup_runs: u64,
+    pub display_cleanup_failures: u64,
     pub allocation_failures: u64,
     pub allocation_retry_skips: u64,
     pub allocation_fallbacks: u64,
@@ -112,6 +114,8 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
     out["activation_expiry_armed"] = json!(s.activation_expiry.is_some());
     out["activation_expired"] = json!(a.activation_expired);
     out["activation_expiry_wakes"] = json!(a.activation_expiry_wakes);
+    out["display_cleanup_runs"] = json!(a.display_cleanup_runs);
+    out["display_cleanup_failures"] = json!(a.display_cleanup_failures);
     out["presented"] = json!(a.presented);
     out["validation_import_evictions"] = json!(a.validation_import_evictions);
     out["validation_pending_imports"] = json!(a.validation_pending_imports);

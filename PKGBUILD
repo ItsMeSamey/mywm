@@ -36,6 +36,8 @@ check() {
   tests/run-lock-owner-policy.sh
   rustc --edition=2021 --test .tmp/smithay-0.7.0/src/wayland/selection/offer_source_retention.rs -o "$policy_dir/offer_source_retention"
   "$policy_dir/offer_source_retention"
+  rustc --edition=2021 --test .tmp/smithay-0.7.0/src/backend/drm/compositor/clear_lifecycle.rs -o "$policy_dir/clear_lifecycle"
+  "$policy_dir/clear_lifecycle"
 }
 package() {
   cd "$startdir"

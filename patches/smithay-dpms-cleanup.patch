@@ -1,0 +1,63 @@
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -185,0 +186 @@
++mod clear_lifecycle;
+@@ -4075,11 +4076,16 @@
+-        self.surface.clear()?;
+-
+-        self.current_frame
+-            .planes
+-            .iter_mut()
+-            .for_each(|(_, state)| *state = Default::default());
+-        self.pending_frame = None;
+-        self.queued_frame = None;
+-        self.next_frame = None;
+-
+-        Ok(())
++        // The atomic clear is a synchronous modeset. Do not discard any
++        // framebuffer owners if it fails or the device is inactive.
++        clear_lifecycle::after_clear(self.surface.clear(), || {
++            self.current_frame
++                .planes
++                .iter_mut()
++                .for_each(|(_, state)| *state = Default::default());
++            self.pending_frame = None;
++            self.queued_frame = None;
++            self.next_frame = None;
++            // Framebuffer caches can retain kernel FB/GEM references even
++            // with no active plane and a client that keeps its wl_buffer.
++            // They are cold after DPMS off; rebuild on the first real frame.
++            self.element_states.clear();
++            self.previous_element_states.clear();
++        })
+--- /dev/null
++++ b/src/backend/drm/compositor/clear_lifecycle.rs
+@@ -0,0 +1,28 @@
++//! Resource retirement must follow a successful KMS clear, never a failed
++//! modeset or an inactive VT. The caller owns independent scanout/capture
++//! references; dropping a cache must not invalidate another owner.
++pub(super) fn after_clear<E>(result: Result<(), E>, discard: impl FnOnce()) -> Result<(), E> {
++    result?;
++    discard();
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::Arc;
++    #[test]
++    fn failed_clear_retains_frames_and_caches_success_releases_only_our_references() {
++        let old=Arc::new(7u8);let active=Arc::new(9u8);
++        let old_weak=Arc::downgrade(&old);let active_weak=Arc::downgrade(&active);
++        let mut frame=Some(active.clone());let mut current=vec![old,active.clone()];
++        let mut previous=vec![active.clone()];let external_capture=active;
++        let mut discard=||{frame.take();current.clear();previous.clear();};
++        assert_eq!(after_clear(Err("inactive VT"), &mut discard),Err("inactive VT"));
++        assert!(old_weak.upgrade().is_some());assert_eq!(Arc::strong_count(&external_capture),4);
++        after_clear(Ok::<_,&str>(()), discard).unwrap();
++        assert!(frame.is_none()&&current.is_empty()&&previous.is_empty());
++        assert!(old_weak.upgrade().is_none());assert_eq!(Arc::strong_count(&external_capture),1);
++        drop(external_capture);assert!(active_weak.upgrade().is_none());
++    }
++}
