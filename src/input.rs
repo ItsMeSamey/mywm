@@ -2440,11 +2440,29 @@ impl MyWm {
             };
             (id, right)
         };
-        if let Some(service) = &self.notices {
+        if let Some(service) = self.notices.clone() {
             if dismiss {
                 let _ = service.dismiss(id);
             } else {
-                service.activate(id);
+                service.activate(id, || {
+                    // A notification click is explicit activation intent. Close the drawer
+                    // before the recipient can submit this one-use capability.
+                    if self.settings_menu.is_some() { self.revert_display(); }
+                    self.panel_drag = None;
+                    self.menu = None;
+                    self.quick_panel = None;
+                    self.mode_list = None;
+                    self.settings_menu = None;
+                    self.wireless_menu = None;
+                    self.clipboard_menu = None;
+                    self.notice_history = false;
+                    self.timer_menu = None;
+                    self.logout_confirm = false;
+                    self.dialog_query.clear();
+                    self.history_expanded = false;
+                    self.history_motion = None;
+                    self.notification_activation_token()
+                });
             }
         }
         true

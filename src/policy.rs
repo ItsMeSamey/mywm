@@ -30,6 +30,9 @@ impl Theme {
 pub struct Notice {
     #[serde(skip)]
     pub default_action: bool,
+    // Unique DBus sender is a live-session capability, never persisted.
+    #[serde(skip)]
+    pub owner: Option<std::sync::Arc<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<std::time::SystemTime>,
     #[serde(default)]
@@ -53,6 +56,7 @@ impl Notifications {
         self.next = self.next.checked_add(1).expect("notification ID exhausted");
         self.active.push(Notice {
             default_action: false,
+            owner: None,
             expires: None,
             app: String::new(),
             image: None,
@@ -90,7 +94,10 @@ impl Notifications {
         let Some(index) = self.active.iter().position(|n| n.id == id) else {
             return false;
         };
-        self.history.push(self.active.remove(index));
+        let mut notice = self.active.remove(index);
+        notice.owner = None;
+        notice.default_action = false;
+        self.history.push(notice);
         true
     }
 }
@@ -294,6 +301,7 @@ mod retention_tests {
         n.active = (0..HISTORY_COUNT + 1)
             .map(|i| Notice {
                 default_action: false,
+                owner: None,
                 expires: None,
                 app: String::new(),
                 image: None,

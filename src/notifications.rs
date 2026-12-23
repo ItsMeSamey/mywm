@@ -169,70 +169,60 @@ impl NotificationService {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
     pub fn dismiss(&self, id: u64) -> std::io::Result<bool> {
-        self.finish(id, false, 2)
+        self.finish(id, false, 2, None, || None)
     }
-    pub fn activate(&self, id: u64) {
-        let _ = self.finish(id, true, 2);
+    /// Only a live, explicitly clicked default action can obtain an activation capability.
+    /// The compositor callback runs after the service state lock has been released.
+    pub fn activate(&self, id: u64, activation: impl FnOnce() -> Option<String>) {
+        let _ = self.finish(id, true, 2, None, activation);
     }
-    fn signal(&self, id: u64, action: bool, reason: u32) {
-        let Some(bus) = self.bus.get().and_then(|b| b.upgrade()) else {
+    fn signal(&self, id: u64, owner: Option<Arc<str>>, action: bool, token: Option<String>, reason: u32) {
+        let (Some(bus), Some(owner)) = (self.bus.get().and_then(|b| b.upgrade()), owner) else {
             return;
         };
         std::thread::spawn(move || {
             let path = "/org/freedesktop/Notifications";
             let iface = "org.freedesktop.Notifications";
+            // Activation tokens are one-use transferable capabilities. Never broadcast them.
+            // Preserve ordering on the same connection: token, action, then close.
+            let destination = Some(owner.as_ref());
             if action {
-                let _ = bus.emit_signal(
-                    None::<&str>,
-                    path,
-                    iface,
-                    "ActionInvoked",
-                    &(id as u32, "default"),
-                );
+                if let Some(token) = token {
+                    let _ = bus.emit_signal(destination, path, iface, "ActivationToken", &(id as u32, token.as_str()));
+                }
+                let _ = bus.emit_signal(destination, path, iface, "ActionInvoked", &(id as u32, "default"));
             }
-            let _ = bus.emit_signal(
-                None::<&str>,
-                path,
-                iface,
-                "NotificationClosed",
-                &(id as u32, reason),
-            );
+            let _ = bus.emit_signal(destination, path, iface, "NotificationClosed", &(id as u32, reason));
         });
     }
-    fn finish(&self, id: u64, activate: bool, reason: u32) -> std::io::Result<bool> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| std::io::Error::other("history unavailable"))?;
-        let mut next = state.clone();
-        let action = activate && next.active.iter().any(|n| n.id == id && n.default_action);
-        if !next.dismiss(id) {
-            return Ok(false);
-        }
-        self.revision
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.writer.submit(&next);
-        *state = next;
+    fn finish(&self, id: u64, activate: bool, reason: u32, caller: Option<&str>,
+              activation: impl FnOnce() -> Option<String>) -> std::io::Result<bool> {
+        let mut state = self.state.lock().map_err(|_| std::io::Error::other("history unavailable"))?;
+        let Some(notice) = state.active.iter().find(|n| n.id == id) else { return Ok(false) };
+        let owner = notice.owner.clone();
+        if caller.is_some_and(|sender| owner.as_deref() != Some(sender)) { return Ok(false) }
+        let action = activate && notice.default_action && owner.is_some();
+        if !state.dismiss(id) { return Ok(false) }
+        self.revision.fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.writer.submit(&state);
         drop(state);
         self.changed(true);
-        self.signal(id, action, reason);
+        let token = if action { activation() } else { None };
+        self.signal(id, owner, action, token, reason);
         Ok(true)
     }
     fn expire(&self, now: std::time::SystemTime) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let ids: Vec<_> = state
-            .active
-            .iter()
+        let ids: Vec<_> = state.active.iter()
             .filter(|n| n.expires.is_some_and(|t| t <= now))
-            .map(|n| n.id)
+            .map(|n| (n.id, n.owner.clone()))
             .collect();
         if !ids.is_empty() {
-            for id in ids {
+            for (id, owner) in ids {
                 state.dismiss(id);
-                self.signal(id, false, 1);
+                self.signal(id, owner, false, None, 1);
             }
-            self.revision
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.revision.fetch_add(1, std::sync::atomic::Ordering::Release);
             self.writer.submit(&state);
             drop(state);
             self.changed(false);
@@ -287,18 +277,10 @@ impl NotificationService {
         let _ = bus.set(Arc::downgrade(&connection));
         Ok(connection)
     }
-}
-#[zbus::interface(name = "org.freedesktop.Notifications")]
-impl NotificationService {
-    fn get_capabilities(&self) -> Vec<&str> {
-        vec!["actions", "body", "persistence", "icon-static"]
-    }
-    fn get_server_information(&self) -> (&str, &str, &str, &str) {
-        ("mywm", "mywm", env!("CARGO_PKG_VERSION"), "1.2")
-    }
     #[allow(clippy::too_many_arguments)]
-    fn notify(
+    fn notify_owned(
         &self,
+        owner: Arc<str>,
         app_name: String,
         replaces_id: u32,
         app_icon: String,
@@ -334,8 +316,9 @@ impl NotificationService {
         let id = if let Some(n) = next
             .active
             .iter_mut()
-            .find(|n| n.id == u64::from(replaces_id) && n.app == app)
+            .find(|n| n.id == u64::from(replaces_id) && n.owner.as_deref() == Some(owner.as_ref()))
         {
+            n.app = app;
             n.image = image;
             n.title = summary;
             n.body = body;
@@ -350,6 +333,7 @@ impl NotificationService {
             id
         };
         if let Some(n) = next.active.iter_mut().find(|n| n.id == u64::from(id)) {
+            n.owner = Some(owner);
             n.default_action = actions.chunks_exact(2).any(|pair| pair[0] == "default");
             // The default lifetime is until dismissal. Only explicit deadlines expire.
             n.expires = (expire_timeout > 0).then(|| {
@@ -366,9 +350,44 @@ impl NotificationService {
         self.changed(true);
         Ok(id)
     }
-    fn close_notification(&self, id: u32) {
-        let _ = self.finish(id.into(), false, 3);
+
+}
+#[zbus::interface(name = "org.freedesktop.Notifications")]
+impl NotificationService {
+    fn get_capabilities(&self) -> Vec<&str> {
+        vec!["actions", "body", "persistence", "icon-static"]
     }
+    fn get_server_information(&self) -> (&str, &str, &str, &str) {
+        ("mywm", "mywm", env!("CARGO_PKG_VERSION"), "1.2")
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn notify(
+        &self,
+        app_name: String,
+        replaces_id: u32,
+        app_icon: String,
+        summary: String,
+        body: String,
+        actions: Vec<String>,
+        hints: std::collections::HashMap<String, OwnedValue>,
+        expire_timeout: i32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> fdo::Result<u32> {
+        let owner = header.sender().ok_or_else(|| fdo::Error::AccessDenied("Missing notification sender".into()))?;
+        self.notify_owned(Arc::from(owner.as_str()), app_name, replaces_id, app_icon, summary, body, actions, hints, expire_timeout)
+    }
+    fn close_notification(&self, id: u32, #[zbus(header)] header: zbus::message::Header<'_>) {
+        if let Some(owner) = header.sender() {
+            let _ = self.finish(id.into(), false, 3, Some(owner.as_str()), || None);
+        }
+    }
+    #[zbus(signal)]
+    async fn activation_token(emitter: &zbus::object_server::SignalEmitter<'_>, id: u32, token: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    async fn action_invoked(emitter: &zbus::object_server::SignalEmitter<'_>, id: u32, action_key: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    async fn notification_closed(emitter: &zbus::object_server::SignalEmitter<'_>, id: u32, reason: u32) -> zbus::Result<()>;
+
 }
 
 #[test]
@@ -385,7 +404,7 @@ fn expiry_worker_parks_reschedules_and_wakes_after_publication(){
     assert_eq!(rx.recv().unwrap(),0);
     let worker=service.start_expiry_worker().unwrap();
     assert_eq!(service.next_expiry_wait(SystemTime::now()),None);
-    let post=|timeout:i32|service.notify("Test".into(),0,String::new(),"T".into(),"B".into(),vec![],Default::default(),timeout).unwrap();
+    let post=|timeout:i32|service.notify_owned(Arc::from(":1.42"),"Test".into(),0,String::new(),"T".into(),"B".into(),vec![],Default::default(),timeout).unwrap();
     let persistent=post(0);
     assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(),1);
     assert_eq!(service.next_expiry_wait(SystemTime::now()),None);
@@ -414,7 +433,7 @@ fn lock_senders_exclude_contents_and_closed_notifications() {
     let service = NotificationService::new(path.clone()).unwrap();
     let post = |id| {
         service
-            .notify(
+            .notify_owned(Arc::from(":1.42"),
                 "Mail".into(),
                 id,
                 String::new(),
@@ -432,7 +451,7 @@ fn lock_senders_exclude_contents_and_closed_notifications() {
     drop(service);
     let service = NotificationService::new(path).unwrap();
     assert_eq!(service.senders(), ["Mail"]);
-    service.close_notification(id);
+    assert!(service.dismiss(id.into()).unwrap());
     assert!(service.senders().is_empty());
 }
 
@@ -516,7 +535,7 @@ fn timed_notice_moves_to_history() {
     let dir = tempfile::tempdir().unwrap();
     let n = NotificationService::new(dir.path().join("n")).unwrap();
     for timeout in [100, 0] {
-        n.notify(
+        n.notify_owned(Arc::from(":1.42"),
             "Demo".into(),
             0,
             String::new(),
@@ -540,7 +559,7 @@ fn restart_preserves_active_and_dismissed_notices() {
     let service = NotificationService::new(path.clone()).unwrap();
     let post = |timeout| {
         service
-            .notify(
+            .notify_owned(Arc::from(":1.42"),
                 "Test".into(),
                 0,
                 String::new(),
@@ -571,7 +590,7 @@ fn replacing_a_notification_replaces_its_action() {
     let service = NotificationService::new(dir.path().join("history")).unwrap();
     let post = |id, actions| {
         service
-            .notify(
+            .notify_owned(Arc::from(":1.42"),
                 "Player".into(),
                 id,
                 String::new(),
@@ -587,7 +606,92 @@ fn replacing_a_notification_replaces_its_action() {
     assert!(service.snapshot().active[0].default_action);
     assert_eq!(post(id, vec!["delete".into(), "Delete".into()]), id);
     assert!(!service.snapshot().active[0].default_action);
-    service.activate(id.into());
+    service.activate(id.into(), || panic!("no default action"));
     assert_eq!(service.active_count(), 0);
     assert_eq!(service.snapshot().history.len(), 1);
+}
+
+#[test]
+fn notice_owner_is_live_and_action_consumed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notices");
+    let service = NotificationService::new(path.clone()).unwrap();
+    let owner = |sender:&str, id, title:&str| service.notify_owned(
+        Arc::from(sender), "App".into(), id, "".into(), title.into(), "body".into(),
+        vec!["default".into(), "Open".into()], Default::default(), 0
+    ).unwrap();
+    let original = owner(":1.42", 0, "first");
+    assert_eq!(owner(":1.42", original, "replace"), original);
+    let other = owner(":1.43", original, "spoof");
+    assert_ne!(other, original);
+    assert!(!service.finish(original.into(), false, 3, Some(":1.43"), || None).unwrap());
+    assert_eq!(service.snapshot().active[0].title, "replace");
+    let mut minted=0;
+    service.activate(original.into(), || { minted+=1; Some("token".into()) });
+    service.activate(original.into(), || { minted+=1; Some("token".into()) });
+    assert_eq!(minted,1);
+    assert!(service.snapshot().history[0].owner.is_none());
+    assert!(!service.snapshot().history[0].default_action);
+    let encoded=serde_json::to_string(&service.snapshot()).unwrap();
+    assert!(!encoded.contains(":1.43"));
+    let restored:Notifications=serde_json::from_str(&encoded).unwrap();
+    assert!(restored.active[0].owner.is_none());
+    assert!(!restored.active[0].default_action);
+    drop(service);
+    let restored_service=NotificationService::new(path).unwrap();
+    restored_service.activate(other.into(), || panic!("persisted row cannot mint"));
+}
+
+// Run only in a disposable dbus-run-session, never against the desktop bus.
+// timeout 30s dbus-run-session -- env MYWM_TEST_PRIVATE_DBUS=1 cargo test --lib
+//     notifications::notification_activation_private_dbus -- --ignored --exact
+#[test]
+#[ignore = "requires a private dbus-run-session"]
+fn notification_activation_private_dbus() {
+    assert_eq!(std::env::var("MYWM_TEST_PRIVATE_DBUS").as_deref(),Ok("1"));
+    let dir=tempfile::tempdir().unwrap();
+    let service=NotificationService::new(dir.path().join("notices")).unwrap();
+    let _daemon=service.clone().serve().unwrap();
+    let a=Connection::session().unwrap();
+    let b=Connection::session().unwrap();
+    let rule=zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.Notifications").unwrap().build();
+    let mut asig=zbus::blocking::MessageIterator::for_match_rule(rule.clone(),&a,Some(8)).unwrap();
+    let mut bsig=zbus::blocking::MessageIterator::for_match_rule(rule,&b,Some(8)).unwrap();
+    let proxy=|c:&Connection| zbus::blocking::Proxy::new_owned(c.clone(),
+        "org.freedesktop.Notifications","/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications").unwrap();
+    let post=|p:&zbus::blocking::Proxy<'_>, replace, title:&str|->u32 {
+        p.call("Notify",&("Same App",replace,"",title,"actual body",vec!["default","Open"],
+            std::collections::HashMap::<String,OwnedValue>::new(),0i32)).unwrap()
+    };
+    let pa=proxy(&a); let pb=proxy(&b);
+    let first=post(&pa,0,"Actual title");
+    assert_eq!(post(&pa,first,"Same sender replacement"),first);
+    let second=post(&pb,first,"Other sender");
+    assert_ne!(first,second);
+    let _:()=pb.call("CloseNotification",&(first,)).unwrap();
+    assert_eq!(service.active_count(),2);
+    assert_eq!(service.snapshot().active[0].body,"actual body");
+    service.activate(first.into(),||Some("first-capability".into()));
+    let verify=|iter:&mut zbus::blocking::MessageIterator, connection:&Connection, id:u32, token:&str| {
+        for name in ["ActivationToken","ActionInvoked","NotificationClosed"] {
+            let msg=iter.next().unwrap().unwrap();
+            let header=msg.header();
+            assert_eq!(header.member().unwrap().as_str(),name);
+            assert_eq!(header.destination().unwrap().as_str(),connection.unique_name().unwrap().as_str());
+            if name=="NotificationClosed" {
+                assert_eq!(msg.body().deserialize::<(u32,u32)>().unwrap(),(id,2));
+            } else {
+                let (received,value)=msg.body().deserialize::<(u32,String)>().unwrap();
+                assert_eq!(received,id);
+                assert_eq!(value,if name=="ActivationToken" {token} else {"default"});
+            }
+        }
+    };
+    verify(&mut asig,&a,first,"first-capability");
+    service.activate(second.into(),||Some("second-capability".into()));
+    // If the first capability leaked via broadcast, B's first message is wrong.
+    verify(&mut bsig,&b,second,"second-capability");
+    assert_eq!(service.active_count(),0);
 }

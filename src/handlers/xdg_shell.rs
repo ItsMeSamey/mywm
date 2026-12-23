@@ -780,6 +780,19 @@ impl MyWm {
         }).ok();
         self.activation_expiry.is_some()
     }
+    /// Trusted user click in the compositor; recipient gets the capability only
+    /// on its unique DBus connection. Normal client tokens retain their focus checks.
+    pub(crate) fn notification_activation_token(&mut self) -> Option<String> {
+        let now = std::time::Instant::now();
+        self.prune_activation_tokens(now);
+        if self.locked || self.selecting || crate::render::drawer_open(self)
+            || self.activation.tokens().count() >= MAX_ACTIVATION_TOKENS
+            || !self.arm_activation_expiry(activation_expires(now)) {
+            return None;
+        }
+        let data = XdgActivationTokenData { timestamp: now, ..Default::default() };
+        Some(self.activation.create_external_token(data).0.as_str().to_owned())
+    }
     fn cancel_activation_expiry(&mut self) {
         if let Some(token) = self.activation_expiry.take() { self.loop_handle.remove(token); }
     }
