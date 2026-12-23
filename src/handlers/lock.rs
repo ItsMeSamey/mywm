@@ -26,6 +26,16 @@ impl<T:PartialEq> LockOwner<T>{
     fn clear(&mut self){self.0=None;}
 }
 
+/// A dead owner never unlocks. Retire only the matching resource and route
+/// the still-locked session to internal authentication, with no client image.
+fn recover_owner<T:PartialEq>(owner:&mut LockOwner<T>,request:&T,locked:bool,
+                              internal:&mut bool,allow_snapshot:&mut bool)->bool{
+    if !owner.retire(request) || !locked || *internal {return false}
+    *internal=true;
+    *allow_snapshot=false;
+    true
+}
+
 #[test]
 fn lock_owner_rejects_second_and_retired_objects_even_on_same_client(){
     let mut owner=LockOwner::default();
@@ -42,6 +52,23 @@ fn lock_owner_rejects_second_and_retired_objects_even_on_same_client(){
     assert!(owner.claim((43,1)));
     assert!(!owner.retire(&(42,1)));
     assert!(owner.matches(&(43,1)));
+}
+
+#[test]
+fn accepted_owner_disconnect_stays_locked_without_client_snapshot(){
+    let mut owner=LockOwner::default();
+    assert!(owner.claim(7));
+    let locked=true;
+    let mut internal=false;
+    let mut snapshot=true;
+    assert!(!recover_owner(&mut owner,&8,locked,&mut internal,&mut snapshot));
+    assert!(!internal && snapshot && locked);
+    assert!(recover_owner(&mut owner,&7,locked,&mut internal,&mut snapshot));
+    assert!(internal && !snapshot && locked);
+    assert!(!recover_owner(&mut owner,&7,locked,&mut internal,&mut snapshot));
+    // Ordinary authenticated unlock cleared the owner already.
+    owner.clear();
+    assert!(!recover_owner(&mut owner,&7,false,&mut internal,&mut snapshot));
 }
 
 impl SessionLockHandler for MyWm {
@@ -109,15 +136,13 @@ impl SessionLockHandler for MyWm {
         self.locked && !self.internal_lock && self.external_lock_owner.matches(lock)
     }
     fn lock_destroyed(&mut self, lock:&ExtSessionLockV1){
-        if !self.external_lock_owner.retire(lock){return}
         // Disconnecting or destroying the accepted lock object is *not*
         // authentication. Keep the locked state; transition to the existing
         // PAM-backed recovery UI without taking another client snapshot.
-        if !self.locked || self.internal_lock{return}
+        if !recover_owner(&mut self.external_lock_owner,lock,self.locked,
+            &mut self.internal_lock,&mut self.lock_allow_snapshot){return}
         self.lock_confirmation=None;
         self.lock_surface=None;
-        self.internal_lock=true;
-        self.lock_allow_snapshot=false;
         self.lock_pointer=self.seat.get_pointer().unwrap().current_location();
         self.auth_pending=false;
         self.auth_failed=false;
