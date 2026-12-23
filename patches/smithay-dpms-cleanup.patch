@@ -36,7 +36,7 @@
 +//! Resource retirement must follow a successful KMS clear, never a failed
 +//! modeset or an inactive VT. The caller owns independent scanout/capture
 +//! references; dropping a cache must not invalidate another owner.
-+pub(super) fn after_clear<E>(result: Result<(), E>, discard: impl FnOnce()) -> Result<(), E> {
++pub(crate) fn after_clear<E>(result: Result<(), E>, discard: impl FnOnce()) -> Result<(), E> {
 +    result?;
 +    discard();
 +    Ok(())
