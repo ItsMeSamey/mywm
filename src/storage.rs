@@ -295,6 +295,10 @@ impl BlobStore {
                 }
             }
         }}
+        // Externally removed or previously failed-to-unlink files need no
+        // dead weak bookkeeping. A later directory scan can still reap
+        // any orphan that remains, while live readers keep their lease.
+        self.entries.retain(|id,refs|keep.contains(id)||refs.iter().any(|w|w.strong_count()>0));
         Ok(())
     }
 }
@@ -548,6 +552,31 @@ mod cold_clipboard_tests {
         let d=c.history[0].disk().unwrap().0;assert!(d.meta.digest.is_some());
         let now=fs::metadata(p.join("2.blob")).unwrap();
         assert_eq!((m.ino(),m.mtime(),m.mtime_nsec()),(now.ino(),now.mtime(),now.mtime_nsec()));
+    }
+    #[test]
+    fn missing_or_unsafe_cold_reference_keeps_selection_and_fails_closed(){
+        use std::os::unix::fs::symlink;
+        let dir=tempfile::tempdir().unwrap();let p=dir.path();
+        fs::write(p.join("1.blob"),b"working").unwrap();
+        fs::write(p.join("payload"),b"not a clipboard blob").unwrap();
+        symlink(p.join("payload"),p.join("2.blob")).unwrap();
+        let mut images=Metadata::new();
+        images.insert(2,Meta{len:20,digest:None});
+        images.insert(3,Meta{len:crate::policy::HISTORY_BYTES+1,digest:None});
+        save(&p.join("index.json"),&ClipboardIndex::Snapshot{history:vec![(1,false),(2,true),(3,true)],current:Some((1,false)),images}).unwrap();
+        let (_,mut c)=BlobStore::open(p).unwrap();
+        assert!(c.select_history(1).is_err());assert!(c.select_history(2).is_err());
+        assert_eq!(c.current.as_ref().unwrap().0.as_slice(),b"working");assert_eq!(c.history.len(),3);
+    }
+    #[test]
+    fn superseded_cold_load_cannot_resurrect_removed_history(){
+        let dir=tempfile::tempdir().unwrap();let p=dir.path();
+        let (mut store,_)=BlobStore::open(p).unwrap();let mut c=Clipboard::default();
+        c.copy_typed(image(7,HOT_IMAGE_BYTES+1),true);c.copy(b"working".to_vec());
+        store.commit(p,&c).unwrap();let removed=c.history[1].clone();assert!(removed.hot().is_none());
+        let bytes=removed.load().unwrap();c.history.remove(1);c.images.remove(1);
+        assert!(c.select_loaded(&removed,bytes).is_err());assert_eq!(c.history.len(),1);
+        assert_eq!(c.current.as_ref().unwrap().0.as_slice(),b"working");
     }
     #[test]
     #[ignore="synthetic memory benchmark with owned durable 64MiB; run explicitly"]
