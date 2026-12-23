@@ -630,7 +630,7 @@ impl MyWm {
         // New timestamps are monotonic, so an existing earliest deadline
         // never needs to move earlier. The callback recomputes remaining TTLs.
         if self.activation_expiry.is_some() { return true; }
-        self.activation_expiry = self.loop_handle.insert_source(Timer::from_deadline(at), |_, _, data: &mut CalloopData| {
+        self.activation_expiry = self.loop_handle.insert_source(Timer::from_deadline(at), |_, _, data: &mut crate::CalloopData| {
             let now = std::time::Instant::now();
             let state = &mut data.state;
             // Source windows may close after launching an app. Retain the

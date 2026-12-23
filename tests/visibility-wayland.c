@@ -109,7 +109,7 @@ static void create(int i){
 static void request_tokens(struct window *v,unsigned count){
     // Owned, non-sensitive synthetic payload. Stay well below max Wayland
     // request size while ensuring stale token retention is observable.
-    char id[16385];memset(id,'x',sizeof(id)-1);id[sizeof(id)-1]=0;
+    char id[2049];memset(id,'x',sizeof(id)-1);id[sizeof(id)-1]=0;
     for(unsigned i=0;i<count;i++){
         unsigned before=token_done_count;
         struct xdg_activation_token_v1 *token=xdg_activation_v1_get_activation_token(activation);
@@ -117,7 +117,7 @@ static void request_tokens(struct window *v,unsigned count){
         xdg_activation_token_v1_set_surface(token,v->surface);
         xdg_activation_token_v1_set_app_id(token,id);
         xdg_activation_token_v1_commit(token);
-        sync_roundtrips();if(token_done_count!=before+1)abort();
+        sync_roundtrips();if(token_done_count!=before+1){fprintf(stderr,"token done mismatch %u %u\n",before,token_done_count);abort();}
     }
 }
 static void destroy_window(struct window *v){
