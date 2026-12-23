@@ -1,0 +1,89 @@
+// Disposable native protocol probe. Never launch against a user's display.
+#define _GNU_SOURCE
+#include <wayland-client.h>
+#include "ext-session-lock.h"
+#include <sys/mman.h>
+#include <unistd.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+static struct wl_display *display;
+static struct wl_compositor *compositor;
+static struct wl_output *output;
+static struct wl_shm *shm;
+static struct ext_session_lock_manager_v1 *manager;
+static struct ext_session_lock_v1 *lock;
+static struct ext_session_lock_surface_v1 *role;
+static struct wl_surface *surface;
+static int accepted,finished,configured;
+static void locked(void *p,struct ext_session_lock_v1 *l){accepted++;}
+static void done(void *p,struct ext_session_lock_v1 *l){finished++;}
+static const struct ext_session_lock_v1_listener lock_listener={.locked=locked,.finished=done};
+static void configure(void *p,struct ext_session_lock_surface_v1 *r,uint32_t serial,uint32_t w,uint32_t h){
+    if(!w||!h||w>4096||h>4096)abort();
+    ext_session_lock_surface_v1_ack_configure(r,serial);
+    size_t bytes=(size_t)w*h*4;
+    int fd=memfd_create("private-lock-fixture",MFD_CLOEXEC);
+    if(fd<0||ftruncate(fd,bytes))abort();
+    uint32_t *pixels=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+    if(pixels==MAP_FAILED)abort();
+    for(size_t i=0;i<bytes/4;i++)pixels[i]=0xff2d4a69;
+    struct wl_shm_pool *pool=wl_shm_create_pool(shm,fd,bytes);
+    struct wl_buffer *buffer=wl_shm_pool_create_buffer(pool,0,w,h,w*4,WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);munmap(pixels,bytes);close(fd);
+    wl_surface_attach(surface,buffer,0,0);wl_surface_damage(surface,0,0,w,h);wl_surface_commit(surface);
+    configured++;
+}
+static const struct ext_session_lock_surface_v1_listener surface_listener={.configure=configure};
+static void global(void *p,struct wl_registry *registry,uint32_t name,const char *iface,uint32_t version){
+    if(!strcmp(iface,"wl_compositor"))compositor=wl_registry_bind(registry,name,&wl_compositor_interface,version<4?version:4);
+    else if(!strcmp(iface,"wl_output")&&!output)output=wl_registry_bind(registry,name,&wl_output_interface,1);
+    else if(!strcmp(iface,"wl_shm"))shm=wl_registry_bind(registry,name,&wl_shm_interface,1);
+    else if(!strcmp(iface,"ext_session_lock_manager_v1"))manager=wl_registry_bind(registry,name,&ext_session_lock_manager_v1_interface,1);
+}
+static void removed(void *p,struct wl_registry *r,uint32_t n){}
+static const struct wl_registry_listener registry_listener={.global=global,.global_remove=removed};
+static int sync_display(void){return wl_display_roundtrip(display)>=0&&wl_display_roundtrip(display)>=0;}
+static void new_lock(void){
+    if(lock)abort();lock=ext_session_lock_manager_v1_lock(manager);
+    ext_session_lock_v1_add_listener(lock,&lock_listener,NULL);
+    accepted=finished=configured=0;
+}
+static void new_surface(void){
+    if(!lock||role)abort();
+    surface=wl_compositor_create_surface(compositor);
+    role=ext_session_lock_v1_get_lock_surface(lock,surface,output);
+    ext_session_lock_surface_v1_add_listener(role,&surface_listener,NULL);
+}
+int main(void){
+    if(!getenv("MYWM_PRIVATE_LOCK_FIXTURE"))return 2;
+    display=wl_display_connect(NULL);if(!display)return 3;
+    struct wl_registry *registry=wl_display_get_registry(display);
+    wl_registry_add_listener(registry,&registry_listener,NULL);
+    if(!sync_display()||!compositor||!manager||!output||!shm)return 4;
+    puts("READY");fflush(stdout);
+    char line[96];
+    while(1){
+        if(wl_display_dispatch_pending(display)<0||wl_display_flush(display)<0)return 5;
+        struct pollfd p[2]={{wl_display_get_fd(display),POLLIN,0},{STDIN_FILENO,POLLIN,0}};
+        if(poll(p,2,-1)<0)continue;
+        if(p[0].revents&POLLIN)if(wl_display_dispatch(display)<0)return 5;
+        if(p[1].revents&(POLLIN|POLLHUP)){
+            if(!fgets(line,sizeof(line),stdin))break;
+            line[strcspn(line,"\r\n")]=0;
+            if(!strcmp(line,"lock"))new_lock();
+            else if(!strcmp(line,"pipeline")){new_lock();new_surface();}
+            else if(!strcmp(line,"surface"))new_surface();
+            else if(!strcmp(line,"destroy_role")){if(!role)abort();ext_session_lock_surface_v1_destroy(role);role=NULL;}
+            else if(!strcmp(line,"unlock")){
+                if(!lock)abort();ext_session_lock_v1_unlock_and_destroy(lock);lock=NULL;
+            }else if(!strcmp(line,"exit"))break;
+            else if(strcmp(line,"status"))return 6;
+            if(!sync_display())return 5;
+            printf("DONE %s %d %d %d\n",line,accepted,finished,configured);fflush(stdout);
+        }
+    }
+    wl_display_disconnect(display);return 0;
+}
