@@ -21,7 +21,12 @@ type Reply = (u32, Options);
 type Path = OwnedObjectPath;
 type Answer = Option<(u32, i32, i32, u32)>;
 #[derive(Clone, Default)]
-pub struct Portal(Arc<Mutex<Option<Prompt>>>);
+pub struct Portal(Arc<Mutex<Option<Prompt>>>,Arc<std::sync::OnceLock<smithay::reexports::calloop::LoopSignal>>);
+impl Portal{
+    pub fn set_wakeup(&self,signal:smithay::reexports::calloop::LoopSignal){let _=self.1.set(signal);}
+    pub fn has_pending(&self)->bool{self.0.try_lock().map_or(true,|p|p.is_some())}
+    fn wake(&self){if let Some(signal)=self.1.get(){signal.wakeup();}}
+}
 struct Prompt {
     types: u32,
     app: String,
@@ -223,6 +228,7 @@ impl Portal {
                 });
             }
         }
+        self.wake(); // publish before waking the compositor; no lock held
         drop(answer);
         let result = rx.recv().await.ok().flatten();
         let _ = bus.object_server().remove::<Request, _>(handle).await;

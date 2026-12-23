@@ -139,7 +139,14 @@ impl NotificationService {
         self.revision.load(std::sync::atomic::Ordering::Acquire)
     }
     pub fn active_count(&self) -> usize {
-        self.state.try_lock().map_or(0, |s| s.active.len())
+        self.try_active_count().unwrap_or(0)
+    }
+    pub fn try_active_count(&self)->Option<usize>{
+        self.state.try_lock().ok().map(|s|s.active.len())
+    }
+    pub fn active_rows(&self,limit:usize)->(u64,Vec<(u64,String,String,Option<Arc<Vec<u8>>>)>){
+        let state=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        (self.revision(),state.active.iter().take(limit).map(|n|(n.id,n.title.clone(),n.body.clone(),n.image.clone())).collect())
     }
     pub fn visit_senders(&self,mut visit:impl FnMut(&str)){
         let Ok(state)=self.state.try_lock()else{return;};

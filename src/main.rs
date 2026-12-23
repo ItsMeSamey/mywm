@@ -251,7 +251,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     event_loop.run(None, &mut data, move |data| {
         data.state.stats.wakeups += 1;
-        ipc::publish(&mut data.state);
         if let Some(mut wake) = data.state.native_wakeup.take() {
             wake(data);
             data.state.native_wakeup = Some(wake);
@@ -259,6 +258,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("Wayland flush: {e}");
             }
         }
+        ipc::publish(&mut data.state);
         if let Some((seat, mime, fd)) = data.state.pending_clipboard.take() {
             let _ = smithay::wayland::selection::data_device::request_data_device_client_selection(
                 &seat, mime, fd,

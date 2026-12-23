@@ -722,11 +722,13 @@ impl MyWm {
                 }
             }
         });
+        let share=crate::cast::Share::default();
+        share.portal.set_wakeup(loop_signal.clone());
         Self {
             stats: Default::default(),
             forwarded_keys: Default::default(),
             type_pending: false,
-            share: Default::default(),
+            share,
             previous_workspace: 0,
             special_return_workspace: 0,
             config_writer,

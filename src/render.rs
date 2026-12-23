@@ -396,6 +396,8 @@ pub fn overlays(
     cursor: bool,
     tint: bool,
 ) -> Vec<MemoryRenderBufferRenderElement<GlesRenderer>> {
+    PREVIEW_WAKE.with(|wake|*wake.borrow_mut()=Some(state.loop_signal.clone()));
+    if state.locked||drawer_open(state)||state.notices.is_none(){ACTIVE_NOTICES.with(|c|c.borrow_mut().take());}
     if let Some(frame) = state.pending_frame.take() {
         if let Err(std::sync::mpsc::TrySendError::Full(frame)) = state.capture_jobs.try_send(frame)
         {
@@ -1111,27 +1113,12 @@ pub fn overlays(
             } else if drawer_open(state) {
                 vec![]
             } else {
-                service
-                    .visible(
-                        0,
-                        ((size.h - 8).max(0) / mywm::ui::NOTICE_STEP) as usize,
-                        false,
-                    )
-                    .1
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (id, title, body, _))| {
-                        let slot = service.image(id).and_then(|v| preview(&v));
-                        let img = slot.as_ref().and_then(|s| s.get()).and_then(|v| v.as_ref());
-                        (
-                            pixels(
-                                mywm::ui::notice(theme, &title, &body, font, raster, img),
-                                raster,
-                            ),
-                            (size.w - 328, 8 + i as i32 * mywm::ui::NOTICE_STEP),
-                        )
-                    })
-                    .collect()
+                active_notice_buffers(service,((size.h-8).max(0)/mywm::ui::NOTICE_STEP) as usize,raster,theme,font,|i,buffer|{
+                    if let Ok(element)=MemoryRenderBufferRenderElement::from_buffer(renderer,((size.w-328) as f64*scale,(8+i as i32*mywm::ui::NOTICE_STEP) as f64*scale),buffer,None,None,None,Kind::Unspecified){
+                        overlays.push(element);
+                    }
+                });
+                vec![]
             };
             for (buffer, (x, y)) in panels {
                 if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
@@ -1615,6 +1602,7 @@ pub fn lock_overlay(
     output: &Output,
     font: &Option<fontdue::Font>,
 ) -> Vec<MemoryRenderBufferRenderElement<GlesRenderer>> {
+    ACTIVE_NOTICES.with(|c|c.borrow_mut().take());
     let scale = output.current_scale().fractional_scale();
     let raster = scale.ceil() as u32;
     let g = state.space.output_geometry(output).unwrap();
@@ -1786,20 +1774,78 @@ fn clipboard_region(key:ClipboardRegionKey,draw:impl FnOnce()->tiny_skia::Pixmap
         |key|(CachedRegionKey::Clipboard(key),draw()))
 }
 
+// Cache visible popups by authoritative notification generation and raster.
+// Only newly ready image previews replace their card; cursor/other UI changes
+// reuse the existing cards and their imported textures.
+struct NoticeCard{
+    title:String,body:String,image:Option<std::sync::Arc<Vec<u8>>>,
+    ready:bool,buffer:MemoryRenderBuffer,
+}
+struct ActiveNotices{
+    key:(u64,usize,u32,mywm::policy::Theme),cards:Vec<NoticeCard>,
+}
+thread_local!{static ACTIVE_NOTICES:std::cell::RefCell<Option<ActiveNotices>>=const{std::cell::RefCell::new(None)};}
+pub fn active_notices_pending()->bool{ACTIVE_NOTICES.with(|c|c.borrow().as_ref().is_some_and(|c|c.cards.iter().any(|n|!n.ready)))}
+fn active_notice_buffers(service:&mywm::notifications::NotificationService,limit:usize,raster:u32,theme:mywm::policy::Theme,font:&fontdue::Font,mut visit:impl FnMut(usize,&MemoryRenderBuffer)){
+    ACTIVE_NOTICES.with(|cache|{
+        let mut cache=cache.borrow_mut();
+        let key=(service.revision(),limit,raster,theme);
+        if cache.as_ref().is_none_or(|c|c.key!=key){
+            let (revision,rows)=service.active_rows(limit);
+            let cards=rows.into_iter().map(|(_,title,body,image)|{
+                let slot=image.as_ref().and_then(preview);
+                let img=slot.as_ref().and_then(|s|s.get()).and_then(|v|v.as_ref());
+                let buffer=pixels(mywm::ui::notice(theme,&title,&body,font,raster,img),raster);
+                NoticeCard{title,body,ready:image.is_none()||slot.is_some(),image,buffer}
+            }).collect();
+            *cache=Some(ActiveNotices{key:(revision,limit,raster,theme),cards});
+        }
+        if let Some(c)=cache.as_mut(){
+            for (i,card) in c.cards.iter_mut().enumerate(){
+                if !card.ready{
+                    if let Some(slot)=card.image.as_ref().and_then(preview){
+                        card.ready=true;
+                        if let Some(Some(img))=slot.get(){
+                            card.buffer=pixels(mywm::ui::notice(theme,&card.title,&card.body,font,raster,Some(img)),raster);
+                        }
+                    }
+                }
+                visit(i,&card.buffer);
+            }
+        }
+    });
+}
+#[test]
+fn active_notice_cache_hit_has_no_allocation(){
+    let dir=tempfile::tempdir().unwrap();
+    let service=mywm::notifications::NotificationService::new(dir.path().join("notices")).unwrap();
+    service.post("Title","Body").unwrap();
+    let font=mywm::ui::font().expect("font");
+    let mut count=0;
+    active_notice_buffers(&service,4,1,mywm::policy::Theme::Dark,&font,|_,_|count+=1);
+    assert_eq!(count,1);
+    let hit=cache_tests::count_allocations(||for _ in 0..100{
+        active_notice_buffers(&service,4,1,mywm::policy::Theme::Dark,&font,|_,buffer|{std::hint::black_box(buffer);});
+    });
+    assert_eq!(hit,[0,0,0]);
+    ACTIVE_NOTICES.with(|c|c.borrow_mut().take());
+}
+
 // Weak references let clipboard eviction release the original PNG immediately.
 type Preview = std::sync::Arc<std::sync::OnceLock<Option<tiny_skia::Pixmap>>>;
 type ImageRef = std::sync::Weak<Vec<u8>>;
 struct Previews {
-    jobs: std::sync::mpsc::SyncSender<(ImageRef, Preview)>,
+    jobs: std::sync::mpsc::SyncSender<(ImageRef, Preview, Option<smithay::reexports::calloop::LoopSignal>)>,
     entries: std::collections::VecDeque<(ImageRef, Preview)>,
 }
 impl Default for Previews {
     fn default() -> Self {
-        let (jobs, rx) = std::sync::mpsc::sync_channel::<(ImageRef, Preview)>(32);
+        let (jobs, rx) = std::sync::mpsc::sync_channel::<(ImageRef, Preview, Option<smithay::reexports::calloop::LoopSignal>)>(32);
         std::thread::spawn(move || {
-            while let Ok((bytes, slot)) = rx.recv() {
+            while let Ok((bytes, slot, wake)) = rx.recv() {
                 if let Some(bytes) = bytes.upgrade() {
                     let _ = slot.set(mywm::ui::thumbnail(&bytes, 96));
+                    if let Some(wake)=wake{wake.wakeup();}
                 }
             }
         });
@@ -1810,6 +1856,7 @@ impl Default for Previews {
     }
 }
 thread_local! {static PREVIEWS:std::cell::RefCell<Previews>=Default::default();}
+thread_local! {static PREVIEW_WAKE:std::cell::RefCell<Option<smithay::reexports::calloop::LoopSignal>>=const{std::cell::RefCell::new(None)};}
 fn preview(bytes: &std::sync::Arc<Vec<u8>>) -> Option<Preview> {
     PREVIEWS.with(|cache| {
         let mut c = cache.borrow_mut();
@@ -1821,7 +1868,7 @@ fn preview(bytes: &std::sync::Arc<Vec<u8>>) -> Option<Preview> {
             return ready;
         }
         let slot = Preview::default();
-        if c.jobs.try_send((weak.clone(), slot.clone())).is_ok() {
+        if c.jobs.try_send((weak.clone(), slot.clone(),PREVIEW_WAKE.with(|w|w.borrow().clone()))).is_ok() {
             c.entries.push_front((weak, slot));
             c.entries.truncate(64);
         }

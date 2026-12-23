@@ -1616,9 +1616,11 @@ pub fn init(
     // while the idle housekeeping timer is still armed for 500ms.
     let armed=Rc::new(Cell::new((initial,false)));
     let fired=armed.clone();
-    let mut housekeeping=Instant::now();
+    let housekeeping=Rc::new(Cell::new(Instant::now()));
+    let callback_house=housekeeping.clone();
     let timer=Dispatcher::new(Timer::from_deadline(initial),move |_,_,data:&mut CalloopData|{
-        maintain_native(data,&mut housekeeping);
+        let mut last=callback_house.get();
+        maintain_native(data,&mut last);callback_house.set(last);
         let next=Instant::now()+legacy_native_delay(&data.state);
         fired.set((next,true));
         TimeoutAction::ToInstant(next)
@@ -1628,10 +1630,11 @@ pub fn init(
     let n=native.clone();
     let mut fallback=false;
     data.state.native_wakeup=Some(Box::new(move |data|{
-        if let Err(e)=n.borrow_mut().draw(data){eprintln!("DRM dispatch: {e}");}
+        let mut backend=n.borrow_mut();
+        if let Err(e)=backend.draw(data){eprintln!("DRM dispatch: {e}");}
         if fallback{return;}
         let now=Instant::now();
-        let desired=crate::cursor::deadline().map_or(now+legacy_native_delay(&data.state),|t|t.min(now+legacy_native_delay(&data.state))).max(now+Duration::from_millis(1));
+        let desired=backend.next_deadline(&data.state,housekeeping.get(),now);
         let (current,was_fired)=armed.get();
         if was_fired||desired<current{
             timer.as_source_mut().set_deadline(desired);
@@ -1641,7 +1644,7 @@ pub fn init(
                 let mut house=Instant::now();
                 let _=handle.insert_source(Timer::from_duration(Duration::from_millis(16)),move |_,_,data|{
                     maintain_native(data,&mut house);
-                    TimeoutAction::ToDuration(legacy_native_delay(&data.state).min(Duration::from_millis(16)))
+                    TimeoutAction::ToDuration(crate::cursor::deadline().map_or(legacy_native_delay(&data.state),|at|legacy_native_delay(&data.state).min(at.saturating_duration_since(Instant::now()).max(Duration::from_millis(16)))))
                 });
                 fallback=true;
             }else{armed.set((desired,false));}
@@ -1650,10 +1653,91 @@ pub fn init(
     Ok(())
 }
 
+// Distinguish due maintenance from already-serviced visual boundaries.
+// An unexpected still-overdue obligation gets a bounded retry, not a 1ms spin.
+struct WakePlan{now:std::time::Instant,next:std::time::Instant}
+impl WakePlan{
+    fn new(now:std::time::Instant)->Self{Self{now,next:now+Duration::from_secs(30)}}
+    fn after(&mut self,delay:Duration){self.next=self.next.min(self.now+delay.max(Duration::from_millis(1)));}
+    fn required(&mut self,at:std::time::Instant){self.after(at.checked_duration_since(self.now).filter(|d|!d.is_zero()).unwrap_or(Duration::from_millis(100)));}
+    fn boundary(&mut self,at:std::time::Instant){if at>self.now{self.next=self.next.min(at);}}
+}
+impl Native{
+    fn next_deadline(&self,state:&MyWm,housekeeping:std::time::Instant,now:std::time::Instant)->std::time::Instant{
+        let mut plan=WakePlan::new(now);
+        plan.required(crate::diagnostics::next_deadline(state));
+        if state.has_polled_children(){plan.required(housekeeping+Duration::from_millis(500));}
+        for (start,_,_) in &state.ipc_subscribers{plan.required(*start+Duration::from_secs(20));}
+        if let Some((_,_,_,at))=state.held_control{
+            plan.after(at.saturating_duration_since(now).clamp(Duration::from_millis(1),Duration::from_millis(25)));
+        }
+        if crate::render::drawer_open(state){plan.after(Duration::from_millis(100));}
+        if !self.active{return plan.next;}
+        if self.frames.pending(){
+            if !self.frames.stall_reported{
+                if let Some(at)=self.frames.queued_at{plan.required(at+Duration::from_secs(1));}
+            }
+            // VBlank wakes calloop. After the once-only stall diagnostic,
+            // never hammer the pending scanout with periodic render attempts.
+            return plan.next;
+        }
+        if let Some(at)=self.allocation_recovery.retry_after.filter(|at|*at>now){
+            plan.required(at);return plan.next;
+        }
+        if let Some((_,_,at))=state.display_rollback{plan.required(at);}
+        // Wall-clock alarms retain the old half-second recheck only while
+        // actually scheduled, including clock jumps and failed persistence.
+        if !state.timers.is_empty(){plan.after(Duration::from_millis(500));}
+        if !state.locked&&state.input_config.idle_lock_seconds!=0{
+            plan.required(state.last_activity+Duration::from_secs(state.input_config.idle_lock_seconds));
+        }
+        if !self.screen_off&&state.input_config.idle_screen_off_seconds!=0{
+            plan.required(state.last_activity+Duration::from_secs(state.input_config.idle_screen_off_seconds));
+        }
+        if self.screen_off{return plan.next;}
+        if state.input_config.cursor_hide_seconds!=0{
+            if let Some(at)=state.cursor_activity{plan.boundary(at+Duration::from_secs(state.input_config.cursor_hide_seconds));}
+        }
+        if let Some(at)=crate::cursor::deadline(){plan.after(at.saturating_duration_since(now));}
+        if let Some((_,_,until))=state.osd{plan.required(until);}
+        if state.share.active()||state.capture_flash.is_some()||state.pending_frame.is_some()||state.screenshot||state.full_shots!=0||state.ipc_capture_inflight{
+            plan.after(Duration::from_millis(16));
+        }
+        if state.share.portal.has_pending(){plan.after(Duration::from_millis(100));}
+        if state.selecting||state.drag.is_some()||state.panel_drag.is_some()||state.dnd.is_some(){
+            plan.after(Duration::from_millis(100));
+        }
+        if crate::render::active_notices_pending()||state.notices.as_ref().is_some_and(|n|n.try_active_count().is_none()){
+            plan.after(Duration::from_millis(100));
+        }
+        if state.internal_lock{
+            // Lock clock and sender/header state: bounded wall-time recheck
+            // plus actual media-worker results (which already wake calloop).
+            plan.after(Duration::from_secs(5));
+            plan.after(Duration::from_secs(60-crate::panel::epoch()%60));
+            if let Some(at)=state.media_checked.filter(|at|*at+Duration::from_secs(10)>now){plan.boundary(at+Duration::from_secs(10));}
+            else{plan.after(Duration::from_millis(500));}
+        }
+        if self.last_desktop_valid&&self.ui_scene.is_empty()&&self.frost.is_empty()&&!state.locked&&!crate::render::drawer_open(state)&&!state.selecting&&!state.share.active()&&state.dnd.is_none()&&state.drag.is_none()&&self.composite_clients{
+            if let Some(at)=self.last_render{plan.required(at+self.trim_delay);}
+        }
+        plan.next
+    }
+}
+#[test]
+fn idle_wake_plan_ignores_serviced_boundaries_and_backs_off_stale_obligations(){
+    let now=std::time::Instant::now();let mut p=WakePlan::new(now);
+    p.boundary(now-Duration::from_secs(1));assert_eq!(p.next,now+Duration::from_secs(30));
+    p.boundary(now+Duration::from_secs(2));assert_eq!(p.next,now+Duration::from_secs(2));
+    p.required(now-Duration::from_secs(1));assert_eq!(p.next,now+Duration::from_millis(100));
+    p.after(Duration::from_millis(16));assert_eq!(p.next,now+Duration::from_millis(16));
+}
+
 fn maintain_native(data:&mut CalloopData,housekeeping:&mut std::time::Instant){
     if housekeeping.elapsed()>=Duration::from_millis(500){
-        data.state.reap();crate::diagnostics::tick(&mut data.state);*housekeeping=std::time::Instant::now();
+        data.state.reap();*housekeeping=std::time::Instant::now();
     }
+    crate::diagnostics::tick(&mut data.state);
     data.state.repeat_control();
     if crate::render::drawer_open(&data.state)&&data.state.radio_checked.elapsed()>=Duration::from_secs(4){
         data.state.radio_checked=std::time::Instant::now();let _=data.state.radio_refresh.try_send(());
@@ -1704,4 +1788,23 @@ fn compositor_signal_dispatches_without_an_ordinary_event() {
     event_loop.run(Some(Duration::from_secs(2)),&mut (),|_|signal.stop()).unwrap();
     worker.join().unwrap();
     assert!(start.elapsed()<Duration::from_secs(1),"notification wake must dispatch promptly");
+}
+
+
+#[test]
+fn calloop_idle_timer_rearms_early_and_then_parks(){
+    use smithay::reexports::calloop::{Dispatcher,EventLoop,timer::{Timer,TimeoutAction}};
+    use std::time::Instant;
+    let mut event_loop=EventLoop::<u32>::try_new().unwrap();
+    let handle=event_loop.handle();
+    let timer=Dispatcher::new(Timer::from_duration(Duration::from_secs(30)),|_,_,count:&mut u32|{*count+=1;TimeoutAction::ToDuration(Duration::from_millis(500))});
+    let token=handle.register_dispatcher(timer.clone()).unwrap();
+    let mut count=0;
+    event_loop.dispatch(Some(Duration::from_millis(200)),&mut count).unwrap();assert_eq!(count,0);
+    timer.as_source_mut().set_deadline(Instant::now()+Duration::from_millis(20));
+    handle.update(&token).unwrap();
+    event_loop.dispatch(Some(Duration::from_secs(1)),&mut count).unwrap();assert_eq!(count,1);
+    timer.as_source_mut().set_deadline(Instant::now()+Duration::from_secs(30));
+    handle.update(&token).unwrap();
+    event_loop.dispatch(Some(Duration::from_millis(550)),&mut count).unwrap();assert_eq!(count,1);
 }

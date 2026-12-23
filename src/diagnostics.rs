@@ -115,6 +115,10 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
     }
     out
 }
+pub fn next_deadline(s:&MyWm)->std::time::Instant{
+    let a=&s.stats;
+    s.start_time+std::time::Duration::from_millis(a.last_ms.saturating_add(if a.last_windows==a.opened+a.closed{30000}else{2500}))
+}
 pub fn tick(s: &mut MyWm) {
     let a = &s.stats;
     let elapsed = s.start_time.elapsed().as_millis() as u64 - a.last_ms;
