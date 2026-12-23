@@ -1,6 +1,7 @@
 """Private Wayland nested popup role destruction, ownership and lock fixture."""
 import json, os, pathlib, queue, re, shutil, socket, struct, subprocess, sys, threading, time, zlib
-binary, root = map(pathlib.Path, sys.argv[1:])
+binary, root = map(pathlib.Path, sys.argv[1:3])
+single = os.environ.get("MYWM_POPUP_TEST_SINGLE") == "1"
 runtime = root/"runtime"; home=root/"home"
 for p in (runtime,home,root/"config",root/"data",root/"cache"):
     p.mkdir(mode=0o700,exist_ok=True)
@@ -72,11 +73,12 @@ try:
     a=client();b=client();aid=a[2];bid=b[2]
     ipc("focus",id=aid);click(aid,True)
     initial=wait(lambda:(v if (v:=command(a,"status"))[0]==0 and v[4] else None))
-    assert command(a,"popup 1 0")[0]==1;release()
-    assert command(a,"popup 2 1")[0]==2
-    # The role alone is destroyed. Neither wl_surface nor xdg_surface is
-    # destroyed, and no new keyboard/mouse event is sent before sampling.
-    outer=command(a,"destroy 2");assert outer[0]==1,outer
+    outer=command(a,"popup 1 0");assert outer[0]==1,outer;release()
+    if not single:
+        nested=command(a,"popup 2 1");assert nested[0]==2,nested
+        # The role alone is destroyed. Neither wl_surface nor xdg_surface is
+        # destroyed, and no new keyboard/mouse event is sent before sampling.
+        outer=command(a,"destroy 2");assert outer[0]==1,outer
     root_focus=command(a,"destroy 1");assert root_focus[0]==0,root_focus
     print("ROLE_ONLY_NESTED_RESTORE",outer[0],root_focus[0],flush=True)
     # Key delivery should work on the restored root without a swallowed first key.

@@ -397,9 +397,12 @@ impl XdgShellHandler for MyWm {
             grab.ungrab(PopupUngrabStrategy::All);
             return;
         }
+        // Replacing an older popup pointer grab can unset its keyboard grab.
+        // Install the new keyboard grab afterwards so a nested popup cannot
+        // lose its focus to that cleanup (current/previous serial can coincide).
+        p.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
         k.set_focus(self, grab.current_grab(), serial);
         k.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
-        p.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
         self.active_popup_grab = Some(grab);
     }
 }
