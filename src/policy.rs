@@ -159,13 +159,58 @@ impl Clipboard {
         if bytes.is_empty() || (!image && bytes.len() > HISTORY_BYTES) {return;}
         self.images.resize(self.history.len(), false);
         let mut candidate_hash=None;
-        let blob=if let Some(i)=self.history.iter().zip(&self.images)
-            .position(|(b,img)|*img==image&&b.matches(&bytes,&mut candidate_hash)) {
-            self.images.remove(i);
-            self.history.remove(i).unwrap()
-        }else{crate::clipboard_blob::ClipboardBlob::owned(bytes.clone())};
+        let mut matched=None;
+        // Remove every equal row, retaining the newest original identity.
+        // Walking backwards avoids shifting unchecked rows.
+        for i in (0..self.history.len()).rev() {
+            if self.images[i]==image && self.history[i].matches(&bytes,&mut candidate_hash) {
+                self.images.remove(i);
+                matched=self.history.remove(i);
+            }
+        }
+        let blob=matched.unwrap_or_else(||crate::clipboard_blob::ClipboardBlob::owned_with_fingerprint(bytes.clone(),candidate_hash));
+        let bytes=blob.hot().unwrap_or(bytes);
         self.set_current(blob.clone(),bytes,image);
         self.images.push_front(image);self.history.push_front(blob);self.prune();
+    }
+    /// Repair previously persisted duplicate rows, preserving MRU order and
+    /// existing blob identities. Only fingerprint same-size, same-kind groups;
+    /// never allocate a full cold image merely to compare it.
+    pub fn normalize_duplicates(&mut self)->bool {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        self.images.resize(self.history.len(),false);
+        let mut counts:HashMap<(usize,bool),usize>=HashMap::new();
+        for (b,&image) in self.history.iter().zip(&self.images) {
+            *counts.entry((b.len(),image)).or_default()+=1;
+        }
+        let mut groups:HashMap<(usize,bool,[u8;32]),smallvec::SmallVec<[crate::clipboard_blob::Blob;1]>>=HashMap::new();
+        let active=self.active_blob();
+        let mut replacement=None;
+        let mut changed=false;
+        let mut retained=VecDeque::with_capacity(self.history.len());
+        let mut kinds=VecDeque::with_capacity(self.images.len());
+        for (b,image) in self.history.drain(..).zip(self.images.drain(..)) {
+            if counts[&(b.len(),image)]>1 {
+                if let Some(hash)=b.fingerprint() {
+                    let group=groups.entry((b.len(),image,hash)).or_default();
+                    if let Some(existing)=group.iter().find(|existing|existing.same_content(&b)){
+                        changed=true;
+                        if active.as_ref().is_some_and(|(old,kind)|*kind==image&&Arc::ptr_eq(old,&b)){
+                            replacement=Some((existing.clone(),image));
+                        }
+                        continue;
+                    }
+                    group.push(b.clone());
+                }
+            }
+            retained.push_back(b);kinds.push_back(image);
+        }
+        self.history=retained;self.images=kinds;
+        if let (Some((blob,image)),Some((bytes,_)))=(replacement,self.current.as_ref()) {
+            self.set_current(blob,bytes.clone(),image);
+        }
+        changed
     }
     pub fn prune(&mut self) {
         self.images.resize(self.history.len(), false);
@@ -247,6 +292,28 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![vec![1], vec![2]]
         );
+    }
+    #[test]
+    fn exact_whitespace_and_mime_history_move_existing_to_front() {
+        use std::sync::Arc;
+        let mut c=Clipboard::default();
+        c.copy(b"\n\n".to_vec());
+        let original=c.history[0].clone();
+        let original_bytes=c.current.as_ref().unwrap().0.clone();
+        c.copy(b"\r\n\r\n".to_vec());
+        c.copy(b"\n \n".to_vec());
+        c.copy_typed(b"\n\n".to_vec(),true);
+        // Existing duplicate rows left by older snapshots.
+        c.history.push_back(crate::clipboard_blob::ClipboardBlob::owned(Arc::new(b"\n\n".to_vec())));
+        c.images.push_back(false);
+        c.copy(b"\n\n".to_vec());
+        assert_eq!(c.history.len(),4);
+        assert_eq!(c.images.iter().copied().collect::<Vec<_>>(),[false,true,false,false]);
+        assert!(Arc::ptr_eq(&c.history[0],&original));
+        assert!(Arc::ptr_eq(&c.current.as_ref().unwrap().0,&original_bytes));
+        c.copy(b"\n\n".to_vec());assert_eq!(c.history.len(),4);
+        assert!(Arc::ptr_eq(&c.history[0],&original));
+        c.copy(Vec::new());assert_eq!(c.history.len(),4);
     }
     #[test]
     fn locked_session_denies_capture_and_injection() {

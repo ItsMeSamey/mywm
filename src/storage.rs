@@ -125,6 +125,7 @@ pub fn load_clipboard(path: &Path) -> io::Result<crate::policy::Clipboard> {
         c.history.push_back(crate::clipboard_blob::ClipboardBlob::owned(std::sync::Arc::new(b)));
         c.images.push_back(flag[0] == 1);
     }
+    c.normalize_duplicates();
     c.prune();
     Ok(c)
 }
@@ -149,7 +150,7 @@ mod binary_tests {
 type BlobRef = (u64, bool);
 use crate::clipboard_blob::{Blob, ClipboardBlob, Disk, Meta};
 type Metadata = std::collections::BTreeMap<u64,Meta>;
-#[derive(Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(untagged)]
 enum ClipboardIndex {
     Snapshot {
@@ -170,17 +171,20 @@ impl Default for ClipboardIndex {
 struct BlobStore {
     entries: std::collections::HashMap<u64,smallvec::SmallVec<[std::sync::Weak<ClipboardBlob>;1]>>,
     next: u64,
+    last_index: Option<ClipboardIndex>,
+    normalized: bool,
 }
 impl BlobStore {
     fn open(path: &Path) -> io::Result<(Self, crate::policy::Clipboard)> {
-        let (index, current, metadata) = match load(&path.join("index.json"))? {
+        let last_index: ClipboardIndex = load(&path.join("index.json"))?;
+        let (index, current, metadata) = match last_index.clone() {
             ClipboardIndex::Snapshot { history, current, images } => (history, current, images.into_iter().collect::<Metadata>()),
             ClipboardIndex::Legacy(history) => {
                 let current = history.first().copied();
                 (history, current, Metadata::new())
             }
         };
-        let mut store=Self::default();
+        let mut store=Self{last_index:Some(last_index),..Self::default()};
         let mut entries:std::collections::HashMap<(u64,bool),Blob>=Default::default();
         let mut clipboard=crate::policy::Clipboard::default();
         let mut make = |id:u64,image:bool|->io::Result<Blob>{
@@ -208,6 +212,7 @@ impl BlobStore {
             match blob.load(){Ok(bytes)=>clipboard.set_current(blob,bytes,image),Err(e) if image=>eprintln!("clipboard current image unavailable: {e}"),Err(e)=>return Err(e)}
         }
         drop(make);
+        store.normalized=clipboard.normalize_duplicates();
         clipboard.prune();
         // Reserve orphan IDs from an interrupted prior commit without deleting
         // any files during open/migration.
@@ -238,7 +243,7 @@ impl BlobStore {
                 // Enrich legacy image metadata on its first resident use;
                 // do not read old cold images eagerly or rewrite their blob.
                 if image&&disk.meta.digest.is_none(){if let Some(bytes)=hot{
-                    blob.stage(Disk{id:disk.id,path:disk.path.clone(),meta:Meta{len:bytes.len(),digest:Some(crate::clipboard_blob::digest(&bytes))}});
+                    blob.stage(Disk{id:disk.id,path:disk.path.clone(),meta:Meta{len:bytes.len(),digest:blob.fingerprint().or_else(||Some(crate::clipboard_blob::digest(&bytes)))}});
                     return Ok(blob.disk().unwrap().0);
                 }}
                 return Ok(disk);
@@ -253,7 +258,7 @@ impl BlobStore {
         // A successful fsync/persist can be reused on index-write retry,
         // but is not sufficient to discard the in-memory payload.
         blob.stage(Disk{id,path:location,meta:Meta{len:bytes.len(),
-            digest:if image{Some(crate::clipboard_blob::digest(&bytes))}else{None}}});
+            digest:if image{blob.fingerprint().or_else(||Some(crate::clipboard_blob::digest(&bytes)))}else{None}}});
         self.track(id,blob);
         Ok(blob.disk().unwrap().0)
     }
@@ -273,7 +278,11 @@ impl BlobStore {
             staged.push((blob.clone(),disk.id));Some((disk.id,*image))
         }else{None};
         let keep:std::collections::HashSet<_>=history.iter().chain(current.iter()).map(|(id,_)|*id).collect();
-        save(&path.join("index.json"),&ClipboardIndex::Snapshot{history,current,images:images.into_iter().collect()})?;
+        let index=ClipboardIndex::Snapshot{history,current,images:images.into_iter().collect()};
+        if self.last_index.as_ref()!=Some(&index) {
+            save(&path.join("index.json"),&index)?;
+            self.last_index=Some(index);
+        }
         // Durability barrier: on any save failure all pending images stay hot
         // and the previous committed index remains authoritative.
         for (blob,id) in &staged{blob.commit(*id);}
@@ -320,10 +329,10 @@ pub type ClipboardWriter = SnapshotWriter<crate::policy::Clipboard>;
 impl ClipboardWriter {
     pub fn open(path: std::path::PathBuf) -> io::Result<(crate::policy::Clipboard, Self)> {
         let (mut store, clipboard) = BlobStore::open(&path)?;
-        Ok((
-            clipboard,
-            Self::start(move || move |c| store.commit(&path, c)),
-        ))
+        let normalized=store.normalized;
+        let writer=Self::start(move || move |c| store.commit(&path, c));
+        if normalized { writer.submit(&clipboard); }
+        Ok((clipboard,writer))
     }
 }
 impl<T: Clone + Send + 'static> SnapshotWriter<T> {
@@ -494,6 +503,43 @@ mod cold_clipboard_tests {
         let cold_id=cold.disk().unwrap().0.id;let raw=cold.load().unwrap();
         let mut restored=restored;restored.copy_shared(raw,true);
         assert_eq!(restored.history.len(),9);assert_eq!(restored.history[0].disk().unwrap().0.id,cold_id);
+    }
+    #[test]
+    fn old_duplicate_rows_normalize_on_restore_without_blob_rewrites() {
+        let dir=tempfile::tempdir().unwrap();let p=dir.path();
+        for (id,bytes) in [(1,b"\n\n".as_slice()),(2,b"other"),(3,b"\n\n"),(4,b"\r\n\r\n")] {
+            fs::write(p.join(format!("{id}.blob")),bytes).unwrap();
+        }
+        let image_bytes=image(8,HOT_IMAGE_BYTES+1);
+        fs::write(p.join("5.blob"),&image_bytes).unwrap();
+        fs::write(p.join("6.blob"),&image_bytes).unwrap();
+        // Attack/collision fixture: same digest metadata but unequal contents.
+        fs::write(p.join("7.blob"),image(9,HOT_IMAGE_BYTES+1)).unwrap();
+        let meta=Meta{len:image_bytes.len(),digest:Some(crate::clipboard_blob::digest(&image_bytes))};
+        save(&p.join("index.json"),&ClipboardIndex::Snapshot{
+            history:vec![(3,false),(5,true),(2,false),(6,true),(7,true),(1,false),(4,false)],
+            current:Some((1,false)),images:vec![(5,meta.clone()),(6,meta.clone()),(7,meta)],
+        }).unwrap();
+        let old=fs::metadata(p.join("3.blob")).unwrap();
+        let (mut c,writer)=ClipboardWriter::open(p.into()).unwrap();
+        assert_eq!(c.history.len(),5);
+        assert_eq!(c.history[0].disk().unwrap().0.id,3);
+        assert_eq!(c.history[1].disk().unwrap().0.id,5);
+        assert_eq!(c.history[3].disk().unwrap().0.id,7);
+        assert_eq!(c.current.as_ref().unwrap().0.as_slice(),b"\n\n");
+        assert!(std::sync::Arc::ptr_eq(&c.active_blob().unwrap().0,&c.history[0]));
+        assert!(c.history[1].hot().is_none());
+        assert!(c.history[3].hot().is_none());
+        drop(writer); // queued migration durably flushes.
+        let now=fs::metadata(p.join("3.blob")).unwrap();
+        assert_eq!((old.ino(),old.mtime(),old.mtime_nsec()),(now.ino(),now.mtime(),now.mtime_nsec()));
+        let index=fs::metadata(p.join("index.json")).unwrap();
+        let (mut store,restored)=BlobStore::open(p).unwrap();
+        assert_eq!(restored.history.len(),5);assert!(!store.normalized);
+        c.copy(b"\n\n".to_vec());
+        store.commit(p,&c).unwrap();
+        let same=fs::metadata(p.join("index.json")).unwrap();
+        assert_eq!((index.ino(),index.mtime(),index.mtime_nsec()),(same.ino(),same.mtime(),same.mtime_nsec()));
     }
     #[test]
     fn failed_index_commit_keeps_hot_payload_and_reuses_staged_blob(){

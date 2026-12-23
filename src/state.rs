@@ -354,6 +354,7 @@ impl MyWm {
                         }
                         other => other?,
                     };
+                    clipboard.normalize_duplicates();
                     if !clipboard.history.is_empty(){clipboard.restore_current_from_history(0)?;}
                     writer.submit(&clipboard);
                 }
