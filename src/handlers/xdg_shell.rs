@@ -66,6 +66,7 @@ impl XdgShellHandler for MyWm {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.dismiss_tracked_popup_grab(Some(surface.wl_surface()));
         let closed = self
             .window_order
             .iter()
@@ -242,6 +243,13 @@ impl XdgShellHandler for MyWm {
         let _ = self.popups.track_popup(PopupKind::Xdg(surface));
     }
 
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        // xdg_popup destruction is independent of wl_surface destruction.
+        // Smithay has marked the role dead before delivering this callback.
+        self.popup_resources_changed(Some(surface.wl_surface()));
+        self.retired_buffers = true;
+    }
+
     fn reposition_request(
         &mut self,
         surface: PopupSurface,
@@ -392,6 +400,93 @@ impl XdgShellHandler for MyWm {
         k.set_focus(self, grab.current_grab(), serial);
         k.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
         p.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+        self.active_popup_grab = Some(grab);
+    }
+}
+
+impl MyWm {
+    // Only release the grabs installed by our last successful xdg_popup
+    // request. Another grab may have replaced either one, even at a reused
+    // input serial. Check its concrete type as well as the recorded serial.
+    fn popup_grab_owners(&self, grab: &smithay::desktop::PopupGrab<MyWm>) -> (bool, bool) {
+        let keyboard = self.seat.get_keyboard().is_some_and(|k|grab.owns_keyboard_grab(&k));
+        let pointer = self.seat.get_pointer().is_some_and(|p|grab.owns_pointer_grab(&p));
+        (keyboard, pointer)
+    }
+
+    fn popup_root_is_mapped(&self, root: &WlSurface) -> bool {
+        self.space.elements().any(|w| w.toplevel().is_some_and(|t| t.alive() && t.wl_surface() == root))
+    }
+
+    fn refresh_popup_pointer(&mut self, allow_client: bool, serial: Serial) {
+        let Some(pointer) = self.seat.get_pointer() else {return;};
+        let pos = pointer.current_location();
+        let focus = if allow_client && !self.locked && !self.selecting
+            && !crate::render::drawer_open(self) && self.share.prompt().is_none()
+            && self.drag.is_none() && self.dnd.is_none() {self.surface_under(pos)} else {None};
+        let time = self.start_time.elapsed().as_millis() as u32;
+        pointer.motion(self, focus, &smithay::input::pointer::MotionEvent {location:pos,serial,time});
+        pointer.frame(self);
+    }
+
+    fn release_popup_grab(&mut self, grab: &smithay::desktop::PopupGrab<MyWm>, restore: bool) -> Option<WlSurface> {
+        let (owns_keyboard, owns_pointer) = self.popup_grab_owners(grab);
+        let root = grab.keyboard_grab_start_data().focus.clone();
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        let allow_client = restore && !self.locked && !self.selecting;
+        if owns_keyboard {
+            if let Some(k) = self.seat.get_keyboard() {
+                k.unset_grab(self);
+                let focus = root.as_ref().filter(|r| allow_client && self.popup_root_is_mapped(r)).cloned();
+                k.set_focus(self,focus,serial);
+            }
+        }
+        if owns_pointer {
+            if let Some(p) = self.seat.get_pointer() {
+                let time=self.start_time.elapsed().as_millis() as u32;
+                p.unset_grab(self,serial,time);
+                self.refresh_popup_pointer(allow_client,serial);
+            }
+        }
+        if owns_keyboard {root} else {None}
+    }
+
+    pub(crate) fn popup_resources_changed(&mut self, destroyed: Option<&WlSurface>) {
+        // Remove dead role references before testing whether the shared grab
+        // stack is empty. No periodic wake or scan is required.
+        self.popups.cleanup();
+        let Some(grab)=self.active_popup_grab.take() else {return;};
+        let (owns_keyboard,owns_pointer)=self.popup_grab_owners(&grab);
+        if !owns_keyboard && !owns_pointer {return;}
+        let mapped = grab.keyboard_grab_start_data().focus.as_ref().is_some_and(|r|self.popup_root_is_mapped(r));
+        if grab.has_ended() || !mapped || self.locked {
+            self.release_popup_grab(&grab,mapped && !self.locked);
+            return;
+        }
+        let serial=smithay::utils::SERIAL_COUNTER.next_serial();
+        if owns_keyboard {
+            if let Some(k)=self.seat.get_keyboard() {
+                let focus=grab.current_grab();
+                if k.current_focus()!=focus {k.set_focus(self,focus,serial);}
+            }
+        }
+        if owns_pointer && destroyed.is_some_and(|surface| self.seat.get_pointer().and_then(|p|p.current_focus()).as_ref()==Some(surface)) {
+            self.refresh_popup_pointer(true,serial);
+        }
+        self.active_popup_grab=Some(grab);
+    }
+
+    /// Root role teardown and session lock must not hand focus back to a
+    /// client popup. Return the original root only if we owned the keyboard,
+    /// so unlock can restore the real toplevel instead of its destroyed role.
+    pub(crate) fn dismiss_tracked_popup_grab(&mut self, root_filter: Option<&WlSurface>) -> Option<WlSurface> {
+        let Some(mut grab)=self.active_popup_grab.take() else {return None;};
+        if root_filter.is_some_and(|r|grab.keyboard_grab_start_data().focus.as_ref()!=Some(r)) {
+            self.active_popup_grab=Some(grab);return None;
+        }
+        grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
+        self.popups.cleanup();
+        self.release_popup_grab(&grab,false)
     }
 }
 

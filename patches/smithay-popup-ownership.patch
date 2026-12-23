@@ -1,0 +1,34 @@
+--- a/src/desktop/wayland/popup/grab.rs
++++ b/src/desktop/wayland/popup/grab.rs
+@@ -19 +19 @@
+-            PointerInnerHandle, RelativeMotionEvent,
++            PointerHandle, PointerInnerHandle, RelativeMotionEvent,
+@@ -370,0 +371,22 @@
++    /// True only for our own popup stack, including its preceding nested
++    /// serial. Serial equality alone may match a different grab installed
++    /// by a compositor in response to the same input event.
++    pub fn owns_keyboard_grab(&self, keyboard: &KeyboardHandle<D>) -> bool {
++        keyboard.with_grab(|serial, grab| {
++            (serial == self.serial || Some(serial) == self.previous_serial)
++                && grab.downcast_ref::<PopupKeyboardGrab<D>>().is_some_and(|g|
++                    Arc::ptr_eq(&self.toplevel_grab.internal,&g.popup_grab.toplevel_grab.internal)
++                    && self.root.wl_surface().as_deref()==g.popup_grab.root.wl_surface().as_deref())
++        }).unwrap_or(false)
++    }
++
++    /// Pointer counterpart to `owns_keyboard_grab`.
++    pub fn owns_pointer_grab(&self, pointer: &PointerHandle<D>) -> bool {
++        pointer.with_grab(|serial, grab| {
++            (serial == self.serial || Some(serial) == self.previous_serial)
++                && grab.downcast_ref::<PopupPointerGrab<D>>().is_some_and(|g|
++                    Arc::ptr_eq(&self.toplevel_grab.internal,&g.popup_grab.toplevel_grab.internal)
++                    && self.root.wl_surface().as_deref()==g.popup_grab.root.wl_surface().as_deref())
++        }).unwrap_or(false)
++    }
++
+@@ -373,4 +395 @@
+-            if keyboard.is_grabbed()
+-                && (keyboard.has_grab(self.serial)
+-                    || keyboard.has_grab(self.previous_serial.unwrap_or(self.serial)))
+-            {
++            if self.owns_keyboard_grab(keyboard) {

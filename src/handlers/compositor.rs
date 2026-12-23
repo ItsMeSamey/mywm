@@ -32,7 +32,11 @@ impl CompositorHandler for MyWm {
         if self.dnd.as_ref().and_then(|d| d.surface.as_ref()) == Some(surface) {
             self.dnd = None;
         }
-        // Defer cleanup until Smithay has finished tearing down the tree.
+        if self.active_popup_grab.is_some() {
+            self.dismiss_tracked_popup_grab(Some(surface));
+            if self.active_popup_grab.is_some() {self.popup_resources_changed(Some(surface));}
+        }
+        // Defer renderer cleanup until Smithay has finished tearing down the tree.
         crate::shm::release(surface);
         self.retired_surfaces = true;
     }

@@ -23,6 +23,7 @@ impl SessionLockHandler for MyWm {
         self.dialog_query.clear();
         self.dnd = None;
         self.locked = true;
+        if let Some(root) = self.dismiss_tracked_popup_grab(None) { self.prelock_focus = Some(root); }
         self.lock_confirmation = Some(confirmation);
         self.menu = None;
         self.revert_display();
@@ -106,6 +107,7 @@ impl MyWm {
         self.dialog_query.clear();
         self.dnd = None;
         self.locked = true;
+        if let Some(root) = self.dismiss_tracked_popup_grab(None) { self.prelock_focus = Some(root); }
         self.internal_lock = true;
         self.lock_pointer = self.seat.get_pointer().unwrap().current_location();
         self.auth_failed = false;

@@ -194,6 +194,7 @@ pub struct MyWm {
     pub data_device_state: DataDeviceState,
     pub data_control_state: smithay::wayland::selection::wlr_data_control::DataControlState,
     pub popups: PopupManager,
+    pub(crate) active_popup_grab: Option<smithay::desktop::PopupGrab<MyWm>>,
 
     pub seat: Seat<Self>,
 }
@@ -887,6 +888,7 @@ impl MyWm {
             data_device_state,
             data_control_state,
             popups,
+            active_popup_grab: None,
             seat,
         }
     }
