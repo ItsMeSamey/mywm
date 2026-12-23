@@ -248,7 +248,7 @@ impl Blur {
             let mut target = renderer.bind(&mut tex)?;
             let mut frame = renderer.render(&mut target, (w, h).into(), Transform::Normal)?;
             let damage = [Rectangle::from_size((w, h).into())];
-            frame.clear([0.045, 0.055, 0.08, 1.].into(), &damage)?;
+            frame.clear(mywm::theme::snapshot().background().into(), &damage)?;
             let small: Vec<_> = scene
                 .iter()
                 .map(|e| {
@@ -674,6 +674,10 @@ fn stale_flip_receipt_cannot_complete_new_recovery() {
     assert_eq!(recovery.completed_flip(), None);
 }
 
+fn theme_surface_rgb()->[f32;3]{
+    let [r,g,b,_]=mywm::theme::snapshot().window;
+    [f32::from(r)/255.,f32::from(g)/255.,f32::from(b)/255.]
+}
 struct Native {
     shm_device: GbmDevice<DrmDeviceFd>,
     hidden_imports: crate::hidden_imports::HiddenImports,
@@ -686,6 +690,7 @@ struct Native {
     scene_key: SceneKey,
     ui_scene: SceneKey,
     frost: Vec<TextureShaderElement>,
+    frost_theme_revision: u64,
     regions: Vec<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
     blur: Option<Blur>,
     backdrop: Option<Backdrop>,
@@ -931,7 +936,8 @@ impl Native {
                                     TextureShaderElement::new(
                                         b.element(state, &self.output),
                                         finish.clone(),
-                                        vec![Uniform::new("lock_mode", 1f32)],
+                                        vec![Uniform::new("lock_mode", 1f32),
+                                            Uniform::new("theme_surface", theme_surface_rgb())],
                                     )
                                 })
                             }
@@ -1000,7 +1006,12 @@ impl Native {
                                         .ok()
                                 });
                     }
-                    if self.regions.as_slice()!=regions.as_slice() || self.frost.is_empty() {
+                    let theme_revision=mywm::theme::revision();
+                    if self.regions.as_slice()!=regions.as_slice() || self.frost.is_empty()
+                        || self.frost_theme_revision!=theme_revision {
+                        // Rebuild only finish elements on a palette change,
+                        // keeping the existing blurred scene texture.
+                        self.frost_theme_revision=theme_revision;
                         self.regions.clear();self.regions.extend_from_slice(&regions);
                         self.frost.clear();
                         if let (Some(bg), Some(finish)) = (&self.backdrop, &self.lock_finish) {
@@ -1023,7 +1034,8 @@ impl Native {
                                 self.frost.push(TextureShaderElement::new(
                                     texture,
                                     finish.clone(),
-                                    vec![Uniform::new("lock_mode", 0f32)],
+                                    vec![Uniform::new("lock_mode", 0f32),
+                                        Uniform::new("theme_surface", theme_surface_rgb())],
                                 ));
                             }
                         }
@@ -1379,7 +1391,7 @@ pub fn init(
     let lock_finish = renderer
         .compile_custom_texture_shader(
             include_str!("lock_finish.frag"),
-            &[UniformName::new("lock_mode", UniformType::_1f)],
+            &[UniformName::new("lock_mode", UniformType::_1f), UniformName::new("theme_surface", UniformType::_3f)],
         )
         .map_err(|e| eprintln!("lock shader: {e}"))
         .ok();
@@ -1474,6 +1486,7 @@ pub fn init(
         trim_delay: Duration::from_secs(4),
         allocation_recovery: AllocationRecovery::default(),
         frost: vec![],
+        frost_theme_revision: 0,
         regions: vec![],
         backdrop: None,
         lock_image: None,

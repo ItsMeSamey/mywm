@@ -11,6 +11,7 @@ uniform sampler2D tex;
 #endif
 uniform float alpha;
 uniform float lock_mode;
+uniform vec3 theme_surface;
 varying vec2 v_coords;
 #ifdef DEBUG_FLAGS
 uniform float tint;
@@ -22,7 +23,9 @@ void main() {
     if (lock_mode > 0.5) {
         color = mix(vec3(luma), color, 0.77) * 0.26 + vec3(0.031,0.038,0.062);
     } else {
-        color = mix(vec3(luma), color, 1.25) * 0.42 + vec3(0.052,0.061,0.093);
+        // Real blurred content under a theme-colored surface, with enough
+        // opacity for the current system foreground in either light or dark.
+        color = mix(theme_surface, mix(vec3(luma), color, 1.10), 0.24);
     }
     // Static interleaved gradient noise at physical pixel spacing. No temporal flicker.
     float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056,0.00583715))));
