@@ -64,7 +64,7 @@ fn preferred_geometry(
     // the parent. Keep its origin reachable on the output; no forced size.
     let axis = |origin: i32, extent: i32, anchor_origin: i32, anchor_extent: i32, chosen: i32| {
         anchor_origin
-            .saturating_add(anchor_extent.saturating_sub(chosen).max(0) / 2)
+            .saturating_add(anchor_extent.saturating_sub(chosen) / 2)
             .clamp(
                 origin,
                 origin.saturating_add(extent.saturating_sub(chosen).max(0)),
@@ -255,12 +255,21 @@ impl MyWm {
             || t.with_pending_state(|s| {
                 s.states.contains(State::Fullscreen) || s.states.contains(State::Maximized)
             });
+        // Reparent only this protocol subtree, never the new parent's
+        // tile group or unrelated siblings. Descendants must move with it.
+        let mut branch: smallvec::SmallVec<[(usize, Window); 4]> = smallvec::smallvec![(0, w.clone())];
+        for v in &self.window_order {
+            if let Some(depth) = self.descendant_depth(v, &w) {
+                branch.push((depth, v.clone()));
+            }
+        }
+        branch.sort_by_key(|(depth, _)| *depth);
         self.detach(&w);
-        if self
-            .drag
-            .as_ref()
-            .is_some_and(|d| d.window == w || d.members.iter().any(|(v, _)| v == &w))
-        {
+        if self.drag.as_ref().is_some_and(|d| {
+            branch.iter().any(|(_, member)| {
+                d.window == *member || d.members.iter().any(|(v, _)| v == member)
+            })
+        }) {
             self.drag = None;
         }
         if !self.floating.contains(&w) {
@@ -276,7 +285,16 @@ impl MyWm {
         if let Some(ws) = self.window_workspace(&parent) {
             // A child belongs on the same workspace as its parent.
             let minimized = self.minimized.iter().any(|(v, _, _)| v == &parent);
-            self.place_transient_workspace(&w, ws, minimized);
+            for (_, member) in &branch {
+                if self.window_workspace(member) != Some(ws)
+                    || (minimized && self.space.element_location(member).is_some())
+                {
+                    self.cancel_window_grabs(member);
+                }
+                // Preserve an already minimized member's explicit state;
+                // a minimized new parent hides the whole branch.
+                self.place_transient_workspace(member, ws, minimized);
+            }
         }
         self.retile();
         if t.is_initial_configure_sent() {
@@ -284,8 +302,30 @@ impl MyWm {
         }
         if self.space.element_location(&w).is_some() {
             self.raise_transient_family(&w);
-            if modal(t) {
-                self.focus_modal_if_related(&w);
+            // A relocated descendant may be the modal, even when the
+            // toplevel whose parent changed is not.
+            let target = self.modal_focus(&w);
+            if target.toplevel().is_some_and(modal) {
+                self.focus_modal_if_related(&target);
+            }
+        } else if !self.locked {
+            // A late parent can also move the focused branch *out* of
+            // this workspace or beneath a minimized parent. Never leave
+            // the keyboard on a window no longer in the active space.
+            let keyboard = self.seat.get_keyboard().unwrap();
+            if keyboard.current_focus().as_ref().is_some_and(|focus| {
+                branch.iter().any(|(_, member)| {
+                    member.toplevel().is_some_and(|t| t.wl_surface() == focus)
+                        && self.space.element_location(member).is_none()
+                })
+            }) {
+                let next = self.space.elements().rev().find(|v| client_mapped(v)).cloned();
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                if let Some(next) = next {
+                    self.focus_client(&next, serial, true);
+                } else {
+                    keyboard.set_focus(self, None, serial);
+                }
             }
         }
     }
@@ -451,6 +491,9 @@ impl MyWm {
         let location = preferred_geometry(output, anchor, size);
         if self.space.element_location(w).is_some() {
             self.space.map_element(w.clone(), location, false);
+            // Space::map_element raises the remapped ancestor. Restore
+            // descendant stacking even when focus did not change.
+            self.raise_transient_family(w);
         }
         for (v, loc) in self.workspaces.iter_mut().flatten() {
             if v == w {
@@ -486,20 +529,21 @@ impl MyWm {
             self.sync_transient_parent(&child);
         }
     }
-    fn descendant_of(&self, w: &Window, parent: &Window) -> bool {
+    fn descendant_depth(&self, w: &Window, parent: &Window) -> Option<usize> {
         let mut next = self.parent_window(w);
         // Smithay rejects cycles; keep the traversal bounded by live windows
         // even if a client disconnects during a parent transition.
-        for _ in 0..self.window_order.len() {
-            let Some(v) = next else {
-                return false;
-            };
+        for depth in 1..=self.window_order.len() {
+            let v = next?;
             if &v == parent {
-                return true;
+                return Some(depth);
             }
             next = self.parent_window(&v);
         }
-        false
+        None
+    }
+    fn descendant_of(&self, w: &Window, parent: &Window) -> bool {
+        self.descendant_depth(w, parent).is_some()
     }
     fn family_root(&self, w: &Window) -> Window {
         let mut root = w.clone();
@@ -642,6 +686,13 @@ mod tests {
         assert_eq!(
             preferred_geometry(output, parent, (1000, 900).into()),
             output.loc
+        );
+        // Larger than the parent but still within the output: center,
+        // rather than aligning the dialog's leading edge to its parent.
+        let small = Rectangle::new((400, 450).into(), (200, 100).into());
+        assert_eq!(
+            preferred_geometry(output, small, (400, 300).into()),
+            (300, 350).into()
         );
         let edge = Rectangle::new((800, 700).into(), (100, 100).into());
         assert_eq!(

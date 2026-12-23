@@ -1,5 +1,5 @@
 """Private nested Wayland protocol fixture; never connect to the user's desktop."""
-import json, os, pathlib, queue, re, shutil, socket, subprocess, sys, threading, time
+import json, os, pathlib, queue, re, shutil, socket, struct, subprocess, sys, threading, time, zlib
 binary, root = map(pathlib.Path, sys.argv[1:])
 runtime = root/"runtime"; home=root/"home"
 for p in (runtime,home,root/"config",root/"data",root/"cache"):
@@ -15,7 +15,7 @@ else:
     assert weston_bin,"set MYWM_TEST_WESTON_PREFIX or install Weston before private fixture"
 env=dict(os.environ,HOME=str(home),XDG_RUNTIME_DIR=str(runtime),XDG_CONFIG_HOME=str(root/"config"),
          XDG_DATA_HOME=str(root/"data"),XDG_CACHE_HOME=str(root/"cache"),
-         DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/no-session-bus",LIBGL_ALWAYS_SOFTWARE="1",
+         DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/no-session-bus",DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={runtime}/no-system-bus",LIBGL_ALWAYS_SOFTWARE="1",LP_NUM_THREADS="1",
          __EGL_VENDOR_LIBRARY_FILENAMES="/usr/share/glvnd/egl_vendor.d/50_mesa.json")
 env.pop("DISPLAY",None);env.pop("WAYLAND_DISPLAY",None);env.pop("WAYLAND_SOCKET",None)
 # Shortcut launches harmless private executables, not the user's real apps.
@@ -145,6 +145,104 @@ try:
     assert row(late)["parent"] is None and row(late)["floating"] and row(late)["rect"][2:]==[360,190],row(late)
     c.stdin.write("quit\n");c.stdin.flush();c.wait(timeout=3);assert c.returncode==0
     wait(lambda:not windows())
+    def fresh_client():
+        proc=launch([root/"client"],clientenv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                    stderr=open(root/"family-client.err","a"),text=True,bufsize=1)
+        output=lines(proc);get(output,"READY")
+        return proc,output
+    def close_client():
+        c.stdin.write("quit\n");c.stdin.flush();c.wait(timeout=3);assert c.returncode==0
+        wait(lambda:not windows())
+    # Reparent a mapped subtree from an inactive workspace. Descendants
+    # retain their natural size, move with the branch (not unrelated tiles)
+    # and a modal descendant is again eligible for keyboard focus.
+    c,q=fresh_client()
+    main,values,w=create("main")
+    late,values,w=create("late")
+    child,values,w=create("late-child");natural(values,w,(250,150),late,True)
+    ipc("move_workspace",id=late,workspace=1)
+    assert row(late)["workspace"]==row(child)["workspace"]==1
+    assert row(late)["rect"] is None and row(child)["rect"] is None
+    values=cmd("late-parent")
+    w=wait(lambda:row(late) if row(late)["rect"] and row(late)["rect"][2:]==[360,190] and row(late)["parent"]==main else None)
+    natural(values,w,(360,190),main)
+    assert row(child)["workspace"]==0 and row(child)["rect"][2:]==[250,150] and row(child)["parent"]==late
+    ipc("focus",id=main)
+    assert row(child)["focused"] and not row(main)["focused"],windows()
+    print("late parent relocates descendants and restores modal eligibility",flush=True)
+    # Conversely move the currently focused branch beneath a hidden parent.
+    # No keyboard focus can remain on the hidden child.
+    cmd("late-clear")
+    ipc("move_workspace",id=main,workspace=1)
+    assert row(late)["workspace"]==row(child)["workspace"]==0
+    ipc("focus",id=late);assert row(child)["focused"]
+    cmd("late-parent")
+    assert all(row(id)["workspace"]==1 and row(id)["rect"] is None and not row(id)["focused"] for id in (main,late,child)),windows()
+    ipc("workspace",workspace=1)
+    ipc("focus",id=main);assert row(child)["focused"],windows()
+    # A minimized new parent hides the subtree; activating it restores
+    # the family and the modal. Explicitly clear the old relationship first.
+    cmd("late-clear")
+    ipc("minimize",id=main)
+    assert row(main)["rect"] is None and row(late)["rect"] and row(child)["rect"]
+    ipc("focus",id=late);assert row(child)["focused"]
+    cmd("late-parent")
+    assert all(row(id)["rect"] is None and not row(id)["focused"] for id in (main,late,child)),windows()
+    ipc("focus",id=main)
+    assert all(row(id)["rect"] for id in (main,late,child)) and row(child)["focused"],windows()
+    print("late parent hides/remaps complete family, no hidden keyboard focus",flush=True)
+    close_client()
+    ipc("workspace",workspace=0)
+
+    # Actual compositor capture proves the late natural-size remap does
+    # not put an ancestor above an existing nonmodal descendant. Keep
+    # focus on A so a focus-change callback cannot hide a wrong z-order.
+    def png_rgb(path,x,y):
+        data=path.read_bytes();assert data[:8]==b"\x89PNG\r\n\x1a\n"
+        off=8;compressed=bytearray()
+        while off+12<=len(data):
+            n=struct.unpack_from(">I",data,off)[0];tag=data[off+4:off+8];payload=data[off+8:off+8+n];off+=n+12
+            if tag==b"IHDR":
+                width,height,bits,color,_,_,interlace=struct.unpack(">IIBBBBB",payload)
+                assert bits==8 and color in (2,6) and not interlace and 0<=x<width and 0<=y<height
+            elif tag==b"IDAT":compressed.extend(payload)
+            elif tag==b"IEND":break
+        components=3 if color==2 else 4
+        stride=width*components;raw=zlib.decompress(compressed);prev=bytearray(stride)
+        def paeth(a,b,c):
+            p=a+b-c;pa,pb,pc=abs(p-a),abs(p-b),abs(p-c)
+            return a if pa<=pb and pa<=pc else b if pb<=pc else c
+        for row in range(y+1):
+            i=row*(stride+1);kind=raw[i];cur=bytearray(raw[i+1:i+1+stride])
+            assert kind<=4
+            if kind:
+                for j in range(stride):
+                    a=cur[j-components] if j>=components else 0;b=prev[j];c=prev[j-components] if j>=components else 0
+                    delta=a if kind==1 else b if kind==2 else (a+b)//2 if kind==3 else paeth(a,b,c)
+                    cur[j]=(cur[j]+delta)&255
+            prev=cur
+        return list(prev[x*components:x*components+3])
+    c,q=fresh_client()
+    main,values,w=create("main")
+    late,values,w=create("late")
+    child,values,w=create("late-child-normal");natural(values,w,(600,400),late)
+    ipc("geometry",id=child,x=240,y=120,width=600,height=400)
+    ax,ay,aw,ah=row(main)["rect"]
+    ipc("pointer",x=ax+15,y=ay+15);ipc("focus",id=main)
+    assert row(main)["focused"],windows()
+    values=cmd("late-parent")
+    w=wait(lambda:row(late) if row(late)["rect"] and row(late)["rect"][2:]==[360,190] and row(late)["parent"]==main else None)
+    natural(values,w,(360,190),main)
+    bx,by,bw,bh=row(late)["rect"];cx,cy,cw,ch=row(child)["rect"]
+    l,t=max(bx,cx),max(by,cy);r,b=min(bx+bw,cx+cw),min(by+bh,cy+ch)
+    assert r-l>20 and b-t>20 and row(main)["focused"],windows()
+    capture=ipc("screenshot")["capture_id"]
+    shot=wait(lambda:ipc("screenshot_result",capture_id=capture).get("path"))
+    path=pathlib.Path(shot).resolve();assert path.is_relative_to(root.resolve()),path
+    rgb=png_rgb(path,(l+r)//2,(t+b)//2)
+    assert rgb[1]>rgb[0]+70,rgb
+    print("late ancestor remains beneath nonmodal descendant, captured RGB",rgb,flush=True)
+    close_client()
     # The native Qt Wayland adapter must declare the same transient role.
     qt=launch([root/"qt-client"],dict(clientenv,QT_QPA_PLATFORM="wayland"),stdout=subprocess.PIPE,stderr=open(root/"qt.err","w"),text=True,bufsize=1)
     qt_lines=lines(qt)

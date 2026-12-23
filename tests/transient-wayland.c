@@ -37,7 +37,7 @@ struct window {
     int natural_w,natural_h,cfg_w,cfg_h,bound_w,bound_h,actual_w,actual_h,tiles,configured,unmapping;
     const char *name;
 };
-static struct window mainw, pre, late, modalw, orphan, foreignw, cleared, unmapped_parent, mid, grand;
+static struct window mainw, pre, late, modalw, orphan, foreignw, cleared, unmapped_parent, mid, grand, late_child;
 static struct wl_buffer *make_buffer(int w,int h){
     if(w<=0||h<=0||w>4096||h>4096)abort();
     size_t n=(size_t)w*h*4;
@@ -45,7 +45,8 @@ static struct wl_buffer *make_buffer(int w,int h){
     if(fd<0||ftruncate(fd,n))abort();
     uint32_t*p=mmap(NULL,n,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
     if(p==MAP_FAILED)abort();
-    for(size_t i=0;i<n/4;i++)p[i]=0xff334455;
+    uint32_t color=(w==360&&h==190)?0xffdd2222:(w==600&&h==400)?0xff22dd22:0xff334455;
+    for(size_t i=0;i<n/4;i++)p[i]=color;
     struct wl_shm_pool *pool=wl_shm_create_pool(shm,fd,n);
     struct wl_buffer *b=wl_shm_pool_create_buffer(pool,0,w,h,w*4,WL_SHM_FORMAT_ARGB8888);
     wl_shm_pool_destroy(pool);munmap(p,n);close(fd);return b;
@@ -167,6 +168,9 @@ int main(void){
             else if(!strcmp(command,"clear-before")){v=&cleared;create(v,"cleared",260,170,&mainw,-1,-1);}
             else if(!strcmp(command,"late")){v=&late;create(v,"late",360,190,NULL,-1,0);}
             else if(!strcmp(command,"late-parent")){v=&late;xdg_toplevel_set_parent(v->top,mainw.top);roundtrips();}
+            else if(!strcmp(command,"late-clear")){v=&late;xdg_toplevel_set_parent(v->top,NULL);roundtrips();}
+            else if(!strcmp(command,"late-child")){v=&late_child;create(v,"late-child",250,150,&late,1,0);}
+            else if(!strcmp(command,"late-child-normal")){v=&late_child;create(v,"late-child-normal",600,400,&late,0,0);}
             else if(!strcmp(command,"clear-pre")){v=&pre;xdg_toplevel_set_parent(v->top,NULL);roundtrips();}
             else if(!strcmp(command,"modal")){v=&modalw;create(v,"modal",280,160,&mainw,1,0);}
             else if(!strcmp(command,"unset-modal")){v=&modalw;xdg_dialog_v1_unset_modal(v->dialog);roundtrips();}
