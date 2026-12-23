@@ -18,6 +18,9 @@ static struct ext_session_lock_v1 *lock;
 static struct ext_session_lock_surface_v1 *role;
 static struct wl_surface *surface;
 static int accepted,finished,configured;
+#ifdef MYWM_LOCK_RESIZE_PROBE
+static uint32_t configured_width,configured_height;
+#endif
 static struct ext_session_lock_v1 *bad_lock;
 static struct ext_session_lock_surface_v1 *bad_role;
 static int bad_accepted,bad_finished,bad_configured;
@@ -49,6 +52,9 @@ static void configure(void *p,struct ext_session_lock_surface_v1 *r,uint32_t ser
     struct wl_surface *target=p;
     wl_surface_attach(target,buffer,0,0);wl_surface_damage(target,0,0,w,h);wl_surface_commit(target);
     configured++;
+#ifdef MYWM_LOCK_RESIZE_PROBE
+    configured_width=w;configured_height=h;
+#endif
 }
 static const struct ext_session_lock_surface_v1_listener surface_listener={.configure=configure};
 static void global(void *p,struct wl_registry *registry,uint32_t name,const char *iface,uint32_t version){
@@ -114,7 +120,12 @@ int main(void){
             }else if(!strcmp(line,"exit"))break;
             else if(strcmp(line,"status"))return 6;
             if(!sync_display())return 5;
-            printf("DONE %s %d %d %d %d %d %d\n",line,accepted,finished,configured,bad_accepted,bad_finished,bad_configured);fflush(stdout);
+            #ifdef MYWM_LOCK_RESIZE_PROBE
+            printf("DONE %s %d %d %d %u %u\n",line,accepted,finished,configured,configured_width,configured_height);
+#else
+            printf("DONE %s %d %d %d %d %d %d\n",line,accepted,finished,configured,bad_accepted,bad_finished,bad_configured);
+#endif
+            fflush(stdout);
         }
     }
     wl_display_disconnect(display);return 0;
