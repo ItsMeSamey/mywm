@@ -1,4 +1,6 @@
-pkgname=mywm
+pkgname=itsmesamey.mywm
+# The old unnamespaced package owns the same executable paths.
+conflicts=('mywm')
 pkgver=0.1.0
 pkgrel=13
 pkgdesc='Minimal integrated Wayland compositor'
@@ -54,5 +56,5 @@ default=kde;gtk;
 org.freedesktop.impl.portal.Settings=mywm
 org.freedesktop.impl.portal.ScreenCast=mywm
 EOF
-  install -Dm644 LICENSE-Smithay "$pkgdir/usr/share/licenses/mywm/LICENSE-Smithay"
+  install -Dm644 LICENSE-Smithay "$pkgdir/usr/share/licenses/$pkgname/LICENSE-Smithay"
 }

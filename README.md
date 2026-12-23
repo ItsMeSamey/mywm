@@ -1,5 +1,7 @@
 # mywm
 
+Arch/AUR package: `itsmesamey.mywm`. The executable remains `mywm`.
+
 A tiling Wayland compositor and desktop shell for Linux, written in Rust with Smithay. The native backend drives one display through DRM and GBM. It gets device access through systemd-logind.
 
 ## Build
@@ -7,7 +9,7 @@ A tiling Wayland compositor and desktop shell for Linux, written in Rust with Sm
 Install Rust, a C compiler, pkgconf and the development libraries listed in [PKGBUILD](PKGBUILD). On Arch Linux, run `makepkg -si` from the checkout to install the binary, Wayland session, portal definitions and DDC rules.
 
 Build an installable package with `makepkg -s`, then install the resulting
-`mywm-*.pkg.tar.zst` with `sudo pacman -U <package>`. The package registers
+`itsmesamey.mywm-*.pkg.tar.zst` with `sudo pacman -U <package>`. The package registers
 MyWM in `/usr/share/wayland-sessions/mywm.desktop` and installs its native
 `mywm-display.service` startup unit. To start MyWM at boot for a chosen
 local account, disable any existing display manager and run:
