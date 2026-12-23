@@ -542,3 +542,66 @@ fn spatial_blur_gpu_roi_and_cost()->Result<(),Box<dyn std::error::Error>>{
         bw*2,bh*2,bw,bh);
     Ok(())
 }
+/// Real EGL imports of two client-owned private Intel GBM buffers. This
+/// advances only the renderer's explicit deadline argument, not host time.
+#[test]
+#[ignore = "requires explicitly granted private Intel render node; no KMS"]
+fn claimed_idle_import_retirement_preserves_live_owner_and_pixels()->Result<(),Box<dyn std::error::Error>>{
+    use smithay::backend::{allocator::{Allocator,AsDmabuf,Modifier,gbm::{GbmAllocator,GbmBufferFlags}},renderer::{Frame,ImportDma}};
+    let node=std::fs::canonicalize(std::env::var("MYWM_TEST_RENDER_NODE")?)?;
+    let name=node.file_name().and_then(|n|n.to_str()).ok_or("invalid render node")?;
+    if node.parent()!=Some(std::path::Path::new("/dev/dri"))
+        || !name.strip_prefix("renderD").is_some_and(|n|!n.is_empty()&&n.bytes().all(|b|b.is_ascii_digit()))
+        || std::fs::read_to_string(format!("/sys/class/drm/{name}/device/vendor"))?.trim()!="0x8086"{
+        return Err("private Intel render node required, never a KMS card or NVIDIA GPU".into());
+    }
+    let fd:std::os::fd::OwnedFd=std::fs::File::options().read(true).write(true).open(node)?.into();
+    let device=GbmDevice::new(DrmDeviceFd::new(DeviceFd::from(fd)))?;
+    let display=unsafe{EGLDisplay::new(device.clone())?};
+    let mut renderer=unsafe{GlesRenderer::new(EGLContext::new(&display)?)?};
+    let mut alloc=GbmAllocator::new(device,GbmBufferFlags::RENDERING|GbmBufferFlags::LINEAR);
+    let a_bo=alloc.create_buffer(64,64,Fourcc::Xrgb8888,&[Modifier::Linear])?;
+    let b_bo=alloc.create_buffer(64,64,Fourcc::Xrgb8888,&[Modifier::Linear])?;
+    let mut a=a_bo.export()?;let b=b_bo.export()?;
+    let dst=Rectangle::from_size((64,64).into());
+    {
+        let mut target=renderer.bind(&mut a)?;
+        let mut frame=renderer.render(&mut target,(64,64).into(),Transform::Normal)?;
+        frame.clear([0.2,0.4,0.6,1.].into(),&[dst])?;
+        let _=frame.finish()?;
+    }
+    renderer.with_context(|gl|unsafe{gl.Finish()})?;
+    let first=renderer.import_dmabuf(&a,None)?;
+    let live=renderer.import_dmabuf(&b,None)?;
+    let live_id=live.tex_id();
+    let mut out:GlesTexture=renderer.create_buffer(Fourcc::Abgr8888,(64,64).into())?;
+    let draw=|renderer:&mut GlesRenderer,texture:&GlesTexture,out:&mut GlesTexture| -> Result<(),smithay::backend::renderer::gles::GlesError> {
+        let mut target=renderer.bind(out)?;
+        let mut frame=renderer.render(&mut target,(64,64).into(),Transform::Normal)?;
+        frame.render_texture_from_to(texture,Rectangle::from_size((64.,64.).into()),dst,&[dst],&[dst],Transform::Normal,1.,None,&[])?;
+        let _=frame.finish()?;Ok(())
+    };
+    draw(&mut renderer,&first,&mut out)?;
+    let expected=bytes(&mut renderer,&mut out);
+    assert!(expected.chunks_exact(4).all(|p|p==[51,102,153,255]||p==[153,102,51,255]));
+    renderer.cleanup_texture_cache()?;
+    assert_eq!(renderer.idle_import_stats().0,0);
+    drop(first);renderer.cleanup_texture_cache()?;
+    assert_eq!(renderer.idle_import_stats().0,1);
+    assert_eq!(renderer.diagnostic_cache_counts().0,2);
+    let due=renderer.validation_deadline().ok_or("cache-only deadline not armed")?;
+    renderer.expire_validation_imports(due-std::time::Duration::from_nanos(1))?;
+    assert_eq!(renderer.diagnostic_cache_counts().0,2);
+    renderer.expire_validation_imports(due)?;
+    assert_eq!(renderer.diagnostic_cache_counts().0,1);
+    assert_eq!(renderer.idle_import_stats().1,1);
+    assert_eq!(renderer.validation_deadline(),None);
+    assert_eq!(renderer.import_dmabuf(&b,None)?.tex_id(),live_id);
+    let restored=renderer.import_dmabuf(&a,None)?;
+    draw(&mut renderer,&restored,&mut out)?;
+    assert_eq!(bytes(&mut renderer,&mut out),expected);
+    assert_eq!(renderer.idle_import_stats().2,1);
+    eprintln!("CLAIMED_IMPORT_GPU_PASS logical cache entries 2 -> 1 -> 2; live reuse, exact restored pixels, adaptive miss");
+    drop((restored,live,a,b,a_bo,b_bo));
+    Ok(())
+}
