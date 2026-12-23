@@ -153,6 +153,18 @@ struct Blur {
     scene_antialias:Option<GlesTexProgram>,
     scratch: BlurScratch,
 }
+// Unsupported GLES shader variants retain the old renderer automatically.
+// MY_WM_SPATIAL_BLUR=0 explicitly restores the legacy single-fetch path.
+fn spatial_blur_enabled(value:Option<&std::ffi::OsStr>)->bool{
+    !value.is_some_and(|v|v=="0"||v=="off"||v=="false")
+}
+#[test]
+fn spatial_blur_default_and_legacy_override(){
+    use std::ffi::OsStr;
+    assert!(spatial_blur_enabled(None));
+    assert!(spatial_blur_enabled(Some(OsStr::new("1"))));
+    for off in ["0","off","false"]{assert!(!spatial_blur_enabled(Some(OsStr::new(off))));}
+}
 impl Blur {
     fn new(
         renderer: &mut GlesRenderer,
@@ -161,7 +173,7 @@ impl Blur {
             include_str!("backdrop.frag"),
             &[UniformName::new("step_uv", UniformType::_2f)],
         )?;
-        let scene_antialias=std::env::var_os("MY_WM_SPATIAL_BLUR").is_some()
+        let scene_antialias=spatial_blur_enabled(std::env::var_os("MY_WM_SPATIAL_BLUR").as_deref())
             .then(||Self::compile_scene_antialias(renderer)).flatten();
         Ok(Self {
             direct,

@@ -137,3 +137,9 @@ Original MyWM code is licensed under the [MIT License](LICENSE).
 Smithay and its patched code remain under the upstream
 [Smithay MIT license](LICENSE-Smithay). Other dependencies retain their
 respective licenses.
+
+The frosted backdrop uses spatial minification (adaptive one, four or nine
+source samples) before the existing Gaussian blur, without a new render
+target or temporal history. Set `MY_WM_SPATIAL_BLUR=0` for the legacy
+point-sampling path. Unsupported shader variants automatically use legacy
+sampling.

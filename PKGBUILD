@@ -2,7 +2,7 @@ pkgname=itsmesamey.mywm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('mywm')
 pkgver=0.1.0
-pkgrel=31
+pkgrel=32
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 license=('MIT')
@@ -27,7 +27,7 @@ check() {
   local policy_dir="$startdir/.tmp/policy-tests"
   mkdir -p "$policy_dir"
   local test
-  for test in validation_leases dma_import_order; do
+  for test in validation_leases dma_import_order region_sampling; do
     rustc --edition=2021 --test ".tmp/smithay-0.7.0/src/backend/renderer/gles/$test.rs" -o "$policy_dir/$test"
     "$policy_dir/$test"
   done
