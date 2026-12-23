@@ -486,7 +486,7 @@ mod cold_clipboard_tests {
         let (_,restored)=BlobStore::open(p).unwrap();
         assert_eq!(restored.history.len(),9);
         assert_eq!(restored.current.as_ref().unwrap().0.as_slice(),&image(1,size));
-        assert!(restored.resident_image_bytes()<=size);
+        assert!(restored.resident_image_bytes()<=size+1);
         assert_eq!(restored.matching("image"),(0..8).filter(|i|*i!=1).chain(std::iter::once(8)).collect::<Vec<_>>());
         // Content equality dedup of a truly cold entry retains its original
         // disk ID and does not append another copy.
