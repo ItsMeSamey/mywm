@@ -2,6 +2,8 @@
 set -euo pipefail
 here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 binary=$(realpath "${1:?binary}")
+mode=${2:-normal}
+case "$mode" in normal|accounting) ;; *) exit 2;; esac
 work=$(mktemp -d "$here/../.tmp/shm-churn.XXXXXX")
 work=$(realpath "$work")
 protocols=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -path '*/wayland-protocols-0.32.13/protocols' -type d -print -quit)
@@ -14,5 +16,5 @@ if [ -z "${MYWM_TEST_WESTON_PREFIX:-}" ] && ! command -v weston >/dev/null; then
     if [ -x "$sibling/bin/weston" ]; then export MYWM_TEST_WESTON_PREFIX="$sibling"; fi
 fi
 bwrap --ro-bind / / --bind "$work" "$work" --dev /dev --tmpfs /dev/shm --proc /proc --unshare-pid --unshare-ipc --unshare-net --die-with-parent \
-    /bin/sh -c '[ ! -e /dev/dri ] && [ ! -e /dev/nvidiactl ] && exec python3 "$1/shm-churn-smoke.py" "$2" "$3"' sh "$here" "$binary" "$work"
+    /bin/sh -c '[ ! -e /dev/dri ] && [ ! -e /dev/nvidiactl ] && exec python3 "$1/shm-churn-smoke.py" "$2" "$3" "$4"' sh "$here" "$binary" "$work" "$mode"
 echo "$work"

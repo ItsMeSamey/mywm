@@ -71,7 +71,13 @@ RAM figures are in KiB. Shared client buffers appear in RSS. Compare `pss_kib` a
 
 For drag issues, check that `drag_active` clears on drop. `drag_icon_frames` counts frames with a client icon. Clients without an icon get an outline. Bluetooth devices that report a charge level through BlueZ show it in Quick Settings and the device list.
 
-The CLI queries NVIDIA process memory in MiB on demand. This driver metric excludes some display buffers. For a time series, run the following and stop with Ctrl+C.
+The CLI queries NVIDIA per-process, per-device memory in MiB on demand when available; this driver report may not fully attribute display or shared buffers. The detailed snapshot distinguishes:
+- `gpu_resource_accounting`: live/peak logical texture, renderbuffer and allocator handles, known capacity estimates and unknown-size counts, cumulative creation/release and actual GL storage-definition requests (including redefinitions). Native primary scanout reports actual dimensions/format, allocated/held slot counts and known single-plane pitch*height estimates for current-generation slots. These are subsets of allocator-owned capacity, not additional bytes or physical residency.
+- `dmabuf_fdinfo`: kernel-advertised unique DMA-BUF capacity, deduplicated by inode, with unidentified/unknown-size/conflicting observations shown separately.
+- `drm_fdinfo`: driver-reported region memory per DRM client ID/device; duplicate FDs are not added. Total, resident, shared and active categories can overlap, as can different clients.
+- `host_smaps_rollup` and `host_mapping_groups`: host PSS/RSS/swap and virtual mapped spans, with shared client SHM separate from GPU driver maps. These are not VRAM.
+
+No aggregate is formed by adding incompatible or overlapping observations. A missing driver metric is unknown, not zero; logical handle destruction or unmapping does not prove immediate physical release. Detailed driver/host scans stay on the existing diagnostics worker or CLI, not the frame loop. For an isolated no-device ownership/reuse regression, run `tests/run-shm-churn.sh target/release/mywm accounting`. For a time series, run the following and stop with Ctrl+C.
 
 ```sh
 while mywm --diagnostics; do sleep 10; done

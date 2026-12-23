@@ -17,6 +17,12 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Copy)]
+pub(crate) struct NativeCacheSample {
+    pub scanout: smithay::backend::allocator::SwapchainDiagnostic,
+    pub dmabuf: usize,
+    pub fbo: usize,
+}
 #[derive(Default)]
 pub struct Stats {
     pub drags: u64,
@@ -45,6 +51,10 @@ pub struct Stats {
     pub allocation_retry_skips: u64,
     pub allocation_fallbacks: u64,
     pub allocation_recoveries: u64,
+    pub pressure_trims: u64,
+    // Fixed-size allocator/cache counts sampled at native draw boundary.
+    // None on non-native backend; not a claim about physical VRAM.
+    pub(crate) native_cache_sample: Option<NativeCacheSample>,
     pub frost: usize,
     pub ui: usize,
     pub direct: bool,
@@ -108,6 +118,7 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
     out["allocation_retry_skips"] = json!(a.allocation_retry_skips);
     out["allocation_fallbacks"] = json!(a.allocation_fallbacks);
     out["allocation_recoveries"] = json!(a.allocation_recoveries);
+    out["pressure_trims"] = json!(a.pressure_trims);
     out["drags"] = json!(a.drags);
     out["drag_active"] = json!(s.dnd.is_some());
     out["drag_icon_frames"] = json!(a.icon_frames);
@@ -119,6 +130,46 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
         .filter_map(|w| w.toplevel())
         .map(|t| crate::shm::mapped_bytes(t.wl_surface()))
         .sum::<usize>());
+    if detail {
+        use smithay::backend::resource_stats::{self, Class};
+        let samples = resource_stats::snapshot();
+        let classes: serde_json::Map<String, Value> = Class::ALL.into_iter().map(|class| {
+            let v=samples[class as usize];
+            (class.name().into(),json!({
+                "live_handles":v.live,"known_bytes":v.bytes,"unknown_size_handles":v.unknown,
+                "peak_live_handles":v.peak,"peak_known_bytes":v.peak_bytes,
+                "allocations":v.allocations,"releases":v.releases,
+                "cumulative_known_allocated_bytes":v.allocated_bytes,
+                "cumulative_known_released_bytes":v.released_bytes,
+                "byte_semantics":class.semantics()
+            }))
+        }).collect();
+        let [shm_storage, memory_storage, offscreen_storage, renderbuffer_storage, readback_storage] =
+            resource_stats::storage_requests();
+        out["gpu_resource_accounting"] = json!({
+            "classes":classes,
+            "native_cache_counts":a.native_cache_sample.map(|v|json!({
+                "primary_scanout_allocated_slots":v.scanout.slots,"primary_scanout_held_slots":v.scanout.held,
+                "primary_scanout_width":v.scanout.width,"primary_scanout_height":v.scanout.height,
+                "primary_scanout_format":format!("{:?}",v.scanout.format),
+                "primary_scanout_known_capacity_bytes":v.scanout.known_capacity_bytes,
+                "primary_scanout_held_known_capacity_bytes":v.scanout.held_known_capacity_bytes,
+                "primary_scanout_unknown_capacity_slots":v.scanout.unknown_capacity_slots,
+                "dmabuf_texture_cache_entries":v.dmabuf,"dmabuf_framebuffer_cache_entries":v.fbo,
+                "scanout_semantics":"Current primary swapchain generation; capacity from cached pitch*height estimates, subset of allocator-owned class, not extra bytes or residency. Held capacity is subset of current scanout. Older still-held BOs can remain in allocator lifetime metrics."
+            })),
+            "gl_texture_delete_requests":resource_stats::texture_delete_requests(),
+            "gl_storage_requests":{
+                "shm_texture_definitions":shm_storage,
+                "memory_texture_definitions":memory_storage,
+                "offscreen_texture_definitions":offscreen_storage,
+                "renderbuffer_storage":renderbuffer_storage,
+                "readback_pbo_storage":readback_storage,
+                "semantics":"Count of actual GL storage-definition calls; a driver may reuse storage or reject a request. Includes redefinition of existing texture handle."
+            },
+            "semantics":"Handle lifetimes and logical/capacity estimates, not physical VRAM. Imported and mapped storage can overlap; do not sum classes. Native cache counts are last draw samples; cross-field samples are not transactional."
+        });
+    }
     if detail && !s.locked {
         out["layout"]=Value::Array(s.window_order.iter().enumerate().take(128).map(|(i,w)|{
             let rect=s.space.element_geometry(w).map(|r|[r.loc.x,r.loc.y,r.size.w,r.size.h]);
@@ -130,9 +181,16 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
     }
     out
 }
-pub fn next_deadline(s:&MyWm)->std::time::Instant{
-    let a=&s.stats;
-    s.start_time+std::time::Duration::from_millis(a.last_ms.saturating_add(if a.last_windows==a.opened+a.closed{30000}else{2500}))
+pub fn next_deadline(s: &MyWm) -> std::time::Instant {
+    let a = &s.stats;
+    s.start_time
+        + std::time::Duration::from_millis(a.last_ms.saturating_add(
+            if a.last_windows == a.opened + a.closed {
+                30000
+            } else {
+                2500
+            },
+        ))
 }
 pub fn tick(s: &mut MyWm) {
     let a = &s.stats;
@@ -159,62 +217,350 @@ fn path(display: &str) -> io::Result<PathBuf> {
     }
     Ok(PathBuf::from(dir).join(format!("mywm-{display}.stats")))
 }
-// Account for the driver's host allocations and client mappings separately.
-// Run on demand outside the event loop, even when the caller cannot read smaps.
+// Kernel fdinfo and host memory are measured only on the existing private
+// diagnostics worker, not during frame rendering or in periodic idle ticks.
+use std::collections::BTreeMap;
+
+fn quantity(value: &str) -> Option<u64> {
+    let mut words = value.split_whitespace();
+    let number = words.next()?.parse::<u64>().ok()?;
+    let factor = match words.next() {
+        None | Some("B") => 1,
+        Some("KiB") => 1024,
+        Some("MiB") => 1024 * 1024,
+        _ => return None,
+    };
+    if words.next().is_some() {
+        return None;
+    }
+    number.checked_mul(factor)
+}
+#[derive(Default, Debug)]
+struct DmaReport {
+    fd_entries: u64,
+    missing_identity: u64,
+    sizes: BTreeMap<u64, Option<u64>>,
+    conflicting_sizes: u64,
+}
+impl DmaReport {
+    fn add(&mut self, text: &str) {
+        if !text.lines().any(|l| l.starts_with("exp_name:")) {
+            return;
+        }
+        self.fd_entries += 1;
+        let inode = text
+            .lines()
+            .find_map(|l| l.strip_prefix("ino:"))
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|n| *n != 0);
+        let Some(inode) = inode else {
+            self.missing_identity += 1;
+            return;
+        };
+        let size = text
+            .lines()
+            .find_map(|l| l.strip_prefix("size:"))
+            .and_then(quantity);
+        match self.sizes.entry(inode) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(size);
+            }
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                if let (Some(old), Some(new)) = (*e.get(), size) {
+                    if old != new {
+                        self.conflicting_sizes += 1;
+                    }
+                    e.insert(Some(old.max(new)));
+                } else if e.get().is_none() {
+                    e.insert(size);
+                }
+            }
+        }
+    }
+    fn json(&self) -> Value {
+        let unknown = self.sizes.values().filter(|s| s.is_none()).count();
+        let bytes = self
+            .sizes
+            .values()
+            .flatten()
+            .copied()
+            .try_fold(0u64, u64::checked_add);
+        json!({
+            "unique_identified_buffers":self.sizes.len(),
+            "fd_entries":self.fd_entries,
+            "missing_identity_fd_entries":self.missing_identity,
+            "unknown_size_buffers":unknown,
+            "conflicting_size_observations":self.conflicting_sizes,
+            "known_capacity_bytes":bytes,
+            "complete":unknown==0 && self.missing_identity==0 && self.conflicting_sizes==0 && bytes.is_some(),
+            "semantics":"Deduplicated by DMA-BUF inode, advertised capacity from fdinfo. Shared backing may be other process owned and overlaps GPU/mapping reports. Not physical VRAM or exclusive memory; unknown entries excluded."
+        })
+    }
+}
+#[derive(Default, Debug)]
+struct DrmRecord {
+    driver: String,
+    pdev: Option<String>,
+    client: Option<u64>,
+    fd: u32,
+    memory: BTreeMap<String, u64>,
+}
+fn drm_record(fd: u32, text: &str) -> Option<DrmRecord> {
+    let mut r = DrmRecord {
+        fd,
+        ..Default::default()
+    };
+    let mut legacy = BTreeMap::new();
+    for (key, value) in text.lines().filter_map(|line| line.split_once(':')) {
+        let value = value.trim();
+        match key {
+            "drm-driver" => r.driver = value.into(),
+            "drm-pdev" => r.pdev = Some(value.into()),
+            "drm-client-id" => r.client = value.parse().ok(),
+            _ => {
+                // Kernel optional region stats. drm-memory is the deprecated
+                // alias of drm-resident; prefer the present standard field.
+                let mut standard = false;
+                for prefix in [
+                    "drm-total-",
+                    "drm-shared-",
+                    "drm-resident-",
+                    "drm-purgeable-",
+                    "drm-active-",
+                ] {
+                    if let Some(region) = key.strip_prefix(prefix) {
+                        if !region.is_empty() {
+                            if let Some(n) = quantity(value) {
+                                r.memory.insert(key.into(), n);
+                            }
+                        }
+                        standard = true;
+                        break;
+                    }
+                }
+                if !standard {
+                    if let Some(region) = key.strip_prefix("drm-memory-").filter(|s| !s.is_empty())
+                    {
+                        if let Some(n) = quantity(value) {
+                            legacy.insert(region.to_string(), n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if r.driver.is_empty() {
+        return None;
+    }
+    for (region, n) in legacy {
+        let key = if r.driver == "amdgpu" {
+            format!("drm-resident-{region}")
+        } else {
+            format!("drm-memory-{region}")
+        };
+        r.memory.entry(key).or_insert(n);
+    }
+    Some(r)
+}
+#[derive(Default)]
+struct DrmReport {
+    // Kernel identifies duplicate open-file handles using client ID and
+    // optional PCI device. Distinct client IDs are NOT a disjoint byte
+    // accounting partition (shared buffers can overlap).
+    identified: BTreeMap<(String, Option<String>, u64), (DrmRecord, u64)>,
+    unidentified: Vec<DrmRecord>,
+}
+impl DrmReport {
+    fn add(&mut self, r: DrmRecord) {
+        let Some(id) = r.client else {
+            self.unidentified.push(r);
+            return;
+        };
+        let key = (r.driver.clone(), r.pdev.clone(), id);
+        match self.identified.entry(key) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert((r, 1));
+            }
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                let (previous, count) = e.get_mut();
+                *count += 1;
+                // Use one complete report rather than adding samples or
+                // combining subsets observed at different instants.
+                if r.memory.len() >= previous.memory.len() {
+                    *previous = r;
+                }
+            }
+        }
+    }
+    fn json(&self) -> Value {
+        let client = |r: &DrmRecord, count: Option<u64>| {
+            json!({
+                "driver":r.driver,"pci_device":r.pdev,"drm_client_id":r.client,
+                "matching_fd_entries":count,"sample_fd":r.fd,"memory_bytes":r.memory
+            })
+        };
+        json!({
+            "identified_clients":self.identified.values().map(|(r,n)|client(r,Some(*n))).collect::<Vec<_>>(),
+            "unidentified_fd_entries":self.unidentified.iter().map(|r|client(r,None)).collect::<Vec<_>>(),
+            "semantics":"Kernel DRM fdinfo values by client ID/device, duplicate fd samples not added. Missing region fields mean not reported. Distinct clients and shared/total/resident/active categories overlap; no aggregate physical VRAM total is inferred. amdgpu drm-memory alias normalized to drm-resident; legacy keys from other drivers remain separate."
+        })
+    }
+}
+
+const MAP_GROUPS: [&str; 8] = [
+    "wayland_shm",
+    "other_memfd",
+    "dev_shm",
+    "nvidia_control",
+    "nvidia_device",
+    "drm_device",
+    "nvidia_libraries",
+    "other",
+];
+#[derive(Clone, Copy, Default, Debug)]
+struct MapTotals {
+    maps: u64,
+    size: u64,
+    rss: u64,
+    pss: u64,
+    swap: u64,
+    private_dirty: u64,
+}
+fn mapping_group(line: &str) -> Option<usize> {
+    let mut f = line.split_whitespace();
+    let (lo, hi) = f.next()?.split_once('-')?;
+    if u64::from_str_radix(lo, 16).is_err() || u64::from_str_radix(hi, 16).is_err() {
+        return None;
+    }
+    // permissions, offset, device, inode; pathname can be absent
+    for _ in 0..4 {
+        f.next()?;
+    }
+    let p = f.next().unwrap_or("");
+    Some(if p.contains("memfd:wayland-shm") {
+        0
+    } else if p.contains("memfd:") {
+        1
+    } else if p.starts_with("/dev/shm/") {
+        2
+    } else if p == "/dev/nvidiactl" {
+        3
+    } else if p.starts_with("/dev/nvidia") {
+        4
+    } else if p.starts_with("/dev/dri/") {
+        5
+    } else if p.contains("/libnvidia-") {
+        6
+    } else {
+        7
+    })
+}
+fn mapping_totals(text: &str) -> [MapTotals; 8] {
+    let mut totals = [MapTotals::default(); 8];
+    let mut class = None;
+    for line in text.lines() {
+        if let Some(group) = mapping_group(line) {
+            class = Some(group);
+            totals[group].maps += 1;
+            continue;
+        }
+        let Some(group) = class else {
+            continue;
+        };
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(n) = rest
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let v = &mut totals[group];
+        match key {
+            "Size" => v.size += n,
+            "Rss" => v.rss += n,
+            "Pss" => v.pss += n,
+            "Swap" => v.swap += n,
+            "Private_Dirty" => v.private_dirty += n,
+            _ => {}
+        }
+    }
+    totals
+}
 fn mapping_stats(out: &mut Value) {
-    // Multiple planes and duplicated descriptors can reference one allocation.
-    // These are shared buffer capacities, independent of GPU residency.
     if let Ok(entries) = fs::read_dir("/proc/self/fdinfo") {
-        let mut buffers = std::collections::HashMap::new();
+        let mut dma = DmaReport::default();
+        let mut drm = DrmReport::default();
         for entry in entries.flatten() {
+            let Ok(fd) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
             let Ok(info) = fs::read_to_string(entry.path()) else {
                 continue;
             };
-            if info.lines().any(|line| line.starts_with("exp_name:")) {
-                let inode = memory(&info, "ino:");
-                if inode != 0 {
-                    buffers.insert(inode, memory(&info, "size:"));
-                }
+            dma.add(&info);
+            if let Some(r) = drm_record(fd, &info) {
+                drm.add(r);
             }
         }
-        out["dmabuf_count"] = json!(buffers.len());
-        out["dmabuf_capacity_bytes"] = json!(buffers.values().sum::<u64>());
+        let d = dma.json();
+        // Preserve legacy fields while making partial capacity explicit.
+        out["dmabuf_count"] = d["unique_identified_buffers"].clone();
+        out["dmabuf_capacity_bytes"] = d["known_capacity_bytes"].clone();
+        out["dmabuf_fdinfo"] = d;
+        out["drm_fdinfo"] = drm.json();
     }
     if let Ok(text) = fs::read_to_string("/proc/self/smaps_rollup") {
-        out["pss_kib"] = json!(memory(&text, "Pss:"));
-        out["private_dirty_kib"] = json!(memory(&text, "Private_Dirty:"));
+        let fields = [
+            "Rss",
+            "Pss",
+            "Pss_Anon",
+            "Pss_File",
+            "Pss_Shmem",
+            "Private_Dirty",
+            "Swap",
+            "SwapPss",
+        ];
+        let rollup: serde_json::Map<String, Value> = fields
+            .into_iter()
+            .filter_map(|key| {
+                let value = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()?;
+                Some((format!("{key}_kib"), json!(value)))
+            })
+            .collect();
+        out["pss_kib"] = rollup.get("Pss_kib").cloned().unwrap_or(Value::Null);
+        out["private_dirty_kib"] = rollup
+            .get("Private_Dirty_kib")
+            .cloned()
+            .unwrap_or(Value::Null);
+        out["host_smaps_rollup"] = Value::Object(rollup);
     }
     if let Ok(text) = fs::read_to_string("/proc/self/smaps") {
-        let mut totals = [0u64; 3];
-        let mut class = None;
-        for line in text.lines() {
-            if let Some(value) = line.strip_prefix("Rss:") {
-                if let Some(idx) = class {
-                    totals[idx] += value
-                        .split_whitespace()
-                        .next()
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(0);
-                }
-            } else if line
-                .split_whitespace()
-                .next()
-                .is_some_and(|v| v.contains('-'))
-            {
-                class = if line.ends_with("/dev/nvidiactl") {
-                    Some(0usize)
-                } else if line.contains("memfd:wayland-shm") {
-                    Some(1)
-                } else if line.contains("/libnvidia-") {
-                    Some(2)
-                } else {
-                    None
-                };
-            }
-        }
-        out["nvidia_control_kib"] = json!(totals[0]);
-        out["wayland_shm_kib"] = json!(totals[1]);
-        out["nvidia_libraries_kib"] = json!(totals[2]);
+        let totals = mapping_totals(&text);
+        let groups: serde_json::Map<String, Value> = MAP_GROUPS
+            .into_iter()
+            .zip(totals)
+            .map(|(name, v)| {
+                (
+                    name.into(),
+                    json!({"mappings":v.maps,"virtual_kib":v.size,"rss_kib":v.rss,
+                "pss_kib":v.pss,"swap_kib":v.swap,"private_dirty_kib":v.private_dirty}),
+                )
+            })
+            .collect();
+        out["nvidia_control_kib"] = json!(totals[3].rss);
+        out["wayland_shm_kib"] = json!(totals[0].rss);
+        out["nvidia_libraries_kib"] = json!(totals[6].rss);
+        out["host_mapping_groups"] = json!({"groups":groups,
+            "semantics":"Host process maps classified by pathname, not GPU memory. Shared mappings occur in both compositor and client RSS; PSS is proportional. Virtual span, RSS, PSS, swap and driver capacity are distinct, not additive."});
     }
 }
 pub fn listen(ev: &EventLoop<CalloopData>, s: &MyWm) -> io::Result<()> {
@@ -231,7 +577,15 @@ pub fn listen(ev: &EventLoop<CalloopData>, s: &MyWm) -> io::Result<()> {
         .spawn(move || {
             while let Ok((mut stream, mut report)) = rx.recv() {
                 mapping_stats(&mut report);
-                let _ = stream.write_all(report.to_string().as_bytes());
+                // This private worker, not the compositor, can wait briefly
+                // for a caller reading expanded diagnostic records.
+                if stream.set_nonblocking(false).is_ok()
+                    && stream
+                        .set_write_timeout(Some(Duration::from_secs(2)))
+                        .is_ok()
+                {
+                    let _ = stream.write_all(report.to_string().as_bytes());
+                }
             }
         })?;
     ev.handle()
@@ -254,7 +608,7 @@ pub fn report() -> Result<(), Box<dyn std::error::Error>> {
     let mut buf = String::new();
     let stream = UnixStream::connect(path(&display)?)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.take(256 * 1024).read_to_string(&mut buf)?;
+    stream.take(2 * 1024 * 1024).read_to_string(&mut buf)?;
     let mut v: Value = serde_json::from_str(&buf)?;
     let pid = v["pid"].as_u64().ok_or("missing pid")?;
     if let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) {
@@ -263,24 +617,74 @@ pub fn report() -> Result<(), Box<dyn std::error::Error>> {
     let gpu = std::process::Command::new("nvidia-smi")
         .output()
         .ok()
-        .and_then(|o| gpu_mib(&String::from_utf8_lossy(&o.stdout), pid));
-    v["nvidia_process_mib"] = json!(gpu);
+        .filter(|o| o.status.success())
+        .map(|o| gpu_devices(&String::from_utf8_lossy(&o.stdout), pid))
+        .unwrap_or_default();
+    // Preserve the simple legacy value for an unambiguous one-device report.
+    // Multiple driver rows are shown separately, not guessed/summed.
+    v["nvidia_process_mib"] = json!(if gpu.len() == 1 {
+        gpu.values().next().copied().flatten()
+    } else {
+        None
+    });
+    v["nvidia_process_devices"] = json!({
+        "rows":gpu.into_iter().map(|((index,gi,ci),memory)|json!({
+            "gpu_index":index,"gpu_instance":gi,"compute_instance":ci,"memory_mib":memory
+        })).collect::<Vec<_>>(),
+        "semantics":"nvidia-smi reported process memory per GPU/instance, not allocation-class attribution. No result means unavailable/not listed. Do not add logical compositor capacity, fdinfo, or host mappings."
+    });
     println!("{}", serde_json::to_string_pretty(&v)?);
     Ok(())
 }
+type GpuRows = BTreeMap<(u32, Option<u32>, Option<u32>), Option<u64>>;
+fn gpu_devices(text: &str, pid: u64) -> GpuRows {
+    let mut out = GpuRows::new();
+    for line in text.lines() {
+        if !line.trim_start().starts_with('|') || !line.trim_end().ends_with('|') {
+            continue;
+        }
+        let fields: Vec<_> = line.trim().trim_matches('|').split_whitespace().collect();
+        let Some(kind) = fields.iter().position(|s| matches!(*s, "G" | "C" | "C+G")) else {
+            continue;
+        };
+        // Current table: GPU GI CI PID Type name Memory. Older table
+        // without MIG: GPU PID Type name Memory. Never inspect name.
+        if !matches!(kind, 2 | 4) || fields[kind - 1].parse::<u64>().ok() != Some(pid) {
+            continue;
+        }
+        let Ok(index) = fields[0].parse::<u32>() else {
+            continue;
+        };
+        let (gi, ci) = if kind == 4 {
+            (fields[1].parse().ok(), fields[2].parse().ok())
+        } else {
+            (None, None)
+        };
+        let memory = fields
+            .last()
+            .and_then(|v| v.strip_suffix("MiB"))
+            .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| {
+                (fields.last() == Some(&"MiB"))
+                    .then(|| fields.get(fields.len().checked_sub(2)?)?.parse().ok())
+                    .flatten()
+            });
+        let entry = out.entry((index, gi, ci)).or_insert(memory);
+        // Duplicate rows of the same process/device are not added.
+        if let Some(n) = memory {
+            *entry = Some(entry.map_or(n, |old| old.max(n)));
+        }
+    }
+    out
+}
+#[cfg(test)]
 fn gpu_mib(text: &str, pid: u64) -> Option<u64> {
-    text.lines().find_map(|l| {
-        let mut words = l.split_whitespace().rev();
-        if words.next()? != "|" {
-            return None;
-        }
-        let mib = words.next()?.strip_suffix("MiB")?.parse().ok()?;
-        words.next()?;
-        if !matches!(words.next()?, "G" | "C" | "C+G") {
-            return None;
-        }
-        (words.next()?.parse::<u64>().ok()? == pid).then_some(mib)
-    })
+    let rows = gpu_devices(text, pid);
+    if rows.len() == 1 {
+        rows.values().next().copied().flatten()
+    } else {
+        None
+    }
 }
 #[test]
 fn process_metrics() {
@@ -288,4 +692,88 @@ fn process_metrics() {
     let rows = "| 0 N/A N/A 99 G kitty 148MiB |\n| 0 N/A N/A 7 G mywm 8MiB |";
     assert_eq!(gpu_mib(rows, 7), Some(8));
     assert_eq!(gpu_mib(rows, 9), None);
+}
+
+#[test]
+fn fdinfo_dma_dedup_and_unknown_capacity() {
+    let mut r = DmaReport::default();
+    r.add("ino: 17\nsize: 4096\nexp_name: amdgpu\n");
+    r.add("ino: 17\nsize: 4 KiB\nexp_name: amdgpu\n");
+    r.add("ino: 21\nsize: 2 MiB\nexp_name: test\n");
+    r.add("ino: 23\nexp_name: test\n");
+    r.add("size: 128\nexp_name: test\n");
+    r.add("ino: 90\nsize: 99999\n"); // not dma-buf
+    let v = r.json();
+    assert_eq!(v["unique_identified_buffers"], 3);
+    assert_eq!(v["fd_entries"], 5);
+    assert_eq!(v["known_capacity_bytes"], 2 * 1024 * 1024 + 4096);
+    assert_eq!(v["unknown_size_buffers"], 1);
+    assert_eq!(v["missing_identity_fd_entries"], 1);
+    assert_eq!(v["complete"], false);
+    r.add("ino: 17\nsize: 8192\nexp_name: test\n");
+    assert_eq!(r.json()["conflicting_size_observations"], 1);
+    assert_eq!(quantity("15"), Some(15));
+    assert_eq!(quantity("15 B"), Some(15));
+    assert_eq!(quantity("4 KiB"), Some(4096));
+    assert_eq!(quantity("1 MB"), None);
+    assert_eq!(quantity("18446744073709551615 MiB"), None);
+}
+#[test]
+fn fdinfo_drm_client_identity_alias_and_no_double_count() {
+    let mut r = DrmReport::default();
+    let amd="drm-driver: amdgpu\ndrm-pdev: 0000:03:00.0\ndrm-client-id: 7\ndrm-total-vram: 12 MiB\ndrm-memory-vram: 9 MiB\ndrm-resident-vram: 8 MiB\ndrm-shared-vram: 3 MiB\n";
+    r.add(drm_record(11, amd).unwrap());
+    r.add(drm_record(19, amd).unwrap());
+    r.add(drm_record(20, &amd.replace("0000:03:00.0", "0000:04:00.0")).unwrap());
+    r.add(
+        drm_record(
+            24,
+            "drm-driver: i915\ndrm-client-id: 7\ndrm-memory-system: 3000\ndrm-shared-system: 999\n",
+        )
+        .unwrap(),
+    );
+    r.add(drm_record(25, "drm-driver: i915\ndrm-total-system: 5 KiB\n").unwrap());
+    let v = r.json();
+    let clients = v["identified_clients"].as_array().unwrap();
+    assert_eq!(clients.len(), 3);
+    assert_eq!(v["unidentified_fd_entries"].as_array().unwrap().len(), 1);
+    let d = clients
+        .iter()
+        .find(|c| c["pci_device"] == "0000:03:00.0")
+        .unwrap();
+    assert_eq!(d["matching_fd_entries"], 2);
+    let m = &d["memory_bytes"];
+    assert_eq!(m["drm-total-vram"], 12 * 1024 * 1024);
+    assert_eq!(m["drm-resident-vram"], 8 * 1024 * 1024);
+    assert!(m.get("drm-memory-vram").is_none());
+    assert_eq!(clients[2]["memory_bytes"]["drm-memory-system"], 3000);
+    assert!(drm_record(26, "ino: 7\ndrm-memory-system: 2 KiB\n").is_none());
+    assert_eq!(
+        drm_record(30, "drm-driver: amdgpu\ndrm-memory-vram: 7 KiB")
+            .unwrap()
+            .memory["drm-resident-vram"],
+        7168
+    );
+}
+#[test]
+fn host_smaps_buckets_are_disjoint_and_proportional() {
+    let text="1000-2000 rw-s 00000000 00:01 4 /memfd:wayland-shm (deleted)\nSize: 4 kB\nRss: 4 kB\nPss: 2 kB\n2000-3000 rw-s 00000000 00:01 5 /memfd:other (deleted)\nSize: 4 kB\nRss: 4 kB\nPss: 4 kB\n3000-4000 rw-s 00000000 00:02 6 /dev/nvidiactl\nSize: 4 kB\nRss: 3 kB\nPss: 3 kB\n4000-5000 rw-p 00000000 00:00 0\nSize: 4 kB\nRss: 1 kB\nPss: 1 kB\nSwap: 3 kB\nPrivate_Dirty: 1 kB\n";
+    let t = mapping_totals(text);
+    assert_eq!(t[0].rss, 4);
+    assert_eq!(t[0].pss, 2);
+    assert_eq!(t[1].rss, 4);
+    assert_eq!(t[3].rss, 3);
+    assert_eq!(t[7].swap, 3);
+    assert_eq!(t.iter().map(|x| x.rss).sum::<u64>(), 12);
+    assert_eq!(t.iter().map(|x| x.pss).sum::<u64>(), 10);
+}
+#[test]
+fn nvidia_rows_dedup_and_no_cross_device_guess() {
+    let rows="| 0 N/A N/A 7 G my video app 78MiB |\n| 0 N/A N/A 7 C same 78 MiB |\n| 1 N/A N/A 7 G some other 32MiB |\n| 2 N/A N/A 9 G irrelevant 99MiB |";
+    let got = gpu_devices(rows, 7);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[&(0, None, None)], Some(78));
+    assert_eq!(got[&(1, None, None)], Some(32));
+    assert_eq!(gpu_mib(rows, 7), None);
+    assert_eq!(gpu_mib("| 0 7 G app 8MiB |", 7), Some(8));
 }

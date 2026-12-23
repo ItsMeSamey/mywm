@@ -429,3 +429,179 @@
 +    assert_eq!(after.allocations,before.allocations+1);assert_eq!(after.releases,before.releases+1);
 +    let u=Ticket::new(class,None);assert_eq!(snapshot()[class as usize].unknown,before.unknown+1);drop(u);
 +}
+--- a/src/backend/allocator/mod.rs
++++ b/src/backend/allocator/mod.rs
+@@ -32,7 +32,7 @@
+ };
+ 
+ use crate::utils::{Buffer as BufferCoords, Size};
+-pub use swapchain::{Slot, Swapchain};
++pub use swapchain::{Slot, Swapchain, SwapchainDiagnostic};
+ 
+ pub use drm_fourcc::{
+     DrmFormat as Format, DrmFourcc as Fourcc, DrmModifier as Modifier, DrmVendor as Vendor,
+@@ -53,6 +53,9 @@
+     fn size(&self) -> Size<i32, BufferCoords>;
+     /// Pixel format of the buffer
+     fn format(&self) -> Format;
++    /// Cached capacity/format estimate for diagnostics, not residency.
++    /// Unknown by default; implementations must not query the driver here.
++    fn capacity_hint_bytes(&self) -> Option<u64> { None }
+ }
+ 
+ /// Interface to create Buffers
+--- a/src/backend/allocator/gbm.rs
++++ b/src/backend/allocator/gbm.rs
+@@ -272,6 +272,10 @@
+     fn format(&self) -> Format {
+         self.format
+     }
++
++    fn capacity_hint_bytes(&self) -> Option<u64> {
++        self._accounting.known_bytes()
++    }
+ }
+ 
+ /// Errors during conversion to a dmabuf handle from a gbm buffer object
+--- a/src/backend/allocator/swapchain.rs
++++ b/src/backend/allocator/swapchain.rs
+@@ -66,6 +66,20 @@
+     }
+ }
+ 
++/// Current generation primary swapchain accounting. Capacities are cached
++/// pitch/format estimates where available, not actual physical residency.
++#[derive(Debug,Clone,Copy)]
++#[allow(missing_docs)]
++pub struct SwapchainDiagnostic {
++    pub width:u32,
++    pub height:u32,
++    pub format:Fourcc,
++    pub slots:usize,
++    pub held:usize,
++    pub known_capacity_bytes:u64,
++    pub held_known_capacity_bytes:u64,
++    pub unknown_capacity_slots:usize,
++}
+ /// Slot of a swapchain containing an allocated buffer and its userdata.
+ ///
+ /// The buffer is marked for re-use once all copies are dropped.
+@@ -248,11 +262,22 @@
+     /// Allocated current-generation slots and held slots (including externally
+     /// referenced scanout/pending slots). Old-size held BOs remain counted
+     /// by the allocator lifetime metrics even when absent from these slots.
+-    pub fn diagnostic_slots(&self)->(usize,usize){
+-        let allocated=self.slots.iter().filter(|s|s.buffer.is_some()).count();
+-        let held=self.slots.iter().filter(|s|s.buffer.is_some()&&
+-            (s.acquired.load(Ordering::SeqCst)||Arc::strong_count(s)>1)).count();
+-        (allocated,held)
++    pub fn diagnostic_slots(&self)->SwapchainDiagnostic{
++        let mut report=SwapchainDiagnostic{
++            width:self.width,height:self.height,format:self.fourcc,slots:0,held:0,
++            known_capacity_bytes:0,held_known_capacity_bytes:0,unknown_capacity_slots:0,
++        };
++        for slot in &self.slots {
++            let Some(buffer)=slot.buffer.as_ref() else{continue;};
++            report.slots+=1;
++            let held=slot.acquired.load(Ordering::SeqCst)||Arc::strong_count(slot)>1;
++            report.held+=usize::from(held);
++            if let Some(n)=buffer.capacity_hint_bytes(){
++                report.known_capacity_bytes=report.known_capacity_bytes.saturating_add(n);
++                if held{report.held_known_capacity_bytes=report.held_known_capacity_bytes.saturating_add(n);}
++            }else{report.unknown_capacity_slots+=1;}
++        }
++        report
+     }
+ 
+     /// Release surplus storage while retaining the essential double buffer.
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -2619,7 +2619,7 @@
+     }
+ 
+     /// Current primary scanout swapchain slots (allocated, held).
+-    pub fn diagnostic_slots(&self)->(usize,usize){self.swapchain.diagnostic_slots()}
++    pub fn diagnostic_slots(&self)->crate::backend::allocator::SwapchainDiagnostic{self.swapchain.diagnostic_slots()}
+ 
+     /// Trim surplus idle scanout buffers without discarding the reusable pair.
+     pub fn trim_spare_buffers(&mut self) {
+--- a/src/backend/resource_stats.rs
++++ b/src/backend/resource_stats.rs
+@@ -69,6 +69,9 @@
+ pub struct Ticket {class:Class, bytes:Option<u64>}
+ impl Ticket {
+     /// Record creation. None means capacity unknown, not zero bytes.
++    /// Cached logical/capacity estimate; no driver access.
++    pub fn known_bytes(&self)->Option<u64>{self.bytes}
++    /// Record a new logical resource.
+     pub fn new(class:Class,bytes:Option<u64>)->Self{
+         let c=&COUNTERS[class as usize];
+         c.allocations.fetch_add(1,Relaxed);
+--- a/src/backend/resource_stats.rs
++++ b/src/backend/resource_stats.rs
+@@ -64,6 +64,15 @@
+ }
+ static COUNTERS:[Counter;Class::COUNT]=[const{Counter::new()};Class::COUNT];
+ static TEXTURE_DELETES:AtomicU64=AtomicU64::new(0);
++// GL storage-definition requests, counted only when the corresponding call
++// actually occurs (not per frame or texture clone). Drivers may reuse storage
++// or reject a request, so these are not allocations proved by the kernel.
++static STORAGE_REQUESTS:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
++pub(crate) fn note_storage_request(index:usize){STORAGE_REQUESTS[index].fetch_add(1,Relaxed);}
++/// SHM/memory/offscreen texture definitions, renderbuffer storage, readback
++/// pixel-pack storage requests respectively.
++pub fn storage_requests()->[u64;5]{std::array::from_fn(|i|STORAGE_REQUESTS[i].load(Relaxed))}
++
+ /// One ticket per actual owned/import wrapper, never per clone or frame.
+ #[derive(Debug)]
+ pub struct Ticket {class:Class, bytes:Option<u64>}
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -989,6 +989,7 @@
+ 
+                 if upload_full || damage.is_empty() {
+                     trace!("Uploading shm texture");
++                    resource_stats::note_storage_request(0);
+                     self.gl.TexImage2D(
+                         ffi::TEXTURE_2D,
+                         0,
+@@ -1103,6 +1104,7 @@
+                     .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
+                 self.gl
+                     .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::CLAMP_TO_EDGE as i32);
++                resource_stats::note_storage_request(1);
+                 self.gl.TexImage2D(
+                     ffi::TEXTURE_2D,
+                     0,
+@@ -1440,6 +1442,7 @@
+             self.gl.BindBuffer(ffi::PIXEL_PACK_BUFFER, pbo);
+             let bpp = gl_bpp(format, layout).ok_or(GlesError::UnsupportedPixelLayout)? / 8;
+             let size = (region.size.w * region.size.h * bpp as i32) as isize;
++            resource_stats::note_storage_request(4);
+             self.gl
+                 .BufferData(ffi::PIXEL_PACK_BUFFER, size, ptr::null(), ffi::STREAM_READ);
+             self.gl
+@@ -1502,6 +1505,7 @@
+             self.gl.GetError(); // clear errors
+             self.gl.GenBuffers(1, &mut pbo);
+             self.gl.BindBuffer(ffi::PIXEL_PACK_BUFFER, pbo);
++            resource_stats::note_storage_request(4);
+             self.gl.BufferData(
+                 ffi::PIXEL_PACK_BUFFER,
+                 (region.size.w * region.size.h * bpp as i32) as isize,
+@@ -1732,6 +1736,7 @@
+             let mut tex = 0;
+             self.gl.GenTextures(1, &mut tex);
+             self.gl.BindTexture(ffi::TEXTURE_2D, tex);
++            resource_stats::note_storage_request(2);
+             self.gl.TexImage2D(
+                 ffi::TEXTURE_2D,
+                 0,
+@@ -1775,6 +1780,7 @@
+             let mut rbo = 0;
+             self.gl.GenRenderbuffers(1, &mut rbo);
+             self.gl.BindRenderbuffer(ffi::RENDERBUFFER, rbo);
++            resource_stats::note_storage_request(3);
+             self.gl
+                 .RenderbufferStorage(ffi::RENDERBUFFER, internal, size.w, size.h);
+             self.gl.BindRenderbuffer(ffi::RENDERBUFFER, 0);

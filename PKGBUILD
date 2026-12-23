@@ -31,6 +31,8 @@ check() {
     rustc --edition=2021 --test ".tmp/smithay-0.7.0/src/backend/renderer/gles/$test.rs" -o "$policy_dir/$test"
     "$policy_dir/$test"
   done
+  rustc --edition=2021 --test .tmp/smithay-0.7.0/src/backend/resource_stats.rs -o "$policy_dir/resource_stats"
+  "$policy_dir/resource_stats"
 }
 package() {
   cd "$startdir"

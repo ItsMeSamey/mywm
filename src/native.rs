@@ -343,6 +343,9 @@ fn reset_damage_ages_keeps_held_scanout_storage() {
         fn format(&self) -> Format {
             self.format
         }
+        fn capacity_hint_bytes(&self)->Option<u64>{
+            Some(self.size.w as u64*self.size.h as u64*4)
+        }
     }
     #[derive(Default)]
     struct FakeAllocator(usize, bool);
@@ -383,6 +386,12 @@ fn reset_damage_ages_keeps_held_scanout_storage() {
     assert_eq!(front.age(), 1);
     let spare = chain.acquire().unwrap().unwrap();
     assert_eq!(spare.serial, 2);
+    let accounting=chain.diagnostic_slots();
+    assert_eq!((accounting.slots,accounting.held),(2,2));
+    assert_eq!(accounting.known_capacity_bytes,2*3840*2160*4);
+    assert_eq!(accounting.held_known_capacity_bytes,accounting.known_capacity_bytes);
+    assert_eq!(accounting.unknown_capacity_slots,0);
+    assert_eq!(accounting.format,Fourcc::Argb8888);
     chain.reset_buffer_ages();
     assert_eq!(front.age(), 0);
     chain.submitted(&spare);
@@ -705,9 +714,9 @@ impl Native {
     fn draw(&mut self, data: &mut CalloopData) -> Result<(), Box<dyn std::error::Error>> {
         let result = self.draw_inner(data);
         data.state.stats.validation_pending_imports = self.renderer.validation_pending_count();
-        let (slots,held)=self.surface.diagnostic_slots();
+        let scanout = self.surface.diagnostic_slots();
         let (dmabuf,fbo)=self.renderer.diagnostic_cache_counts();
-        data.state.stats.native_cache_sample=Some([slots,held,dmabuf,fbo]);
+        data.state.stats.native_cache_sample=Some(crate::diagnostics::NativeCacheSample{scanout,dmabuf,fbo});
         if result.is_err() && !self.frames.pending() {
             self.allocation_recovery.defer(std::time::Instant::now());
         }

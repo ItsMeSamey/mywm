@@ -1,6 +1,7 @@
 """Private xdg-shell visibility and Qt exposure fixture."""
 import json, os, pathlib, queue, re, shutil, socket, struct, subprocess, sys, threading, time, zlib
-binary, root = map(pathlib.Path, sys.argv[1:])
+binary, root = map(pathlib.Path, sys.argv[1:3])
+accounting = len(sys.argv)>3 and sys.argv[3]=="accounting"
 runtime = root/"runtime"; home=root/"home"
 for p in (runtime,home,root/"config",root/"data",root/"cache"):
     p.mkdir(mode=0o700,exist_ok=True)
@@ -60,6 +61,20 @@ try:
         return reply["result"]
 
     def windows():return {w["id"]:w for w in ipc("windows")}
+    def gpu_stats():
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
+            sock.settimeout(6);sock.connect(str(runtime/f"mywm-{display}.stats"))
+            data=json.load(sock.makefile())
+        g=data["gpu_resource_accounting"]
+        assert g["native_cache_counts"] is None # isolated nested Winit
+        assert "not physical VRAM" in g["semantics"]
+        assert "drm_fdinfo" in data and "dmabuf_fdinfo" in data and "host_mapping_groups" in data
+        return g
+    def shm_texture():
+        g=gpu_stats();v=g["classes"]["gl_shm_upload"]
+        v["definitions"]=g["gl_storage_requests"]["shm_texture_definitions"]
+        return v
+
     p=launch([root/"client"],clientenv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
              stderr=open(root/"client.err","w"),text=True,bufsize=1)
     q=lines(p);get(q,"READY")
@@ -86,13 +101,21 @@ try:
     # Keep every released buffer mapped in the client (just like an
     # oversized retained Qt swapchain), then explicitly destroy spares.
     c,s=report("initial");assert c["maps"]==s["maps"]==0
+    if accounting:
+        base=shm_texture();assert base["live_handles"]==0
     cmd("make");a=wait(lambda:next(iter(windows()),None))
     ipc("geometry",id=a,x=200,y=100,width=640,height=360)
     wait(lambda:cmd("status")[3]>0)
     c,s=report("one")
+    if accounting:
+        one=shm_texture()
+        assert one["live_handles"]==1 and one["known_bytes"]==640*360*4,one
     for i in range(7):
         before=cmd("status")[3];cmd("retain");wait(lambda:cmd("status")[3]>before)
     c,s=report("eight-retained")
+    if accounting:
+        eight=shm_texture()
+        assert eight["live_handles"]==1 and eight["allocations"]==one["allocations"] and eight["definitions"]==one["definitions"],(eight,one)
     assert c["maps"]==8 and s["maps"]==8,(c,s)
     print("sum of process proportional shared bytes",c["pss_kib"]+s["pss_kib"],flush=True)
     ipc("move_workspace",id=a,workspace=1)
@@ -107,18 +130,32 @@ try:
         before=cmd("status")[3];cmd("replace");wait(lambda:cmd("status")[3]>before)
     wait(lambda:mapping(wm.pid)["maps"]==1)
     c,s=report("twenty-replacements");assert c["maps"]==s["maps"]==1
+    if accounting:
+        replaced=shm_texture()
+        assert replaced["live_handles"]==1 and replaced["allocations"]==one["allocations"] and replaced["definitions"]==one["definitions"],(replaced,one)
+        print("GPU SHM texture reuse 27 new protocol buffers, allocations",one["allocations"],replaced["allocations"],"storage definitions",one["definitions"],replaced["definitions"],flush=True)
     for i in range(8):
         before=cmd("status")[3];cmd("resize");wait(lambda:cmd("status")[3]>before)
         wait(lambda:mapping(wm.pid)["maps"]==1)
         expected=1408 if i%2==0 else 900
         assert mapping(p.pid)["capacity_kib"]==mapping(wm.pid)["capacity_kib"]==expected
     report("eight-resizes")
+    if accounting:
+        resized=shm_texture()
+        assert resized["live_handles"]==1 and resized["allocations"]==replaced["allocations"]+8,(resized,replaced)
+        assert resized["releases"]==replaced["releases"]+8
+        assert resized["definitions"]==replaced["definitions"]+8
     cmd("destroy");wait(lambda:not windows());wait(lambda:mapping(wm.pid)["maps"]==0)
     report("destroyed")
     for i in range(3):
         cmd("make");wait(lambda:next(iter(windows()),None));cmd("destroy");wait(lambda:not windows())
     wait(lambda:mapping(wm.pid)["maps"]==0)
     c,s=report("three-window-churn");assert c["maps"]==s["maps"]==0
+    if accounting:
+        final=wait(lambda:(v if (v:=shm_texture())["live_handles"]==0 else None))
+        assert final["known_bytes"]==0 and final["allocations"]==final["releases"],final
+        print("GPU SHM texture ownership returned to zero after churn",final,flush=True)
+        print("GPU_ACCOUNTING_WAYLAND_PASS",flush=True)
     p.stdin.write("quit\n");p.stdin.flush();p.wait(timeout=3);assert p.returncode==0
     print("SHM_CHURN_PASS",flush=True)
 finally:
