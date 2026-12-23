@@ -2362,40 +2362,21 @@ impl MyWm {
                 .filter(|(_, ws, _)| *ws == self.active_workspace)
                 .count()
     }
+    // Borrow title and app-id under their existing surface-state lock. The
+    // render cache can compare the visible header without constructing Strings.
+    pub(crate) fn visit_running_windows(&self,mut visit:impl FnMut(&smithay::desktop::Window,&str,&str)){
+        use smithay::wayland::{compositor::with_states,shell::xdg::XdgToplevelSurfaceData};
+        for w in self.minimized.iter().rev().filter(|(_,ws,_)|*ws==self.active_workspace).map(|(w,_,_)|w).chain(self.space.elements().rev()).skip(self.running_offset.min(self.running_count().saturating_sub(3))).take(3){
+            let Some(t)=w.toplevel()else{continue;};let prefix=if self.space.element_location(w).is_none(){"Min · "}else{""};
+            with_states(t.wl_surface(),|s|{
+                if let Some(attr)=s.data_map.get::<XdgToplevelSurfaceData>().and_then(|a|a.lock().ok()){
+                    let name=attr.title.as_deref().filter(|s|!s.is_empty()).or(attr.app_id.as_deref()).unwrap_or("Window");let end=name.char_indices().nth(96).map_or(name.len(),|(i,_)|i);visit(w,prefix,&name[..end]);
+                }else{visit(w,prefix,"Window");}
+            });
+        }
+    }
     pub fn running_windows(&self) -> Vec<(smithay::desktop::Window, String)> {
-        use smithay::wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData};
-        self.minimized
-            .iter()
-            .rev()
-            .filter(|(_, ws, _)| *ws == self.active_workspace)
-            .map(|(w, _, _)| w)
-            .chain(self.space.elements().rev())
-            .skip(
-                self.running_offset
-                    .min(self.running_count().saturating_sub(3)),
-            )
-            .take(3)
-            .filter_map(|w| {
-                let t = w.toplevel()?;
-                let name = with_states(t.wl_surface(), |s| {
-                    let attr = s.data_map.get::<XdgToplevelSurfaceData>()?.lock().ok()?;
-                    attr.title
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| attr.app_id.clone())
-                })
-                .unwrap_or_else(|| "Window".into());
-                let prefix = if self.space.element_location(w).is_none() {
-                    "Min · "
-                } else {
-                    ""
-                };
-                Some((
-                    w.clone(),
-                    format!("{prefix}{}", name.chars().take(96).collect::<String>()),
-                ))
-            })
-            .collect()
+        let mut out=Vec::with_capacity(3);self.visit_running_windows(|w,prefix,name|out.push((w.clone(),format!("{prefix}{name}"))));out
     }
     fn history_scroll_to(&mut self, y: f64, h: u32) {
         let total = self.history_layout(self.history_expanded).total;

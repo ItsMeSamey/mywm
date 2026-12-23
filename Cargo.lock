@@ -1133,6 +1133,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "smallvec",
  "smithay",
  "tempfile",
  "tiny-skia",

@@ -143,6 +143,20 @@ pub(crate) mod cache_tests {
     }
 
     #[test]
+    fn drawer_and_lock_header_cache_hits_allocate_nothing(){
+        let names=vec!["Browser".to_owned(),"Player".to_owned()];
+        let key=ClockRegionKey{time:crate::panel::clock_text(),raster:1};
+        let warm=cached_region(1,1,key,|old,new|matches!(old,CachedRegionKey::Clock(k) if k==new),|k|(CachedRegionKey::Clock(k),tiny_skia::Pixmap::new(2,2).unwrap()));
+        let hit=count_allocations(||{for _ in 0..100{
+            assert!(name_set_matches(&names,|visit|{visit("Player");visit("Browser");visit("Player");}));
+            assert!(!name_set_matches(&names,|visit|visit("Browser")));
+            assert!(running_label_matches("Min · Browser","Min · ","Browser"));
+            let r=cached_region(1,1,key,|old,new|matches!(old,CachedRegionKey::Clock(k) if k==new),|_|panic!("clock cache missed"));drop(r);
+            let slots=[Some(warm.clone()),None,Some(warm.clone()),None,None];for b in slots.into_iter().flatten(){drop(b);}
+            let mut regions=smallvec::SmallVec::<[i32;8]>::new();regions.push(1);regions.push(2);drop(black_box(regions));
+        }});assert_eq!(hit,[0,0,0],"{hit:?}");REGIONS.with(|c|c.borrow_mut()[1]=None);
+    }
+    #[test]
     fn panel_cache_hit_never_allocates_and_preserves_equality() {
         let incoming = PanelKeyRef {
             sharing: true,
@@ -284,7 +298,7 @@ pub(crate) mod cache_tests {
 thread_local! {
  static OSD_CACHE:std::cell::RefCell<Option<((mywm::ui::Control,u8,u32,bool),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
  static LAUNCHER_CACHE:std::cell::RefCell<Option<(LauncherKey,LauncherCells)>>=const{std::cell::RefCell::new(None)};
- static LOCK_CACHE:std::cell::RefCell<Option<((String,usize,bool,bool,u32,[String;2]),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
+ static LOCK_CACHE:std::cell::RefCell<Option<(LockKey,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
  static SETTINGS_CACHE:std::cell::RefCell<Option<((Vec<String>,usize,u32),MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
  static PANEL_CACHE:std::cell::RefCell<Option<(PanelKey,MemoryRenderBuffer)>>=const{std::cell::RefCell::new(None)};
 }
@@ -708,7 +722,7 @@ pub fn overlays(
             state.history_cache = Default::default();
         }
         if let (true, Some(font)) = (shell, font) {
-            let mut regions = Vec::new();
+            let mut regions:[Option<_>;5]=std::array::from_fn(|_|None);
             let slot = state
                 .clipboard
                 .current
@@ -734,7 +748,7 @@ pub fn overlays(
                     mywm::ui::clipboard_section(font, raster, &label, img)
                 },
             );
-            regions.push((
+            regions[0]=Some((
                 clip,
                 drawer.right,
                 mywm::ui::PANEL_HEIGHT as f64 * fit,
@@ -782,7 +796,7 @@ pub fn overlays(
                 },|rows,icons|mywm::ui::history_panel(view_geom.width,font,raster,h,notifications,rows,
                     &icons.iter().map(|slot|slot.as_ref()?.get()?.as_ref()).collect::<Vec<_>>(),
                     query,offset,expanded,top,total));
-                regions.push((
+                regions[1+expanded as usize]=Some((
                     history,
                     view_geom.x,
                     view_geom.y,
@@ -792,27 +806,12 @@ pub fn overlays(
                 ));
             }
             if !state.history_expanded && state.settings_menu.is_none() && !state.submenu_open() {
-                let time = crate::panel::clock();
-                let clock = region(1, (vec![(time, String::new())], false, raster, 64), |k| {
-                    mywm::ui::header(font, raster, &[k.0[0].0.clone()], true)
-                });
-                regions.push((clock, size.w as f64 / 2. - 200. * fit, 0., 64., 400., fit));
-                let names = state
-                    .running_windows()
-                    .into_iter()
-                    .map(|(_, label)| (label, String::new()))
-                    .collect();
-                let running = region(2, (names, false, raster, 64), |k| {
-                    mywm::ui::header(
-                        font,
-                        raster,
-                        &k.0.iter().map(|v| v.0.clone()).collect::<Vec<_>>(),
-                        false,
-                    )
-                });
-                regions.push((running, 0., 0., 64., 400., fit));
+                let clock = clock_region(crate::panel::clock_text(),raster,font);
+                regions[3]=Some((clock,size.w as f64/2.-200.*fit,0.,64.,400.,fit));
+                let running=running_region(state,raster,font);
+                regions[4]=Some((running,0.,0.,64.,400.,fit));
             }
-            for (buf, x, y, height, width, fit) in regions {
+            for (buf, x, y, height, width, fit) in regions.into_iter().flatten() {
                 if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     (x * scale, y * scale),
@@ -1616,6 +1615,17 @@ fn make_cursor(raster: u32) -> MemoryRenderBuffer {
     )
 }
 
+struct LockKey {time:crate::panel::TimeText,count:usize,pending:bool,failed:bool,raster:u32,senders:Vec<String>,players:Vec<String>}
+// Header labels are sets, so duplicate applications and arrival order must
+// not invalidate the cache. Compare borrowed names with the sorted saved set.
+fn name_set_matches(names:&[String],visit:impl FnOnce(&mut dyn FnMut(&str)))->bool{
+    let mut seen=smallvec::SmallVec::<[bool;64]>::new();seen.resize(names.len(),false);let mut same=true;
+    visit(&mut |name|{if let Ok(i)=names.binary_search_by(|s|s.as_str().cmp(name)){seen[i]=true;}else{same=false;}});
+    same&&seen.into_iter().all(|v|v)
+}
+fn playing_names(state:&MyWm,mut visit:impl FnMut(&str)){
+    for m in &state.media_players{if m.playing{if let Some(name)=m.bus.strip_prefix("org.mpris.MediaPlayer2.").and_then(|s|s.split('.').next()){visit(name);}}}
+}
 pub fn lock_overlay(
     state: &MyWm,
     renderer: &mut GlesRenderer,
@@ -1657,57 +1667,29 @@ pub fn lock_overlay(
             .filter(|b| **b & 0xc0 != 0x80)
             .count()
             .min(18);
-        let senders = state
-            .notices
-            .as_ref()
-            .map(|s| s.senders())
-            .unwrap_or_default();
-        let players = state
-            .media_players
-            .iter()
-            .filter(|m| m.playing)
-            .filter_map(|m| {
-                m.bus
-                    .strip_prefix("org.mpris.MediaPlayer2.")?
-                    .split('.')
-                    .next()
-            })
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let mut labels = [String::new(), String::new()];
-        if !senders.is_empty() {
-            labels[0] = format!("Notifications   {}", senders.join(" · "));
+        let time=crate::panel::clock_text();
+        if let Some((old,buf))=cache.as_ref(){
+            if old.time==time&&old.count==count&&old.pending==state.auth_pending&&old.failed==state.auth_failed&&old.raster==raster
+                &&name_set_matches(&old.senders,|visit|{if let Some(s)=&state.notices{s.visit_senders(visit);}})
+                &&name_set_matches(&old.players,|visit|playing_names(state,visit)){return buf.clone();}
         }
-        if !players.is_empty() {
-            labels[1] = format!("Playing   {}", players.join(" · "));
-        }
-        let key = (
-            crate::panel::clock(),
-            count,
-            state.auth_pending,
-            state.auth_failed,
-            raster,
-            labels,
-        );
-        if let Some((old, buf)) = cache.as_ref() {
-            if *old == key {
-                return buf.clone();
-            }
-        }
+        let senders=state.notices.as_ref().map(|s|s.senders()).unwrap_or_default();
+        let players=state.media_players.iter().filter(|m|m.playing).filter_map(|m|m.bus.strip_prefix("org.mpris.MediaPlayer2.")?.split('.').next()).collect::<std::collections::BTreeSet<_>>().into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let mut labels=[String::new(),String::new()];if !senders.is_empty(){labels[0]=format!("Notifications   {}",senders.join(" · "));}if !players.is_empty(){labels[1]=format!("Playing   {}",players.join(" · "));}
+        let key=LockKey{time,count,pending:state.auth_pending,failed:state.auth_failed,raster,senders,players};
         let pix = mywm::ui::lock_panel(
             font,
             count,
             state.auth_pending,
             state.auth_failed,
             raster,
-            &key.0,
-            &key.5,
+            &key.time.display(),
+            &labels,
         );
         let buffer = update_pixels(
             cache
                 .take()
-                .filter(|(old, _)| old.4 == raster)
+                .filter(|(old, _)| old.raster == raster)
                 .map(|(_, b)| b),
             pix,
             raster,
@@ -1771,8 +1753,11 @@ struct HistoryMeta { notifications:bool, expanded:bool, raster:u32, height:u32, 
 struct HistoryRegionKey { meta:HistoryMeta, query:String, rows:Vec<(String,String)>, ready:Vec<bool> }
 #[derive(Clone,Copy,PartialEq,Eq)]
 struct ClipboardRegionKey {generation:u64,image_present:bool,raster:u32,height:u32}
-enum CachedRegionKey { Generic(RegionKey), History(HistoryRegionKey), Clipboard(ClipboardRegionKey) }
-impl CachedRegionKey { fn raster(&self)->u32 { match self { Self::Generic(k)=>k.2,Self::History(k)=>k.meta.raster,Self::Clipboard(k)=>k.raster } } }
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct ClockRegionKey {time:crate::panel::TimeText,raster:u32}
+struct RunningRegionKey {names:Vec<String>,raster:u32}
+enum CachedRegionKey { Generic(RegionKey), History(HistoryRegionKey), Clipboard(ClipboardRegionKey),Clock(ClockRegionKey),Running(RunningRegionKey) }
+impl CachedRegionKey { fn raster(&self)->u32 { match self { Self::Generic(k)=>k.2,Self::History(k)=>k.meta.raster,Self::Clipboard(k)=>k.raster,Self::Clock(k)=>k.raster,Self::Running(k)=>k.raster } } }
 type HistoryRow=(u64,String,String,bool);
 fn history_region_matches(key:&HistoryRegionKey,meta:HistoryMeta,query:&str,rows:&[HistoryRow],mut ready:impl FnMut(u64)->bool)->bool {
     key.meta==meta && key.query.as_str()==query && key.rows.len()==rows.len() && key.ready.len()==rows.len()
@@ -1808,6 +1793,18 @@ fn region(index:usize,key:RegionKey,draw:impl FnOnce(&RegionKey)->tiny_skia::Pix
     cached_region(index,key.2,key,|old,new|matches!(old,CachedRegionKey::Generic(prev) if prev==&*new),|key|{
         let pix=draw(&key);(CachedRegionKey::Generic(key),pix)
     })
+}
+fn clock_region(time:crate::panel::TimeText,raster:u32,font:&fontdue::Font)->MemoryRenderBuffer{
+    let incoming=ClockRegionKey{time,raster};cached_region(1,raster,incoming,|old,key|matches!(old,CachedRegionKey::Clock(prev) if prev==key),|key|{
+        let label=key.time.display().into_owned();let pix=mywm::ui::header(font,raster,&[label],true);(CachedRegionKey::Clock(key),pix)
+    })
+}
+fn running_label_matches(old:&str,prefix:&str,name:&str)->bool{old.strip_prefix(prefix)==Some(name)}
+fn running_region(state:&MyWm,raster:u32,font:&fontdue::Font)->MemoryRenderBuffer{
+    cached_region(2,raster,state,|old,state|{
+        let CachedRegionKey::Running(key)=old else{return false;};if key.raster!=raster{return false;}let mut i=0;let mut same=true;
+        state.visit_running_windows(|_,prefix,name|{same&=key.names.get(i).is_some_and(|old|running_label_matches(old,prefix,name));i+=1;});same&&i==key.names.len()
+    },|state|{let mut names=Vec::with_capacity(3);state.visit_running_windows(|_,prefix,name|names.push(format!("{prefix}{name}")));let pix=mywm::ui::header(font,raster,&names,false);(CachedRegionKey::Running(RunningRegionKey{names,raster}),pix)})
 }
 fn clipboard_region(key:ClipboardRegionKey,draw:impl FnOnce()->tiny_skia::Pixmap)->MemoryRenderBuffer {
     cached_region(4,key.raster,key,|old,new|matches!(old,CachedRegionKey::Clipboard(prev) if *prev==*new),

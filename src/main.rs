@@ -271,7 +271,7 @@ const SESSION_THEME: &[(&str, &str)] = &[
     ("QT_QPA_PLATFORM", "wayland"),
     ("QT_WAYLAND_DISABLE_WINDOWDECORATION", "1"),
     ("QT_QPA_PLATFORMTHEME", "gtk3"),
-    ("QT_STYLE_OVERRIDE", "Breeze"),
+    ("QT_STYLE_OVERRIDE", "Fusion"),
     ("KDE_SESSION_VERSION", "6"),
     ("GDK_BACKEND", "wayland"),
     ("GTK_THEME", "Breeze-Dark"),

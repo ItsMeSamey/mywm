@@ -112,11 +112,13 @@ fn hit_bounds() {
     assert_eq!(hit(20., 354.), None);
 }
 
-pub fn clock() -> String {
-    let now = format_time(epoch(), c"%a %d %b  %H:%M");
-    now
-}
-pub fn format_time(when: u64, fmt: &std::ffi::CStr) -> String {
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) struct TimeText { bytes:[u8;80], len:usize }
+impl TimeText {pub(crate) fn display(&self)->std::borrow::Cow<'_,str>{String::from_utf8_lossy(&self.bytes[..self.len])}}
+pub(crate) fn clock_text()->TimeText{format_time_text(epoch(),c"%a %d %b  %H:%M")}
+pub fn clock() -> String { clock_text().display().into_owned() }
+pub fn format_time(when:u64,fmt:&std::ffi::CStr)->String{format_time_text(when,fmt).display().into_owned()}
+fn format_time_text(when: u64, fmt: &std::ffi::CStr) -> TimeText {
     use std::ffi::{c_char, c_long, c_void};
     extern "C" {
 
@@ -128,7 +130,7 @@ pub fn format_time(when: u64, fmt: &std::ffi::CStr) -> String {
         let mut tm = [0u64; 16];
         let mut out = [0u8; 80];
         if localtime_r(&t, tm.as_mut_ptr().cast()).is_null() {
-            return String::new();
+            return TimeText{bytes:out,len:0};
         }
         let n = strftime(
             out.as_mut_ptr().cast(),
@@ -136,7 +138,7 @@ pub fn format_time(when: u64, fmt: &std::ffi::CStr) -> String {
             fmt.as_ptr(),
             tm.as_ptr().cast(),
         );
-        String::from_utf8_lossy(&out[..n]).into_owned()
+        TimeText{bytes:out,len:n}
     }
 }
 pub fn parse_timer(s: &str) -> Option<std::time::Duration> {

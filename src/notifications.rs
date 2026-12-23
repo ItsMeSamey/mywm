@@ -112,6 +112,10 @@ impl NotificationService {
     pub fn active_count(&self) -> usize {
         self.state.try_lock().map_or(0, |s| s.active.len())
     }
+    pub fn visit_senders(&self,mut visit:impl FnMut(&str)){
+        let Ok(state)=self.state.try_lock()else{return;};
+        for n in &state.active{if !n.app.is_empty(){visit(&n.app);}}
+    }
     pub fn senders(&self) -> Vec<String> {
         let Ok(state) = self.state.try_lock() else {
             return vec![];

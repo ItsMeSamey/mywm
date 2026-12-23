@@ -823,7 +823,7 @@ impl Native {
             state.media_checked = None;
         }
         let size = state.space.output_geometry(&self.output).unwrap().size;
-        let mut regions = Vec::new();
+        let mut regions=smallvec::SmallVec::<[smithay::utils::Rectangle<i32,smithay::utils::Logical>;8]>::new();
         if drawer {
             regions.push(smithay::utils::Rectangle::from_size(size));
         } else if !state.locked && state.frozen.is_none() {
@@ -974,8 +974,8 @@ impl Native {
                                         .ok()
                                 });
                     }
-                    if self.regions != regions || self.frost.is_empty() {
-                        self.regions = regions;
+                    if self.regions.as_slice()!=regions.as_slice() || self.frost.is_empty() {
+                        self.regions.clear();self.regions.extend_from_slice(&regions);
                         self.frost.clear();
                         if let (Some(bg), Some(finish)) = (&self.backdrop, &self.lock_finish) {
                             for r in &self.regions {
