@@ -70,10 +70,15 @@ try:
     command(a,"lock")
     wait(lambda:command(a,"status")[0]==1)
     assert ipc("status")["locked"]
+    same=command(a,"same_pipeline")
+    assert same[3:]==[0,1,0],same
+    command(a,"same_destroy")
+    assert ipc("status")["locked"]
+    print("REJECTED_SAME_CLIENT_OBJECT_CANNOT_ASSIGN",flush=True)
     # A second independent client pipelines a surface before seeing finished.
     # It must not configure or display it, nor poison the accepted owner's slots.
     b=client();rejected=command(b,"pipeline")
-    assert rejected==[0,1,0],rejected
+    assert rejected[:3]==[0,1,0],rejected
     bp,bq=b;bp.stdin.write("unlock\n");bp.stdin.flush()
     assert bp.wait(timeout=8)!=0
     assert ipc("status")["locked"],"rejected object incorrectly unlocked accepted owner"
@@ -93,7 +98,14 @@ try:
     command(a,"lock")
     wait(lambda:command(a,"status")[0]==1)
     assert ipc("status")["locked"]
-    ap,aq=a;ap.stdin.write("exit\n");ap.stdin.flush();assert ap.wait(timeout=8)==0
+    ap,aq=a
+    if os.environ.get("MYWM_LOCK_TEST_DISCONNECT")=="1":
+        ap.stdin.write("exit\n");ap.stdin.flush();assert ap.wait(timeout=8)==0
+    else:
+        same=command(a,"same_pipeline");assert same[3:]==[0,1,0],same
+        # Invalid request by a rejected object on the accepted connection
+        # disconnects that client. Recovery must still be locked.
+        ap.stdin.write("same_unlock\n");ap.stdin.flush();assert ap.wait(timeout=8)!=0
     assert ipc("status")["locked"]
     print("OWNER_DISCONNECT_STAYS_LOCKED",flush=True)
     print("SESSION_LOCK_OWNER_WAYLAND_PASS",flush=True)
