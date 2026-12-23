@@ -155,8 +155,8 @@ enum ClipboardIndex {
     Snapshot {
         history: Vec<BlobRef>,
         current: Option<BlobRef>,
-        #[serde(default,skip_serializing_if="Metadata::is_empty")]
-        images: Metadata,
+        #[serde(default,skip_serializing_if="Vec::is_empty")]
+        images: Vec<(u64,Meta)>,
     },
     Legacy(Vec<BlobRef>),
 }
@@ -174,7 +174,7 @@ struct BlobStore {
 impl BlobStore {
     fn open(path: &Path) -> io::Result<(Self, crate::policy::Clipboard)> {
         let (index, current, metadata) = match load(&path.join("index.json"))? {
-            ClipboardIndex::Snapshot { history, current, images } => (history, current, images),
+            ClipboardIndex::Snapshot { history, current, images } => (history, current, images.into_iter().collect::<Metadata>()),
             ClipboardIndex::Legacy(history) => {
                 let current = history.first().copied();
                 (history, current, Metadata::new())
@@ -273,7 +273,7 @@ impl BlobStore {
             staged.push((blob.clone(),disk.id));Some((disk.id,*image))
         }else{None};
         let keep:std::collections::HashSet<_>=history.iter().chain(current.iter()).map(|(id,_)|*id).collect();
-        save(&path.join("index.json"),&ClipboardIndex::Snapshot{history,current,images})?;
+        save(&path.join("index.json"),&ClipboardIndex::Snapshot{history,current,images:images.into_iter().collect()})?;
         // Durability barrier: on any save failure all pending images stay hot
         // and the previous committed index remains authoritative.
         for (blob,id) in &staged{blob.commit(*id);}
@@ -563,7 +563,7 @@ mod cold_clipboard_tests {
         let mut images=Metadata::new();
         images.insert(2,Meta{len:20,digest:None});
         images.insert(3,Meta{len:crate::policy::HISTORY_BYTES+1,digest:None});
-        save(&p.join("index.json"),&ClipboardIndex::Snapshot{history:vec![(1,false),(2,true),(3,true)],current:Some((1,false)),images}).unwrap();
+        save(&p.join("index.json"),&ClipboardIndex::Snapshot{history:vec![(1,false),(2,true),(3,true)],current:Some((1,false)),images:images.into_iter().collect()}).unwrap();
         let (_,mut c)=BlobStore::open(p).unwrap();
         assert!(c.select_history(1).is_err());assert!(c.select_history(2).is_err());
         assert_eq!(c.current.as_ref().unwrap().0.as_slice(),b"working");assert_eq!(c.history.len(),3);
