@@ -6,7 +6,7 @@ pub fn shortcut_program(keysym: u32) -> Option<&'static str> {
     match keysym {
         0x71 => Some("myterm"),
         0x62 => Some("brave"),
-        0x65 => Some("dolphin"),
+        0x65 => Some("myfm"),
         0x76 => Some("myvid"),
         0x6e => Some("myted"),
         _ => None,
@@ -15,7 +15,13 @@ pub fn shortcut_program(keysym: u32) -> Option<&'static str> {
 
 #[test]
 fn native_application_shortcuts() {
-    for (key, expected) in [(b'q', "myterm"), (b'v', "myvid"), (b'n', "myted")] {
+    for (key, expected) in [
+        (b'q', "myterm"),
+        (b'e', "myfm"),
+        (b'v', "myvid"),
+        (b'n', "myted"),
+        (b'b', "brave"),
+    ] {
         let program = shortcut_program(u32::from(key)).unwrap();
         assert_eq!(program, expected);
         let command = client(program, "wayland-test".as_ref());
