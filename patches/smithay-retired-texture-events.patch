@@ -1,0 +1,82 @@
+--- a/src/backend/renderer/utils/wayland.rs
++++ b/src/backend/renderer/utils/wayland.rs
+@@ -142,7 +142,7 @@
+ 
+ impl RendererSurfaceState {
+     #[profiling::function]
+-    pub(crate) fn update_buffer(&mut self, states: &SurfaceData, mut attached: impl FnMut(&WlBuffer)) {
++    pub(crate) fn update_buffer(&mut self, states: &SurfaceData, mut attached: impl FnMut(&WlBuffer)) -> bool {
+         #[cfg(feature = "backend_drm")]
+         let mut guard = states.cached_state.get::<DrmSyncobjCachedState>();
+         #[cfg(feature = "backend_drm")]
+@@ -151,6 +151,9 @@
+         let mut guard = states.cached_state.get::<SurfaceAttributes>();
+         let attrs = guard.current();
+ 
++        // True only when a buffer assignment actually retires cached texture
++        // owners; damage-only commits must not cause additional cleanup.
++        let retired = attrs.buffer.is_some() && !self.textures.is_empty();
+         let new_buffer = matches!(attrs.buffer, Some(BufferAssignment::NewBuffer(_)));
+         match attrs.buffer.take() {
+             Some(BufferAssignment::NewBuffer(buffer)) => {
+@@ -159,7 +162,7 @@
+                     // This results in us rendering nothing (can happen e.g. for failed egl-buffer-calls),
+                     // but it is better than crashing the compositor for a bad buffer
+                     self.reset();
+-                    return;
++                    return retired;
+                 }
+                 self.buffer_has_alpha = buffer_has_alpha(&buffer);
+                 self.buffer_scale = attrs.buffer_scale;
+@@ -184,14 +187,14 @@
+             }
+             Some(BufferAssignment::Removed) => {
+                 self.reset();
+-                return;
++                return retired;
+             }
+             None => {}
+         };
+ 
+         let Some(buffer_dimensions) = self.buffer_dimensions else {
+             // nothing to be done without a buffer
+-            return;
++            return retired;
+         };
+ 
+         let surface_size = buffer_dimensions.to_logical(self.buffer_scale, self.buffer_transform);
+@@ -261,6 +264,7 @@
+                 self.opaque_regions = opaque_regions;
+             }
+         }
++        retired
+     }
+ 
+     /// Get the current commit position of this surface
+@@ -378,7 +382,8 @@
+ pub fn on_commit_buffer_handler_with<D: 'static>(
+     surface: &WlSurface,
+     mut attached: impl FnMut(&WlSurface, &WlBuffer),
+-) {
++) -> bool {
++    let mut retired = false;
+     if !is_sync_subsurface(surface) {
+         let mut new_surfaces = Vec::new();
+         with_surface_tree_upward(
+@@ -398,7 +403,7 @@
+                     .unwrap()
+                     .lock()
+                     .unwrap();
+-                data.update_buffer(states, |buffer| attached(surf, buffer));
++                retired |= data.update_buffer(states, |buffer| attached(surf, buffer));
+             },
+             |_, _, _| true,
+         );
+@@ -420,6 +425,7 @@
+             });
+         }
+     }
++    retired
+ }
+ 
+ impl SurfaceView {

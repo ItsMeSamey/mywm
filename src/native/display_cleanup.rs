@@ -4,6 +4,9 @@
 pub(super) struct DisplayCleanup { pending: bool }
 impl DisplayCleanup {
     pub(super) fn request(&mut self) { self.pending = true; }
+    pub(super) fn observe_retired(&mut self, retired:&mut bool) {
+        if std::mem::take(retired) { self.request(); }
+    }
     pub(super) fn drain<E>(&mut self, cleanup: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
         if !self.pending { return Ok(false); }
         cleanup()?;

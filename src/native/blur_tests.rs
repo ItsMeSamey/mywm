@@ -586,16 +586,31 @@ fn claimed_idle_import_retirement_preserves_live_owner_and_pixels()->Result<(),B
     assert!(expected.chunks_exact(4).all(|p|p==[51,102,153,255]||p==[153,102,51,255]));
     renderer.cleanup_texture_cache()?;
     assert_eq!(renderer.idle_import_stats().0,0);
-    drop(first);renderer.cleanup_texture_cache()?;
+    // Model the actual production output-off owner-release event: no
+    // subsequent render frame is needed to observe cache-only ownership.
+    drop(first);
+    let mut retired=true;
+    let mut cleanup=super::display_cleanup::DisplayCleanup::default();
+    cleanup.observe_retired(&mut retired);assert!(!retired);
+    assert!(cleanup.drain(||->Result<(),&str>{Err("context inactive")}).is_err());
+    assert!(renderer.validation_deadline().is_none());
+    assert!(cleanup.drain(||renderer.cleanup_texture_cache())?);
+    assert!(!cleanup.drain(||->Result<(),&str>{panic!("periodic cleanup")})?);
     assert_eq!(renderer.idle_import_stats().0,1);
     assert_eq!(renderer.diagnostic_cache_counts().0,2);
     let due=renderer.validation_deadline().ok_or("cache-only deadline not armed")?;
+    let mut wake=super::WakePlan::new(std::time::Instant::now());
+    wake.import_deadline(renderer.validation_deadline());
+    assert_eq!(wake.next,due);
     renderer.expire_validation_imports(due-std::time::Duration::from_nanos(1))?;
     assert_eq!(renderer.diagnostic_cache_counts().0,2);
     renderer.expire_validation_imports(due)?;
     assert_eq!(renderer.diagnostic_cache_counts().0,1);
     assert_eq!(renderer.idle_import_stats().1,1);
     assert_eq!(renderer.validation_deadline(),None);
+    let mut parked=super::WakePlan::new(due);
+    let original=parked.next;parked.import_deadline(renderer.validation_deadline());
+    assert_eq!(parked.next,original);
     assert_eq!(renderer.import_dmabuf(&b,None)?.tex_id(),live_id);
     let restored=renderer.import_dmabuf(&a,None)?;
     draw(&mut renderer,&restored,&mut out)?;

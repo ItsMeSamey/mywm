@@ -53,11 +53,17 @@ impl CompositorHandler for MyWm {
         // Smithay already traverses the committed subtree. Capture DMA
         // identities there; no extra tree walk for ordinary visible frames.
         let mut attached = smallvec::SmallVec::<[_; 4]>::new();
-        on_commit_buffer_handler_with::<Self>(surface, |_, buffer| {
+        let texture_retired = on_commit_buffer_handler_with::<Self>(surface, |_, buffer| {
             if let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(buffer) {
                 attached.push(dmabuf.weak());
             }
         });
+        // Visible rendering already observes cache ownership during its
+        // renderer cleanup. A sleeping output has no next frame: preserve
+        // this exact release event until the safe off-screen GL drain.
+        if texture_retired && self.screen_off_due() {
+            self.retired_buffers = true;
+        }
         if let Some(d) = self
             .dnd
             .as_mut()

@@ -884,6 +884,10 @@ impl Native {
                 // even when no further frame is ever presented.
                 self.display_cleanup.request();
             }
+            // Surface destruction, wl_buffer retirement and real texture
+            // replacement while off can be the last owner release. Coalesce
+            // them into the same successful-clear GL cleanup obligation.
+            self.display_cleanup.observe_retired(&mut state.retired_buffers);
             self.drain_display_cleanup(state)?;
             return Ok(());
         }
@@ -1782,6 +1786,7 @@ impl WakePlan{
     fn new(now:std::time::Instant)->Self{Self{now,next:now+Duration::from_secs(30)}}
     fn after(&mut self,delay:Duration){self.next=self.next.min(self.now+delay.max(Duration::from_millis(1)));}
     fn required(&mut self,at:std::time::Instant){self.after(at.checked_duration_since(self.now).filter(|d|!d.is_zero()).unwrap_or(Duration::from_millis(100)));}
+    fn import_deadline(&mut self,at:Option<std::time::Instant>){if let Some(at)=at{self.required(at);}}
     fn boundary(&mut self,at:std::time::Instant){if at>self.now{self.next=self.next.min(at);}}
 }
 impl Native{
@@ -1816,7 +1821,7 @@ impl Native{
         if !self.screen_off&&state.input_config.idle_screen_off_seconds!=0{
             plan.required(state.last_activity+Duration::from_secs(state.input_config.idle_screen_off_seconds));
         }
-        if let Some(at)=self.renderer.validation_deadline(){plan.required(at);}
+        plan.import_deadline(self.renderer.validation_deadline());
         if self.screen_off{return plan.next;}
         if let Some(at)=self.hidden_imports.deadline(){plan.required(at);}
         if state.input_config.cursor_hide_seconds!=0{
