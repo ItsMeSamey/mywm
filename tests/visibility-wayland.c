@@ -9,6 +9,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include "xdg-shell.h"
+#ifdef MYWM_TEST_ACTIVATION
+#include "xdg-activation.h"
+static struct xdg_activation_v1 *activation;
+static char *saved_token;
+static unsigned token_done_count;
+static void token_done(void *data,struct xdg_activation_token_v1 *token,const char *value){
+    free(saved_token);saved_token=strdup(value);if(!saved_token)abort();token_done_count++;
+    xdg_activation_token_v1_destroy(token);
+}
+static const struct xdg_activation_token_v1_listener token_l={.done=token_done};
+#endif
 static struct wl_display *display;
 static struct wl_compositor *compositor;
 static struct wl_shm *shm;
@@ -29,6 +40,9 @@ static const struct xdg_wm_base_listener wm_l={.ping=ping};
 static void global(void *p,struct wl_registry *r,uint32_t name,const char *iface,uint32_t version){
     if(!strcmp(iface,"wl_compositor"))compositor=wl_registry_bind(r,name,&wl_compositor_interface,4);
     else if(!strcmp(iface,"wl_shm"))shm=wl_registry_bind(r,name,&wl_shm_interface,1);
+#ifdef MYWM_TEST_ACTIVATION
+    else if(!strcmp(iface,"xdg_activation_v1"))activation=wl_registry_bind(r,name,&xdg_activation_v1_interface,1);
+#endif
     else if(!strcmp(iface,"xdg_wm_base")){
         wm=wl_registry_bind(r,name,&xdg_wm_base_interface,version<requested_version?version:requested_version);
         xdg_wm_base_add_listener(wm,&wm_l,NULL);
@@ -91,6 +105,28 @@ static void create(int i){
     wl_surface_commit(v->surface);sync_roundtrips();
     if(!v->configs||!v->buffer)abort();
 }
+#ifdef MYWM_TEST_ACTIVATION
+static void request_tokens(struct window *v,unsigned count){
+    // Owned, non-sensitive synthetic payload. Stay well below max Wayland
+    // request size while ensuring stale token retention is observable.
+    char id[16385];memset(id,'x',sizeof(id)-1);id[sizeof(id)-1]=0;
+    for(unsigned i=0;i<count;i++){
+        unsigned before=token_done_count;
+        struct xdg_activation_token_v1 *token=xdg_activation_v1_get_activation_token(activation);
+        xdg_activation_token_v1_add_listener(token,&token_l,NULL);
+        xdg_activation_token_v1_set_surface(token,v->surface);
+        xdg_activation_token_v1_set_app_id(token,id);
+        xdg_activation_token_v1_commit(token);
+        sync_roundtrips();if(token_done_count!=before+1)abort();
+    }
+}
+static void destroy_window(struct window *v){
+    if(v->frame)wl_callback_destroy(v->frame);
+    if(v->buffer)wl_buffer_destroy(v->buffer);
+    xdg_toplevel_destroy(v->top);xdg_surface_destroy(v->xdg);wl_surface_destroy(v->surface);
+    v->frame=NULL;v->buffer=NULL;v->top=NULL;v->xdg=NULL;v->surface=NULL;
+}
+#endif
 static void report(char*action,int i){
     struct window*v=&windows[i];
     printf("DONE %s %d %d %d %d %d %d %d %d %d %d\n",action,i,v->suspended,v->activated,v->configs,v->changes,v->frames,v->releases,v->attaches,v->w,v->h);
@@ -101,6 +137,9 @@ int main(int argc,char**argv){
     display=wl_display_connect(NULL);if(!display)return 1;
     struct wl_registry*r=wl_display_get_registry(display);wl_registry_add_listener(r,&reg_l,NULL);sync_roundtrips();
     if(!wm||!shm||!compositor)return 2;
+#ifdef MYWM_TEST_ACTIVATION
+    if(!activation)return 3;
+#endif
     printf("READY %u\n",xdg_wm_base_get_version(wm));fflush(stdout);
     char line[100], action[40];int i;
     while(1){
@@ -126,5 +165,8 @@ int main(int argc,char**argv){
             sync_roundtrips();report(action,i);
         }
     }
+#ifdef MYWM_TEST_ACTIVATION
+    free(saved_token);
+#endif
     wl_display_disconnect(display);return 0;
 }

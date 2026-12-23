@@ -1,0 +1,99 @@
+"""Private activation token admission, transfer, expiry and idle timer fixture."""
+import json, os, pathlib, queue, re, shutil, socket, struct, subprocess, sys, threading, time, zlib
+binary, root = map(pathlib.Path, sys.argv[1:])
+runtime = root/"runtime"; home=root/"home"
+for p in (runtime,home,root/"config",root/"data",root/"cache"):
+    p.mkdir(mode=0o700,exist_ok=True)
+weston_prefix=os.environ.get("MYWM_TEST_WESTON_PREFIX")
+if weston_prefix:
+    base=pathlib.Path(weston_prefix)
+    backend=next((base/"lib").rglob("headless-backend.so"))
+    modules=backend.parent
+    weston_bin=base/"bin/weston"
+else:
+    weston_bin=shutil.which("weston")
+    assert weston_bin,"set MYWM_TEST_WESTON_PREFIX or install Weston before private fixture"
+env=dict(os.environ,HOME=str(home),XDG_RUNTIME_DIR=str(runtime),XDG_CONFIG_HOME=str(root/"config"),
+         XDG_DATA_HOME=str(root/"data"),XDG_CACHE_HOME=str(root/"cache"),XDG_STATE_HOME=str(root/"state"),
+         DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/no-session-bus",DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={runtime}/no-system-bus",LIBGL_ALWAYS_SOFTWARE="1",LP_NUM_THREADS="1",
+         __EGL_VENDOR_LIBRARY_FILENAMES="/usr/share/glvnd/egl_vendor.d/50_mesa.json")
+env.pop("DISPLAY",None);env.pop("WAYLAND_DISPLAY",None);env.pop("WAYLAND_SOCKET",None)
+processes=[]
+def launch(command,env,**kw):
+    p=subprocess.Popen(command,env=env,**kw);processes.append(p);return p
+def wait(predicate,timeout=8):
+    deadline=time.monotonic()+timeout
+    while time.monotonic()<deadline:
+        result=predicate()
+        if result:return result
+        time.sleep(.03)
+    raise AssertionError("timeout")
+def lines(proc):
+    q=queue.Queue()
+    def read():
+        for x in proc.stdout:q.put(x.strip())
+        q.put(None)
+    threading.Thread(target=read,daemon=True).start();return q
+def get(q,what,timeout=6):
+    line=q.get(timeout=timeout)
+    assert line and line.startswith(what),(what,line)
+    return line.split()
+try:
+    we=dict(env)
+    if weston_prefix:
+        we.update(LD_LIBRARY_PATH=f"{base}/lib:{base}/lib/weston",
+            WESTON_MODULE_MAP=f"headless-backend.so={backend};pixman-renderer.so={modules}/pixman-renderer.so;kiosk-shell.so={base}/lib/weston/kiosk-shell.so")
+    weston=launch([weston_bin,"--backend=headless","--renderer=pixman","--shell=kiosk","--socket=transient-parent","--width=1280","--height=720","--no-config","--idle-time=0",f"--log={root}/weston.log"],we,stdout=open(root/"weston-start.log","w"),stderr=subprocess.STDOUT)
+    wait(lambda:(runtime/"transient-parent").is_socket())
+    wm=launch([binary],dict(env,WAYLAND_DISPLAY="transient-parent"),stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
+    def ctl_ready():
+        log=(root/"wm.log").read_text(errors="replace")
+        m=re.search(r"mywm nested socket: ([^\s]+)",log)
+        return m.group(1) if m and (runtime/f"mywm-{m.group(1)}.ctl").is_socket() else None
+    display=wait(ctl_ready,12);clientenv=dict(env,WAYLAND_DISPLAY=display)
+    ctl=runtime/f"mywm-{display}.ctl"
+    def ipc(action,**args):
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+            s.settimeout(3);s.connect(str(ctl));s.sendall(json.dumps(dict(action=action,**args)).encode()+b"\n")
+            reply=json.loads(s.makefile().readline())
+        assert reply["ok"],reply
+        return reply["result"]
+    def stats():
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+            s.settimeout(4);s.connect(str(runtime/f"mywm-{display}.stats"));return json.loads(s.makefile().read())
+    def windows():return {w["id"]:w for w in ipc("windows")}
+    def focus(w):
+        ipc("focus",id=w);wait(lambda:windows()[w]["focused"])
+    def command(action,index=0):
+        p.stdin.write(f"{action} {index}\n");p.stdin.flush();get(q,"DONE "+action,10)
+    def make(index):
+        previous=set(windows());command("make",index);new=wait(lambda:set(windows())-previous);assert len(new)==1;return new.pop()
+    p=launch([root/"client"],clientenv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=open(root/"client.err","w"),text=True,bufsize=1)
+    q=lines(p);get(q,"READY");a=make(0);b=make(1)
+    focus(a);assert stats()["activation_tokens"]==0
+    command("token",0);s=stats();assert s["activation_tokens"]==1 and s["activation_expiry_armed"],s
+    command("activate",1);wait(lambda:windows()[b]["focused"]);s=stats();assert s["activation_tokens"]==0 and not s["activation_expiry_armed"],s
+    print("ACTIVATION_VALID_CONSUMED_CANCELS_TIMER",flush=True)
+    focus(a);command("token",0);command("destroy",0);wait(lambda:a not in windows());assert stats()["activation_tokens"]==1
+    command("activate",1);s=stats();assert s["activation_tokens"]==0 and not s["activation_expiry_armed"],s
+    print("TRANSFER_SURVIVES_SOURCE_CLOSURE_WITHIN_TTL",flush=True)
+    a=make(0);focus(a);before=stats();command("burst",0);s=stats();assert s["activation_tokens"]==64 and s["activation_expiry_armed"],s
+    command("activate",1);assert windows()[a]["focused"] and stats()["activation_tokens"]==64
+    # Last returned token was rejected at cap; protocol still returns done.
+    command("destroy",0);wait(lambda:a not in windows());assert stats()["activation_tokens"]==64
+    settled=wait(lambda: (v if (v:=stats())["activation_tokens"]==0 and not v["activation_expiry_armed"] else None),8)
+    assert settled["activation_expired"]-before["activation_expired"]==64,settled
+    wakes=settled["activation_expiry_wakes"];time.sleep(1.2);assert stats()["activation_expiry_wakes"]==wakes
+    print("BURST_CAP_EXPIRY_NO_IDLE_TIMER",64,wakes-before["activation_expiry_wakes"],flush=True)
+    a=make(0);focus(a);command("token",0)
+    wait(lambda:stats()["activation_tokens"]==0,8);command("activate",1);assert windows()[a]["focused"]
+    assert not stats()["activation_expiry_armed"]
+    print("EXPIRED_TOKEN_CANNOT_STEAL_FOCUS",flush=True)
+    p.stdin.write("quit\n");p.stdin.flush();p.wait(timeout=3);assert p.returncode==0
+    wait(lambda: not windows());print("ACTIVATION_LEASE_WAYLAND_PASS",flush=True)
+finally:
+    for p in reversed(processes):
+        if p.poll() is None:p.terminate()
+    for p in reversed(processes):
+        try:p.wait(timeout=3)
+        except subprocess.TimeoutExpired:p.kill();p.wait()

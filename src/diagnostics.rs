@@ -47,6 +47,8 @@ pub struct Stats {
     pub hidden_dma_history_evictions: u64,
     pub hidden_import_misses: u64,
     pub hidden_gbm_reclaimed_bytes: u64,
+    pub activation_expired: u64,
+    pub activation_expiry_wakes: u64,
     pub allocation_failures: u64,
     pub allocation_retry_skips: u64,
     pub allocation_fallbacks: u64,
@@ -102,6 +104,10 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
         "mapped_gbm_bytes":s.window_order.iter().filter_map(|w|w.toplevel()).map(|t|crate::shm::mapped_bytes(t.wl_surface())).sum::<usize>()
     });
     out["clipboard_resident_image_bytes"] = json!(s.clipboard.resident_image_bytes());
+    out["activation_tokens"] = json!(s.activation.tokens().count());
+    out["activation_expiry_armed"] = json!(s.activation_expiry.is_some());
+    out["activation_expired"] = json!(a.activation_expired);
+    out["activation_expiry_wakes"] = json!(a.activation_expiry_wakes);
     out["presented"] = json!(a.presented);
     out["validation_import_evictions"] = json!(a.validation_import_evictions);
     out["validation_pending_imports"] = json!(a.validation_pending_imports);

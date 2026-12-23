@@ -618,13 +618,61 @@ impl MyWm {
 use smithay::wayland::xdg_activation::{
     XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
 };
+const ACTIVATION_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+// An activation token is a short-lived launch capability, not a persistent
+// record. Bound focused-client bursts (app_id/surface are retained by Smithay).
+const MAX_ACTIVATION_TOKENS: usize = 64;
+fn activation_expires(at: std::time::Instant) -> std::time::Instant { at + ACTIVATION_TTL }
+
+impl MyWm {
+    fn arm_activation_expiry(&mut self, at: std::time::Instant) -> bool {
+        use smithay::reexports::calloop::timer::{Timer, TimeoutAction};
+        // New timestamps are monotonic, so an existing earliest deadline
+        // never needs to move earlier. The callback recomputes remaining TTLs.
+        if self.activation_expiry.is_some() { return true; }
+        self.activation_expiry = self.loop_handle.insert_source(Timer::from_deadline(at), |_, _, data: &mut CalloopData| {
+            let now = std::time::Instant::now();
+            let state = &mut data.state;
+            // Source windows may close after launching an app. Retain the
+            // accepted transferable token until its real TTL, not until the
+            // source surface dies, then release all its protocol references.
+            let before = state.activation.tokens().count();
+            state.activation.retain_tokens(|_, t| activation_expires(t.timestamp) > now);
+            state.stats.activation_expired += (before - state.activation.tokens().count()) as u64;
+            state.stats.activation_expiry_wakes += 1;
+            match state.activation.tokens().map(|(_, t)| activation_expires(t.timestamp)).min() {
+                Some(next) => TimeoutAction::ToInstant(next),
+                None => {
+                    state.activation_expiry = None;
+                    TimeoutAction::Drop
+                }
+            }
+        }).ok();
+        self.activation_expiry.is_some()
+    }
+    fn cancel_activation_expiry(&mut self) {
+        if let Some(token) = self.activation_expiry.take() { self.loop_handle.remove(token); }
+    }
+    pub(crate) fn clear_activation_tokens(&mut self) {
+        self.activation.retain_tokens(|_, _| false);
+        self.cancel_activation_expiry();
+    }
+    fn prune_activation_tokens(&mut self, now: std::time::Instant) {
+        let before = self.activation.tokens().count();
+        self.activation.retain_tokens(|_, t| activation_expires(t.timestamp) > now);
+        self.stats.activation_expired += (before - self.activation.tokens().count()) as u64;
+        if self.activation.tokens().next().is_none() { self.cancel_activation_expiry(); }
+    }
+}
+
 impl XdgActivationHandler for MyWm {
     fn activation_state(&mut self) -> &mut XdgActivationState {
         &mut self.activation
     }
     fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
-        self.activation
-            .retain_tokens(|_, t| t.timestamp.elapsed().as_secs() < 5);
+        let now = std::time::Instant::now();
+        self.prune_activation_tokens(now);
+        if self.activation.tokens().count() >= MAX_ACTIVATION_TOKENS { return false; }
         if self.locked || self.selecting {
             return false;
         }
@@ -644,8 +692,8 @@ impl XdgActivationHandler for MyWm {
                 return false;
             }
         }
-        data.surface
-            .is_none_or(|s| s.id().same_client_as(&focus.id()))
+        data.surface.as_ref().is_none_or(|s| s.id().same_client_as(&focus.id()))
+            && self.arm_activation_expiry(activation_expires(data.timestamp))
     }
     fn request_activation(
         &mut self,
@@ -653,11 +701,13 @@ impl XdgActivationHandler for MyWm {
         data: XdgActivationTokenData,
         surface: WlSurface,
     ) {
-        if !self.activation.remove_token(&token)
+        let known = self.activation.remove_token(&token);
+        if self.activation.tokens().next().is_none() { self.cancel_activation_expiry(); }
+        if !known
             || self.locked
             || self.selecting
             || crate::render::drawer_open(self)
-            || data.timestamp.elapsed().as_secs() >= 5
+            || activation_expires(data.timestamp) <= std::time::Instant::now()
         {
             return;
         }

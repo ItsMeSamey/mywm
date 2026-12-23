@@ -184,6 +184,7 @@ pub struct MyWm {
     // Smithay State
     pub compositor_state: CompositorState,
     pub activation: smithay::wayland::xdg_activation::XdgActivationState,
+    pub(crate) activation_expiry: Option<smithay::reexports::calloop::RegistrationToken>,
     pub foreign: smithay::wayland::xdg_foreign::XdgForeignState,
     pub xdg_shell_state: XdgShellState,
     pub kde_decoration: smithay::wayland::shell::kde::decoration::KdeDecorationState,
@@ -876,6 +877,7 @@ impl MyWm {
 
             compositor_state,
             activation,
+            activation_expiry: None,
             foreign,
             xdg_shell_state,
             kde_decoration,
