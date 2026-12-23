@@ -216,6 +216,7 @@ int main(void){
             else if(!strcmp(cmd,"bindp"))bindp();
             else if(!strncmp(cmd,"setp ",5))setp(cmd+5);
             else if(!strncmp(cmd,"setc ",5))setc(cmd+5,0);
+            else if(!strcmp(cmd,"setc-double-lf"))setc("\n\n",0);
             else if(!strncmp(cmd,"setc-raw ",9))setc(cmd+9,1);
             else if(!strcmp(cmd,"save-c")){if(!coffer||savedc)abort();savedc=coffer;}
             else if(!strcmp(cmd,"drop-saved-c")){if(savedc&&savedc!=coffer)wl_data_offer_destroy(savedc);savedc=NULL;}

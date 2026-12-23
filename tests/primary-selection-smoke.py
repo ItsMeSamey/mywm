@@ -1,7 +1,7 @@
 """Private native Wayland primary selection, Qt middle click and stale-offer guard."""
 import ctypes as C,json,os,pathlib,queue,re,select,shutil,socket,subprocess,sys,threading,time
 binary,root=map(pathlib.Path,sys.argv[1:3]);runtime=root/"runtime";home=root/"home"
-for p in (runtime,home,root/"config",root/"data",root/"cache"):
+for p in (runtime,home,root/"config",root/"data",root/"cache",root/"state"):
     p.mkdir(mode=0o700,exist_ok=True)
 private_xvfb=os.getenv("MYWM_TEST_XVFB")
 prefix=os.getenv("MYWM_TEST_WESTON_PREFIX")
@@ -12,7 +12,7 @@ elif prefix:
 else:
     weston_bin=shutil.which("weston");assert weston_bin
 env=dict(os.environ,HOME=str(home),XDG_RUNTIME_DIR=str(runtime),XDG_CONFIG_HOME=str(root/"config"),
-         XDG_DATA_HOME=str(root/"data"),XDG_CACHE_HOME=str(root/"cache"),
+         XDG_DATA_HOME=str(root/"data"),XDG_CACHE_HOME=str(root/"cache"),XDG_STATE_HOME=str(root/"state"),
          DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/no-session-bus",
          DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={runtime}/no-system-bus",LIBGL_ALWAYS_SOFTWARE="1",LP_NUM_THREADS="1",
          __EGL_VENDOR_LIBRARY_FILENAMES="/usr/share/glvnd/egl_vendor.d/50_mesa.json")
@@ -96,6 +96,33 @@ try:
         line=get(q,"DONE "+action.split()[0])
         if action.startswith("read"):return line.split(" ",2)[2]
         vals=list(map(int,line.split()[2:]));return dict(zip(["focus","p","c","pnull","cnull","psend","csend","pcancel","ccancel"],vals))
+    # Real text-copy path in a disposable compositor history, not the user's.
+    # The same two LF bytes must reuse the durable blob and move to MRU.
+    a,qa,aid=client({});ipc("focus",id=aid);wait(lambda:cmd(a,qa,"status")["focus"])
+    history=root/"state/mywm/clipboard-blobs";index=history/"index.json"
+    def rows():
+        try:
+            data=json.loads(index.read_text())
+            return [(id,(history/f"{id}.blob").read_bytes()) for id,kind in data["history"] if not kind]
+        except (OSError,ValueError,KeyError,TypeError):return []
+    cmd(a,qa,"setc-double-lf")
+    first=wait(lambda:next((id for id,value in rows() if value==b"\n\n"),None))
+    cmd(a,qa,"setc fixture-other")
+    wait(lambda:rows() and rows()[0][1]==b"fixture-other")
+    original=(history/f"{first}.blob").stat()
+    cmd(a,qa,"setc-double-lf")
+    wait(lambda:rows() and rows()[0]==(first,b"\n\n"))
+    assert sum(value==b"\n\n" for _,value in rows())==1
+    stable=index.stat();sent=cmd(a,qa,"status")["csend"]
+    cmd(a,qa,"setc-double-lf")
+    wait(lambda:cmd(a,qa,"status")["csend"]>sent)
+    time.sleep(.25)
+    after=index.stat();stored=(history/f"{first}.blob").stat()
+    assert (stable.st_ino,stable.st_mtime_ns)==(after.st_ino,after.st_mtime_ns)
+    assert (original.st_ino,original.st_mtime_ns)==(stored.st_ino,stored.st_mtime_ns)
+    assert rows()[0]==(first,b"\n\n") and sum(value==b"\n\n" for _,value in rows())==1
+    print("REAL_CLIPBOARD_DUPLICATE_MRU_PASS exact two LF bytes, same durable ID, no duplicate/no-op rewrite",flush=True)
+    stop(a);wait(lambda:not windows())
     # Core selection raw custom MIME bypasses MyWM's intentional
     # text/image history capture; the provider remains a live client.
     a,qa,aid=client({});ipc("focus",id=aid);wait(lambda:cmd(a,qa,"status")["focus"])
