@@ -130,3 +130,10 @@ and returns pending or the saved PNG path. Only one remote capture is in flight.
 Run `mywm cli --help` for all control actions and fields. The `ctl` alias remains supported.
 The subscribe action accepts the previous result as since and waits for a changed
 layout or a 20-second timeout. At most three subscriptions can wait concurrently.
+
+## License
+
+Original MyWM code is licensed under the [MIT License](LICENSE).
+Smithay and its patched code remain under the upstream
+[Smithay MIT license](LICENSE-Smithay). Other dependencies retain their
+respective licenses.

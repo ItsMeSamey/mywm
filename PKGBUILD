@@ -71,4 +71,5 @@ org.freedesktop.impl.portal.Settings=mywm
 org.freedesktop.impl.portal.ScreenCast=mywm
 EOF
   install -Dm644 LICENSE-Smithay "$pkgdir/usr/share/licenses/$pkgname/LICENSE-Smithay"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
