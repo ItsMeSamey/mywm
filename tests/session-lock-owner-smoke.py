@@ -70,6 +70,15 @@ try:
     command(a,"lock")
     wait(lambda:command(a,"status")[0]==1)
     assert ipc("status")["locked"]
+    if os.environ.get("MYWM_LOCK_TEST_BASELINE_INVALID")=="1":
+        b=client();command(b,"lock")
+        wait(lambda:command(b,"status")[1]==1)
+        bp,bq=b;bp.stdin.write("unlock\n");bp.stdin.flush()
+        assert bp.wait(timeout=8)!=0
+        # A vulnerable server's error callback still executes unlock.
+        assert not ipc("status")["locked"],"baseline did not reproduce invalid unlock"
+        print("BASELINE_REJECTED_OBJECT_UNLOCKED_ACCEPTED_SESSION",flush=True)
+        sys.exit(0)
     same=command(a,"same_pipeline")
     assert same[3:]==[0,1,0],same
     command(a,"same_destroy")
