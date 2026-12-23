@@ -137,6 +137,9 @@ impl Splits {
         start: Point<f64, Logical>,
         delta: Point<i32, Logical>,
     ) {
+        // A mode transition can temporarily leave no drawable output. In
+        // particular, do not index saved cuts into an empty base tile list.
+        if area.size.w<=0 || area.size.h<=0 { return; }
         if let Some(last) = self.cuts.last() {
             let mut regions = self.base_tiles(area, last.count - self.cuts.len());
             let mut parents = Vec::new();
@@ -306,6 +309,19 @@ mod tests {
             if count<=(w*h) as usize {assert!(seen.iter().all(|v|*v==1),"{w}x{h} count={count}");}
             else {assert!(seen.iter().all(|v|*v>=1));}
         }}}
+    }
+    #[test]
+    fn invalid_output_adjustment_preserves_saved_local_splits() {
+        let area = Rectangle::new((0,0).into(), (8,8).into());
+        let mut splits = Splits::default();
+        assert!(splits.insert_at_cursor(area, 2, (1,1).into()).is_some());
+        let before=splits.tiles(area,3);
+        for size in [(0,0),(0,10),(10,0),(-1,10),(10,-1)] {
+            let invalid=Rectangle::new((0,0).into(),size.into());
+            splits.adjust(invalid,before[0],(0.,0.).into(),(1,1).into());
+            assert_eq!(splits.cuts.len(),1);
+        }
+        assert_eq!(splits.tiles(area,3),before);
     }
     #[test]
     fn shrunken_output_reserves_distinct_rows_with_skewed_saved_ratios() {
