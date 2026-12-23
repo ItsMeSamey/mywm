@@ -335,6 +335,21 @@ fn with_theme_solid(index:usize,color:[u8;4],f:impl FnOnce(&MemoryRenderBuffer))
         f(&slot.as_ref().unwrap().1);
     })
 }
+#[test]
+fn themed_solid_cache_hits_are_allocation_free_and_invalidate_once(){
+    invalidate_theme();
+    let first=[1,2,3,255];
+    with_theme_solid(0,first,|_|{});
+    let hit=cache_tests::count_allocations(||{
+        for _ in 0..100{with_theme_solid(0,first,|buffer|{std::hint::black_box(buffer);});}
+    });
+    assert_eq!(hit,[0,0,0]);
+    invalidate_theme();
+    THEME_SOLIDS.with(|cache|assert!(cache.borrow()[0].is_none()));
+    let second=[9,8,7,255];
+    with_theme_solid(0,second,|_|{});
+    THEME_SOLIDS.with(|cache|assert_eq!(cache.borrow()[0].as_ref().unwrap().0,second));
+}
 // Keep a single GPU texture while sliders, progress or the countdown change.
 fn update_pixels(
     previous: Option<MemoryRenderBuffer>,
@@ -1241,6 +1256,7 @@ pub fn overlays(
             }
         }
         let mut boxes = Vec::new();
+        let roles=mywm::theme::snapshot();
         if let Some((l, t, r, b)) = rect {
             boxes.extend(
                 [
@@ -1258,12 +1274,12 @@ pub fn overlays(
                     (l, t, 2, b - t),
                     (r - 2, t, 2, b - t),
                 ]
-                .map(|r| (r, [137, 180, 250, 255])),
+                .map(|r| (r, roles.accent)),
             );
             for x in [l, (l + r) / 2, r] {
                 for y in [t, (t + b) / 2, b] {
                     if x != (l + r) / 2 || y != (t + b) / 2 {
-                        boxes.push(((x - 3, y - 3, 7, 7), [240, 240, 240, 255]));
+                        boxes.push(((x - 3, y - 3, 7, 7), roles.selected_text));
                     }
                 }
             }

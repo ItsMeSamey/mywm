@@ -22,7 +22,7 @@ impl Theme {
         }
     }
     pub fn background(self) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 1.0]
+        crate::theme::for_mode(self).background()
     }
 }
 
