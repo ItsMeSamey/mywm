@@ -34,6 +34,8 @@ pub struct Stats {
     pub destroyed: u64,
     pub buffers_destroyed: u64,
     pub trims: u64,
+    pub validation_import_evictions: u64,
+    pub validation_pending_imports: usize,
     pub hidden_import_evictions: u64,
     pub hidden_import_scans: u64,
     pub hidden_dma_history_evictions: u64,
@@ -90,6 +92,8 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
         "mapped_gbm_bytes":s.window_order.iter().filter_map(|w|w.toplevel()).map(|t|crate::shm::mapped_bytes(t.wl_surface())).sum::<usize>()
     });
     out["presented"] = json!(a.presented);
+    out["validation_import_evictions"] = json!(a.validation_import_evictions);
+    out["validation_pending_imports"] = json!(a.validation_pending_imports);
     out["hidden_import_evictions"] = json!(a.hidden_import_evictions);
     out["hidden_import_scans"] = json!(a.hidden_import_scans);
     out["hidden_dma_history_evictions"] = json!(a.hidden_dma_history_evictions);

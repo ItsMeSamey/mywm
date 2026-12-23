@@ -141,3 +141,359 @@
 +            if let Some(buffer) = dmabuf {
 +                changed |= self.evict_unused_dmabuf_import(&buffer);
 +            }
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -13,0 +14 @@
++    time::Instant,
+@@ -27,0 +29,2 @@
++mod validation_leases;
++mod dma_import_order;
+@@ -36 +39 @@
+-use self::version::GlVersion;
++use self::{validation_leases::ValidationLeases, version::GlVersion};
+@@ -303,0 +307 @@
++    validation_leases: ValidationLeases<WeakDmabuf>,
+@@ -402,0 +407 @@
++            self.validation_leases.claim(&key);
+@@ -408,0 +414,49 @@
++    /// Validate a new protocol buffer using the exact normal GL import, but
++    /// retire its warm cache after 15 seconds if no real renderer import uses it.
++    pub fn validate_dmabuf(&mut self, buffer: &Dmabuf) -> Result<(), GlesError> {
++        let key = buffer.weak();
++        let new = !self.dmabuf_cache.contains_key(&key);
++        self.import_dmabuf_cached(buffer)?;
++        if new {
++            // Start the full warm grace only after successful driver import.
++            self.validation_leases.insert(key, Instant::now());
++        }
++        Ok(())
++    }
++
++    /// Earliest pending validation-cache expiry; no timer if none are pending.
++    pub fn validation_deadline(&self) -> Option<Instant> {
++        self.validation_leases.deadline()
++    }
++
++    /// Count only imports that have not been claimed by real rendering.
++    pub fn validation_pending_count(&self) -> usize {
++        self.validation_leases.len()
++    }
++
++    /// Retire expired, unused validation imports without modifying wl_buffer
++    /// ownership. A texture with another reference is never deleted.
++    pub fn expire_validation_imports(&mut self, now: Instant) -> Result<u64, GlesError> {
++        // Do not remove a lease or cache entry until the context can service
++        // its queued GL/EGL destruction. Recovery can then retry intact.
++        let egl = &self.egl;
++        if !self.validation_leases.prepare_expiry(now, || unsafe { egl.make_current() })? {
++            return Ok(0);
++        }
++        let cache = &mut self.dmabuf_cache;
++        let mut retired = 0u64;
++        self.validation_leases.expire(now, |key| {
++            if cache.get(key).is_some_and(|texture| Arc::strong_count(&texture.0) == 1) {
++                cache.remove(key);
++                retired += 1;
++            }
++        });
++        if retired != 0 {
++            // Context is already current. No fallible operation between
++            // committing the removal and draining the destruction queue.
++            self.cleanup();
++            unsafe { self.gl.Flush(); }
++        }
++        Ok(retired)
++    }
++
+@@ -689,0 +744 @@
++            validation_leases: ValidationLeases::default(),
+@@ -762 +817,8 @@
+-        self.dmabuf_cache.retain(|entry, _tex| !entry.is_gone());
++        let leases = &mut self.validation_leases;
++        self.dmabuf_cache.retain(|entry, _tex| {
++            let live = !entry.is_gone();
++            if !live {
++                leases.claim(entry);
++            }
++            live
++        });
+@@ -1228,0 +1291,22 @@
++        let result = self.import_dmabuf_cached(buffer);
++        if result.is_ok() && !self.validation_leases.is_empty() {
++            self.validation_leases.claim(&buffer.weak());
++        }
++        result
++    }
++
++    fn dmabuf_formats(&self) -> FormatSet {
++        self.egl.dmabuf_texture_formats().clone()
++    }
++
++    fn has_dmabuf_format(&self, format: Format) -> bool {
++        self.egl.dmabuf_texture_formats().contains(&format)
++    }
++}
++
++#[cfg(feature = "wayland_frontend")]
++impl ImportDmaWl for GlesRenderer {}
++
++impl GlesRenderer {
++    #[profiling::function]
++    fn import_dmabuf_cached(&mut self, buffer: &Dmabuf) -> Result<GlesTexture, GlesError> {
+@@ -1236,7 +1320,11 @@
+-            let image = self
+-                .egl
+-                .display()
+-                .create_image_from_dmabuf(buffer)
+-                .map_err(GlesError::BindBufferEGLError)?;
+-
+-            let tex = self.import_egl_image(image, is_external, None)?;
++            // The raw EGLImage has no RAII owner yet. Activate first so
++            // a driver/context failure cannot strand an imported image.
++            let image = dma_import_order::after_activate(
++                || unsafe { self.egl.make_current().map_err(GlesError::from) },
++                || self.egl.display().create_image_from_dmabuf(buffer)
++                    .map_err(GlesError::BindBufferEGLError),
++            )?;
++
++            // CreateImageKHR uses EGL_NO_CONTEXT and does not change the
++            // context current on this thread. No second fallible activation.
++            let tex = unsafe { self.import_egl_image_current(image, is_external, None) };
+@@ -1263,13 +1350,0 @@
+-    fn dmabuf_formats(&self) -> FormatSet {
+-        self.egl.dmabuf_texture_formats().clone()
+-    }
+-
+-    fn has_dmabuf_format(&self, format: Format) -> bool {
+-        self.egl.dmabuf_texture_formats().contains(&format)
+-    }
+-}
+-
+-#[cfg(feature = "wayland_frontend")]
+-impl ImportDmaWl for GlesRenderer {}
+-
+-impl GlesRenderer {
+@@ -1301,0 +1377 @@
++            Ok(self.import_egl_image_current(image, is_external, tex))
+@@ -1302,0 +1379,10 @@
++    }
++
++    /// Caller must have this renderer's EGL context current.
++    #[profiling::function]
++    unsafe fn import_egl_image_current(
++        &self,
++        image: EGLImage,
++        is_external: bool,
++        tex: Option<u32>,
++    ) -> u32 {
+@@ -1319 +1405 @@
+-        Ok(tex)
++        tex
+--- /dev/null
++++ b/src/backend/renderer/gles/validation_leases.rs
+@@ -0,0 +1,168 @@
++//! Short-lived cache leases for validated but not rendered protocol buffers.
++use std::{collections::HashMap, hash::Hash, time::{Duration, Instant}};
++
++const GRACE: Duration = Duration::from_secs(15);
++
++pub(crate) struct ValidationLeases<K> {
++    keys: HashMap<K, Instant>,
++    next: Option<Instant>,
++}
++impl<K> Default for ValidationLeases<K> {
++    fn default() -> Self {
++        Self { keys: HashMap::new(), next: None }
++    }
++}
++impl<K: Eq + Hash> ValidationLeases<K> {
++    pub(crate) fn insert(&mut self, key: K, now: Instant) {
++        let at = *self.keys.entry(key).or_insert(now + GRACE);
++        self.next = Some(self.next.map_or(at, |old| old.min(at)));
++    }
++
++    pub(crate) fn claim(&mut self, key: &K) {
++        self.keys.remove(key);
++        if self.keys.is_empty() {
++            // All imports now claimed or deleted: immediately cancel the timer.
++            self.next = None;
++            if self.keys.capacity() > 128 {
++                self.keys.shrink_to_fit();
++            }
++        }
++    }
++
++    pub(crate) fn len(&self) -> usize { self.keys.len() }
++    pub(crate) fn is_empty(&self) -> bool { self.keys.is_empty() }
++    pub(crate) fn deadline(&self) -> Option<Instant> { self.next }
++
++    // Acquire the renderer context before committing a due removal. If it
++    // fails, leave all due keys and their deadline intact for recovery.
++    pub(crate) fn prepare_expiry<E>(
++        &mut self,
++        now: Instant,
++        prepare: impl FnOnce() -> Result<(), E>,
++    ) -> Result<bool, E> {
++        if self.next.is_none_or(|at| at > now) {
++            return Ok(false);
++        }
++        if !self.keys.values().any(|at| *at <= now) {
++            // The old earliest key was claimed. This is a single stale wake,
++            // not a real expiration, so no driver/context call is needed.
++            self.next = self.keys.values().copied().min();
++            return Ok(false);
++        }
++        prepare()?;
++        Ok(true)
++    }
++
++    pub(crate) fn expire(&mut self, now: Instant, mut retire: impl FnMut(&K)) {
++        // Fast path even on a visible frame: no iteration, no allocation.
++        if self.next.is_none_or(|at| at > now) {
++            return;
++        }
++        let mut next: Option<Instant> = None;
++        self.keys.retain(|key, at| {
++            if *at <= now {
++                retire(key);
++                false
++            } else {
++                next = Some(next.map_or(*at, |old| old.min(*at)));
++                true
++            }
++        });
++        self.next = next;
++        if self.keys.capacity() > 128 && self.keys.capacity() > self.keys.len().saturating_mul(4) {
++            self.keys.shrink_to_fit();
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn warm_claim_cancels_and_unclaimed_expires_once() {
++        let now = Instant::now();
++        let mut leases = ValidationLeases::default();
++        assert!(leases.is_empty());
++        assert_eq!(leases.deadline(), None);
++        leases.insert(1, now);
++        leases.insert(2, now + Duration::from_secs(2));
++        // A repeated validation must not extend the original lifetime.
++        leases.insert(1, now + Duration::from_secs(10));
++        assert_eq!(leases.deadline(), Some(now + GRACE));
++        leases.claim(&1);
++        assert_eq!(leases.len(), 1);
++        // Lazy stale minimum causes at most one early wake, not a poll loop.
++        leases.expire(now + GRACE, |_| panic!("claimed or not due"));
++        assert_eq!(leases.deadline(), Some(now + GRACE + Duration::from_secs(2)));
++        leases.expire(now + GRACE + Duration::from_secs(1), |_| panic!("not due"));
++        let mut retired = Vec::new();
++        leases.expire(now + GRACE + Duration::from_secs(2), |&key| retired.push(key));
++        assert_eq!(retired, [2]);
++        assert!(leases.is_empty());
++        assert_eq!(leases.deadline(), None);
++        leases.expire(now + Duration::from_secs(100), |_| panic!("already expired"));
++        leases.insert(3, now);
++        leases.claim(&3);
++        assert_eq!(leases.deadline(), None);
++    }
++
++    #[test]
++    fn context_failure_keeps_due_lease_and_retry_retires_once() {
++        let now = Instant::now();
++        let mut leases = ValidationLeases::default();
++        leases.insert(11, now);
++        leases.insert(12, now + Duration::from_secs(2));
++        // A claimed earliest deadline must not acquire a graphics context.
++        leases.claim(&11);
++        assert!(!leases.prepare_expiry(now + GRACE,
++            || -> Result<(), &str> { panic!("stale deadline") }).unwrap());
++        let due = now + GRACE + Duration::from_secs(2);
++        assert_eq!(leases.deadline(), Some(due));
++        assert_eq!(leases.prepare_expiry(due, || Err("context lost")), Err("context lost"));
++        assert_eq!(leases.deadline(), Some(due));
++        assert_eq!(leases.len(), 1);
++        // Existing scheduler retry is permitted to call this later.
++        let retry = due + Duration::from_millis(100);
++        assert!(leases.prepare_expiry(retry, || Ok::<_, &str>(())).unwrap());
++        let mut retired = Vec::new();
++        leases.expire(retry, |&key| retired.push(key));
++        assert_eq!(retired, [12]);
++        assert_eq!(leases.deadline(), None);
++        assert!(!leases.prepare_expiry(retry, || -> Result<(), &str> {
++            panic!("empty deadline must not acquire")
++        }).unwrap());
++    }
++
++    #[test]
++    fn full_grace_starts_at_success_not_validation_start() {
++        let started = Instant::now();
++        // Simulate a driver import that took longer than the entire grace.
++        let succeeded = started + Duration::from_secs(20);
++        let mut leases = ValidationLeases::default();
++        // The validator inserts only after successful import.
++        leases.insert(7, succeeded);
++        assert_eq!(leases.deadline(), Some(succeeded + GRACE));
++        leases.expire(succeeded, |_| panic!("must stay warm after slow import"));
++        leases.expire(succeeded + GRACE - Duration::from_millis(1),
++            |_| panic!("not yet due"));
++        let mut count = 0;
++        leases.expire(succeeded + GRACE, |&key| { assert_eq!(key, 7); count += 1; });
++        assert_eq!(count, 1);
++        assert_eq!(leases.deadline(), None);
++    }
++
++    #[test]
++    fn only_unclaimed_entries_hold_metadata_and_large_burst_trims() {
++        let now = Instant::now();
++        let mut leases = ValidationLeases::default();
++        for key in 0..512 { leases.insert(key, now); }
++        assert_eq!(leases.len(), 512);
++        let capacity = leases.keys.capacity();
++        for key in 0..512 { leases.claim(&key); }
++        assert!(leases.is_empty());
++        assert_eq!(leases.deadline(), None);
++        assert!(leases.keys.capacity() < capacity);
++        for _ in 0..4000 { leases.expire(now, |_| panic!("empty fast path")); }
++    }
++}
+--- /dev/null
++++ b/src/backend/renderer/gles/dma_import_order.rs
+@@ -0,0 +1,34 @@
++//! Keep fallible activation before allocating an unowned EGLImage.
++/// Acquire the context first. A failed activation must never run allocation.
++pub(crate) fn after_activate<T, E>(
++    activate: impl FnOnce() -> Result<(), E>,
++    allocate: impl FnOnce() -> Result<T, E>,
++) -> Result<T, E> {
++    activate()?;
++    allocate()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn failed_activation_never_allocates_and_success_orders_once() {
++        let result = after_activate(
++            || Err("context lost"),
++            || -> Result<u32, &str> { panic!("allocated image without context") },
++        );
++        assert_eq!(result, Err("context lost"));
++
++        let order = std::cell::RefCell::new(Vec::new());
++        let result = after_activate(
++            || { order.borrow_mut().push("activate"); Ok::<_, &str>(()) },
++            || { order.borrow_mut().push("allocate"); Ok(42) },
++        );
++        assert_eq!(result, Ok(42));
++        assert_eq!(*order.borrow(), ["activate", "allocate"]);
++
++        assert_eq!(after_activate(|| Ok::<_, &str>(()), || Err::<u32, _>("allocation failed")),
++            Err("allocation failed"));
++    }
++}

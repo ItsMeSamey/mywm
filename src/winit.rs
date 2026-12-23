@@ -121,7 +121,7 @@ pub fn init_winit(
                     state.retile();
                     state.check_idle();
                     for (buffer, notifier) in state.dmabuf_imports.drain(..) {
-                        if backend.renderer().import_dmabuf(&buffer, None).is_ok() {
+                        if backend.renderer().validate_dmabuf(&buffer).is_ok() {
                             let _ = notifier.successful::<MyWm>();
                         } else {
                             notifier.failed();
@@ -134,6 +134,10 @@ pub fn init_winit(
 
                     {
                         let (renderer, mut framebuffer) = backend.bind().unwrap();
+                        match renderer.expire_validation_imports(std::time::Instant::now()) {
+                            Ok(count) => state.stats.validation_import_evictions += count,
+                            Err(e) => eprintln!("validation import cleanup: {e}"),
+                        }
                         if let Err(e) = hidden_imports.reclaim(state, renderer) {
                             eprintln!("hidden import cleanup: {e}");
                         }
@@ -252,6 +256,7 @@ pub fn init_winit(
                         state.loop_signal.stop();
                         return;
                     }
+                    state.stats.validation_pending_imports = backend.renderer().validation_pending_count();
                     hidden_imports.queued(state);
                     hidden_imports.presented();
                     if std::env::args().any(|a| a == "--test-capture")

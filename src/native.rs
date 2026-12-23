@@ -704,6 +704,7 @@ struct Native {
 impl Native {
     fn draw(&mut self, data: &mut CalloopData) -> Result<(), Box<dyn std::error::Error>> {
         let result = self.draw_inner(data);
+        data.state.stats.validation_pending_imports = self.renderer.validation_pending_count();
         if result.is_err() && !self.frames.pending() {
             self.allocation_recovery.defer(std::time::Instant::now());
         }
@@ -730,6 +731,10 @@ impl Native {
             state.stats.allocation_retry_skips += 1;
             return Ok(());
         }
+        // Expire cache-only validation imports even while screen-off; no
+        // frame submission or client-buffer release is required.
+        state.stats.validation_import_evictions +=
+            self.renderer.expire_validation_imports(std::time::Instant::now())?;
         state.check_display_timeout();
         {
             let mut changed = false;
@@ -804,7 +809,7 @@ impl Native {
         }
 
         for (buffer, notifier) in state.dmabuf_imports.drain(..) {
-            if self.renderer.import_dmabuf(&buffer, None).is_ok() {
+            if self.renderer.validate_dmabuf(&buffer).is_ok() {
                 let _ = notifier.successful::<MyWm>();
             } else {
                 notifier.failed();
@@ -1699,6 +1704,7 @@ impl Native{
         if !self.screen_off&&state.input_config.idle_screen_off_seconds!=0{
             plan.required(state.last_activity+Duration::from_secs(state.input_config.idle_screen_off_seconds));
         }
+        if let Some(at)=self.renderer.validation_deadline(){plan.required(at);}
         if self.screen_off{return plan.next;}
         if let Some(at)=self.hidden_imports.deadline(){plan.required(at);}
         if state.input_config.cursor_hide_seconds!=0{
