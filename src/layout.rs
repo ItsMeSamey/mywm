@@ -68,7 +68,14 @@ impl Splits {
         self.cuts.retain(|c| c.count <= count);
         let mut result = self.base_tiles(area, count - self.cuts.len());
         for cut in &self.cuts {
-            let halves = cut.halves(result[cut.slot]);
+            let parent=result[cut.slot];
+            if parent.size.w==1&&parent.size.h==1&&count<=(area.size.w as usize).saturating_mul(area.size.h as usize) {
+                // Saved local splits exhausted a single pixel, but the
+                // whole output still has room. Temporarily use the grid
+                // rather than overlap; retain cuts for the next expansion.
+                return tiny_tiles(area,count);
+            }
+            let halves = cut.halves(parent);
             result.splice(cut.slot..=cut.slot, halves);
         }
         result
@@ -135,6 +142,7 @@ impl Splits {
             let mut parents = Vec::new();
             for cut in &self.cuts {
                 let parent = regions[cut.slot];
+                if parent.size.w==1&&parent.size.h==1 {return;}
                 parents.push(parent);
                 regions.splice(cut.slot..=cut.slot, cut.halves(parent));
             }
@@ -305,6 +313,13 @@ mod tests {
         let area=Rectangle::new((0,0).into(),(2,3).into());let rects=splits.tiles(area,4);
         assert_eq!(rects[0].size,(1,3).into());
         for (i,r) in rects[1..].iter().enumerate(){assert_eq!(r.loc,(1,i as i32).into());assert_eq!(r.size,(1,1).into());}
+    }
+    #[test]
+    fn exhausted_local_cut_uses_available_pixels_elsewhere() {
+        let mut splits=Splits{master:None,cuts:vec![Cut{count:3,slot:0,vertical:true,ratio:0.5},Cut{count:4,slot:0,vertical:true,ratio:0.5}],edges:Vec::new()};
+        let area=Rectangle::new((0,0).into(),(2,2).into());let tiles=splits.tiles(area,4);
+        let mut positions=std::collections::HashSet::new();for r in tiles {assert_eq!(r.size,(1,1).into());assert!(positions.insert((r.loc.x,r.loc.y)));}
+        assert_eq!(positions.len(),4);assert_eq!(splits.cuts.len(),2);
     }
     #[test]
     fn tiny_split_uses_other_axis_before_duplicating_exhausted_pixel() {
