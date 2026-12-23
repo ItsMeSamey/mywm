@@ -119,9 +119,9 @@ fn data_dirs()->Vec<PathBuf>{
 // Desktop configuration should be small. Refuse pathological/truncated
 // settings rather than pinning arbitrary file sizes in the compositor.
 fn read_theme_file(path:&Path)->Option<String>{
-    use std::io::Read;
+    use std::{io::Read,os::unix::fs::OpenOptionsExt};
     const LIMIT:usize=1024*1024;
-    let file=std::fs::File::open(path).ok()?;
+    let file=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK|libc::O_CLOEXEC).open(path).ok()?;
     let meta=file.metadata().ok()?;
     if !meta.is_file()||meta.len()>LIMIT as u64{return None}
     let mut text=String::new();
