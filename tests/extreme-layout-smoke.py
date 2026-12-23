@@ -2,6 +2,12 @@
 import json, os, pathlib, queue, re, shutil, socket, struct, subprocess, sys, threading, time, zlib
 binary, root = map(pathlib.Path, sys.argv[1:3])
 requested_w,requested_h=map(int,sys.argv[3:5]);mode=sys.argv[5]
+# Larger output geometry is exercised by the pure Rust cases. Bound actual
+# software scanout and the per-pixel grid oracle before any fixture launch.
+assert 1 <= requested_w <= 16384 and 1 <= requested_h <= 16384
+assert requested_w*requested_h <= 1024*1024
+assert mode in ("settings","panel","grid")
+if mode=="grid":assert requested_w*requested_h <= 4096
 runtime = root/"runtime"; home=root/"home"
 for p in (runtime,home,root/"config",root/"data",root/"cache"):
     p.mkdir(mode=0o700,exist_ok=True)
