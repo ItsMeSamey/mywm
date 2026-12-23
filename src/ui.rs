@@ -25,19 +25,23 @@ pub struct Palette {
     pub muted: [u8; 4],
     pub track: [u8; 4],
     pub accent: [u8; 4],
+    pub roles: crate::theme::SystemTheme,
 }
 impl Palette {
     pub fn new(theme: Theme) -> Self {
-        let _ = theme;
+        let roles=crate::theme::for_mode(theme);
         Self {
-            panel: [20, 22, 27, 199],
-            text: [239, 241, 246, 255],
-            muted: [181, 192, 211, 255],
-            track: [36, 40, 49, 255],
-            accent: [136, 197, 255, 255],
+            panel: roles.tinted(roles.window,199),
+            text: roles.text,
+            muted: roles.muted,
+            track: roles.button,
+            accent: roles.accent,
+            roles,
         }
     }
 }
+#[inline]
+fn role(f:impl FnOnce(crate::theme::SystemTheme)->[u8;4])->[u8;4]{f(crate::theme::snapshot())}
 fn paint(c: [u8; 4]) -> Paint<'static> {
     let mut p = Paint::default();
     p.set_color_rgba8(c[0], c[1], c[2], c[3]);
@@ -241,7 +245,7 @@ fn text(
 }
 fn volume_color(kind: Control, accent: [u8; 4]) -> [u8; 4] {
     if kind == Control::Volume && crate::controls::muted() {
-        [255, 91, 99, 255]
+        role(|theme|theme.negative)
     } else {
         accent
     }
@@ -256,7 +260,7 @@ pub fn slider(
     let mut p = Pixmap::new(240 * scale, 36 * scale).unwrap();
     let c = Palette::new(theme);
     let max = if kind == Control::Volume { 200 } else { 100 };
-    round(&mut p, 0., 0., 240., 36., 8., [55, 59, 68, 65]);
+    round(&mut p, 0., 0., 240., 36., 8., role(|theme|theme.tinted(theme.button,65)));
     round(&mut p, 1., 1., 238., 34., 7., c.panel);
     icon(&mut p, kind, c.text, 23., 18.);
     widgets::slider(
@@ -302,14 +306,14 @@ pub fn menu(
         return p;
     }
     let c = Palette::new(theme);
-    let tile = widgets::SURFACE;
-    let active = widgets::SELECTED;
+    let tile = c.roles.button;
+    let active = c.roles.selected();
     let height = if query.starts_with("Power:") {
         122.
     } else {
         456.
     };
-    round(&mut p, 0., 0., 640., height, 18., [65, 70, 83, 255]);
+    round(&mut p, 0., 0., 640., height, 18., role(|theme|theme.edge()));
     round(&mut p, 1., 1., 638., height - 2., 17., c.panel);
     let wifi = query.starts_with("Wi-Fi");
     let wireless = wifi || query.starts_with("Bluetooth");
@@ -350,7 +354,7 @@ pub fn menu(
             (
                 326,
                 if boot { "Set once" } else { "Confirm" },
-                [143, 54, 62, 255],
+                role(|theme|theme.mix(theme.window,theme.negative,180)),
             ),
         ] {
             round(&mut p, x as f32, 68., 302., 41., 12., bg);
@@ -472,7 +476,7 @@ mod tests {
         let b = slider(Theme::Light, Control::Brightness, 50, None, 1);
         let c = slider(Theme::Dark, Control::Volume, 50, None, 1);
         assert_ne!(a.data(), b.data());
-        assert_eq!(a.data(), c.data());
+        assert_ne!(a.data(), c.data());
         assert_eq!(a.width(), 240);
         assert_eq!(a.height(), 36);
         assert_eq!(
@@ -608,7 +612,7 @@ pub fn capture_label(font: &fontdue::Font, w: u32, h: u32, scale: u32) -> Pixmap
         CAPTURE_LABEL_WIDTH as f32,
         40.,
         7.,
-        [25, 27, 33, 255],
+        role(|theme|theme.window),
     );
     text(
         &mut p,
@@ -617,7 +621,7 @@ pub fn capture_label(font: &fontdue::Font, w: u32, h: u32, scale: u32) -> Pixmap
         52,
         17,
         14.,
-        [229, 233, 240, 255],
+        role(|theme|theme.text),
     );
     text(
         &mut p,
@@ -626,16 +630,16 @@ pub fn capture_label(font: &fontdue::Font, w: u32, h: u32, scale: u32) -> Pixmap
         52,
         32,
         12.,
-        [145, 153, 170, 255],
+        role(|theme|theme.muted),
     );
-    round(&mut p, 4., 4., 36., 32., 5., [36, 40, 49, 255]);
-    round(&mut p, 280., 4., 36., 32., 5., [36, 40, 49, 255]);
+    round(&mut p, 4., 4., 36., 32., 5., role(|theme|theme.button));
+    round(&mut p, 280., 4., 36., 32., 5., role(|theme|theme.button));
     let mut check = PathBuilder::new();
     check.move_to(14., 20.);
     check.line_to(20., 26.);
     check.line_to(30., 14.);
-    stroke_icon(&mut p, check, [229, 233, 240, 255]);
-    cross_icon(&mut p, 298., 20., 6., [235, 160, 165, 255]);
+    stroke_icon(&mut p, check, role(|theme|theme.text));
+    cross_icon(&mut p, 298., 20., 6., role(|theme|theme.negative));
     p
 }
 
@@ -649,8 +653,9 @@ pub fn lock_panel(
     labels: &[String; 2],
 ) -> Pixmap {
     let mut p = Pixmap::new(640 * scale, 456 * scale).unwrap();
-    let white = [247, 249, 255, 255];
-    let subtle = [201, 211, 230, 255];
+    let roles=crate::theme::snapshot();
+    let white=if roles.mode==Theme::Dark{roles.text}else{roles.view};
+    let subtle=roles.mix(white,roles.accent,35);
     let (date, time) = clock.rsplit_once("  ").unwrap_or(("", clock));
     let centered = |p: &mut Pixmap, label: &str, y: i32, px: f32, color| {
         let width: f32 = label
@@ -671,12 +676,12 @@ pub fn lock_panel(
     centered(&mut p, time, 171, 116., white);
     centered(&mut p, date, 216, 21., subtle);
     let border = if failed {
-        [245, 135, 132, 255]
+        roles.negative
     } else {
-        [183, 202, 236, 128]
+        roles.tinted(subtle,128)
     };
     round(&mut p, 165., 284., 310., 48., 24., border);
-    round(&mut p, 166., 285., 308., 46., 23., [24, 30, 44, 247]);
+    round(&mut p, 166., 285., 308., 46., 23., roles.tinted(if roles.mode==Theme::Dark{roles.window}else{roles.text},247));
     if pending {
         centered(&mut p, "Unlocking…", 314, 16., white);
     } else if count == 0 {
@@ -694,7 +699,7 @@ pub fn lock_panel(
             "Incorrect password. Try again.",
             362,
             14.,
-            [255, 176, 173, 255],
+            roles.negative,
         );
     } else if count > 0 {
         centered(&mut p, "Press Enter to unlock", 362, 14., subtle);
@@ -799,8 +804,8 @@ pub fn settings(
     height: u32,
 ) -> Pixmap {
     let mut p = Pixmap::new(width, height).unwrap();
-    let c = Palette::new(Theme::Dark);
-    let (fg, muted, accent, border) = (c.text, c.muted, c.accent, [59, 64, 76, 255]);
+    let c = Palette::new(crate::theme::system_theme());
+    let (fg, muted, accent, border) = (c.text, c.muted, c.accent, role(|theme|theme.edge()));
 
     symbol(&mut p, "back", 27., 33., accent);
     text(&mut p, font, "Apps", 46, 38, 15., accent);
@@ -929,8 +934,8 @@ pub fn settings(
             );
             if key == "display_confirm" {
                 for (x, id, col) in [
-                    (825., "cross", [255, 141, 141, 255]),
-                    (873., "tick", [121, 236, 178, 255]),
+                    (825., "cross", role(|theme|theme.negative)),
+                    (873., "tick", role(|theme|theme.positive)),
                 ] {
                     round(&mut p, x - 21., y as f32 + 2., 42., 29., 7., border);
                     symbol(&mut p, id, x, y as f32 + 16., col);
@@ -968,7 +973,7 @@ pub fn settings(
             .enumerate()
         {
             let y = 338 + j as i32 * 42;
-            round(&mut p, 525., y as f32, 375., 42., 3., [53, 64, 84, 255]);
+            round(&mut p, 525., y as f32, 375., 42., 3., role(|theme|theme.selected()));
             text(&mut p, font, item, 545, y + 27, 16., fg);
         }
     }
@@ -1170,12 +1175,12 @@ pub fn quick_panel(
     media: Option<(&str, &str, &str, bool, i64, i64, Option<&Pixmap>)>,
 ) -> Pixmap {
     let mut p = Pixmap::new(400 * scale, PANEL_HEIGHT * scale).unwrap();
-    let c = Palette::new(Theme::Dark);
+    let c = Palette::new(crate::theme::system_theme());
     round(&mut p, 0., 0., 400., PANEL_HEIGHT as f32, 0., c.panel);
     round(&mut p, 0., 0., 1., PANEL_HEIGHT as f32, 0., c.track);
     if let Some((pct, mode)) = battery.split_once(' ').filter(|(p, _)| p.ends_with('%')) {
         round(&mut p, 15., 13., 32., 20., 4., c.text);
-        round(&mut p, 17., 15., 28., 16., 2., [20, 22, 27, 255]);
+        round(&mut p, 17., 15., 28., 16., 2., role(|theme|theme.window));
         round(&mut p, 48., 19., 3., 8., 1., c.text);
         match mode {
             "Charging" => symbol(&mut p, "bolt", 31., 23., c.accent),
@@ -1234,7 +1239,7 @@ pub fn quick_panel(
                 c.text,
             );
             for (x, name) in [(316., "less"), (364., "add")] {
-                round(&mut p, x - 17., y + 4., 34., 30., 15., [48, 51, 60, 255]);
+                round(&mut p, x - 17., y + 4., 34., 30., 15., role(|theme|theme.button));
                 symbol(&mut p, name, x, y + 19., c.text);
             }
         } else if i < 11 {
@@ -1260,9 +1265,9 @@ pub fn quick_panel(
                     x as i32 + 38,
                     y as i32 + 35,
                     12.,
-                    if *on { [205, 224, 255, 255] } else { c.muted },
+                    if *on { role(|theme|theme.accent) } else { c.muted },
                 );
-                round(&mut p, x + 145., y + 7., 1., 31., 0., [100, 115, 137, 255]);
+                round(&mut p, x + 145., y + 7., 1., 31., 0., role(|theme|theme.edge()));
                 symbol(&mut p, "chevron", x + 165., y + 22., c.text);
                 continue;
             }
@@ -1270,7 +1275,7 @@ pub fn quick_panel(
             surface(&mut p, [x, y, 185., 45.], active);
 
             let color = if i == 10 {
-                [255, 158, 154, 255]
+                role(|theme|theme.negative)
             } else {
                 c.text
             };
@@ -1287,7 +1292,7 @@ pub fn quick_panel(
     }
     if sharing {
         let (x, y) = stop_sharing_origin();
-        round(&mut p, x, y, 185., 45., 6., [142, 36, 53, 255]);
+        round(&mut p, x, y, 185., 45., 6., role(|theme|theme.mix(theme.window,theme.negative,180)));
         round(&mut p, x + 15., y + 16., 13., 13., 3., c.text);
         text(
             &mut p,
@@ -1312,7 +1317,7 @@ pub fn quick_panel(
         .unwrap_or("Media");
     surface(&mut p, [12., 268., 376., 115.], playing);
 
-    round(&mut p, 24., 281., 66., 66., 10., [57, 75, 106, 255]);
+    round(&mut p, 24., 281., 66., 66., 10., role(|theme|theme.selected()));
     if let Some(art) = art {
         let size = 62. * scale as f32;
         let f = size / art.width().max(art.height()) as f32;
@@ -1380,10 +1385,10 @@ pub fn quick_panel(
         103,
         338,
         13.,
-        [193, 205, 223, 255],
+        role(|theme|theme.muted),
     );
     if players.1 > 1 {
-        round(&mut p, 265., 276., 113., 25., 10., [29, 39, 56, 255]);
+        round(&mut p, 265., 276., 113., 25., 10., role(|theme|theme.button));
         symbol(&mut p, "back", 282., 288., c.accent);
         symbol(&mut p, "chevron", 362., 288., c.accent);
         let label = format!("{} / {}", players.0 + 1, players.1);
@@ -1409,14 +1414,14 @@ pub fn quick_panel(
         if playing { "pause" } else { "play" },
         321.,
         cy,
-        [18, 31, 49, 255],
+        role(|theme|theme.selected_text),
     );
     symbol(&mut p, "skip", 365., cy, c.text);
     let fmt = |v: i64| format!("{}:{:02}", v.max(0) / 60000000, v.max(0) / 1000000 % 60);
     text(&mut p, font, &fmt(position), 26, 369, 12., c.text);
     if duration > 0 {
         let ratio = (position as f64 / duration as f64).clamp(0., 1.) as f32;
-        round(&mut p, 76., 363., 248., 4., 2., [81, 96, 122, 255]);
+        round(&mut p, 76., 363., 248., 4., 2., role(|theme|theme.edge()));
         round(&mut p, 76., 363., 248. * ratio, 4., 2., c.accent);
         round(&mut p, 72. + 248. * ratio, 361., 8., 8., 4., c.text);
         text(&mut p, font, &fmt(duration), 334, 369, 12., c.text);
@@ -1518,7 +1523,7 @@ pub fn menu_icons(p: &mut Pixmap, icons: &[Option<&Pixmap>], scale: u32) {
 
 pub fn app_search(query: &str, count: usize, font: &fontdue::Font, scale: u32) -> Pixmap {
     let mut p = Pixmap::new(640 * scale, 64 * scale).unwrap();
-    let c = Palette::new(Theme::Dark);
+    let c = Palette::new(crate::theme::system_theme());
     surface(&mut p, [2., 7., 636., 50.], true);
     symbol(&mut p, "search", 29., 32., c.muted);
     let q = if query.is_empty() {
@@ -1553,7 +1558,7 @@ pub fn app_cell(
     scale: u32,
 ) -> Pixmap {
     let mut p = Pixmap::new(136 * scale, 110 * scale).unwrap();
-    let c = Palette::new(Theme::Dark);
+    let c = Palette::new(crate::theme::system_theme());
     if selected {
         surface(&mut p, [3., 1., 130., 107.], true);
     }
@@ -1571,7 +1576,7 @@ pub fn app_cell(
             None,
         );
     } else {
-        round(&mut p, 42., 13., 52., 52., 14., [64, 77, 103, 255]);
+        round(&mut p, 42., 13., 52., 52., 14., role(|theme|theme.selected()));
         symbol(&mut p, "app", 68., 39., c.text);
     }
     let mut lines = [String::new(), String::new()];
@@ -1648,7 +1653,7 @@ pub fn history_row_height(label: &str, body: &str, expanded: bool) -> usize {
 }
 pub const CLIP_HEIGHT: u32 = 124;
 fn section_title(p: &mut Pixmap, font: &fontdue::Font, notifications: bool) {
-    let c = Palette::new(Theme::Dark);
+    let c = Palette::new(crate::theme::system_theme());
     symbol(
         p,
         if notifications {
@@ -1673,7 +1678,7 @@ fn section_title(p: &mut Pixmap, font: &fontdue::Font, notifications: bool) {
         16.,
         c.text,
     );
-    round(p, 348., 9., 38., 32., 9., [47, 57, 74, 255]);
+    round(p, 348., 9., 38., 32., 9., role(|theme|theme.button));
     symbol(p, "history", 367., 25., c.text);
 }
 pub fn clipboard_section(
@@ -1683,7 +1688,7 @@ pub fn clipboard_section(
     image: Option<&Pixmap>,
 ) -> Pixmap {
     let mut p = Pixmap::new(400 * scale, CLIP_HEIGHT * scale).unwrap();
-    let c = Palette::new(Theme::Dark);
+    let c = Palette::new(crate::theme::system_theme());
     round(&mut p, 0., 0., 400., CLIP_HEIGHT as f32, 0., c.panel);
     section_title(&mut p, font, false);
     surface(&mut p, [12., 45., 376., 74.], false);
@@ -1742,7 +1747,7 @@ pub fn history_panel(
     let _restore = panel_scale(scale);
     let w = width as f32;
     let mut p = Pixmap::new(width * scale, h * scale).unwrap();
-    let c = Palette::new(Theme::Dark);
+    let c = Palette::new(crate::theme::system_theme());
     if !expanded {
         round(&mut p, 0., 0., w, h as f32, 0., c.panel);
     }
@@ -1816,7 +1821,7 @@ pub fn history_panel(
         }
     }
     if expanded {
-        round(&mut p, 0., 0., w, 106., 0., [20, 22, 27, 255]);
+        round(&mut p, 0., 0., w, 106., 0., role(|theme|theme.window));
 
         round(&mut p, 15., 53., w - 30., 1., 0., c.track);
     } else {
@@ -1925,7 +1930,7 @@ pub fn history_panel(
 }
 pub fn header(font: &fontdue::Font, scale: u32, items: &[String], clock: bool) -> Pixmap {
     let mut p = Pixmap::new(400 * scale, 64 * scale).unwrap();
-    let c = Palette::new(Theme::Dark);
+    let c = Palette::new(crate::theme::system_theme());
     if clock {
         let label = &items[0];
         let w = label
@@ -1954,10 +1959,10 @@ pub fn clock_height(len: usize) -> u32 {
     456.max(136 + 62 * len.saturating_sub(4) as u32)
 }
 fn clock_face(p: &mut Pixmap, font: &fontdue::Font, page: usize, field: usize, rows: &[&str]) {
-    let c = Palette::new(Theme::Dark);
-    let card = widgets::SURFACE;
-    let active = widgets::SELECTED;
-    let ink = [14, 31, 53, 255];
+    let c = Palette::new(crate::theme::system_theme());
+    let card = c.roles.button;
+    let active = c.roles.selected();
+    let ink = role(|theme|theme.selected_text);
     let center = |p: &mut Pixmap, s: &str, x: i32, y: i32, size: f32, color| {
         let width = s
             .chars()
@@ -1993,7 +1998,7 @@ fn clock_face(p: &mut Pixmap, font: &fontdue::Font, page: usize, field: usize, r
         252.,
         clock_height(rows.len()) as f32 - 90.,
         14.,
-        [22, 26, 34, 255],
+        role(|theme|theme.view),
     );
     text(
         p,
@@ -2208,8 +2213,8 @@ pub fn stop_sharing_origin() -> (f32, f32) {
 }
 pub fn share_notice(font: &fontdue::Font, scale: u32, app: &str) -> Pixmap {
     let mut p = Pixmap::new(400 * scale, 360 * scale).unwrap();
-    let c = Palette::new(Theme::Dark);
-    round(&mut p, 0., 0., 400., 360., 16., [83, 103, 138, 255]);
+    let c = Palette::new(crate::theme::system_theme());
+    round(&mut p, 0., 0., 400., 360., 16., role(|theme|theme.edge()));
     round(&mut p, 1., 1., 398., 358., 15., c.panel);
     text(&mut p, font, "Choose what to share", 18, 32, 21., c.text);
     let mut lines = app.lines();
@@ -2225,7 +2230,7 @@ pub fn share_notice(font: &fontdue::Font, scale: u32, app: &str) -> Pixmap {
     let page = lines.next().unwrap_or("");
     for (i, label) in lines.enumerate() {
         let y = 76 + i as i32 * 46;
-        round(&mut p, 14., y as f32, 372., 42., 9., [46, 58, 79, 255]);
+        round(&mut p, 14., y as f32, 372., 42., 9., role(|theme|theme.button));
         text(
             &mut p,
             font,
@@ -2277,7 +2282,7 @@ pub fn wireless_panel(
     let _restore = panel_scale(scale);
     let mut p = Pixmap::new(width * scale, height * scale).unwrap();
     let w = width as f32;
-    let c = Palette::new(Theme::Dark);
+    let c = Palette::new(crate::theme::system_theme());
 
     let title = if bt { "Bluetooth" } else { "Wi-Fi" };
 
@@ -2320,7 +2325,7 @@ pub fn wireless_panel(
         let connected = detail.starts_with("Connected");
         surface(&mut p, [16., y, w - 36., 56.], current);
         if connected {
-            round(&mut p, 22., y + 16., 3., 24., 1.5, [107, 225, 184, 255]);
+            round(&mut p, 22., y + 16., 3., 24., 1.5, role(|theme|theme.positive));
         }
 
         symbol(
