@@ -183,8 +183,9 @@ pub struct MyWm {
 
     pub menu: Option<(String, usize)>,
     pub osd: Option<(mywm::ui::Control, u8, std::time::Instant)>,
-    pub app_icons: std::collections::HashMap<String, tiny_skia::Pixmap>,
-    pub refresh_apps: std::sync::mpsc::SyncSender<()>,
+    pub app_icons: Arc<std::collections::HashMap<String, tiny_skia::Pixmap>>,
+    refresh_apps: std::sync::mpsc::SyncSender<()>,
+    pub app_refresh: mywm::launcher::RefreshFence,
     pub app_revision: usize,
     pub apps: Vec<mywm::launcher::App>,
     pub loop_signal: LoopSignal,
@@ -237,6 +238,14 @@ impl MyWm {
             types,
             bytes.clone(),
         );
+    }
+    pub(crate) fn request_launcher_refresh(&mut self) {
+        if self.app_refresh.request() {
+            // Invalidate the rendered old rows immediately, not when the
+            // asynchronous filesystem scan (or expensive icon load) returns.
+            self.app_revision = self.app_revision.wrapping_add(1);
+        }
+        let _ = self.refresh_apps.try_send(());
     }
     pub fn new(event_loop: &mut EventLoop<'static, CalloopData>, display: Display<Self>) -> Self {
         let start_time = std::time::Instant::now();
@@ -706,7 +715,7 @@ impl MyWm {
                     if ok {
                         data.state.internal_lock = false;
                         data.state.lock_allow_snapshot = false;
-                        let _ = data.state.refresh_apps.try_send(());
+                        data.state.request_launcher_refresh();
                         data.state.locked = false;
                         if data.state.clipboard_generation == 0 {
                             data.state.publish_clipboard();
@@ -744,31 +753,64 @@ impl MyWm {
                 }
             })
             .unwrap();
+        let app_refresh = mywm::launcher::RefreshFence::default();
+        let requested = app_refresh.worker_generation();
         let (refresh_apps, requests) = std::sync::mpsc::sync_channel(1);
+        enum CatalogUpdate {
+            List(u64, Vec<mywm::launcher::App>),
+            Icons(u64, Arc<std::collections::HashMap<String, tiny_skia::Pixmap>>),
+        }
         let (tx, rx) = smithay::reexports::calloop::channel::channel();
         event_loop
             .handle()
             .insert_source(rx, |event, _, data| {
-                if let smithay::reexports::calloop::channel::Event::Msg((apps, icons)) = event {
-                    let state = &mut data.state;
-                    if state.apps != apps {
-                        if let Some((_, selected)) = &mut state.menu {
-                            *selected = 0;
+                let state = &mut data.state;
+                if let smithay::reexports::calloop::channel::Event::Msg(update) = event {
+                    match update {
+                        CatalogUpdate::List(generation, apps) => {
+                            if !state.app_refresh.publish(generation) { return; }
+                            if state.apps != apps {
+                                if let Some((_, selected)) = &mut state.menu {
+                                    *selected = 0;
+                                }
+                            }
+                            state.apps = apps;
+                            state.app_revision = state.app_revision.wrapping_add(1);
+                        }
+                        CatalogUpdate::Icons(generation, icons) => {
+                            if state.app_refresh.accepts_icons(generation)
+                                && !Arc::ptr_eq(&state.app_icons, &icons)
+                            {
+                                state.app_icons = icons;
+                                state.app_revision = state.app_revision.wrapping_add(1);
+                            }
                         }
                     }
-                    state.apps = apps;
-                    state.app_icons = icons;
-                    state.app_revision = state.app_revision.wrapping_add(1);
                 }
             })
             .unwrap();
         mywm::worker::spawn(move || {
-            let mut last = None;
+            use std::sync::atomic::Ordering;
+            let mut last_scan = None;
+            let mut last_icons = None;
+            let mut cached_icons = Arc::new(std::collections::HashMap::new());
             while requests.recv().is_ok() {
+                let generation = requested.load(Ordering::Acquire);
+                if last_scan == Some(generation) { continue; }
                 let apps = mywm::launcher::apps();
-                if last.as_ref() != Some(&apps) {
+                last_scan = Some(generation);
+                // Publish even an unchanged catalog: each new opening has
+                // its own fence. Do not delay actionable rows for decoding.
+                if tx.send(CatalogUpdate::List(generation, apps.clone())).is_err() {
+                    break;
+                }
+                if requested.load(Ordering::Acquire) != generation { continue; }
+                if last_icons.as_ref() != Some(&apps) {
                     let mut batch = std::collections::HashMap::new();
                     for app in &apps {
+                        // Stop obsolete work between icons; a queued wake
+                        // for the latest generation will take over promptly.
+                        if requested.load(Ordering::Acquire) != generation { break; }
                         let name = &app.icon;
                         if !name.is_empty() && !batch.contains_key(name) {
                             if let Some(icon) = mywm::launcher::load_icon(name, 112) {
@@ -779,11 +821,13 @@ impl MyWm {
                             break;
                         }
                     }
+                    if requested.load(Ordering::Acquire) != generation { continue; }
+                    cached_icons = Arc::new(batch);
+                    last_icons = Some(apps);
                     crate::trim_heap();
-                    last = Some(apps.clone());
-                    if tx.send((apps, batch)).is_err() {
-                        break;
-                    }
+                }
+                if tx.send(CatalogUpdate::Icons(generation, cached_icons.clone())).is_err() {
+                    break;
                 }
             }
         });
@@ -929,6 +973,7 @@ impl MyWm {
             osd: None,
             apps,
             refresh_apps,
+            app_refresh,
             app_revision: 0,
             app_icons: Default::default(),
             loop_signal,

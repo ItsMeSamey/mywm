@@ -261,7 +261,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .name("mywm-portals".into())
             .spawn(portal::activate)?;
     } else {
-        let _ = data.state.refresh_apps.try_send(());
+        data.state.request_launcher_refresh();
         crate::winit::init_winit(&mut event_loop, &mut data)?;
     }
 

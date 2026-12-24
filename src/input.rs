@@ -375,7 +375,7 @@ impl MyWm {
                             }
                             self.menu.get_or_insert((String::new(), 0));
                             self.quick_panel = Some(0);
-                            let _ = self.refresh_apps.try_send(());
+                            self.request_launcher_refresh();
                             self.refresh_panel_controls();
                         }
                         return;
@@ -599,7 +599,7 @@ impl MyWm {
                             Some(0xff52) => *selected = selected.saturating_sub(cols),
                             Some(0xff51) => *selected = selected.saturating_sub(1),
                             Some(0xff54) | Some(0xff53) => {
-                                let n = mywm::launcher::matching(&self.apps, query).count();
+                                let n = mywm::launcher::matching(self.app_refresh.items(&self.apps), query).count();
                                 *selected = (*selected
                                     + if shortcut == Some(0xff54) { cols } else { 1 })
                                 .min(n.saturating_sub(1));
@@ -655,7 +655,7 @@ impl MyWm {
                         Some(0x61) => {
                             self.menu.get_or_insert((String::new(), 0));
                             self.quick_panel = Some(0);
-                            let _ = self.refresh_apps.try_send(());
+                            self.request_launcher_refresh();
                             self.refresh_panel_controls();
                         }
                         Some(n @ 0x30..=0x39) => {if let Some(slot)=mywm::policy::workspace_digit(n){self.select_workspace(slot);}},
@@ -1236,7 +1236,7 @@ impl MyWm {
                     } else if let Some(row) = drawer.app_hit(px, p.y - g.loc.y as f64) {
                         if let Some((q, selected)) = self.menu.as_mut() {
                             let offset = drawer.offset(*selected);
-                            let count = mywm::launcher::matching(&self.apps, q).count();
+                            let count = mywm::launcher::matching(self.app_refresh.items(&self.apps), q).count();
                             if offset + row < count {
                                 *selected = offset + row;
                                 self.activate_launcher();
@@ -1396,7 +1396,7 @@ impl MyWm {
                             i.saturating_sub(1)
                         });
                     } else if let Some((q, i)) = self.menu.as_mut() {
-                        let count = mywm::launcher::matching(&self.apps, q).count();
+                        let count = mywm::launcher::matching(self.app_refresh.items(&self.apps), q).count();
                         let page = d.rows * d.cols;
                         let start = d.offset(*i);
                         if dy > 0. && start + page < count {
@@ -1825,7 +1825,7 @@ impl MyWm {
         let Some((query, selected)) = self.menu.clone() else {
             return;
         };
-        let Some(file) = mywm::launcher::matching(&self.apps, &query)
+        let Some(file) = mywm::launcher::matching(self.app_refresh.items(&self.apps), &query)
             .nth(selected)
             .map(|a| a.file.clone())
         else {

@@ -1573,7 +1573,7 @@ pub fn menu_icons(p: &mut Pixmap, icons: &[Option<&Pixmap>], scale: u32) {
     }
 }
 
-pub fn app_search(query: &str, count: usize, font: &fontdue::Font, scale: u32) -> Pixmap {
+pub fn app_search(query: &str, count: usize, loading: bool, font: &fontdue::Font, scale: u32) -> Pixmap {
     let mut p = Pixmap::new(640 * scale, 64 * scale).unwrap();
     let c = Palette::new(crate::theme::system_theme());
     surface(&mut p, [2., 7., 636., 50.], true);
@@ -1599,7 +1599,11 @@ pub fn app_search(query: &str, count: usize, font: &fontdue::Font, scale: u32) -
         17.,
         if query.is_empty() { c.muted } else { c.text },
     );
-    text(&mut p, font, &count.to_string(), 577, 37, 14., c.muted);
+    if loading {
+        text(&mut p, font, "Loading…", 557, 37, 14., c.muted);
+    } else {
+        text(&mut p, font, &count.to_string(), 577, 37, 14., c.muted);
+    }
     p
 }
 pub fn app_cell(

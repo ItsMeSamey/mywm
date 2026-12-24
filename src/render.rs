@@ -1009,7 +1009,7 @@ pub fn overlays(
                     drawer.rows,
                     state.app_revision,
                 );
-                let items: Vec<_> = mywm::launcher::matching(&state.apps, query)
+                let items: Vec<_> = mywm::launcher::matching(state.app_refresh.items(&state.apps), query)
                     .map(|a| (a.name.as_str(), state.app_icons.get(&a.icon)))
                     .collect();
                 let buffer = |pix: tiny_skia::Pixmap| {
@@ -1025,6 +1025,7 @@ pub fn overlays(
                 let mut cells = vec![buffer(mywm::ui::app_search(
                     query,
                     items.len(),
+                    !state.app_refresh.ready(),
                     font,
                     raster,
                 ))];
