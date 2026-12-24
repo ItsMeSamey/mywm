@@ -83,19 +83,34 @@ fn descendant(mut child: ProcStat, ancestor: &ProcStat) -> bool {
     }
     false
 }
-fn authentic_terminal(peer: &Peer) -> Option<ProcStat> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExeIdentity {
+    device: u64,
+    inode: u64,
+}
+impl ExeIdentity {
+    fn root_owned(meta: &fs::Metadata) -> Option<Self> {
+        (meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0).then_some(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+        })
+    }
+}
+fn running_executable(peer: &Peer, pid: u32) -> Option<ExeIdentity> {
+    if peer.pid_if_alive() != Some(pid) {
+        return None;
+    }
+    let meta = fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+    let exe = ExeIdentity::root_owned(&meta)?;
+    (peer.pid_if_alive() == Some(pid)).then_some(exe)
+}
+fn authentic_terminal(peer: &Peer) -> Option<(ProcStat, ExeIdentity)> {
     let stat = live(peer)?;
-    let installed = fs::metadata("/usr/bin/myterm").ok()?;
-    let running = fs::metadata(format!("/proc/{}/exe", stat.pid)).ok()?;
+    let installed = ExeIdentity::root_owned(&fs::metadata("/usr/bin/myterm").ok()?)?;
     // Package-owned executable identity, not a client-supplied app-id or
-    // basename. A replaced/unlinked older executable must be reopened.
-    (installed.is_file()
-        && installed.uid() == 0
-        && installed.mode() & 0o022 == 0
-        && running.dev() == installed.dev()
-        && running.ino() == installed.ino()
-        && peer.pid_if_alive() == Some(stat.pid))
-    .then_some(stat)
+    // basename. A new lease on a replaced older executable requires a
+    // reopen; an already accepted instance retains its captured inode.
+    (running_executable(peer, stat.pid)? == installed).then_some((stat, installed))
 }
 #[derive(Clone)]
 pub(crate) struct Lease(Arc<UnixStream>);
@@ -126,6 +141,7 @@ impl AsFd for Lease {
 struct Focus {
     peer: Arc<Peer>,
     stat: ProcStat,
+    exe: ExeIdentity,
     last_seq: u64,
 }
 #[derive(Clone)]
@@ -167,9 +183,10 @@ impl Gate {
             }
         }
         let new = peer.and_then(|peer| {
-            authentic_terminal(&peer).map(|stat| Focus {
+            authentic_terminal(&peer).map(|(stat, exe)| Focus {
                 peer,
                 stat,
+                exe,
                 last_seq: 0,
             })
         });
@@ -192,11 +209,12 @@ impl Gate {
         if seq == 0 || shell_pid == 0 || !lease.alive() {
             return Err("invalid or closed clipboard pane lease".into());
         }
-        let actual = authentic_terminal(peer).ok_or("untrusted terminal")?;
+        let (actual, exe) = authentic_terminal(peer).ok_or("untrusted terminal")?;
         let mut s = self.lock();
         let focus = s.focus.as_mut().ok_or("no focused terminal")?;
         if focus.stat.pid != actual.pid
             || focus.stat.start != actual.start
+            || focus.exe != exe
             || focus.peer.pid_if_alive() != Some(actual.pid)
             || seq <= focus.last_seq
         {
@@ -238,7 +256,7 @@ impl Gate {
         let peer = client.get_data::<ClientState>()?.qos_peer.as_ref()?;
         // Only a currently leased focused terminal instance. No lookup of
         // every process or polling; checks occur solely on protocol access.
-        let (epoch, pane, terminal, terminal_stat) = {
+        let (epoch, pane, terminal, terminal_stat, terminal_exe) = {
             let s = self.lock();
             let focus = s.focus.as_ref()?;
             (
@@ -246,6 +264,7 @@ impl Gate {
                 s.pane.as_ref()?.clone(),
                 focus.peer.clone(),
                 focus.stat.clone(),
+                focus.exe,
             )
         };
         if !pane.lease.alive() {
@@ -263,7 +282,7 @@ impl Gate {
             || !descendant(shell.clone(), &terminal_stat)
             || peer.pid_if_alive() != Some(child.pid)
             || pane.shell.pid_if_alive() != Some(shell.pid)
-            || terminal.pid_if_alive() != Some(terminal_stat.pid)
+            || running_executable(&terminal, terminal_stat.pid) != Some(terminal_exe)
             || !pane.lease.alive()
         {
             return None;
@@ -359,6 +378,10 @@ mod tests {
             state.focus = Some(Focus {
                 peer: peer.clone(),
                 stat: stat.clone(),
+                exe: ExeIdentity {
+                    device: 0,
+                    inode: 0,
+                },
                 last_seq: 1,
             });
             state.pane = Some(Pane {
