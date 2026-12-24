@@ -478,7 +478,7 @@ fn run_worker(mailbox: Mailbox) {
             if scope.owner.path().as_ref() != Some(&path) {
                 continue;
             }
-            merge_weight(&mut desired, unit, path, *weight);
+            merge_weight(&mut desired, &scope.unit, path, *weight);
         }
         // Drop restores baseline on focus loss, unmap, lock, process exit.
         boosted.retain(|unit, _| desired.contains_key(unit));
