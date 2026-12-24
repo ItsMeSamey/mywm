@@ -283,7 +283,14 @@ impl Clipboard {
         let bytes=blob.load()?;
         let image=self.is_image(index);self.set_current(blob,bytes,image);Ok(())
     }
-    pub fn clear_current(&mut self){self.current=None;self.current_owner=None;}
+    pub fn clear_current(&mut self){self.invalidate_current();}
+    /// Returns whether the persisted current actually changed, so repeated
+    /// unsupported/empty selections need not enqueue another snapshot.
+    pub fn invalidate_current(&mut self)->bool{
+        let changed=self.current.take().is_some();
+        self.current_owner=None;
+        changed
+    }
     pub fn select_loaded(&mut self,blob:&crate::clipboard_blob::Blob,bytes:crate::clipboard_blob::Bytes)->std::io::Result<()>{
         let index=self.history.iter().position(|b|std::sync::Arc::ptr_eq(b,blob))
             .ok_or_else(||std::io::Error::other("clipboard entry was removed"))?;

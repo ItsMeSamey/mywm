@@ -522,7 +522,14 @@ mod cold_clipboard_tests {
         let (mut restored,writer)=ClipboardWriter::open(p.into()).unwrap();
         let disk=restored.history[0].disk().unwrap().0;
         let before=fs::metadata(&disk.path).unwrap();
-        restored.clear_current();writer.submit(&restored);drop(writer);
+        // The real selection-admission path enqueues the clear before
+        // starting capture. A subsequent failed/superseding action does
+        // not need to receive a terminal capture event to persist it.
+        assert!(restored.invalidate_current());writer.submit(&restored);
+        assert!(!restored.invalidate_current());
+        assert!(restored.copy_job(std::sync::Arc::new(Vec::new()),true).is_none());
+        assert!(restored.select_history(usize::MAX).is_err());
+        drop(writer);
         let (_,restored)=BlobStore::open(p).unwrap();
         assert!(restored.current.is_none());
         assert_eq!(restored.history.len(),1);

@@ -89,6 +89,7 @@ impl SessionLockHandler for MyWm {
         self.dialog_query.clear();
         self.dnd = None;
         self.locked = true;
+        self.fence_clipboard_lock();
         self.clipboard_focus(None);
         self.share.suspend();
         if let Some(root) = self.dismiss_tracked_popup_grab(None) { self.prelock_focus = Some(root); }
@@ -273,6 +274,7 @@ impl MyWm {
         self.dialog_query.clear();
         self.dnd = None;
         self.locked = true;
+        self.fence_clipboard_lock();
         self.clipboard_focus(None);
         self.share.suspend();
         if let Some(root) = self.dismiss_tracked_popup_grab(None) { self.prelock_focus = Some(root); }

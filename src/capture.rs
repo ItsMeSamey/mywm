@@ -250,6 +250,9 @@ pub struct Frame {
     pub crop: (u32, u32, u32, u32),
     pub copies: usize,
     pub remote: Option<u64>,
+    /// Local clipboard screenshots must not cross a lock boundary while
+    /// queued or encoding. Remote IPC capture already has its request ID.
+    pub clipboard_lock_epoch:u64,
 }
 impl Frame {
     pub fn encode(self) -> io::Result<Vec<u8>> {

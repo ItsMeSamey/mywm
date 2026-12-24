@@ -42,6 +42,14 @@ pub enum ClipboardWork {
 fn clipboard_result_current(locked:bool,current:u64,result:u64)->bool {
     !locked && current==result
 }
+fn lock_clipboard_generations(generation:&mut u64,lock_epoch:&mut u64){
+    // Generation zero is the startup restore sentinel. No clipboard work
+    // can carry it after a real selection; screenshot encode has its own
+    // epoch because it predates copy-job admission.
+    if *generation!=0{*generation=generation.wrapping_add(1);}
+    *lock_epoch=lock_epoch.wrapping_add(1);
+}
+
 pub struct MyWm {
     pub(crate) visibility: crate::visibility::Visibility,
     pub(crate) idle_inhibition: crate::protocol_feedback::IdleInhibition,
@@ -190,6 +198,7 @@ pub struct MyWm {
     pub clipboard_tx: smithay::reexports::calloop::channel::Sender<ClipboardInput>,
     pub clipboard_loader: mywm::storage::SnapshotWriter<ClipboardWork>,
     pub clipboard_generation: u64,
+    pub(crate) clipboard_lock_epoch: u64,
 
     pub menu: Option<(String, usize)>,
     pub osd: Option<(mywm::ui::Control, u8, std::time::Instant)>,
@@ -226,6 +235,12 @@ pub struct MyWm {
 }
 
 impl MyWm {
+    /// Called exactly when entering either real lock mode, never on mere
+    /// clipboard focus changes or on lock-owner recovery.
+    pub(crate) fn fence_clipboard_lock(&mut self) {
+        lock_clipboard_generations(&mut self.clipboard_generation,&mut self.clipboard_lock_epoch);
+        self.pending_clipboard=None;
+    }
     pub fn publish_clipboard(&self) {
         if self.locked {
             return;
@@ -372,6 +387,7 @@ impl MyWm {
         let (screenshot_tx, screenshot_rx) = smithay::reexports::calloop::channel::channel::<(
             Vec<u8>,
             Option<(u64, Result<std::path::PathBuf, String>)>,
+            u64,
         )>();
         event_loop
             .handle()
@@ -380,7 +396,7 @@ impl MyWm {
                     crate::render::capture_worker_closed(&mut data.state);
                     return;
                 }
-                if let smithay::reexports::calloop::channel::Event::Msg((png, remote)) = event {
+                if let smithay::reexports::calloop::channel::Event::Msg((png, remote, lock_epoch)) = event {
                     if let Some(result) = remote {
                         if result.0 + 1 == data.state.ipc_capture_next {
                             data.state.ipc_capture_inflight = false;
@@ -390,11 +406,12 @@ impl MyWm {
                         }
                         return;
                     }
-                    if !data.state.locked {
-                        data.state.clipboard_generation =
-                            data.state.clipboard_generation.wrapping_add(1);
-                        let state=&mut data.state;
+                    let state=&mut data.state;
+                    if clipboard_result_current(state.locked,state.clipboard_lock_epoch,lock_epoch) {
+                        // Invalid PNG payloads must not supersede an already
+                        // admitted external copy or history load.
                         if let Some(job)=state.clipboard.copy_job(std::sync::Arc::new(png),true) {
+                            state.clipboard_generation=state.clipboard_generation.wrapping_add(1);
                             state.clipboard_loader.submit_owned(ClipboardWork::Copy(job,state.clipboard_generation,true));
                         }
                     }
@@ -430,12 +447,13 @@ impl MyWm {
             while let Ok(frame) = jobs.recv() {
                 let count = frame.copies;
                 let remote = frame.remote;
+                let lock_epoch=frame.clipboard_lock_epoch;
                 if let Some(id) = remote {
                     let result = frame
                         .encode()
                         .and_then(|png| mywm::capture::save_png(&png))
                         .map_err(|e| e.to_string());
-                    let _ = screenshot_tx.send((Vec::new(), Some((id, result))));
+                    let _ = screenshot_tx.send((Vec::new(), Some((id, result)),lock_epoch));
                     continue;
                 }
                 match frame.encode() {
@@ -446,7 +464,7 @@ impl MyWm {
                                 Err(e) => eprintln!("Screenshot save: {e}"),
                             }
                         }
-                        let _ = screenshot_tx.send((png, None));
+                        let _ = screenshot_tx.send((png, None,lock_epoch));
                     }
                     Err(e) => eprintln!("Screenshot: {e}"),
                 }
@@ -480,18 +498,13 @@ impl MyWm {
                                 }
                             }
                         }
-                        // Unsupported/failed/empty captures never resurrect
-                        // the preceding persisted selection on the next boot.
-                        if let Some(writer)=&writer{writer.submit(&state.clipboard);}
+                        // The external selection already queued its
+                        // cleared current on admission, even if this
+                        // terminal result never reaches the main loop.
                         return;
                     }
                     ClipboardInput::Prepared(copy,generation,publish)=>{
-                        if !clipboard_result_current(state.locked,state.clipboard_generation,generation){
-                            if state.locked&&generation==state.clipboard_generation&&state.clipboard.current.is_none() {
-                                if let Some(writer)=&writer{writer.submit(&state.clipboard);}
-                            }
-                            return;
-                        }
+                        if !clipboard_result_current(state.locked,state.clipboard_generation,generation){return;}
                         state.clipboard.apply_prepared_copy(copy);publish
                     }
                     ClipboardInput::History(blob,result,generation)=>{
@@ -932,6 +945,7 @@ impl MyWm {
             clipboard_tx,
             clipboard_loader,
             clipboard_generation: 0,
+            clipboard_lock_epoch: 0,
 
             clipboard_menu: None,
             pending_clipboard: None,
@@ -1597,4 +1611,15 @@ fn clipboard_worker_generation_fences_replaced_and_locked_results() {
     assert!(clipboard_result_current(false,7,7));
     assert!(!clipboard_result_current(false,8,7));
     assert!(!clipboard_result_current(true,7,7));
+    let (mut generation,mut epoch)=(7,3);
+    lock_clipboard_generations(&mut generation,&mut epoch);
+    // Even after unlock, neither pre-lock external/history match nor
+    // unencoded pre-lock screenshot may publish to the clipboard.
+    assert!(!clipboard_result_current(false,generation,7));
+    assert!(!clipboard_result_current(false,epoch,3));
+    assert!(clipboard_result_current(false,generation,8));
+    assert!(clipboard_result_current(false,epoch,4));
+    let (mut startup_generation,mut startup_epoch)=(0,0);
+    lock_clipboard_generations(&mut startup_generation,&mut startup_epoch);
+    assert_eq!((startup_generation,startup_epoch),(0,1));
 }

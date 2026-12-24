@@ -1571,7 +1571,7 @@ fn capture_queue_preserves_request_identity_on_full_and_disconnect() {
     use mywm::capture::Frame;
     let make = |remote| Frame {
         rgba: vec![1, 2, 3, 4], width: 1, height: 1, flipped: false,
-        crop: (0, 0, 1, 1), copies: 1, remote,
+        crop: (0, 0, 1, 1), copies: 1, remote, clipboard_lock_epoch:7,
     };
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     assert!(matches!(try_capture_job(&tx, make(Some(7))), Ok(None)));
@@ -1579,6 +1579,7 @@ fn capture_queue_preserves_request_identity_on_full_and_disconnect() {
         panic!("full queue lost capture");
     };
     assert_eq!(waiting.remote, Some(8));
+    assert_eq!(waiting.clipboard_lock_epoch,7);
     assert_eq!(rx.recv().unwrap().remote, Some(7));
     drop(rx);
     assert!(matches!(try_capture_job(&tx, waiting), Err(Some(8))));
@@ -1646,6 +1647,7 @@ pub fn capture(
                     crop: (x, y, w, h),
                     copies: 1,
                     remote: state.ipc_capture.take(),
+                    clipboard_lock_epoch:state.clipboard_lock_epoch,
                 }
             } else {
                 let (rgba, flipped) = read_pixels(
@@ -1673,6 +1675,7 @@ pub fn capture(
                     crop: (0, 0, w, h),
                     copies: state.full_shots.max(1),
                     remote: state.ipc_capture.take(),
+                    clipboard_lock_epoch:state.clipboard_lock_epoch,
                 }
             };
             state.full_shots = 0;

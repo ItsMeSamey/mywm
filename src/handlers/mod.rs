@@ -99,15 +99,16 @@ impl SelectionHandler for MyWm {
             return;
         }
         self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
-        self.clipboard.clear_current();
+        // Do not defer invalidation until capture succeeds: a newer
+        // unsupported selection, a failed history load, lock or orderly
+        // shutdown can prevent the worker result from ever arriving.
+        // Keep the old history/blob ID; enqueue only the changed current.
+        if self.clipboard.invalidate_current(){
+            if let Some(w)=&self.clipboard_writer{w.submit(&self.clipboard);}
+        }
         self.pending_clipboard = None;
         let generation = self.clipboard_generation;
-        let Some(source) = source else {
-            if let Some(w) = &self.clipboard_writer {
-                w.submit(&self.clipboard);
-            }
-            return;
-        };
+        let Some(source) = source else {return;};
         let types = source.mime_types();
         let Some(mime) = [
             "text/plain;charset=utf-8",
@@ -117,11 +118,9 @@ impl SelectionHandler for MyWm {
         ]
         .into_iter()
         .find(|m| types.iter().any(|t| t == m)) else {
-            if let Some(w)=&self.clipboard_writer{w.submit(&self.clipboard);}
             return;
         };
         let Ok((reader, writer)) = std::os::unix::net::UnixStream::pair() else {
-            if let Some(w)=&self.clipboard_writer{w.submit(&self.clipboard);}
             return;
         };
         let _ = reader.set_read_timeout(Some(std::time::Duration::from_secs(2)));
