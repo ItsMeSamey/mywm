@@ -500,13 +500,11 @@ impl MyWm {
                             Some(0xff51) => self.panel_action(i, -1),
                             Some(0xffc3) | Some(0xffc4) if i == 11 => {
                                 if let Some(m) = &self.media {
-                                    let method = if shortcut == Some(0xffc3) {
-                                        "Seek:-10000000"
-                                    } else {
-                                        "Seek:10000000"
-                                    };
-                                    let _ =
-                                        self.media_jobs.try_send((m.bus.clone(), method.into()));
+                                    let delta = if shortcut == Some(0xffc3) { -10_000_000 } else { 10_000_000 };
+                                    let timeline = mywm::media_time::Timeline::new(m.position,m.duration);
+                                    if let Some(delta) = timeline.seek_by(delta) {
+                                        let _ = self.media_jobs.try_send((m.bus.clone(), format!("Seek:{delta}")));
+                                    }
                                 }
                             }
                             Some(0xffc2) if i == 11 => self.next_player(),
@@ -1069,12 +1067,9 @@ impl MyWm {
                     {
                         if (76.0..=324.0).contains(&x) && (354.0..=383.0).contains(&y) {
                             if let Some(m) = &self.media {
-                                if m.duration > 0 {
-                                    let target = ((x - 76.) / 248. * m.duration as f64) as i64;
-                                    let _ = self.media_jobs.try_send((
-                                        m.bus.clone(),
-                                        format!("Seek:{}", target - m.position),
-                                    ));
+                                let timeline = mywm::media_time::Timeline::new(m.position,m.duration);
+                                if let Some(delta) = timeline.seek_at(x) {
+                                    let _ = self.media_jobs.try_send((m.bus.clone(), format!("Seek:{delta}")));
                                 }
                             }
                             return;

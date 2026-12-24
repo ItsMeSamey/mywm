@@ -76,6 +76,9 @@ pub fn players() -> Vec<Media> {
                 .and_then(|v| <&str>::try_from(v).ok())
                 .and_then(artwork),
         };
+        let timeline = mywm::media_time::Timeline::new(m.position, m.duration);
+        m.position = timeline.position;
+        m.duration = timeline.duration.unwrap_or(0);
         if let Some(a) = &m.artwork {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -208,7 +211,7 @@ fn artwork_paths() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Fake(std::sync::Arc<std::sync::atomic::AtomicI64>);
+    struct Fake(std::sync::Arc<std::sync::atomic::AtomicI64>, i64, i64);
     #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
     impl Fake {
         #[zbus(property)]
@@ -217,7 +220,7 @@ mod tests {
         }
         #[zbus(property)]
         fn position(&self) -> i64 {
-            30000000
+            self.1
         }
         #[zbus(property)]
         fn metadata(&self) -> HashMap<String, OwnedValue> {
@@ -226,7 +229,7 @@ mod tests {
                 "xesam:title".into(),
                 OwnedValue::from(zbus::zvariant::Str::from("Test track")),
             );
-            m.insert("mpris:length".into(), OwnedValue::from(120000000i64));
+            m.insert("mpris:length".into(), OwnedValue::from(self.2));
             m
         }
         fn play_pause(&self) {
@@ -275,6 +278,24 @@ mod tests {
         panic!("pause was not delivered");
     }
     #[test]
+    fn mpris_untrusted_duration_and_position() {
+        if std::env::var_os("MY_WM_TEST_MPRIS").is_none() { return; }
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+        for (suffix, position, duration, expected) in [
+            ("live", 60_000_000, i64::MAX, (60_000_000, 0)),
+            ("invalid", i64::MAX, -1, (0, 0)),
+            ("bounded", i64::MAX, 120_000_000, (120_000_000, 120_000_000)),
+        ] {
+            let name = format!("org.mpris.MediaPlayer2.mywm_duration_{suffix}");
+            let _service = zbus::blocking::connection::Builder::session().unwrap()
+                .name(name.as_str()).unwrap()
+                .serve_at("/org/mpris/MediaPlayer2", Fake(calls.clone(),position,duration)).unwrap()
+                .build().unwrap();
+            let p=players().into_iter().find(|p|p.bus==name).unwrap();
+            assert_eq!((p.position,p.duration),expected);
+        }
+    }
+    #[test]
     fn mpris_integration() {
         if std::env::var_os("MY_WM_TEST_MPRIS").is_none() {
             return;
@@ -284,7 +305,7 @@ mod tests {
             .unwrap()
             .name("org.mpris.MediaPlayer2.mywm_test")
             .unwrap()
-            .serve_at("/org/mpris/MediaPlayer2", Fake(calls.clone()))
+            .serve_at("/org/mpris/MediaPlayer2", Fake(calls.clone(), 30000000, 120000000))
             .unwrap()
             .build()
             .unwrap();

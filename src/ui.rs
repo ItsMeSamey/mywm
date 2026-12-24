@@ -213,14 +213,26 @@ fn text(
     size: f32,
     c: [u8; 4],
 ) {
+    text_clipped(p,font,s,x,baseline,size,c,None);
+}
+fn text_clipped(
+    p: &mut Pixmap, font: &fontdue::Font, s: &str, x: i32, baseline: i32,
+    size: f32, c: [u8;4], clip: Option<(i32,i32,i32,i32)>,
+) {
     let scale = raster_scale(p);
+    let width = p.width() as i32;
+    let height = p.height() as i32;
+    let (clip_left,clip_top,clip_right,clip_bottom) = clip.map_or((0,0,width,height),|(left,top,right,bottom)|(
+        ((left as f32*scale).ceil() as i32).clamp(0,width),
+        ((top as f32*scale).ceil() as i32).clamp(0,height),
+        ((right as f32*scale).floor() as i32).clamp(0,width),
+        ((bottom as f32*scale).floor() as i32).clamp(0,height),
+    ));
     let baseline = (baseline as f32 * scale).round() as i32;
     let size = size * scale;
     let mut pen = x as f32 * scale;
-    let width = p.width() as i32;
-    let height = p.height() as i32;
     for ch in s.chars() {
-        if pen >= width as f32 {
+        if pen >= clip_right as f32 {
             break;
         }
         let (m, mask) = glyph(font, ch, size);
@@ -228,7 +240,7 @@ fn text(
             for x in 0..m.width {
                 let px = pen.round() as i32 + m.xmin + x as i32;
                 let py = baseline - m.ymin - m.height as i32 + y as i32;
-                if px < 0 || py < 0 || px >= width || py >= height {
+                if px < clip_left || py < clip_top || px >= clip_right || py >= clip_bottom {
                     continue;
                 }
                 let a = mask[y * m.width + x] as u32;
@@ -1419,18 +1431,56 @@ pub fn quick_panel(
         role(|theme|theme.selected_text),
     );
     symbol(&mut p, "skip", 365., cy, c.text);
-    let fmt = |v: i64| format!("{}:{:02}", v.max(0) / 60000000, v.max(0) / 1000000 % 60);
-    text(&mut p, font, &fmt(position), 26, 369, 12., c.text);
-    if duration > 0 {
-        let ratio = (position as f64 / duration as f64).clamp(0., 1.) as f32;
-        round(&mut p, 76., 363., 248., 4., 2., role(|theme|theme.edge()));
-        round(&mut p, 76., 363., 248. * ratio, 4., 2., c.accent);
-        round(&mut p, 72. + 248. * ratio, 361., 8., 8., 4., c.text);
-        text(&mut p, font, &fmt(duration), 334, 369, 12., c.text);
+    let timeline = crate::media_time::Timeline::new(position,duration);
+    let (left,right) = timeline.track();
+    let elapsed_right = if timeline.duration.is_some() {left as i32-8} else {200};
+    media_time_text(&mut p,font,&crate::media_time::label(timeline.position),26,elapsed_right,false,c.text);
+    if let Some(ratio) = timeline.progress() {
+        let (left,width)=(left as f32,(right-left) as f32);
+        round(&mut p,left,363.,width,4.,2.,role(|theme|theme.edge()));
+        round(&mut p,left,363.,width*ratio,4.,2.,c.accent);
+        round(&mut p,left-4.+width*ratio,361.,8.,8.,4.,c.text);
+        media_time_text(&mut p,font,&crate::media_time::label(timeline.duration.unwrap_or(0)),right as i32+8,374,true,c.text);
     } else {
-        text(&mut p, font, "Live", 334, 369, 12., c.muted);
+        media_time_text(&mut p,font,"Unknown",286,374,true,c.muted);
     }
     p
+}
+
+
+// Fit labels to reserved cells, align the end time to the right edge and clip
+// glyph bearings at the actual raster scale (no extra pixmap or scissor pass).
+fn media_time_text(p:&mut Pixmap,font:&fontdue::Font,label:&str,left:i32,right:i32,right_aligned:bool,color:[u8;4]) {
+    if right<=left { return; }
+    let width=(right-left) as f32;
+    let measure=|size:f32|label.chars().map(|ch|font.metrics(ch,size).advance_width).sum::<f32>();
+    let mut size=12.;
+    while size>10. && measure(size)>width-2. { size-=1.; }
+    let extent=measure(size).ceil() as i32;
+    let x=if right_aligned {(right-extent-1).max(left)} else {left+1};
+    text_clipped(p,font,label,x,369,size,color,Some((left,354,right,379)));
+}
+
+#[cfg(test)]
+#[test]
+fn media_labels_cannot_paint_outside_reserved_cells() {
+    let font=font().expect("installed font");
+    for scale in [1,2,3] {
+        let mut p=Pixmap::new(400*scale,PANEL_HEIGHT*scale).unwrap();
+        media_time_text(&mut p,&font,"153722867280:55 999999999",332,374,true,[255;4]);
+        let mut drawn=false;
+        for y in 0..p.height() {
+            for x in 0..p.width() {
+                let a=p.data()[((y*p.width()+x)*4+3) as usize];
+                if a != 0 {
+                    drawn=true;
+                    assert!((332*scale..374*scale).contains(&x));
+                    assert!((354*scale..379*scale).contains(&y));
+                }
+            }
+        }
+        assert!(drawn);
+    }
 }
 
 pub fn cached_thumbnail(bytes: &[u8], size: u32) -> Option<Pixmap> {
