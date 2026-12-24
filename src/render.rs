@@ -466,9 +466,11 @@ pub fn overlays(
     let theme = mywm::theme::system_theme();
     let scale = output.current_scale().fractional_scale();
     let raster = (scale.ceil() as u32).max(1);
-    let Some(geometry)=state.space.output_geometry(output) else {return Vec::new();};
+    let Some(geometry)=state.space.output_geometry(output) else {state.share.update_display_safe(false);return Vec::new();};
     let size=geometry.size;
-    if size.w<=0||size.h<=0{return Vec::new();}
+    if size.w<=0||size.h<=0{state.share.update_display_safe(false);return Vec::new();}
+    let mut private_overlay=drawer_open(state)||state.history_expanded||state.selecting||state.frozen.is_some()||
+        state.drag.is_some()||state.dnd.is_some();
     let mut overlays = Vec::new();
     // The first capture frame includes the live drawer; subsequent frames
     // show only selection UI over the already-composited snapshot.
@@ -1144,6 +1146,7 @@ pub fn overlays(
                 active_notice_buffers(service,((size.h-8).max(0)/mywm::ui::NOTICE_STEP) as usize,raster,theme,font,|i,buffer|{
                     if let Ok(element)=MemoryRenderBufferRenderElement::from_buffer(renderer,((size.w-328) as f64*scale,(8+i as i32*mywm::ui::NOTICE_STEP) as f64*scale),buffer,None,None,None,Kind::Unspecified){
                         overlays.push(element);
+                        private_overlay=true;
                     }
                 });
                 vec![]
@@ -1361,13 +1364,18 @@ pub fn overlays(
             }
         }
     }
-    state.share.choose(state.window_order.iter().rev().cloned());
+    let active_workspace=state.active_workspace;
+    let bank=mywm::policy::WorkspaceBank::of(active_workspace);
+    let (space,workspaces)=(&state.space,&state.workspaces);
+    state.share.choose(state.window_order.iter().rev().filter(|w|
+        bank.is_some()&&MyWm::capture_membership(space,workspaces,active_workspace,w)==bank).cloned());
     if !state.locked {
         if let Some(mode) = output.current_mode() {
             state.share.auto_start(mode.size, scale);
         }
     }
     let prompt = state.share.prompt();
+    if prompt.is_some(){private_overlay=true;}
     if let (Some(font), Some(prompt)) = (font.as_ref(), prompt.filter(|_| state.frozen.is_none())) {
         let (x, y) = crate::cast::origin(size);
         let b = NOTICE.with(|cell| {
@@ -1421,6 +1429,7 @@ pub fn overlays(
             }
         });
     }
+    state.share.update_display_safe(!private_overlay);
     overlays
 }
 // Read one strip at a time. A single 4K RGBA transfer otherwise pins

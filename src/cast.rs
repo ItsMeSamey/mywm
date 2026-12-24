@@ -1,19 +1,20 @@
 //! Monitor and single-window portal. Only the desktop portal can request a source.
 //! Automatically start unambiguous requests. Multiple sources need a selection.
+use mywm::policy::WorkspaceBank;
 use smithay::utils::{Physical, Size};
 use std::{
     collections::HashMap,
     ptr::NonNull,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
 use zbus::{
+    Connection,
     message::Header,
     zvariant::{OwnedObjectPath, OwnedValue, Value},
-    Connection,
 };
 
 type Options = HashMap<String, OwnedValue>;
@@ -21,13 +22,83 @@ type Reply = (u32, Options);
 type Path = OwnedObjectPath;
 type Answer = Option<(u32, i32, i32, u32)>;
 #[derive(Clone, Default)]
-pub struct Portal(Arc<Mutex<Option<Prompt>>>,Arc<std::sync::OnceLock<smithay::reexports::calloop::LoopSignal>>);
-impl Portal{
-    pub fn set_wakeup(&self,signal:smithay::reexports::calloop::LoopSignal){let _=self.1.set(signal);}
-    pub fn has_pending(&self)->bool{self.0.try_lock().map_or(true,|p|p.is_some())}
-    fn wake(&self){if let Some(signal)=self.1.get(){signal.wakeup();}}
+pub struct Portal(
+    Arc<Mutex<Option<Prompt>>>,
+    Arc<std::sync::OnceLock<smithay::reexports::calloop::LoopSignal>>,
+    Arc<AtomicU32>,
+);
+fn bank_slot(bank: WorkspaceBank) -> usize {
+    match bank {
+        WorkspaceBank::Normal => 0,
+        WorkspaceBank::Special => 1,
+    }
+}
+fn capture_admitted(
+    current: Option<WorkspaceBank>,
+    pixel_bank: Option<WorkspaceBank>,
+    source: WorkspaceBank,
+    blocked: bool,
+    waiting: bool,
+    closed: bool,
+) -> bool {
+    !blocked && !waiting && !closed && current == Some(source) && pixel_bank == Some(source)
+}
+fn switch_slots<T>(
+    active: &mut Option<T>,
+    parked: &mut [Option<T>; 2],
+    old: Option<WorkspaceBank>,
+    new: Option<WorkspaceBank>,
+    can_park: impl Fn(&T, WorkspaceBank) -> bool,
+    mut retire: impl FnMut(T),
+) {
+    if let Some(value) = active.take() {
+        if let Some(bank) = old.filter(|bank| new.is_some() && can_park(&value, *bank)) {
+            if let Some(displaced) = parked[bank_slot(bank)].replace(value) {
+                retire(displaced);
+            }
+        } else {
+            retire(value);
+        }
+    }
+    if let Some(bank) = new {
+        *active = parked[bank_slot(bank)].take();
+    } else {
+        for slot in parked {
+            if let Some(value) = slot.take() {
+                retire(value);
+            }
+        }
+    }
+}
+
+impl Portal {
+    fn bank(&self) -> Option<WorkspaceBank> {
+        match self.2.load(Ordering::Acquire) {
+            0 => Some(WorkspaceBank::Normal),
+            1 => Some(WorkspaceBank::Special),
+            _ => None,
+        }
+    }
+    fn bind_bank(&self, bank: Option<WorkspaceBank>) {
+        self.2.store(
+            bank.map_or(u32::MAX, |b| bank_slot(b) as u32),
+            Ordering::Release,
+        );
+    }
+    pub fn set_wakeup(&self, signal: smithay::reexports::calloop::LoopSignal) {
+        let _ = self.1.set(signal);
+    }
+    pub fn has_pending(&self) -> bool {
+        self.0.try_lock().map_or(true, |p| p.is_some())
+    }
+    fn wake(&self) {
+        if let Some(signal) = self.1.get() {
+            signal.wakeup();
+        }
+    }
 }
 struct Prompt {
+    bank: WorkspaceBank,
     types: u32,
     app: String,
     path: Path,
@@ -43,6 +114,7 @@ impl Prompt {
     }
 }
 struct Session {
+    bank: WorkspaceBank,
     app: String,
     owner: String,
     path: Path,
@@ -110,6 +182,9 @@ impl Portal {
         #[zbus(connection)] bus: &Connection,
         #[zbus(header)] h: Header<'_>,
     ) -> Reply {
+        let Some(request_bank) = self.bank() else {
+            return (2, Options::new());
+        };
         let Ok(dbus) = zbus::fdo::DBusProxy::new(bus).await else {
             return (2, Options::new());
         };
@@ -126,7 +201,11 @@ impl Portal {
         {
             return (2, Options::new());
         }
+        if self.bank() != Some(request_bank) {
+            return (2, Options::new());
+        }
         let s = Session {
+            bank: request_bank,
             app,
             owner: name.to_string(),
             path: session.clone(),
@@ -156,6 +235,7 @@ impl Portal {
             .unwrap_or(1);
         if !owns(&h, &s.owner)
             || s.app != app
+            || Some(s.bank) != self.bank()
             || types & 3 == 0
             || s.started.load(Ordering::Acquire)
         {
@@ -181,10 +261,11 @@ impl Portal {
         else {
             return (2, Options::new());
         };
-        let (closed, owner, types) = {
+        let (closed, owner, types, bank) = {
             let s = iface.get().await;
             if !owns(&h, &s.owner)
                 || s.app != app
+                || Some(s.bank) != self.bank()
                 || s.selected.load(Ordering::Acquire) == 0
                 || s.started.swap(true, Ordering::AcqRel)
             {
@@ -194,6 +275,7 @@ impl Portal {
                 s.closed.clone(),
                 s.owner.clone(),
                 s.selected.load(Ordering::Acquire),
+                s.bank,
             )
         };
         if !bus
@@ -216,8 +298,9 @@ impl Portal {
             if q.as_ref().is_some_and(|p| p.closed.load(Ordering::Acquire)) {
                 q.take().unwrap().cancel();
             }
-            if q.is_none() {
+            if q.is_none() && self.bank() == Some(bank) {
                 *q = Some(Prompt {
+                    bank,
                     types,
                     app,
                     path: session,
@@ -299,6 +382,8 @@ impl Source {
     }
 }
 struct Active {
+    bank: WorkspaceBank,
+    blocked: bool,
     source: Source,
     stream: Stream,
     size: Size<i32, Physical>,
@@ -308,17 +393,134 @@ struct Active {
     last: Instant,
     dirty: bool,
 }
-#[derive(Default)]
 pub struct Share {
     pub portal: Portal,
     active: Option<Active>,
+    bank: Option<WorkspaceBank>,
+    admitted: bool,
+    fresh_needed: bool,
+    parked: [Option<Active>; 2],
     pub pressed: bool,
     choices: Vec<(String, Option<Window>)>,
     index: usize,
     request: Option<Instant>,
     pub texture: Option<smithay::backend::renderer::gles::GlesTexture>,
 }
+impl Default for Share {
+    fn default() -> Self {
+        Self {
+            portal: Portal::default(),
+            active: None,
+            bank: Some(WorkspaceBank::Normal),
+            admitted: true,
+            fresh_needed: false,
+            parked: [None, None],
+            pressed: false,
+            choices: Vec::new(),
+            index: 0,
+            request: None,
+            texture: None,
+        }
+    }
+}
 impl Share {
+    pub fn bank(&self) -> Option<WorkspaceBank> {
+        self.bank
+    }
+    // Frozen streams leave their last delivered buffer with PipeWire/the
+    // recipient, without holding workspace surfaces or an RGBA cache.
+    pub fn captured_workspace(&self) -> Option<usize> {
+        None
+    }
+    pub fn any_active(&self) -> bool {
+        self.active.is_some() || self.parked.iter().any(Option::is_some)
+    }
+    pub fn has_parked(&self) -> bool {
+        self.parked.iter().any(Option::is_some) || self.active.as_ref().is_some_and(|a| a.blocked)
+    }
+    pub fn live_active(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| !a.blocked)
+    }
+    pub fn display_active(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| !a.blocked && matches!(a.source, Source::Display))
+    }
+    pub fn update_window_bank(&mut self, bank: Option<WorkspaceBank>) {
+        if let Some(a) = self
+            .active
+            .as_mut()
+            .filter(|a| matches!(a.source, Source::Window(_)))
+        {
+            let blocked = Some(a.bank) != bank;
+            if a.blocked != blocked {
+                a.blocked = blocked;
+                a.dirty = true;
+                self.texture = None;
+            }
+        }
+    }
+    pub fn take_fresh_needed(&mut self) -> bool {
+        std::mem::take(&mut self.fresh_needed)
+    }
+    pub fn suspend(&mut self) {
+        self.admitted = false;
+        self.portal.bind_bank(None);
+        self.stop_all();
+    }
+    pub fn resume_admission(&mut self) {
+        if !self.admitted {
+            self.admitted = true;
+            self.portal.bind_bank(self.bank);
+        }
+    }
+    pub fn update_display_safe(&mut self, safe: bool) {
+        if let Some(a) = self
+            .active
+            .as_mut()
+            .filter(|a| matches!(a.source, Source::Display))
+        {
+            let blocked = !safe;
+            if a.blocked != blocked {
+                a.blocked = blocked;
+                a.dirty = true;
+                if safe {
+                    self.fresh_needed = true;
+                }
+            }
+        }
+    }
+    pub fn set_bank(&mut self, bank: Option<WorkspaceBank>) {
+        if self.bank == bank {
+            return;
+        }
+        self.fresh_needed = true;
+        self.portal
+            .bind_bank(if self.admitted { bank } else { None });
+        {
+            let mut q = self.portal.0.lock().unwrap();
+            if q.as_ref().is_some_and(|p| Some(p.bank) != bank) {
+                q.take().unwrap().cancel();
+            }
+        }
+        self.choices.clear();
+        self.request = None;
+        self.index = 0;
+        self.pressed = false;
+        self.texture = None;
+        switch_slots(
+            &mut self.active,
+            &mut self.parked,
+            self.bank,
+            bank,
+            |a, old| a.bank == old && !matches!(a.source, Source::Waiting),
+            Self::retire_active,
+        );
+        self.bank = bank;
+        if let Some(a) = self.active.as_mut() {
+            a.dirty = true;
+        }
+    }
     pub fn choose(&mut self, windows: impl Iterator<Item = Window>) {
         // Browsers can close a preview and start capture in the same dispatch.
         // Retiring the previous node must not cancel the next portal request.
@@ -333,7 +535,7 @@ impl Share {
             return;
         }
         let q = self.portal.0.lock().unwrap();
-        let Some(p) = q.as_ref() else {
+        let Some(p) = q.as_ref().filter(|p| Some(p.bank) == self.bank) else {
             self.choices.clear();
             self.request = None;
             return;
@@ -346,7 +548,7 @@ impl Share {
         self.index = 0;
         if p.types & 1 != 0 {
             self.choices
-                .push(("Entire display including notifications".into(), None));
+                .push(("Current workspace bank display".into(), None));
         }
         if p.types & 2 != 0 {
             for w in windows.filter(|w| !w.geometry().size.is_empty()) {
@@ -389,6 +591,12 @@ impl Share {
         }
     }
     pub fn window(&self) -> Option<&Window> {
+        if self.active.as_ref()?.blocked {
+            return None;
+        }
+        self.source_window()
+    }
+    pub fn source_window(&self) -> Option<&Window> {
         match &self.active.as_ref()?.source {
             Source::Window(w) => Some(w),
             _ => None,
@@ -404,7 +612,10 @@ impl Share {
     pub fn prompt(&self) -> Option<String> {
         let q = self.portal.0.lock().unwrap();
         self.pending()
-            .or_else(|| q.as_ref().filter(|_| !self.active()))
+            .or_else(|| {
+                q.as_ref()
+                    .filter(|p| !self.active() && Some(p.bank) == self.bank)
+            })
             .map(|p| {
                 let app = if p.app.is_empty() {
                     "A desktop application"
@@ -435,28 +646,45 @@ impl Share {
     pub fn stop(&mut self) {
         self.choices.clear();
         self.request = None;
+        {
+            let mut q = self.portal.0.lock().unwrap();
+            if q.as_ref().is_some_and(|p| Some(p.bank) == self.bank) {
+                q.take().unwrap().cancel();
+            }
+        }
+        self.retire();
+    }
+    pub fn stop_all(&mut self) {
+        self.stop();
         if let Some(p) = self.portal.0.lock().unwrap().take() {
             p.cancel();
         }
-        self.retire();
+        for parked in &mut self.parked {
+            if let Some(a) = parked.take() {
+                Self::retire_active(a);
+            }
+        }
     }
     fn retire(&mut self) {
         self.texture = None;
         if let Some(a) = self.active.take() {
-            let p = a.prompt;
-            if !p.closed.swap(true, Ordering::AcqRel) {
-                std::thread::spawn(move || {
-                    let bus = zbus::blocking::Connection::from(p.bus);
-                    let _ = bus.emit_signal(
-                        None::<&str>,
-                        p.path.as_str(),
-                        "org.freedesktop.impl.portal.Session",
-                        "Closed",
-                        &(),
-                    );
-                    let _ = bus.object_server().remove::<Session, _>(p.path);
-                });
-            }
+            Self::retire_active(a);
+        }
+    }
+    fn retire_active(a: Active) {
+        let p = a.prompt;
+        if !p.closed.swap(true, Ordering::AcqRel) {
+            std::thread::spawn(move || {
+                let bus = zbus::blocking::Connection::from(p.bus);
+                let _ = bus.emit_signal(
+                    None::<&str>,
+                    p.path.as_str(),
+                    "org.freedesktop.impl.portal.Session",
+                    "Closed",
+                    &(),
+                );
+                let _ = bus.object_server().remove::<Session, _>(p.path);
+            });
         }
     }
     pub fn approve(&mut self, size: Size<i32, Physical>, scale: f64) {
@@ -473,8 +701,12 @@ impl Share {
             }
             return;
         }
-        let Some(prompt) = self.portal.0.lock().unwrap().take() else {
-            return;
+        let prompt = {
+            let mut q = self.portal.0.lock().unwrap();
+            if !q.as_ref().is_some_and(|p| Some(p.bank) == self.bank) {
+                return;
+            }
+            q.take().unwrap()
         };
         let Some((_, window)) = self
             .choices
@@ -507,6 +739,8 @@ impl Share {
             return;
         };
         self.active = Some(Active {
+            bank: prompt.bank,
+            blocked: false,
             source: if waiting {
                 Source::Waiting
             } else {
@@ -525,7 +759,9 @@ impl Share {
         {
             let mut q = self.portal.0.lock().unwrap();
             if q.as_ref().is_some_and(|p| {
-                (self.active() && p.since.elapsed() > Duration::from_secs(2))
+                (Some(p.bank) == self.bank
+                    && self.active()
+                    && p.since.elapsed() > Duration::from_secs(2))
                     || p.closed.load(Ordering::Acquire)
                     || p.since.elapsed() > Duration::from_secs(45)
             }) {
@@ -535,7 +771,11 @@ impl Share {
         let Some(a) = &mut self.active else {
             return false;
         };
-        if a.prompt.closed.load(Ordering::Acquire)
+        if a.blocked {
+            return false;
+        }
+        if Some(a.bank) != self.bank
+            || a.prompt.closed.load(Ordering::Acquire)
             || (!matches!(a.source, Source::Window(_)) && a.size != size)
         {
             self.retire();
@@ -596,15 +836,64 @@ impl Share {
             false
         }
     }
-    pub fn send(&self, pixels: &[u8]) {
-        if let Some(a) = &self.active {
-            if !matches!(a.source, Source::Waiting)
-                && !a.prompt.closed.load(Ordering::Acquire)
-                && pixels.len() == a.size.w as usize * a.size.h as usize * 4
+    pub fn send(&mut self, pixels: Vec<u8>, bank: Option<WorkspaceBank>) {
+        if let Some(a) = &mut self.active {
+            if capture_admitted(
+                self.bank,
+                bank,
+                a.bank,
+                a.blocked,
+                matches!(a.source, Source::Waiting),
+                a.prompt.closed.load(Ordering::Acquire),
+            ) && pixels.len() == a.size.w as usize * a.size.h as usize * 4
             {
                 unsafe { cast_push(a.stream.0.as_ptr(), pixels.as_ptr(), pixels.len()) }
             }
         }
+    }
+    // No renderer or output buffer is reachable from this loop. A hidden
+    // bank submits no producer frames; the consumer holds its previous frame.
+    pub fn tick_parked(&mut self) {
+        if self.active.as_ref().is_some_and(|a| a.blocked) {
+            Self::tick_frozen(&mut self.active);
+        }
+        for parked in &mut self.parked {
+            Self::tick_frozen(parked);
+        }
+    }
+    fn tick_frozen(slot: &mut Option<Active>) {
+        let Some(a) = slot.as_mut() else {
+            return;
+        };
+        let mut node = u32::MAX;
+        let status = unsafe { cast_status(a.stream.0.as_ptr(), &mut node) };
+        let mut retire = a.prompt.closed.load(Ordering::Acquire)
+            || status < 0
+            || (!a.ready && a.started.elapsed() > Duration::from_secs(5));
+        if !retire && !a.ready && node != u32::MAX {
+            a.ready = true;
+            retire = a
+                .prompt
+                .answer
+                .try_send(Some((
+                    node,
+                    a.size.w,
+                    a.size.h,
+                    if matches!(a.source, Source::Display) {
+                        1
+                    } else {
+                        2
+                    },
+                )))
+                .is_err();
+        }
+        if retire {
+            Self::retire_active(slot.take().unwrap());
+            return;
+        }
+        // Do not dequeue/push a producer buffer from a hidden or blocked
+        // bank. Consumers retain their last safe frame (or no frame before
+        // the first capture). This also avoids a separate RGBA cache.
     }
 }
 
@@ -617,6 +906,124 @@ pub fn origin(size: Size<i32, smithay::utils::Logical>) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn two_banks_keep_independent_sessions_and_fail_closed() {
+        use WorkspaceBank::{Normal, Special};
+        let mut active = Some((Normal, 11));
+        let mut parked = [None, None];
+        let mut retired = Vec::new();
+        switch_slots(
+            &mut active,
+            &mut parked,
+            Some(Normal),
+            Some(Special),
+            |v, b| v.0 == b,
+            |v| retired.push(v),
+        );
+        assert_eq!(active, None);
+        assert_eq!(parked[0], Some((Normal, 11)));
+        active = Some((Special, 22));
+        switch_slots(
+            &mut active,
+            &mut parked,
+            Some(Special),
+            Some(Normal),
+            |v, b| v.0 == b,
+            |v| retired.push(v),
+        );
+        assert_eq!(active, Some((Normal, 11)));
+        assert_eq!(parked[1], Some((Special, 22)));
+        switch_slots(
+            &mut active,
+            &mut parked,
+            Some(Normal),
+            Some(Special),
+            |v, b| v.0 == b,
+            |v| retired.push(v),
+        );
+        assert_eq!(active, Some((Special, 22)));
+        assert!(retired.is_empty());
+        switch_slots(
+            &mut active,
+            &mut parked,
+            Some(Special),
+            None,
+            |v, b| v.0 == b,
+            |v| retired.push(v),
+        );
+        assert_eq!(active, None);
+        assert_eq!(parked, [None, None]);
+        assert_eq!(retired.len(), 2);
+    }
+    #[test]
+    fn no_cross_bank_or_overlay_frames() {
+        use WorkspaceBank::{Normal, Special};
+        assert!(capture_admitted(
+            Some(Normal),
+            Some(Normal),
+            Normal,
+            false,
+            false,
+            false
+        ));
+        assert!(!capture_admitted(
+            Some(Special),
+            Some(Special),
+            Normal,
+            false,
+            false,
+            false
+        ));
+        assert!(!capture_admitted(
+            Some(Normal),
+            Some(Special),
+            Normal,
+            false,
+            false,
+            false
+        ));
+        assert!(!capture_admitted(None, None, Normal, false, false, false));
+        assert!(!capture_admitted(
+            Some(Normal),
+            Some(Normal),
+            Normal,
+            true,
+            false,
+            false
+        ));
+        assert!(!capture_admitted(
+            Some(Normal),
+            Some(Normal),
+            Normal,
+            false,
+            true,
+            false
+        ));
+        assert!(!capture_admitted(
+            Some(Normal),
+            Some(Normal),
+            Normal,
+            false,
+            false,
+            true
+        ));
+    }
+    #[test]
+    fn portal_bank_admission_follows_switch_and_lock() {
+        use WorkspaceBank::{Normal, Special};
+        let mut share = Share::default();
+        let portal = share.portal.clone();
+        assert_eq!(portal.bank(), Some(Normal));
+        share.set_bank(Some(Special));
+        assert_eq!(portal.bank(), Some(Special));
+        assert!(share.take_fresh_needed());
+        share.suspend();
+        assert_eq!(portal.bank(), None);
+        share.set_bank(Some(Normal));
+        assert_eq!(portal.bank(), None);
+        share.resume_admission();
+        assert_eq!(portal.bank(), Some(Normal));
+    }
     #[test]
     fn prompt_uses_output_coordinates() {
         assert_eq!(origin((1920, 1080).into()), (760., 360.));

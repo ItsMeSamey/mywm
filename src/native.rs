@@ -75,6 +75,7 @@ fn backdrop_samples_stay_inside_edge_texels() {
 fn capture_window(
     renderer: &mut GlesRenderer,
     share: &mut crate::cast::Share,
+    bank: Option<mywm::policy::WorkspaceBank>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use smithay::backend::renderer::{
         element::{surface::render_elements_from_surface_tree, Kind},
@@ -121,7 +122,7 @@ fn capture_window(
     if flipped {
         return Err("unsupported orientation".into());
     }
-    share.send(&bytes);
+    share.send(bytes,bank);
     Ok(())
 }
 
@@ -903,10 +904,13 @@ impl Native {
         // A wake/resume may arrive before a failed off-screen cleanup retry.
         // Only touch GL after the active, flip and backoff guards above.
         self.drain_display_cleanup(state)?;
-        if !self.screen_off
-            && (state.locked || self.font.is_none() || state.selecting && !state.share.active())
-        {
-            state.share.stop();
+        if state.locked||self.screen_off||self.font.is_none(){
+            state.share.suspend();
+        }else{
+            state.share.resume_admission();
+            if state.selecting&&!state.share.active(){state.share.stop();}
+            state.refresh_capture_bank();
+            state.share.tick_parked();
         }
 
         // Protocol import requests still need their terminal result while
@@ -1208,12 +1212,19 @@ impl Native {
         state.stats.ui = self.ui_scene.len();
         // Stable notifications and OSDs are cacheable too. Their rendered
         // element IDs/commits change when actual visible pixels change.
+        if state.share.take_fresh_needed(){
+            // Never read a swapchain slot retained from another workspace
+            // bank or a previously blocked global overlay.
+            self.surface.reset_buffer_ages();
+            self.last_desktop_valid=false;
+            self.last_desktop.clear();
+        }
         let recovering = self.allocation_recovery.active();
         let cacheable = !recovering && !state.locked
             && !drawer
             && !state.selecting
             && !state.screenshot
-            && !state.share.active()
+            && !state.share.live_active()
             && state.dnd.is_none()
             && state.drag.is_none()
             && self.composite_clients;
@@ -1266,7 +1277,7 @@ impl Native {
         }
         state.stats.renders += 1;
         let window_cast = state.share.window().is_some();
-        let flags = if (state.share.active() && !window_cast)
+        let flags = if state.share.display_active()
             || state.screenshot
             || (state.selecting && state.frozen.is_none())
         {
@@ -1345,7 +1356,8 @@ impl Native {
                     |_, _| Some(self.output.clone()),
                 );
             }
-            if let Err(e) = capture_window(&mut self.renderer, &mut state.share) {
+            let bank=mywm::policy::WorkspaceBank::of(state.active_workspace);
+            if let Err(e) = capture_window(&mut self.renderer, &mut state.share,bank) {
                 eprintln!("Window sharing stopped: {e}");
                 state.share.stop();
             }
@@ -1389,7 +1401,7 @@ impl Native {
                         smithay::utils::Rectangle::from_size(cast_size),
                         true,
                     ) {
-                        Ok((bytes, false)) => state.share.send(&bytes),
+                        Ok((bytes, false)) => state.share.send(bytes,mywm::policy::WorkspaceBank::of(state.active_workspace)),
                         _ => state.share.stop(),
                     }
                 }
@@ -1732,7 +1744,7 @@ pub fn init(
             match event {
                 Channel::Closed | Channel::Msg(Event::Removed) => data.state.loop_signal.stop(),
                 Channel::Msg(Event::Pause(ack)) => {
-                    data.state.share.stop();
+                    data.state.share.suspend();
                     data.state.held_control = None;
                     data.state.cancel_text_repeat();
                     data.state.drag = None;
@@ -1864,7 +1876,8 @@ impl Native{
         }
         if let Some(at)=crate::cursor::deadline(){plan.after(at.saturating_duration_since(now));}
         if let Some((_,_,until))=state.osd{plan.required(until);}
-        if state.share.active()||state.capture_flash.is_some()||state.pending_frame.is_some()||state.screenshot||state.full_shots!=0||state.ipc_capture_inflight{
+        if state.share.has_parked(){plan.after(Duration::from_secs(1));}
+        if state.share.live_active()||state.capture_flash.is_some()||state.pending_frame.is_some()||state.screenshot||state.full_shots!=0||state.ipc_capture_inflight{
             plan.after(Duration::from_millis(16));
         }
         if state.share.portal.has_pending(){plan.after(Duration::from_millis(100));}
@@ -1882,7 +1895,7 @@ impl Native{
             if let Some(at)=state.media_checked.filter(|at|*at+Duration::from_secs(10)>now){plan.boundary(at+Duration::from_secs(10));}
             else{plan.after(Duration::from_millis(500));}
         }
-        if self.last_desktop_valid&&self.ui_scene.is_empty()&&self.frost.is_empty()&&!state.locked&&!crate::render::drawer_open(state)&&!state.selecting&&!state.share.active()&&state.dnd.is_none()&&state.drag.is_none()&&self.composite_clients{
+        if self.last_desktop_valid&&self.ui_scene.is_empty()&&self.frost.is_empty()&&!state.locked&&!crate::render::drawer_open(state)&&!state.selecting&&!state.share.live_active()&&state.dnd.is_none()&&state.drag.is_none()&&self.composite_clients{
             if let Some(at)=self.last_render{plan.required(at+self.trim_delay);}
         }
         plan.next
@@ -1933,7 +1946,8 @@ fn maintain_native(data:&mut CalloopData,housekeeping:&mut std::time::Instant){
 fn legacy_native_delay(state:&MyWm)->Duration{
     if let Some((_,_,_,deadline))=state.held_control{
         deadline.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_millis(1),Duration::from_millis(25))
-    }else if state.share.active()||state.capture_flash.is_some(){Duration::from_millis(16)}
+    }else if state.share.live_active()||state.capture_flash.is_some(){Duration::from_millis(16)}
+    else if state.share.has_parked(){Duration::from_secs(1)}
     else if crate::render::drawer_open(state)||state.osd.is_some()||state.notices.as_ref().is_some_and(|n|n.active_count()>0){Duration::from_millis(100)}
     else {Duration::from_millis(500)}
 }

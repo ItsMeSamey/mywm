@@ -104,7 +104,7 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
         "buffers_destroyed":a.buffers_destroyed,"opened":a.opened,"closed":a.closed,
         "windows":s.window_order.len(),"mapped":s.space.elements().count(),"groups":s.groups.len(),
         "floating":s.floating.len(),"minimized":s.minimized.len(),"workspace":s.active_workspace,
-        "ui_elements":a.ui,"blur_regions":a.frost,"locked":s.locked,"sharing":s.share.active(),
+        "ui_elements":a.ui,"blur_regions":a.frost,"locked":s.locked,"sharing":s.share.any_active(),
         "icons":s.app_icons.len(),"clipboard_entries":s.clipboard.history.len(),
         "clipboard_bytes":s.clipboard.history.iter().map(|b|b.len()).sum::<usize>(),
         "mapped_gbm_bytes":s.window_order.iter().filter_map(|w|w.toplevel()).map(|t|crate::shm::mapped_bytes(t.wl_surface())).sum::<usize>()

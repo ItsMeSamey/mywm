@@ -967,6 +967,29 @@ impl MyWm {
         socket_name
     }
 
+    // A window may be mapped or stored in exactly one workspace. Ambiguous
+    // or misplaced membership must never become a capture source.
+    pub(crate) fn capture_bank_of(&self,window:&Window)->Option<mywm::policy::WorkspaceBank>{
+        Self::capture_membership(&self.space,&self.workspaces,self.active_workspace,window)
+    }
+    pub(crate) fn capture_membership(space:&Space<Window>,workspaces:&[Vec<(Window,Point<i32,Logical>)>],active_workspace:usize,window:&Window)->Option<mywm::policy::WorkspaceBank>{
+        use mywm::policy::WorkspaceBank;
+        let mut owner=None;
+        if space.element_location(window).is_some(){owner=Some(WorkspaceBank::of(active_workspace)?);}
+        for (index,workspace) in workspaces.iter().enumerate(){
+            if workspace.iter().any(|(w,_)|w==window){
+                if owner.is_some(){return None;}
+                owner=Some(WorkspaceBank::of(index)?);
+            }
+        }
+        owner
+    }
+    pub(crate) fn refresh_capture_bank(&mut self){
+        let Some(window)=self.share.source_window().cloned() else{return;};
+        if !self.window_order.contains(&window)||window.geometry().size.is_empty(){self.share.stop();return;}
+        let bank=self.capture_bank_of(&window);
+        self.share.update_window_bank(bank);
+    }
     pub fn switch_workspace(&mut self, index: usize) {
         if self.locked || index == self.active_workspace || index >= self.workspaces.len()
             || mywm::policy::WorkspaceBank::of(index).is_none() {
@@ -999,8 +1022,13 @@ impl MyWm {
             self.space.unmap_elem(window);
         }
         self.workspaces[self.active_workspace] = windows;
+        let destination_bank = mywm::policy::WorkspaceBank::of(index);
+        if bank_changed && (self.screenshot || self.selecting || self.full_shots != 0 || self.ipc_capture.is_some()) {
+            crate::render::fail_capture(self, "Workspace bank changed during capture");
+        }
         self.workspace_selection.select(index);
         self.active_workspace = index;
+        self.share.set_bank(destination_bank);
         let mut incoming = std::mem::take(&mut self.workspaces[index]);
         for (window, location) in incoming.drain(..) {
             if window.toplevel().is_some_and(|t| t.alive()) {
@@ -1008,6 +1036,7 @@ impl MyWm {
             }
         }
         self.workspaces[index] = incoming;
+        self.refresh_capture_bank();
         self.retile();
         let focus = self.space.elements().last().cloned();
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
