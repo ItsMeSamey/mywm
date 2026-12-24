@@ -55,6 +55,23 @@ impl MyWm {
             | InputEvent::PointerAxis { .. } => self.cursor_activity = Some(self.last_activity),
             _ => {}
         }
+        // Keep an intercepted DnD Escape paired even if a session lock
+        // or new keyboard owner appears before its physical release.
+        if let InputEvent::Keyboard { event, .. } = &event {
+            let mapped = mywm::remap::keycode(event.device().usb_id(), event.key_code().raw());
+            if self.consumed_dnd_keys.contains(&mapped) {
+                if event.state() == smithay::backend::input::KeyState::Released {
+                    self.consumed_dnd_keys.remove(&mapped);
+                }
+                if let Some(keyboard) = self.seat.get_keyboard() {
+                    keyboard.input::<(), _>(
+                        self, mapped.into(), event.state(), SERIAL_COUNTER.next_serial(),
+                        event.time_msec(), |_, _, _| FilterResult::Intercept(()),
+                    );
+                }
+                return;
+            }
+        }
         if self.locked {
             // An Escape cancellation can still have a physical press to
             // drain when the lock appears. Keep it local, never to a client.
@@ -180,9 +197,6 @@ impl MyWm {
                             }) {
                                 return FilterResult::Forward;
                             }
-                            if state.type_pending && modifiers.logo {
-                                return FilterResult::Intercept(0);
-                            }
                             // XKB inet maps F13/F14 to Tools and Launch5 on this layout.
                             let sym = if mapped == 191 {
                                 0xffca
@@ -199,6 +213,9 @@ impl MyWm {
                             if sym == 0xff1b && state.seat.get_pointer().is_some_and(|pointer|
                                 crate::drag::pointer_grab_active(&pointer) || crate::drag::cancel_drain_active(&pointer)) {
                                 return FilterResult::Intercept(0x20000007);
+                            }
+                            if state.type_pending && modifiers.logo {
+                                return FilterResult::Intercept(0);
                             }
                             if matches!(
                                 sym,
@@ -314,8 +331,11 @@ impl MyWm {
                 }
                 if event.state() == smithay::backend::input::KeyState::Pressed {
                     if shortcut == Some(0x20000007) {
-                        // The intercepted press is not recorded in
-                        // forwarded_keys, so its release is consumed too.
+                        // Retain ownership across lock and modal transitions.
+                        // An already-forwarded press must still get its release.
+                        if !self.forwarded_keys.contains(&mapped) {
+                            self.consumed_dnd_keys.insert(mapped);
+                        }
                         if let Some(pointer) = self.seat.get_pointer() {
                             crate::drag::cancel_pointer_dnd(self, &pointer, serial, time);
                         }

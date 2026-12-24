@@ -50,22 +50,26 @@
 +                        }
 +                        self.offer_data = Some(offer_data);
 +                    }
-@@ -237 +272 @@
+@@ -237 +272,5 @@
 -            data.accepted && (!data.chosen_action.is_empty())
-+            data.accepted() && self.data_source.as_ref().is_some_and(|s| s.alive())
-@@ -253,0 +289 @@
++            data.can_drop(
++                self.origin.alive(),
++                self.current_focus.as_ref().is_some_and(|surface| surface.alive()),
++                self.data_source.as_ref().is_some_and(|source| source.alive()),
++            )
+@@ -253,0 +293 @@
 +                data.dropped_ask = data.chosen_action == DndAction::Ask;
-@@ -258 +294 @@
+@@ -258 +298 @@
 -        if let Some(ref source) = self.data_source {
 +        if let Some(source) = self.data_source.as_ref().filter(|s| s.alive()) {
-@@ -503 +539,5 @@
+@@ -503 +543,5 @@
 -    accepted: bool,
 +    accepted_mime: Option<String>,
 +    target_reported: bool,
 +    legacy_target: bool,
 +    live_offers: usize,
 +    dropped_ask: bool,
-@@ -507,0 +548,57 @@
+@@ -507,0 +552,77 @@
 +impl OfferData {
 +    fn can_update(&self) -> bool {
 +        self.active && !self.finished && (!self.dropped || self.dropped_ask)
@@ -73,6 +77,12 @@
 +    fn accepted(&self) -> bool {
 +        self.active && (self.legacy_target || self.accepted_mime.is_some())
 +            && !self.chosen_action.is_empty()
++    }
++    // A dead grab-start origin causes the pointer core to invoke unset
++    // before the next motion; previous acceptance alone cannot authorize
++    // that implicit drop. A vanished destination likewise cannot receive it.
++    fn can_drop(&self, origin_alive: bool, target_alive: bool, source_alive: bool) -> bool {
++        origin_alive && target_alive && source_alive && self.accepted() && !self.dropped
 +    }
 +    fn update_target(&mut self, accepted: Option<String>) -> Option<Option<String>> {
 +        if !self.can_update() || (self.target_reported && self.accepted_mime == accepted) {
@@ -108,6 +118,20 @@
 +        assert!(offer(true).accepted()); // version <=2 feedback optional
 +    }
 +    #[test]
++    fn implicit_unset_cannot_drop_when_an_endpoint_died() {
++        let accepted = offer(true);
++        assert!(accepted.can_drop(true, true, true));
++        assert!(!accepted.can_drop(false, true, true));
++        assert!(!accepted.can_drop(true, false, true));
++        assert!(!accepted.can_drop(true, true, false));
++        let mut modern = offer(false);
++        assert!(!modern.can_drop(true, true, true));
++        modern.update_target(Some("text/uri-list".into()));
++        assert!(modern.can_drop(true, true, true));
++        modern.dropped=true;
++        assert!(!modern.can_drop(true, true, true));
++    }
++    #[test]
 +    fn only_ask_can_negotiate_after_drop() {
 +        let mut modern=offer(false);
 +        modern.dropped=true;
@@ -123,7 +147,7 @@
 +    }
 +}
 +
-@@ -540,0 +638,21 @@
+@@ -540,0 +662,21 @@
 +        let mut data = self.offer_data.lock().unwrap();
 +        data.live_offers = data.live_offers.saturating_sub(1);
 +        if data.live_offers != 0 || !data.active || data.finished {
@@ -145,7 +169,7 @@
 +                source.action(DndAction::empty());
 +            }
 +        }
-@@ -543,0 +662,11 @@
+@@ -543,0 +686,11 @@
 +fn source_actions(source: &WlDataSource) -> DndAction {
 +    if source.version() < 3 { DndAction::Copy }
 +    else { with_source_metadata(source, |meta| meta.dnd_action).unwrap_or_else(|_| DndAction::empty()) }
@@ -157,7 +181,7 @@
 +    } else { None }
 +}
 +
-@@ -554,8 +683,11 @@
+@@ -554,8 +707,11 @@
 -            if let Some(mtype) = mime_type {
 -                if let Err(crate::utils::UnmanagedResource) = with_source_metadata(source, |meta| {
 -                    data.accepted = meta.mime_types.contains(&mtype);
@@ -177,25 +201,25 @@
 +                // Qt (and other clients) require target feedback as well
 +                // as action feedback to recognize a successful drag.
 +                source.target(feedback);
-@@ -575,3 +707,2 @@
+@@ -575,3 +731,2 @@
 -            if source.version() >= 3 && data.dropped && !data.finished {
 -                source.cancelled();
 -            }
 +            // The ObjectData destructor handles explicit destruction and
 +            // disconnected clients identically, and only once.
-@@ -587 +718 @@
+@@ -587 +742 @@
 -            if !data.accepted {
 +            if data.accepted_mime.is_none() {
-@@ -601 +732 @@
+@@ -601 +756 @@
 -            if data.chosen_action.is_empty() {
 +            if data.chosen_action.is_empty() || data.chosen_action == DndAction::Ask {
-@@ -608 +739,4 @@
+@@ -608 +763,4 @@
 -            source.dnd_finished();
 +            if source.version() >= 3 && source.alive() {
 +                if data.dropped_ask { source.action(data.chosen_action); }
 +                source.dnd_finished();
 +            }
-@@ -616,2 +750,11 @@
+@@ -616,2 +774,11 @@
 -            let dnd_actions = dnd_actions.into_result().unwrap_or(DndAction::None);
 -            let preferred_action = preferred_action.into_result().unwrap_or(DndAction::None);
 +            if !data.can_update() || !source.alive() {
@@ -209,7 +233,7 @@
 +                offer.post_error(wl_data_offer::Error::InvalidAction, "Invalid preferred action.");
 +                return;
 +            };
-@@ -627,4 +770,14 @@
+@@ -627,4 +794,14 @@
 -            let source_actions =
 -                with_source_metadata(source, |meta| meta.dnd_action).unwrap_or_else(|_| DndAction::empty());
 -            let possible_actions = source_actions & dnd_actions;
@@ -228,7 +252,7 @@
 +            } else {
 +                handler.action_choice(possible_actions, preferred_action)
 +            };
-@@ -638,2 +791,7 @@
+@@ -638,2 +815,7 @@
 -                offer.action(chosen_action);
 -                source.action(chosen_action);
 +                // After a physical ASK drop the source gets the final
