@@ -925,6 +925,9 @@ impl Native {
                 // Imports may already have been detached when GL cleanup
                 // failed. Preserve the no-frame cleanup obligation.
                 self.display_cleanup.request();
+                // A first cleanup failure must itself arm a retry. The
+                // generic draw-error defer is a no-op before recovery starts.
+                self.allocation_recovery.failure(std::time::Instant::now(), false);
                 return Err(e.into());
             }
             return Ok(());
@@ -1909,6 +1912,12 @@ fn offscreen_validation_deadline_is_one_shot() {
     let mut failed = WakePlan::new(expiry);
     failed.import_deadline(Some(expiry));
     assert_eq!(failed.next, expiry + Duration::from_millis(100));
+    // Hidden-import cleanup can fail before any allocator recovery. Its
+    // explicit non-allocator failure must establish a bounded retry itself.
+    let mut recovery = AllocationRecovery::default();
+    recovery.failure(expiry, false);
+    assert_eq!(recovery.retry_after, Some(expiry + Duration::from_millis(100)));
+    assert!(!recovery.take_fallback());
 }
 
 fn maintain_native(data:&mut CalloopData,housekeeping:&mut std::time::Instant){
