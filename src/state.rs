@@ -972,7 +972,6 @@ impl MyWm {
             || mywm::policy::WorkspaceBank::of(index).is_none() {
             return;
         }
-        self.drag = None;
         let focus = self.popup_keyboard_root().or_else(|| self.seat.get_keyboard().unwrap().current_focus());
         // Active lists are empty while displayed. Reuse their previous
         // allocation across switches instead of allocating a fresh vector
@@ -989,10 +988,12 @@ impl MyWm {
             let item = windows.remove(i);
             windows.push(item);
         }
-        // Every outgoing mapped toplevel is hidden by this switch. End its
-        // own popup grab before setting focus in the destination workspace.
+        // The physical seat must leave the outgoing workspace, while
+        // its logical last focus remains preserved in the ordered list.
+        // The same rule applies to within-bank switches: a hidden pointer
+        // grab must never receive events after the transition.
+        self.prepare_universe_switch();
         for (window, _) in &windows {
-            self.dismiss_window_popup_grab(window);
             self.space.unmap_elem(window);
         }
         self.workspaces[self.active_workspace] = windows;
@@ -1010,7 +1011,9 @@ impl MyWm {
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         if let Some(w)=focus { self.focus_client(&w,serial,true); }
         else { self.seat.get_keyboard().unwrap().set_focus(self,None,serial); }
-        self.refresh_hover_focus();
+        // Restore real pointer enter/motion without replacing the
+        // destination's remembered keyboard focus.
+        self.refresh_workspace_pointer();
     }
 
     pub fn surface_under(
