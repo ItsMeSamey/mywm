@@ -845,10 +845,12 @@ impl Native {
                 self.last_desktop_valid = false;
                 self.last_desktop.clear();
                 self.backdrop = None;
-                state.selecting = false;
-                state.frozen = None;
-                state.screenshot = false;
-                state.full_shots = 0;
+                if state.selecting || state.screenshot || state.ipc_capture.is_some() {
+                    crate::render::fail_capture(state, "output geometry changed");
+                } else {
+                    state.frozen = None;
+                    state.full_shots = 0;
+                }
                 for w in state.space.elements() {
                     if let Some(t) = w.toplevel() {
                         state.update_surface_scale(t.wl_surface());
@@ -1368,7 +1370,12 @@ impl Native {
         if !state.locked
             && (casting || state.screenshot || (state.selecting && state.frozen.is_none()))
         {
-            if let PrimaryPlaneElement::Swapchain(ref primary) = result.primary_element {
+            // Capture is optional. An export/bind failure must not discard a
+            // successfully rendered desktop frame or keep an IPC capture busy.
+            let capture_result = (|| -> Result<(), Box<dyn std::error::Error>> {
+                let PrimaryPlaneElement::Swapchain(ref primary) = result.primary_element else {
+                    return Err("capture requires a rendered swapchain buffer".into());
+                };
                 use smithay::backend::allocator::dmabuf::AsDmabuf;
                 let mut buffer = primary.buffer().export()?;
                 let target = self.renderer.bind(&mut buffer)?;
@@ -1387,10 +1394,20 @@ impl Native {
                     state,
                     &mut self.renderer,
                     &target,
-                    self.output.current_mode().unwrap().size,
+                    cast_size,
                     scale,
                     true,
                 );
+                Ok(())
+            })();
+            if let Err(e) = capture_result {
+                if casting {
+                    eprintln!("Screen sharing stopped: {e}");
+                    state.share.stop();
+                }
+                if state.screenshot || (state.selecting && state.frozen.is_none()) {
+                    crate::render::fail_capture(state, &e.to_string());
+                }
             }
         }
         if result.is_empty {

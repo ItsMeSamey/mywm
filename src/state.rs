@@ -320,6 +320,10 @@ impl MyWm {
         event_loop
             .handle()
             .insert_source(screenshot_rx, |event, _, data| {
+                if matches!(&event, smithay::reexports::calloop::channel::Event::Closed) {
+                    crate::render::capture_worker_closed(&mut data.state);
+                    return;
+                }
                 if let smithay::reexports::calloop::channel::Event::Msg((png, remote)) = event {
                     if let Some(result) = remote {
                         if result.0 + 1 == data.state.ipc_capture_next {

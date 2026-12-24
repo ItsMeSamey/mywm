@@ -443,12 +443,7 @@ pub fn overlays(
     PREVIEW_WAKE.with(|wake|*wake.borrow_mut()=Some(state.loop_signal.clone()));
     if state.locked||drawer_open(state)||state.notices.is_none(){ACTIVE_NOTICES.with(|c|c.borrow_mut().take());}
     if let Some(frame) = state.pending_frame.take() {
-        if let Err(std::sync::mpsc::TrySendError::Full(frame)) = state.capture_jobs.try_send(frame)
-        {
-            state.pending_frame = Some(frame);
-        } else {
-            state.capture_flash = Some(std::time::Instant::now());
-        }
+        submit_capture(state, frame);
     }
     LOCK_CACHE.with(|c| *c.borrow_mut() = None);
     // Keep each texture only while its surface is visible.
@@ -1436,7 +1431,12 @@ pub fn read_pixels(
     region: Rectangle<i32, Physical>,
     native: bool,
 ) -> Result<(Vec<u8>, bool), Box<dyn std::error::Error>> {
-    let mut rgba = Vec::with_capacity(region.size.w as usize * region.size.h as usize * 4);
+    let mut rgba = Vec::new();
+    let width = usize::try_from(region.size.w)?;
+    let height = usize::try_from(region.size.h)?;
+    let bytes = width.checked_mul(height).and_then(|n| n.checked_mul(4))
+        .filter(|&n| n != 0).ok_or("invalid capture dimensions")?;
+    rgba.try_reserve_exact(bytes)?;
     let mut flipped = false;
     let rows = (524288 / region.size.w.max(1)).max(1);
     for y in (0..region.size.h).step_by(rows as usize) {
@@ -1456,6 +1456,114 @@ pub fn read_pixels(
     }
     Ok((rgba, flipped))
 }
+// Worker backpressure retains the exact frame; a disconnected worker must
+// return the remote ID that moved into that frame, not look at the next request.
+fn try_capture_job(
+    jobs: &std::sync::mpsc::SyncSender<mywm::capture::Frame>,
+    frame: mywm::capture::Frame,
+) -> Result<Option<mywm::capture::Frame>, Option<u64>> {
+    use std::sync::mpsc::TrySendError;
+    match jobs.try_send(frame) {
+        Ok(()) => Ok(None),
+        Err(TrySendError::Full(frame)) => Ok(Some(frame)),
+        Err(TrySendError::Disconnected(frame)) => Err(frame.remote),
+    }
+}
+
+fn finish_failed_capture(
+    inflight: &mut bool,
+    next: u64,
+    result: &mut Option<(u64, Result<std::path::PathBuf, String>)>,
+    remote: Option<u64>,
+    message: &str,
+) {
+    if let Some(id) = remote {
+        if *inflight && id.wrapping_add(1) == next {
+            *inflight = false;
+            *result = Some((id, Err(message.to_owned())));
+        }
+    }
+}
+
+fn capture_error(state: &mut MyWm, remote: Option<u64>, message: &str) {
+    finish_failed_capture(
+        &mut state.ipc_capture_inflight,
+        state.ipc_capture_next,
+        &mut state.ipc_capture_result,
+        remote,
+        message,
+    );
+    eprintln!("Screenshot: {message}");
+}
+
+fn submit_capture(state: &mut MyWm, frame: mywm::capture::Frame) {
+    match try_capture_job(&state.capture_jobs, frame) {
+        Ok(None) => state.capture_flash = Some(std::time::Instant::now()),
+        Ok(Some(frame)) => state.pending_frame = Some(frame),
+        Err(remote) => capture_error(state, remote, "capture worker disconnected"),
+    }
+}
+
+// Cancel the current unsubmitted request, not a frame already handed to the
+// worker or waiting for queue space. The latter has its own remote ID.
+pub(crate) fn fail_capture(state: &mut MyWm, message: &str) {
+    state.screenshot = false;
+    state.full_shots = 0;
+    state.selecting = false;
+    state.frozen = None;
+    state.capture_region = None;
+    state.selection_drag = None;
+    state.selection_start = None;
+    state.selection_end = None;
+    state.selection_pointer = None;
+    let remote = state.ipc_capture.take();
+    capture_error(state, remote, message);
+}
+
+// If the worker exits after accepting a job, its result sender closes too.
+// No queued frame (including a compositor-local pending frame) can finish.
+pub(crate) fn capture_worker_closed(state: &mut MyWm) {
+    state.pending_frame = None;
+    if state.ipc_capture_inflight {
+        let id = state.ipc_capture_next.wrapping_sub(1);
+        capture_error(state, Some(id), "capture worker disconnected");
+    }
+    if state.screenshot || state.selecting {
+        fail_capture(state, "capture worker disconnected");
+    }
+}
+
+#[test]
+fn capture_failure_only_completes_matching_inflight_request_once() {
+    let mut inflight = true;
+    let mut result = None;
+    finish_failed_capture(&mut inflight, 9, &mut result, Some(7), "stale");
+    assert!(inflight && result.is_none());
+    finish_failed_capture(&mut inflight, 9, &mut result, Some(8), "disconnected");
+    assert!(!inflight);
+    finish_failed_capture(&mut inflight, 9, &mut result, Some(8), "duplicate");
+    assert_eq!(result, Some((8, Err("disconnected".into()))));
+}
+
+#[test]
+fn capture_queue_preserves_request_identity_on_full_and_disconnect() {
+    use mywm::capture::Frame;
+    let make = |remote| Frame {
+        rgba: vec![1, 2, 3, 4], width: 1, height: 1, flipped: false,
+        crop: (0, 0, 1, 1), copies: 1, remote,
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    assert!(matches!(try_capture_job(&tx, make(Some(7))), Ok(None)));
+    let Ok(Some(waiting)) = try_capture_job(&tx, make(Some(8))) else {
+        panic!("full queue lost capture");
+    };
+    assert_eq!(waiting.remote, Some(8));
+    assert_eq!(rx.recv().unwrap().remote, Some(7));
+    drop(rx);
+    assert!(matches!(try_capture_job(&tx, waiting), Err(Some(8))));
+    assert!(matches!(try_capture_job(&tx, make(None)), Err(None)));
+}
+
 pub fn capture(
     state: &mut MyWm,
     renderer: &mut GlesRenderer,
@@ -1486,8 +1594,7 @@ pub fn capture(
         match result {
             Ok(f) => state.frozen = Some(f),
             Err(e) => {
-                eprintln!("Snapshot: {e}");
-                state.selecting = false;
+                fail_capture(state, &e.to_string());
             }
         }
         return;
@@ -1547,25 +1654,12 @@ pub fn capture(
                     remote: state.ipc_capture.take(),
                 }
             };
-            match state.capture_jobs.try_send(frame) {
-                Ok(()) => {
-                    state.full_shots = 0;
-                    state.capture_flash = Some(std::time::Instant::now());
-                }
-                Err(std::sync::mpsc::TrySendError::Full(frame)) => {
-                    state.full_shots = 0;
-                    state.pending_frame = Some(frame);
-                }
-                Err(e) => return Err(e.into()),
-            }
+            state.full_shots = 0;
+            submit_capture(state, frame);
             Ok(())
         })();
         if let Err(e) = result {
-            if let Some(id) = state.ipc_capture.take() {
-                state.ipc_capture_inflight = false;
-                state.ipc_capture_result = Some((id, Err(e.to_string())));
-            }
-            eprintln!("Screenshot: {e}");
+            fail_capture(state, &e.to_string());
         }
     }
 }
