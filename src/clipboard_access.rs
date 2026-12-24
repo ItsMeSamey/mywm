@@ -1,0 +1,414 @@
+//! Revocable, focused-terminal-pane data-control authority.
+//! No clipboard bytes, process arguments or environment are inspected.
+use crate::{foreground_qos::Peer, state::ClientState, MyWm};
+use smithay::reexports::{
+    calloop::{generic::Generic, Interest, Mode, PostAction, RegistrationToken},
+    wayland_server::{Client, Resource},
+};
+use std::{
+    fs,
+    io::{self, Read},
+    os::{
+        fd::{AsFd, AsRawFd, BorrowedFd},
+        unix::{fs::MetadataExt, net::UnixStream},
+    },
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProcStat {
+    pid: u32,
+    parent: u32,
+    group: i32,
+    tty: i32,
+    foreground: i32,
+    start: u64,
+}
+fn parse_stat(pid: u32, line: &str) -> Option<ProcStat> {
+    // comm may contain spaces/parentheses; only numeric kernel fields are used.
+    let body = line.rsplit_once(')')?.1;
+    let mut fields = body.split_whitespace();
+    let _state = fields.next()?;
+    let parent = fields.next()?.parse().ok()?;
+    let group = fields.next()?.parse().ok()?;
+    let _session = fields.next()?;
+    let tty = fields.next()?.parse().ok()?;
+    let foreground = fields.next()?.parse().ok()?;
+    let start = fields.nth(13)?.parse().ok()?; // field 22 after field 8
+    Some(ProcStat {
+        pid,
+        parent,
+        group,
+        tty,
+        foreground,
+        start,
+    })
+}
+fn process(pid: u32) -> Option<ProcStat> {
+    if pid == 0 {
+        return None;
+    }
+    let path = format!("/proc/{pid}");
+    if fs::metadata(&path).ok()?.uid() != unsafe { libc::getuid() } {
+        return None;
+    }
+    let mut line = String::new();
+    fs::File::open(format!("{path}/stat"))
+        .ok()?
+        .take(4096)
+        .read_to_string(&mut line)
+        .ok()?;
+    parse_stat(pid, &line)
+}
+fn live(peer: &Peer) -> Option<ProcStat> {
+    let pid = peer.pid_if_alive()?;
+    let stat = process(pid)?;
+    (peer.pid_if_alive() == Some(pid)).then_some(stat)
+}
+fn descendant(mut child: ProcStat, ancestor: &ProcStat) -> bool {
+    for _ in 0..64 {
+        if child.pid == ancestor.pid {
+            return child.start == ancestor.start;
+        }
+        if child.parent == 0 || child.parent == child.pid {
+            return false;
+        }
+        let Some(parent) = process(child.parent) else {
+            return false;
+        };
+        if parent.start > child.start {
+            return false;
+        }
+        child = parent;
+    }
+    false
+}
+fn authentic_terminal(peer: &Peer) -> Option<ProcStat> {
+    let stat = live(peer)?;
+    let installed = fs::metadata("/usr/bin/myterm").ok()?;
+    let running = fs::metadata(format!("/proc/{}/exe", stat.pid)).ok()?;
+    // Package-owned executable identity, not a client-supplied app-id or
+    // basename. A replaced/unlinked older executable must be reopened.
+    (installed.is_file()
+        && installed.uid() == 0
+        && installed.mode() & 0o022 == 0
+        && running.dev() == installed.dev()
+        && running.ino() == installed.ino()
+        && peer.pid_if_alive() == Some(stat.pid))
+    .then_some(stat)
+}
+#[derive(Clone)]
+pub(crate) struct Lease(Arc<UnixStream>);
+impl Lease {
+    pub(crate) fn new(stream: UnixStream) -> Self {
+        Self(Arc::new(stream))
+    }
+    fn alive(&self) -> bool {
+        let mut byte = 0u8;
+        // No blocking or consumption; a closed lease or extra unsolicited
+        // bytes are invalid. The client shuts down old socket synchronously.
+        let n = unsafe {
+            libc::recv(
+                self.0.as_raw_fd(),
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN)
+    }
+}
+impl AsFd for Lease {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+struct Focus {
+    peer: Arc<Peer>,
+    stat: ProcStat,
+    last_seq: u64,
+}
+#[derive(Clone)]
+struct Pane {
+    shell: Arc<Peer>,
+    stat: ProcStat,
+    lease: Lease,
+}
+struct State {
+    focus: Option<Focus>,
+    pane: Option<Pane>,
+    epoch: u64,
+}
+#[derive(Clone)]
+pub(crate) struct Gate(Arc<Mutex<State>>);
+impl Gate {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Mutex::new(State {
+            focus: None,
+            pane: None,
+            epoch: 1,
+        })))
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub(crate) fn focus(&self, peer: Option<Arc<Peer>>) -> bool {
+        // Fast path: do not re-stat unchanged authenticated focus on every
+        // intra-window Wayland surface change.
+        {
+            let s = self.lock();
+            if matches!((&s.focus, &peer), (None, None))
+                || s.focus
+                    .as_ref()
+                    .zip(peer.as_ref())
+                    .is_some_and(|(a, b)| Arc::ptr_eq(&a.peer, b))
+            {
+                return false;
+            }
+        }
+        let new = peer.and_then(|peer| {
+            authentic_terminal(&peer).map(|stat| Focus {
+                peer,
+                stat,
+                last_seq: 0,
+            })
+        });
+        let mut s = self.lock();
+        if s.focus.is_none() && new.is_none() {
+            return false;
+        }
+        s.focus = new;
+        s.pane = None;
+        s.epoch = s.epoch.wrapping_add(1);
+        true
+    }
+    fn accept(
+        &self,
+        peer: &Arc<Peer>,
+        seq: u64,
+        shell_pid: u32,
+        lease: Lease,
+    ) -> Result<u64, String> {
+        if seq == 0 || shell_pid == 0 || !lease.alive() {
+            return Err("invalid or closed clipboard pane lease".into());
+        }
+        let actual = authentic_terminal(peer).ok_or("untrusted terminal")?;
+        let mut s = self.lock();
+        let focus = s.focus.as_mut().ok_or("no focused terminal")?;
+        if focus.stat.pid != actual.pid
+            || focus.stat.start != actual.start
+            || focus.peer.pid_if_alive() != Some(actual.pid)
+            || seq <= focus.last_seq
+        {
+            return Err("stale or unfocused clipboard pane lease".into());
+        }
+        // Pin the root process only after the authenticated terminal request,
+        // then check the exact identity around the ancestry walk.
+        let shell_before = process(shell_pid).ok_or("pane root gone")?;
+        if shell_before.pid == actual.pid
+            || shell_before.tty == 0
+            || !descendant(shell_before.clone(), &actual)
+        {
+            return Err("pane root is not an owned controlling terminal".into());
+        }
+        let shell = Peer::pin_pid(shell_pid).ok_or("cannot pin pane root")?;
+        let stat = live(&shell).ok_or("pane root gone")?;
+        if stat.start != shell_before.start
+            || stat.tty != shell_before.tty
+            || peer.pid_if_alive() != Some(actual.pid)
+            || !lease.alive()
+        {
+            return Err("pane identity changed".into());
+        }
+        focus.last_seq = seq;
+        s.epoch = s.epoch.wrapping_add(1);
+        s.pane = Some(Pane { shell, stat, lease });
+        Ok(s.epoch)
+    }
+    fn revoke(&self, epoch: u64) -> bool {
+        let mut s = self.lock();
+        if s.epoch != epoch || s.pane.is_none() {
+            return false;
+        }
+        s.pane = None;
+        s.epoch = s.epoch.wrapping_add(1);
+        true
+    }
+    pub(crate) fn access(&self, client: &Client) -> Option<u64> {
+        let peer = client.get_data::<ClientState>()?.qos_peer.as_ref()?;
+        // Only a currently leased focused terminal instance. No lookup of
+        // every process or polling; checks occur solely on protocol access.
+        let (epoch, pane, terminal, terminal_stat) = {
+            let s = self.lock();
+            let focus = s.focus.as_ref()?;
+            (
+                s.epoch,
+                s.pane.as_ref()?.clone(),
+                focus.peer.clone(),
+                focus.stat.clone(),
+            )
+        };
+        if !pane.lease.alive() {
+            return None;
+        }
+        let shell = live(&pane.shell)?;
+        let child = live(peer)?;
+        if shell.start != pane.stat.start
+            || shell.tty != pane.stat.tty
+            || child.tty == 0
+            || child.tty != shell.tty
+            || child.group <= 0
+            || child.group != child.foreground
+            || !descendant(child.clone(), &shell)
+            || !descendant(shell.clone(), &terminal_stat)
+            || peer.pid_if_alive() != Some(child.pid)
+            || pane.shell.pid_if_alive() != Some(shell.pid)
+            || terminal.pid_if_alive() != Some(terminal_stat.pid)
+            || !pane.lease.alive()
+        {
+            return None;
+        }
+        // Validate foreground group again after ancestry checks, preventing
+        // a foreground/background transition during the checks.
+        let current = live(peer)?;
+        if current.start != child.start
+            || current.parent != child.parent
+            || current.tty != child.tty
+            || current.group != child.group
+            || current.foreground != child.group
+        {
+            return None;
+        }
+        (self.lock().epoch == epoch).then_some(epoch)
+    }
+}
+impl MyWm {
+    fn finish_clipboard_lease(&mut self) {
+        if let Some(token) = self.clipboard_lease_token.take() {
+            self.loop_handle.remove(token);
+        }
+        smithay::wayland::selection::revoke_scoped_data_control(&self.seat);
+    }
+    pub(crate) fn clipboard_focus(&mut self, client: Option<&Client>) {
+        let peer = client
+            .and_then(|c| c.get_data::<ClientState>())
+            .and_then(|s| s.qos_peer.clone());
+        if self.clipboard_access.focus(peer) {
+            self.finish_clipboard_lease();
+        }
+    }
+    pub(crate) fn clipboard_pane(
+        &mut self,
+        peer: Arc<Peer>,
+        seq: u64,
+        shell_pid: u32,
+        lease: Lease,
+    ) -> Result<(), String> {
+        if self.locked {
+            return Err("locked".into());
+        }
+        // The control socket is not an authorization by itself. Compare
+        // kernel peer to the focused client again at dispatch time.
+        let current = self
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .and_then(|s| self.display_handle.get_client(s.id()).ok())
+            .and_then(|c| c.get_data::<ClientState>().and_then(|d| d.qos_peer.clone()))
+            .ok_or("no focused terminal")?;
+        if current.pid_if_alive() != peer.pid_if_alive() || peer.pid_if_alive().is_none() {
+            return Err("unfocused clipboard pane".into());
+        }
+        let epoch = self
+            .clipboard_access
+            .accept(&peer, seq, shell_pid, lease.clone())?;
+        self.finish_clipboard_lease();
+        let token: RegistrationToken = self
+            .loop_handle
+            .insert_source(
+                Generic::new(lease, Interest::READ, Mode::Level),
+                move |_, _, data| {
+                    if data.state.clipboard_access.revoke(epoch) {
+                        data.state.clipboard_lease_token = None;
+                        smithay::wayland::selection::revoke_scoped_data_control(&data.state.seat);
+                    }
+                    Ok(PostAction::Remove)
+                },
+            )
+            .map_err(|e| {
+                self.clipboard_access.revoke(epoch);
+                smithay::wayland::selection::revoke_scoped_data_control(&self.seat);
+                e.error.to_string()
+            })?;
+        self.clipboard_lease_token = Some(token);
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn old_lease_hup_cannot_revoke_new_generation() {
+        let gate = Gate::new();
+        let peer = Peer::pin_pid(std::process::id()).expect("test pidfd");
+        let stat = live(&peer).expect("test identity");
+        let (server, client) = UnixStream::pair().unwrap();
+        let old = Lease::new(server);
+        {
+            let mut state = gate.lock();
+            state.focus = Some(Focus {
+                peer: peer.clone(),
+                stat: stat.clone(),
+                last_seq: 1,
+            });
+            state.pane = Some(Pane {
+                shell: peer.clone(),
+                stat: stat.clone(),
+                lease: old.clone(),
+            });
+            state.epoch = 7;
+        }
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(!old.alive());
+        let (server, _client) = UnixStream::pair().unwrap();
+        {
+            let mut state = gate.lock();
+            state.pane = Some(Pane {
+                shell: peer,
+                stat,
+                lease: Lease::new(server),
+            });
+            state.epoch = 8;
+        }
+        assert!(!gate.revoke(7));
+        assert!(gate.lock().pane.is_some());
+        assert!(gate.revoke(8));
+        assert!(gate.lock().pane.is_none());
+        assert!(!gate.revoke(8));
+        assert!(gate.focus(None));
+        assert!(gate.lock().focus.is_none());
+    }
+    #[test]
+    fn proc_identity_parser_and_synchronous_lease_close() {
+        // Fields 3..22, including a name with a right parenthesis.
+        let s = parse_stat(
+            42,
+            "42 (odd ) name) S 1 42 42 34818 42 0 0 0 0 0 0 0 0 0 0 0 0 0 1234",
+        )
+        .unwrap();
+        assert_eq!(
+            (s.pid, s.parent, s.group, s.tty, s.foreground, s.start),
+            (42, 1, 42, 34818, 42, 1234)
+        );
+        let (server, client) = UnixStream::pair().unwrap();
+        let lease = Lease::new(server);
+        assert!(lease.alive());
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(!lease.alive());
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let lease = Lease::new(server);
+        use std::io::Write;
+        client.write_all(b"extra").unwrap();
+        assert!(!lease.alive());
+    }
+}

@@ -201,6 +201,9 @@ pub struct MyWm {
     pub data_device_state: DataDeviceState,
     pub primary_selection_state: smithay::wayland::selection::primary_selection::PrimarySelectionState,
     pub data_control_state: smithay::wayland::selection::wlr_data_control::DataControlState,
+    pub ext_data_control_state: smithay::wayland::selection::ext_data_control::DataControlState,
+    pub(crate) clipboard_access: crate::clipboard_access::Gate,
+    pub(crate) clipboard_lease_token: Option<smithay::reexports::calloop::RegistrationToken>,
     pub popups: PopupManager,
     pub(crate) active_popup_grab: Option<smithay::desktop::PopupGrab<MyWm>>,
 
@@ -265,12 +268,23 @@ impl MyWm {
         let primary_selection_state = smithay::wayland::selection::primary_selection::PrimarySelectionState::new::<Self>(&dh);
         let test_control = std::env::args().any(|a| a == "--test-data-control")
             && !std::env::args().any(|a| a == "--native");
-        let data_control_state =
-            smithay::wayland::selection::wlr_data_control::DataControlState::new::<Self, _>(
-                &dh,
-                None,
-                move |_| test_control,
-            );
+        let clipboard_access=crate::clipboard_access::Gate::new();
+        let access:smithay::wayland::selection::ScopedDataControlAccess={
+            let gate=clipboard_access.clone();std::sync::Arc::new(move |client|gate.access(client))
+        };
+        // Existing isolated nested tests retain their explicit legacy
+        // fixture-only access. Real clients get only the live active-pane
+        // grant, for regular clipboard and primary through both protocols.
+        let data_control_state=if test_control{
+            smithay::wayland::selection::wlr_data_control::DataControlState::new::<Self,_>(&dh,None,move |_|true)
+        }else{
+            smithay::wayland::selection::wlr_data_control::DataControlState::new_scoped::<Self>(&dh,Some(&primary_selection_state),access.clone())
+        };
+        let ext_data_control_state=if test_control{
+            smithay::wayland::selection::ext_data_control::DataControlState::new::<Self,_>(&dh,None,move |_|true)
+        }else{
+            smithay::wayland::selection::ext_data_control::DataControlState::new_scoped::<Self>(&dh,Some(&primary_selection_state),access)
+        };
         let popups = PopupManager::default();
 
         // A seat is a group of keyboards, pointer and touch devices.
@@ -916,6 +930,9 @@ impl MyWm {
             data_device_state,
             primary_selection_state,
             data_control_state,
+            ext_data_control_state,
+            clipboard_access,
+            clipboard_lease_token:None,
             popups,
             active_popup_grab: None,
             seat,
@@ -954,9 +971,10 @@ impl MyWm {
                 //
                 // You may also associate some data with the client when inserting the client.
                 let mut client = ClientState::new(fence_cancel_tx.clone());
-                if state.state.foreground_qos.is_some() {
-                    client.qos_peer = crate::foreground_qos::Peer::from_socket(&client_stream);
-                }
+                // Capture kernel-authenticated peer identity once at
+                // accept. Share the existing QoS pidfd with clipboard gate;
+                // no second fd when QoS is enabled.
+                client.qos_peer = crate::foreground_qos::Peer::from_socket(&client_stream);
                 state
                     .display_handle
                     .insert_client(client_stream, Arc::new(client))
@@ -1016,6 +1034,7 @@ impl MyWm {
             || mywm::policy::WorkspaceBank::of(index).is_none() {
             return;
         }
+        self.clipboard_focus(None);
         let focus = self.popup_keyboard_root().or_else(|| self.seat.get_keyboard().unwrap().current_focus());
         // Active lists are empty while displayed. Reuse their previous
         // allocation across switches instead of allocating a fresh vector

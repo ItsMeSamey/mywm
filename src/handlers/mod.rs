@@ -60,12 +60,13 @@ impl SeatHandler for MyWm {
                 self.raise_transient_family(&w);
             }
         }
-        let dh = &self.display_handle;
         let client = if self.locked {
             None
         } else {
-            focused.and_then(|s| dh.get_client(s.id()).ok())
+            focused.and_then(|s| self.display_handle.get_client(s.id()).ok())
         };
+        self.clipboard_focus(client.as_ref());
+        let dh=&self.display_handle;
         set_data_device_focus(dh, seat, client.clone());
         // Primary selection is only offered to the focused, unlocked
         // desktop client. Never expose it to the lock surface or data
@@ -206,3 +207,9 @@ impl smithay::wayland::selection::wlr_data_control::DataControlHandler for MyWm 
     }
 }
 smithay::delegate_data_control!(MyWm);
+impl smithay::wayland::selection::ext_data_control::DataControlHandler for MyWm {
+    fn data_control_state(&self)->&smithay::wayland::selection::ext_data_control::DataControlState {
+        &self.ext_data_control_state
+    }
+}
+smithay::delegate_ext_data_control!(MyWm);

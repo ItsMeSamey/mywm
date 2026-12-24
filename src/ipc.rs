@@ -49,6 +49,7 @@ pub fn listen(ev: &EventLoop<CalloopData>, state: &MyWm) -> io::Result<()> {
     let (requests, incoming) = smithay::reexports::calloop::channel::channel::<(
         Value,
         std::sync::mpsc::SyncSender<Value>,
+        Option<(std::sync::Arc<crate::foreground_qos::Peer>,crate::clipboard_access::Lease)>,
     )>();
     let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
     for _ in 0..4 {
@@ -63,11 +64,18 @@ pub fn listen(ev: &EventLoop<CalloopData>, state: &MyWm) -> io::Result<()> {
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
             let mut line = String::new();
             let result = (|| -> Result<Value, Box<dyn std::error::Error>> {
-                BufReader::new((&stream).take(65536)).read_line(&mut line)?;
-                let request = serde_json::from_str(&line)?;
+                let mut reader=BufReader::new((&stream).take(65536));
+                reader.read_line(&mut line)?;
+                let request:Value = serde_json::from_str(&line)?;
+                let lease=if request["action"]=="clipboard-pane"{
+                    if !reader.buffer().is_empty(){return Err("extra bytes on clipboard pane lease".into());}
+                    let peer=crate::foreground_qos::Peer::from_socket(&stream).ok_or("unauthenticated clipboard pane peer")?;
+                    Some((peer,crate::clipboard_access::Lease::new(stream.try_clone()?)))
+                }else{None};
+                drop(reader);
                 let (reply, result) = std::sync::mpsc::sync_channel(1);
                 requests
-                    .send((request, reply))
+                    .send((request, reply,lease))
                     .map_err(|_| "compositor stopped")?;
                 Ok(result.recv_timeout(Duration::from_secs(25))?)
             })()
@@ -88,7 +96,7 @@ pub fn listen(ev: &EventLoop<CalloopData>, state: &MyWm) -> io::Result<()> {
         .map_err(|e| io::Error::other(e.error))?;
     ev.handle()
         .insert_source(incoming, |event, _, data| {
-            if let smithay::reexports::calloop::channel::Event::Msg((request, reply)) = event {
+            if let smithay::reexports::calloop::channel::Event::Msg((request, reply,lease)) = event {
                 if request["action"] == "subscribe" {
                     if data.state.locked || data.state.ipc_subscribers.len() >= 3 {
                         let _ =
@@ -103,7 +111,14 @@ pub fn listen(ev: &EventLoop<CalloopData>, state: &MyWm) -> io::Result<()> {
                     }
                     return;
                 }
-                let result = dispatch(&mut data.state, &request);
+                // This privileged hint is never admitted through an IPC
+                // event batch or claimed JSON identity.
+                let result=if request["action"]=="clipboard-pane"{
+                    match (lease,request["seq"].as_u64(),request["shell_pid"].as_u64().and_then(|v|u32::try_from(v).ok())){
+                        (Some((peer,lease)),Some(seq),Some(shell_pid))=>data.state.clipboard_pane(peer,seq,shell_pid,lease).map(|_|Value::Null),
+                        _=>Err("invalid clipboard pane lease".into()),
+                    }
+                }else{dispatch(&mut data.state,&request)};
                 let _ = reply.send(match result {
                     Ok(value) => json!({"ok":true,"result":value}),
                     Err(error) => json!({"ok":false,"error":error}),

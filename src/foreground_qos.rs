@@ -126,6 +126,15 @@ pub(crate) struct Peer {
     identity: Identity,
 }
 impl Peer {
+    pub(crate) fn pid_if_alive(&self)->Option<u32>{
+        self.identity.alive().then_some(self.identity.pid)
+    }
+    // Only use for an already authenticated descendant whose kernel start
+    // identity is verified immediately before and after acquiring pidfd.
+    pub(crate) fn pin_pid(pid:u32)->Option<Arc<Self>>{
+        Some(Arc::new(Self{identity:Identity::direct(pid)?}))
+    }
+
     pub(crate) fn from_socket(socket: &std::os::unix::net::UnixStream) -> Option<Arc<Self>> {
         let mut cred = libc::ucred {
             pid: 0,

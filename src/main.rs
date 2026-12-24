@@ -4,6 +4,7 @@ mod auth;
 mod background;
 mod blur_compute;
 mod cast;
+mod clipboard_access;
 mod config;
 mod ddc;
 mod diagnostics;

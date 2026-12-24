@@ -1,0 +1,508 @@
+diff -ruN a/src/wayland/selection/device.rs b/src/wayland/selection/device.rs
+--- a/src/wayland/selection/device.rs	2006-07-24 11:21:28.000000000 +1000
++++ b/src/wayland/selection/device.rs	2026-12-24 19:02:42.636673595 +1000
+@@ -30,6 +30,22 @@
+ }
+ 
+ impl SelectionDevice {
++    pub(crate) fn scoped_grant(&self)->Option<&super::ScopedGrant>{
++        match self {
++            Self::WlrDataControl(device)=>device.data::<DataControlDeviceUserData>()?.scoped.as_ref(),
++            Self::ExtDataControl(device)=>device.data::<ExtDataControlDeviceUserData>()?.scoped.as_ref(),
++            _=>None,
++        }
++    }
++    pub(crate) fn finish_scoped(&self){
++        use std::sync::atomic::Ordering;
++        match self {
++            Self::WlrDataControl(d)=>{if d.data::<DataControlDeviceUserData>().is_some_and(|u|!u.scoped_finished.swap(true,Ordering::AcqRel)){d.finished();}},
++            Self::ExtDataControl(d)=>{if d.data::<ExtDataControlDeviceUserData>().is_some_and(|u|!u.scoped_finished.swap(true,Ordering::AcqRel)){d.finished();}},
++            _=>()
++        }
++    }
++
+     pub fn offer(&self, offer: &SelectionOffer) {
+         selection_dispatch!(self, offer; Self(device), SelectionOffer(offer) => device.data_offer(offer))
+     }
+diff -ruN a/src/wayland/selection/ext_data_control/device.rs b/src/wayland/selection/ext_data_control/device.rs
+--- a/src/wayland/selection/ext_data_control/device.rs	2006-07-24 11:21:28.000000000 +1000
++++ b/src/wayland/selection/ext_data_control/device.rs	2026-12-24 19:03:53.458373716 +1000
+@@ -6,7 +6,7 @@
+ use wayland_server::protocol::wl_seat::WlSeat;
+ use wayland_server::{Client, Dispatch, DisplayHandle};
+ 
+-use crate::input::Seat;
++use crate::input::{Seat,SeatHandler};
+ use crate::wayland::selection::device::SelectionDevice;
+ use crate::wayland::selection::offer::OfferReplySource;
+ use crate::wayland::selection::seat_data::SeatData;
+@@ -18,6 +18,8 @@
+ #[doc(hidden)]
+ #[derive(Debug)]
+ pub struct ExtDataControlDeviceUserData {
++    pub(crate) scoped: Option<super::ScopedGrant>,
++    pub(crate) scoped_finished: std::sync::atomic::AtomicBool,
+     pub(crate) primary: bool,
+     pub(crate) wl_seat: WlSeat,
+ }
+@@ -30,7 +32,7 @@
+ {
+     fn request(
+         handler: &mut D,
+-        _client: &Client,
++        client: &Client,
+         resource: &ExtDataControlDeviceV1,
+         request: <ExtDataControlDeviceV1 as wayland_server::Resource>::Request,
+         data: &ExtDataControlDeviceUserData,
+@@ -42,6 +44,14 @@
+             None => return,
+         };
+ 
++        if data.scoped.as_ref().is_some_and(|grant|!grant.client_valid(client))
++            && !matches!(&request, ext_data_control_device_v1::Request::Destroy){
++            SelectionDevice::ExtDataControl(resource.clone()).finish_scoped();
++            if let Some(data)=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>(){
++                data.borrow_mut().prune_scoped_data_control();
++            }
++            return;
++        }
+         match request {
+             ext_data_control_device_v1::Request::SetSelection { source, .. } => {
+                 seat.user_data()
+@@ -97,4 +107,14 @@
+             _ => unreachable!(),
+         }
+     }
++
++    fn destroyed(handler:&mut D,_:wayland_server::backend::ClientId,resource:&ExtDataControlDeviceV1,_:&ExtDataControlDeviceUserData){
++        // Disconnect does not issue Destroy. Remove the exact device
++        // even if the client's seat object already died.
++        for seat in &handler.seat_state().seats{
++            if let Some(data)=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>(){
++                data.borrow_mut().retain_devices(|device|!matches!(device,SelectionDevice::ExtDataControl(d) if d==resource));
++            }
++        }
++    }
+ }
+diff -ruN a/src/wayland/selection/ext_data_control/mod.rs b/src/wayland/selection/ext_data_control/mod.rs
+--- a/src/wayland/selection/ext_data_control/mod.rs	2006-07-24 11:21:28.000000000 +1000
++++ b/src/wayland/selection/ext_data_control/mod.rs	2026-12-24 19:02:42.636347490 +1000
+@@ -58,7 +58,7 @@
+ pub use source::ExtDataControlSourceUserData;
+ 
+ use super::primary_selection::PrimarySelectionState;
+-use super::SelectionHandler;
++use super::{SelectionHandler, ScopedDataControlAccess, ScopedGrant};
+ 
+ /// Access the data control state.
+ pub trait DataControlHandler: Sized + SelectionHandler {
+@@ -88,11 +88,28 @@
+         let data = ExtDataControlManagerGlobalData {
+             primary: primary_selection.is_some(),
+             filter: Box::new(filter),
++            scoped: None,
+         };
+         let manager_global = display.create_global::<D, ExtDataControlManagerV1, _>(1, data);
+         Self { manager_global }
+     }
+ 
++    /// Register a revocable data-control global. The same grant is checked
++    /// at registry visibility, manager/device binding, write and receive.
++    pub fn new_scoped<D>(display:&DisplayHandle, primary_selection:Option<&PrimarySelectionState>,
++        access:ScopedDataControlAccess)->Self where
++        D:GlobalDispatch<ExtDataControlManagerV1, ExtDataControlManagerGlobalData>+'static,
++    {
++        let visibility=access.clone();
++        let data=ExtDataControlManagerGlobalData{
++            primary: primary_selection.is_some(),
++            filter:Box::new(move |client| visibility(client).is_some()),
++            scoped:Some(access),
++        };
++        let manager_global=display.create_global::<D,ExtDataControlManagerV1,_>(1,data);
++        Self{manager_global}
++    }
++
+     /// [ExtDataControlManagerV1]  GlobalId getter.
+     pub fn global(&self) -> GlobalId {
+         self.manager_global.clone()
+@@ -107,11 +124,13 @@
+ 
+     /// Filter whether the clients can view global.
+     filter: Box<dyn for<'c> Fn(&'c Client) -> bool + Send + Sync>,
++    scoped: Option<ScopedDataControlAccess>,
+ }
+ 
+ #[doc(hidden)]
+-#[derive(Debug, Clone, Copy)]
++#[derive(Debug, Clone)]
+ pub struct ExtDataControlManagerUserData {
++    scoped: Option<ScopedGrant>,
+     /// Whether to allow primary selection.
+     primary: bool,
+ }
+@@ -151,7 +170,7 @@
+         fn bind(
+             _state: &mut D,
+             _handle: &DisplayHandle,
+-            _client: &wayland_server::Client,
++            client: &wayland_server::Client,
+             resource: wayland_server::New<ExtDataControlManagerV1>,
+             global_data: &ExtDataControlManagerGlobalData,
+             data_init: &mut wayland_server::DataInit<'_, D>,
+@@ -159,6 +178,7 @@
+             data_init.init(
+                 resource,
+                 ExtDataControlManagerUserData {
++                    scoped: global_data.scoped.as_ref().map(|access| super::ScopedGrant::bind(client,access)),
+                     primary: global_data.primary,
+                 },
+             );
+@@ -188,7 +208,8 @@
+         ) {
+             match request {
+                 ext_data_control_manager_v1::Request::CreateDataSource { id } => {
+-                    data_init.init(id, ExtDataControlSourceUserData::new());
++                    let source=data_init.init(id, ExtDataControlSourceUserData::new());
++                    if data.scoped.as_ref().is_some_and(|grant|!grant.client_valid(client)){source.cancelled();}
+                 }
+                 ext_data_control_manager_v1::Request::GetDataDevice { id, seat: wl_seat } => {
+                     match Seat::<D>::from_resource(&wl_seat) {
+@@ -199,6 +220,8 @@
+                             let device = SelectionDevice::ExtDataControl(data_init.init(
+                                 id,
+                                 ExtDataControlDeviceUserData {
++                                    scoped: data.scoped.clone(),
++                                    scoped_finished: std::sync::atomic::AtomicBool::new(false),
+                                     wl_seat,
+                                     primary: data.primary,
+                                 },
+@@ -210,6 +233,10 @@
+                                 .unwrap()
+                                 .borrow_mut();
+ 
++                            if data.scoped.as_ref().is_some_and(|grant|!grant.client_valid(client)){
++                                device.finish_scoped();
++                                return;
++                            }
+                             seat_data.add_device(device.clone());
+ 
+                             // NOTE: broadcast selection only to the newly created device.
+diff -ruN a/src/wayland/selection/mod.rs b/src/wayland/selection/mod.rs
+--- a/src/wayland/selection/mod.rs	2006-07-24 11:21:28.000000000 +1000
++++ b/src/wayland/selection/mod.rs	2026-12-24 19:02:42.634877771 +1000
+@@ -26,6 +26,46 @@
+ mod source;
+ 
+ pub use source::SelectionSource;
++/// A live grant epoch tied to the actual client. Returning None denies
++/// access. A different epoch revokes all devices and offers from the prior
++/// grant, even if the same client becomes eligible again (focus ABA).
++pub type ScopedDataControlAccess = std::sync::Arc<dyn Fn(&wayland_server::Client) -> Option<u64> + Send + Sync>;
++#[derive(Clone)]
++pub(crate) struct ScopedGrant {
++    client: wayland_server::Client,
++    access: ScopedDataControlAccess,
++    epoch: Option<u64>,
++    revoked:std::sync::Arc<std::sync::atomic::AtomicBool>,
++}
++impl std::fmt::Debug for ScopedGrant {
++    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
++        f.debug_struct("ScopedGrant").field("epoch",&self.epoch).finish_non_exhaustive()
++    }
++}
++impl ScopedGrant {
++    pub(crate) fn bind(client:&wayland_server::Client,access:&ScopedDataControlAccess)->Self {
++        Self{client:client.clone(),access:access.clone(),epoch:access(client),revoked:std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))}
++    }
++    pub(crate) fn valid(&self)->bool{
++        use std::sync::atomic::Ordering;
++        if self.revoked.load(Ordering::Acquire){return false;}
++        if self.epoch.is_some()&&(self.access)(&self.client)==self.epoch{return true;}
++        // Observed loss is permanent for this bound manager/device/offer,
++        // including a foreground group ABA without a pane switch event.
++        self.revoked.store(true,Ordering::Release);
++        false
++    }
++    pub(crate) fn client_valid(&self,client:&wayland_server::Client)->bool{self.client.id()==client.id()&&self.valid()}
++    pub(crate) fn id_valid(&self,client:&wayland_server::backend::ClientId)->bool{&self.client.id()==client&&self.valid()}
++}
++/// Finish and forget revoked scoped devices. Legacy privileged devices are
++/// unaffected. Compositor calls this on its own grant lifecycle transitions.
++pub fn revoke_scoped_data_control<D:SelectionHandler+'static>(seat:&Seat<D>){
++    if let Some(data)=seat.user_data().get::<std::cell::RefCell<seat_data::SeatData<D::SelectionUserData>>>(){
++        data.borrow_mut().prune_scoped_data_control();
++    }
++}
++
+ 
+ /// Events that are generated by interactions of the clients with the data device.
+ pub trait SelectionHandler: Sized + SeatHandler {
+diff -ruN a/src/wayland/selection/offer.rs b/src/wayland/selection/offer.rs
+--- a/src/wayland/selection/offer.rs	2026-12-24 16:08:41.511490701 +1000
++++ b/src/wayland/selection/offer.rs	2026-12-24 18:58:29.139265937 +1000
+@@ -75,6 +75,7 @@
+         device: &SelectionDevice,
+         client_id: ClientId,
+         data: &OfferReplySource<D::SelectionUserData>,
++        target:super::SelectionTarget,
+         selection_epoch: u64,
+     ) -> Self
+     where
+@@ -84,13 +85,16 @@
+         // RTTI like checking is safe and reliable.
+ 
+         let device_kind = device.device_kind();
++        let scoped=device.scoped_grant().cloned();
+         let data = Arc::new(OfferReplyData {
++            target,
++            scoped:scoped.clone(),
+             device_kind,
+             seat: device.seat(),
+             // Core offers are only a generation-bound reference, not an
+             // owner of the clipboard payload. Privileged and primary
+             // retention behavior is unchanged.
+-            source: source_retention::retain_source(device_kind == DataDeviceKind::Core, data),
++            source: source_retention::retain_source(device_kind == DataDeviceKind::Core || scoped.is_some(), data),
+             selection_epoch,
+         });
+         let backend = dh.backend_handle();
+@@ -128,6 +132,8 @@
+     source: Option<OfferReplySource<U>>,
+     seat: WlSeat,
+     selection_epoch: u64,
++    target:super::SelectionTarget,
++    scoped:Option<super::ScopedGrant>,
+ }
+ 
+ impl<D> ObjectData<D> for OfferReplyData<D::SelectionUserData>
+@@ -189,7 +195,15 @@
+         // primary offer must not initiate another one (including focus ABA).
+         // DnD uses separate object data; privileged data-control is unchanged.
+         let core_source;
+-        let source = match self.device_kind {
++        let scoped_source;
++        let source = if let Some(grant)=&self.scoped{
++            if !grant.id_valid(&client_id){return None;}
++            scoped_source=Seat::<D>::from_resource(&self.seat).and_then(|seat|{
++                seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>()
++                    .and_then(|data|data.borrow().scoped_offer_source(self.target,self.selection_epoch))
++            })?;
++            &scoped_source
++        }else{match self.device_kind {
+             DataDeviceKind::Core => {
+                 core_source = Seat::<D>::from_resource(&self.seat).and_then(|seat| {
+                     seat.user_data()
+@@ -210,7 +224,7 @@
+                 self.source.as_ref()?
+             }
+             _ => self.source.as_ref()?,
+-        };
++        }};
+         if !source.contains_mime_type(&mime_type) {
+             debug!("Denying a {object_name}.receive with invalid mime type");
+         } else {
+diff -ruN a/src/wayland/selection/seat_data.rs b/src/wayland/selection/seat_data.rs
+--- a/src/wayland/selection/seat_data.rs	2026-12-24 16:08:41.510699806 +1000
++++ b/src/wayland/selection/seat_data.rs	2026-12-24 18:58:29.139097005 +1000
+@@ -35,6 +35,29 @@
+         self.known_devices.retain(retain);
+     }
+ 
++    pub(crate) fn prune_scoped_data_control(&mut self){
++        self.known_devices.retain(|device|{
++            if device.scoped_grant().is_some_and(|grant|!grant.valid()){
++                device.finish_scoped();
++                false
++            }else{true}
++        });
++    }
++
++    /// An epoch-bound scoped offer can only refer to the currently
++    /// selected source. It never owns data retained after replacement.
++    pub(crate) fn scoped_offer_source(&self,ty:SelectionTarget,epoch:u64)->Option<OfferReplySource<U>>{
++        let (current,source)=match ty{
++            SelectionTarget::Clipboard=>(self.clipboard_selection_epoch,&self.clipboard_selection),
++            SelectionTarget::Primary=>(self.primary_selection_epoch,&self.primary_selection),
++        };
++        if current!=epoch{return None;}
++        source.as_ref().filter(|s|match s{
++            OfferReplySource::Client(source)=>source.alive(),
++            OfferReplySource::Compositor(_)=>true,
++        }).cloned()
++    }
++
+     /// Register a new [SelectionDevice] into [SeatData].
+     pub fn add_device(&mut self, device: SelectionDevice) {
+         self.known_devices.push(device);
+@@ -221,6 +244,7 @@
+     ) where
+         D: SelectionHandler<SelectionUserData = U> + 'static,
+     {
++        self.prune_scoped_data_control();
+         let (client, selection) = match ty {
+             SelectionTarget::Primary => (self.primary_selection_focus.as_ref(), &mut self.primary_selection),
+             SelectionTarget::Clipboard => (
+@@ -312,6 +336,7 @@
+                         device,
+                         client_id,
+                         selection,
++                        ty,
+                         match ty {
+                             SelectionTarget::Primary => self.primary_selection_epoch,
+                             SelectionTarget::Clipboard => self.clipboard_selection_epoch,
+diff -ruN a/src/wayland/selection/wlr_data_control/device.rs b/src/wayland/selection/wlr_data_control/device.rs
+--- a/src/wayland/selection/wlr_data_control/device.rs	2006-07-24 11:21:28.000000000 +1000
++++ b/src/wayland/selection/wlr_data_control/device.rs	2026-12-24 19:03:53.458268339 +1000
+@@ -7,7 +7,7 @@
+ use wayland_server::protocol::wl_seat::WlSeat;
+ use wayland_server::{Client, Dispatch, DisplayHandle};
+ 
+-use crate::input::Seat;
++use crate::input::{Seat,SeatHandler};
+ use crate::wayland::selection::device::SelectionDevice;
+ use crate::wayland::selection::offer::OfferReplySource;
+ use crate::wayland::selection::seat_data::SeatData;
+@@ -19,6 +19,8 @@
+ #[allow(missing_debug_implementations)]
+ #[doc(hidden)]
+ pub struct DataControlDeviceUserData {
++    pub(crate) scoped: Option<super::ScopedGrant>,
++    pub(crate) scoped_finished: std::sync::atomic::AtomicBool,
+     pub(crate) primary_selection_filter: Arc<Box<dyn for<'c> Fn(&'c Client) -> bool + Send + Sync>>,
+     pub(crate) wl_seat: WlSeat,
+ }
+@@ -43,6 +45,14 @@
+             None => return,
+         };
+ 
++        if data.scoped.as_ref().is_some_and(|grant|!grant.client_valid(client))
++            && !matches!(&request, zwlr_data_control_device_v1::Request::Destroy){
++            SelectionDevice::WlrDataControl(resource.clone()).finish_scoped();
++            if let Some(data)=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>(){
++                data.borrow_mut().prune_scoped_data_control();
++            }
++            return;
++        }
+         match request {
+             zwlr_data_control_device_v1::Request::SetSelection { source, .. } => {
+                 seat.user_data()
+@@ -98,4 +108,14 @@
+             _ => unreachable!(),
+         }
+     }
++
++    fn destroyed(handler:&mut D,_:wayland_server::backend::ClientId,resource:&ZwlrDataControlDeviceV1,_:&DataControlDeviceUserData){
++        // Disconnect does not issue Destroy. Remove the exact device
++        // even if the client's seat object already died.
++        for seat in &handler.seat_state().seats{
++            if let Some(data)=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>(){
++                data.borrow_mut().retain_devices(|device|!matches!(device,SelectionDevice::WlrDataControl(d) if d==resource));
++            }
++        }
++    }
+ }
+diff -ruN a/src/wayland/selection/wlr_data_control/mod.rs b/src/wayland/selection/wlr_data_control/mod.rs
+--- a/src/wayland/selection/wlr_data_control/mod.rs	2006-07-24 11:21:28.000000000 +1000
++++ b/src/wayland/selection/wlr_data_control/mod.rs	2026-12-24 19:02:42.635697375 +1000
+@@ -60,7 +60,7 @@
+ pub use source::DataControlSourceUserData;
+ 
+ use super::primary_selection::PrimarySelectionState;
+-use super::SelectionHandler;
++use super::{SelectionHandler, ScopedDataControlAccess, ScopedGrant};
+ 
+ /// Access the data control state.
+ pub trait DataControlHandler: Sized + SelectionHandler {
+@@ -92,11 +92,30 @@
+                 .map(|x| Arc::clone(&x.filter))
+                 .unwrap_or_else(|| Arc::new(Box::new(|_| false))),
+             filter: Box::new(filter),
++            scoped: None,
+         };
+         let manager_global = display.create_global::<D, ZwlrDataControlManagerV1, _>(2, data);
+         Self { manager_global }
+     }
+ 
++    /// Register a revocable data-control global. The same grant is checked
++    /// at registry visibility, manager/device binding, write and receive.
++    pub fn new_scoped<D>(display:&DisplayHandle, primary_selection:Option<&PrimarySelectionState>,
++        access:ScopedDataControlAccess)->Self where
++        D:GlobalDispatch<ZwlrDataControlManagerV1, DataControlManagerGlobalData>+'static,
++    {
++        let visibility=access.clone();
++        let data=DataControlManagerGlobalData{
++            primary_selection_filter: primary_selection
++                .map(|x| Arc::clone(&x.filter))
++                .unwrap_or_else(|| Arc::new(Box::new(|_| false))),
++            filter:Box::new(move |client| visibility(client).is_some()),
++            scoped:Some(access),
++        };
++        let manager_global=display.create_global::<D,ZwlrDataControlManagerV1,_>(2,data);
++        Self{manager_global}
++    }
++
+     /// [ZwlrDataControlManagerV1]  GlobalId getter.
+     pub fn global(&self) -> GlobalId {
+         self.manager_global.clone()
+@@ -111,12 +130,14 @@
+ 
+     /// Filter whether the clients can view global.
+     filter: Box<dyn for<'c> Fn(&'c Client) -> bool + Send + Sync>,
++    scoped: Option<ScopedDataControlAccess>,
+ }
+ 
+ #[allow(missing_debug_implementations)]
+ #[doc(hidden)]
+ #[derive(Clone)]
+ pub struct DataControlManagerUserData {
++    scoped: Option<ScopedGrant>,
+     /// Filter whether the clients can read/modify the primary selection.
+     primary_selection_filter: Arc<Box<dyn for<'c> Fn(&'c Client) -> bool + Send + Sync>>,
+ }
+@@ -156,7 +177,7 @@
+         fn bind(
+             _state: &mut D,
+             _handle: &DisplayHandle,
+-            _client: &wayland_server::Client,
++            client: &wayland_server::Client,
+             resource: wayland_server::New<ZwlrDataControlManagerV1>,
+             global_data: &DataControlManagerGlobalData,
+             data_init: &mut wayland_server::DataInit<'_, D>,
+@@ -164,6 +185,7 @@
+             data_init.init(
+                 resource,
+                 DataControlManagerUserData {
++                    scoped: global_data.scoped.as_ref().map(|access| super::ScopedGrant::bind(client,access)),
+                     primary_selection_filter: Arc::clone(&global_data.primary_selection_filter),
+                 },
+             );
+@@ -193,7 +215,8 @@
+         ) {
+             match request {
+                 zwlr_data_control_manager_v1::Request::CreateDataSource { id } => {
+-                    data_init.init(id, DataControlSourceUserData::new());
++                    let source=data_init.init(id, DataControlSourceUserData::new());
++                    if data.scoped.as_ref().is_some_and(|grant|!grant.client_valid(client)){source.cancelled();}
+                 }
+                 zwlr_data_control_manager_v1::Request::GetDataDevice { id, seat: wl_seat } => {
+                     match Seat::<D>::from_resource(&wl_seat) {
+@@ -204,6 +227,8 @@
+                             let device = SelectionDevice::WlrDataControl(data_init.init(
+                                 id,
+                                 DataControlDeviceUserData {
++                                    scoped: data.scoped.clone(),
++                                    scoped_finished: std::sync::atomic::AtomicBool::new(false),
+                                     wl_seat,
+                                     primary_selection_filter: Arc::clone(&data.primary_selection_filter),
+                                 },
+@@ -215,6 +240,10 @@
+                                 .unwrap()
+                                 .borrow_mut();
+ 
++                            if data.scoped.as_ref().is_some_and(|grant|!grant.client_valid(client)){
++                                device.finish_scoped();
++                                return;
++                            }
+                             seat_data.add_device(device.clone());
+ 
+                             // NOTE: broadcast selection only to the newly created device.

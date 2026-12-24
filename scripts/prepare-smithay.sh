@@ -16,7 +16,8 @@ sampling="$root/patches/smithay-region-sampling.patch"
 idle="$root/patches/smithay-idle-imports.patch"
 dpms="$root/patches/smithay-dpms-cleanup.patch"
 retired="$root/patches/smithay-retired-texture-events.patch"
-key=$(sha256sum "$patch" "$accounting" "$popup" "$primary" "$lock" "$clipboard" "$sampling" "$idle" "$dpms" "$retired" | cut -d' ' -f1 | sha256sum | cut -d' ' -f1)
+scoped="$root/patches/smithay-scoped-data-control.patch"
+key=$(sha256sum "$patch" "$accounting" "$popup" "$primary" "$lock" "$clipboard" "$sampling" "$idle" "$dpms" "$retired" "$scoped" | cut -d' ' -f1 | sha256sum | cut -d' ' -f1)
 mkdir -p "$work"
 if [ -f "$work/$crate/.mywm-patch" ] && [ "$(cat "$work/$crate/.mywm-patch")" = "$key" ]; then exit 0; fi
 valid() { [ -f "$1" ] && printf '%s  %s\n' "$sha" "$1" | sha256sum -c --status -; }
@@ -42,6 +43,7 @@ patch -d "$stage/$crate" --batch -p1 < "$sampling"
 patch -d "$stage/$crate" --batch -p1 < "$idle"
 patch -d "$stage/$crate" --batch -p1 < "$dpms"
 patch -d "$stage/$crate" --batch -p1 < "$retired"
+patch -d "$stage/$crate" --batch -p1 < "$scoped"
 printf '%s\n' "$key" > "$stage/$crate/.mywm-patch"
 if [ -e "$work/$crate" ]; then mv "$work/$crate" "$work/$crate.old.$$"; fi
 mv "$stage/$crate" "$work/$crate"
