@@ -1043,7 +1043,7 @@ impl MyWm {
         }
         self.workspaces[index] = incoming;
         self.refresh_capture_bank();
-        self.retile();
+        self.retile_with_hover_focus(false);
         let focus = remembered_focus.filter(|w| self.space.element_location(w).is_some())
             .or_else(|| self.space.elements().last().cloned());
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();

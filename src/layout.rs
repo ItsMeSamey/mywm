@@ -199,6 +199,10 @@ fn retain_group_members<T>(groups: &mut Vec<Vec<T>>, mut keep: impl FnMut(&T) ->
 
 impl crate::MyWm {
     pub fn retile(&mut self) {
+        self.retile_with_hover_focus(true);
+    }
+
+    pub(crate) fn retile_with_hover_focus(&mut self, refresh_hover: bool) {
         self.visibility.changed();
         // A hidden client may have committed a new SHM buffer while another
         // workspace consumed the dirty flag. Import it before normal rendering.
@@ -285,7 +289,7 @@ impl crate::MyWm {
                 }
             }
         }
-        if moved {
+        if moved && refresh_hover {
             self.refresh_hover_focus();
         }
     }
