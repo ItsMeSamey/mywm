@@ -55,28 +55,40 @@ struct Registration {
 }
 #[derive(Default)]
 struct Registry {
-    items: Vec<Registration>,
+    items: Vec<(u64, bool, Registration)>,
+    next_generation: u64,
 }
 impl Registry {
-    fn insert(&mut self, registration: Registration) -> Result<bool, ()> {
-        if self
+    fn insert(&mut self, registration: Registration) -> Result<Option<u64>, ()> {
+        if let Some((_, ready, _)) = self
             .items
             .iter()
-            .any(|r| r.endpoint == registration.endpoint)
+            .find(|(_, _, r)| r.endpoint == registration.endpoint)
         {
-            return Ok(false);
+            return if *ready { Ok(None) } else { Err(()) };
         }
         if self.items.len() >= MAX_ITEMS {
             return Err(());
         }
-        self.items.push(registration);
-        Ok(true)
+        self.next_generation = self.next_generation.checked_add(1).ok_or(())?;
+        self.items.push((self.next_generation, false, registration));
+        Ok(Some(self.next_generation))
+    }
+    fn validate(&mut self, generation: u64) -> bool {
+        let Some((_, ready, _)) = self.items.iter_mut().find(|(g, _, _)| *g == generation) else {
+            return false;
+        };
+        *ready = true;
+        true
+    }
+    fn rollback(&mut self, generation: u64) {
+        self.items.retain(|(g, _, _)| *g != generation);
     }
     fn remove_owner(&mut self, name: &str, old: &str) -> Vec<String> {
         let mut removed = Vec::new();
-        self.items.retain(|r| {
+        self.items.retain(|(_, ready, r)| {
             let dead = r.endpoint.owner == old && (name == old || r.service == name);
-            if dead {
+            if dead && *ready {
                 removed.push(r.endpoint.key());
             }
             !dead
@@ -84,7 +96,11 @@ impl Registry {
         removed
     }
     fn keys(&self) -> Vec<String> {
-        self.items.iter().map(|r| r.endpoint.key()).collect()
+        self.items
+            .iter()
+            .filter(|(_, ready, _)| *ready)
+            .map(|(_, _, r)| r.endpoint.key())
+            .collect()
     }
 }
 fn registered_address(value: &str) -> Option<(&str, &str)> {
@@ -180,7 +196,22 @@ impl Watcher {
                 endpoint,
             })
             .map_err(|_| fdo::Error::LimitsExceeded("StatusNotifier item limit".into()))?;
-        if added {
+        if let Some(generation) = added {
+            // NameOwnerChanged is consumed by a different worker. An
+            // endpoint can disappear between the initial owner lookup and
+            // insertion, before that worker has anything to remove. Verify
+            // after insertion as well; rollback only this generation.
+            let still_owned = dbus
+                .get_name_owner(name.try_into().map_err(|_| invalid())?)
+                .await
+                .is_ok_and(|current| current == owner);
+            if !still_owned || !self.owns.load(Ordering::Acquire) {
+                self.locked().rollback(generation);
+                return Err(invalid());
+            }
+            if !self.locked().validate(generation) {
+                return Err(invalid());
+            }
             bus.emit_signal(
                 None::<&str>,
                 WATCHER_PATH,
@@ -321,37 +352,114 @@ fn publish(items: &[Item], last: &mut Vec<Item>, notify: &impl Fn(Vec<Item>)) {
         notify(last.clone());
     }
 }
+#[derive(Default)]
+struct Roster {
+    // Keep admitted addresses even if the item has not exported its
+    // metadata yet. Only these endpoints can cause metadata requests.
+    registered: Vec<(String, Endpoint)>,
+    blocked: Vec<String>,
+    items: Vec<Item>,
+}
+impl Roster {
+    fn clear(&mut self) {
+        self.registered.clear();
+        self.blocked.clear();
+        self.items.clear();
+    }
+    fn replace(
+        &mut self,
+        registered: Vec<(String, Endpoint)>,
+        mut read: impl FnMut(Endpoint) -> Option<Item>,
+    ) {
+        let mut next = Vec::with_capacity(registered.len());
+        for (_, endpoint) in &registered {
+            if next.iter().any(|i: &Item| &i.endpoint == endpoint) {
+                continue;
+            }
+            if let Some(old) = self.items.iter().find(|old| &old.endpoint == endpoint) {
+                next.push(old.clone());
+                continue;
+            }
+            if let Some(item) = read(endpoint.clone()) {
+                next.push(item);
+            }
+        }
+        self.registered = registered;
+        self.items = next;
+    }
+    fn owner_lost(&mut self, name: &str, old: &str) {
+        // A foreign watcher can lag an alias transfer. Never keep its
+        // old owner clickable, or implicitly retarget it to the new owner.
+        self.registered.retain(|(address, endpoint)| {
+            let loss = endpoint.owner == old
+                && (name == old
+                    || registered_address(address).is_some_and(|(service, _)| service == name));
+            if loss {
+                self.blocked.push(address.clone());
+            }
+            !loss
+        });
+        self.retain_registered_items();
+    }
+    fn retain_registered_items(&mut self) {
+        self.items.retain(|item| {
+            self.registered
+                .iter()
+                .any(|(_, endpoint)| *endpoint == item.endpoint)
+        });
+    }
+    fn update(&mut self, sender: &str, path: &str, read: impl FnOnce(Endpoint) -> Option<Item>) {
+        let endpoint = self
+            .registered
+            .iter()
+            .find(|(_, e)| e.owner == sender && e.path == path)
+            .map(|(_, e)| e.clone());
+        let Some(endpoint) = endpoint else { return };
+        if let Some(updated) = read(endpoint.clone()) {
+            if let Some(item) = self.items.iter_mut().find(|i| i.endpoint == endpoint) {
+                *item = updated;
+            } else {
+                self.items.push(updated);
+            }
+        }
+    }
+}
 fn refresh(
     bus: &Connection,
     dbus: &zbus::blocking::fdo::DBusProxy<'_>,
     watcher: &Watcher,
     owner: &str,
-    items: &mut Vec<Item>,
+    roster: &mut Roster,
 ) {
     let addresses = if watcher.owns.load(Ordering::Acquire) {
         watcher.locked().keys()
     } else {
-        watcher_proxy(bus, owner)
+        let Ok(addresses) = watcher_proxy(bus, owner)
             .and_then(|p| p.get_property::<Vec<String>>("RegisteredStatusNotifierItems"))
-            .unwrap_or_default()
+        else {
+            // A timed-out foreign watcher has not authoritatively changed
+            // its registrations. Keep the roster (including lost aliases)
+            // until a real update or owner replacement.
+            return;
+        };
+        addresses
     };
-    let mut next = Vec::with_capacity(addresses.len().min(MAX_ITEMS));
-    for value in addresses.into_iter().take(MAX_ITEMS) {
-        let Some(endpoint) = resolve(dbus, &value) else {
+    let addresses = &addresses[..addresses.len().min(MAX_ITEMS)];
+    roster.blocked.retain(|address| addresses.contains(address));
+    let mut registered = Vec::with_capacity(addresses.len());
+    for value in addresses {
+        if roster.blocked.contains(value) {
+            continue;
+        }
+        let Some(endpoint) = resolve(dbus, value) else {
             continue;
         };
-        if next.iter().any(|i: &Item| i.endpoint == endpoint) {
+        if registered.iter().any(|(address, _)| address == value) {
             continue;
         }
-        if let Some(old) = items.iter().find(|old| old.endpoint == endpoint) {
-            next.push(old.clone());
-            continue;
-        }
-        if let Some(item) = metadata(bus, endpoint) {
-            next.push(item);
-        }
+        registered.push((value.clone(), endpoint));
     }
-    *items = next;
+    roster.replace(registered, |endpoint| metadata(bus, endpoint));
 }
 fn signal_rule(dbus: &zbus::blocking::fdo::DBusProxy<'_>, rule: &'static str) -> zbus::Result<()> {
     dbus.add_match_rule(rule.try_into()?)?;
@@ -433,12 +541,12 @@ fn run(
             "mywm-status-notifier-actions",
         )
         .detach();
-    let mut items = Vec::new();
+    let mut roster = Roster::default();
     let mut last = Vec::new();
     if let Some(owner) = &current {
         mark_host(owner);
-        refresh(&bus, &dbus, &watcher, owner, &mut items);
-        publish(&items, &mut last, &notify);
+        refresh(&bus, &dbus, &watcher, owner, &mut roster);
+        publish(&roster.items, &mut last, &notify);
     }
     while let Some(Ok(message)) = messages.next() {
         let h = message.header();
@@ -459,18 +567,19 @@ fn run(
             if name == WATCHER {
                 let next = acquire(&bus, &watcher)?;
                 if next != current {
-                    items.clear();
-                    publish(&items, &mut last, &notify);
+                    roster.clear();
+                    publish(&roster.items, &mut last, &notify);
                     current = next;
                     if let Some(owner) = &current {
                         mark_host(owner);
-                        refresh(&bus, &dbus, &watcher, owner, &mut items);
-                        publish(&items, &mut last, &notify);
+                        refresh(&bus, &dbus, &watcher, owner, &mut roster);
+                        publish(&roster.items, &mut last, &notify);
                     }
                 }
             } else if !old.is_empty() && old != new {
                 let removed = watcher.locked().remove_owner(&name, &old);
                 for key in removed {
+                    roster.registered.retain(|(address, _)| address != &key);
                     let _ = bus.emit_signal(
                         None::<&str>,
                         WATCHER_PATH,
@@ -481,10 +590,8 @@ fn run(
                 }
                 // Owner loss is immediate, even if a foreign watcher delays
                 // its registration signal.
-                if name == old {
-                    items.retain(|i| i.endpoint.owner != old);
-                    publish(&items, &mut last, &notify);
-                }
+                roster.owner_lost(&name, &old);
+                publish(&roster.items, &mut last, &notify);
             }
             continue;
         }
@@ -498,25 +605,22 @@ fn run(
                 "StatusNotifierItemRegistered" | "StatusNotifierItemUnregistered"
             )
         {
-            refresh(&bus, &dbus, &watcher, owner, &mut items);
-            publish(&items, &mut last, &notify);
+            // Only the current watcher's explicit registration can
+            // re-admit an address whose previous owner was lost.
+            if member == "StatusNotifierItemRegistered" {
+                if let Ok(address) = message.body().deserialize::<String>() {
+                    roster.blocked.retain(|blocked| blocked != &address);
+                }
+            }
+            refresh(&bus, &dbus, &watcher, owner, &mut roster);
+            publish(&roster.items, &mut last, &notify);
         } else if (interface == ITEM && matches!(member, "NewTitle" | "NewStatus"))
             || (interface == "org.freedesktop.DBus.Properties" && member == "PropertiesChanged")
         {
             if let Some(path) = h.path() {
                 // No calls for unregistered senders; this is not a process scan.
-                let endpoint = items
-                    .iter()
-                    .find(|i| i.endpoint.owner == sender && i.endpoint.path == path.as_str())
-                    .map(|i| i.endpoint.clone());
-                if let Some(endpoint) = endpoint {
-                    if let Some(updated) = metadata(&bus, endpoint.clone()) {
-                        if let Some(item) = items.iter_mut().find(|i| i.endpoint == endpoint) {
-                            *item = updated;
-                        }
-                        publish(&items, &mut last, &notify);
-                    }
-                }
+                roster.update(sender, path.as_str(), |endpoint| metadata(&bus, endpoint));
+                publish(&roster.items, &mut last, &notify);
             }
         }
     }
@@ -578,22 +682,94 @@ mod tests {
         }
     }
     #[test]
+    fn owner_loss_during_pending_registration_does_not_resurrect_endpoint() {
+        let mut r = Registry::default();
+        let entry = registration("org.app.One", ":1.1", "/StatusNotifierItem");
+        let stale = r.insert(entry.clone()).unwrap().unwrap();
+        assert!(r.keys().is_empty());
+        assert!(r.remove_owner("org.app.One", ":1.1").is_empty());
+        assert!(!r.validate(stale));
+        let fresh = r.insert(entry).unwrap().unwrap();
+        assert!(r.validate(fresh));
+        r.rollback(stale);
+        assert_eq!(r.keys(), [":1.1/StatusNotifierItem"]);
+    }
+
+    #[test]
+    fn late_metadata_can_appear_only_for_admitted_endpoint() {
+        let endpoint = registration("org.app.One", ":1.1", "/StatusNotifierItem").endpoint;
+        let mut r = Roster::default();
+        r.replace(vec![("org.app.One".into(), endpoint)], |_| None);
+        assert!(r.items.is_empty());
+        r.update(":1.2", "/StatusNotifierItem", |_| {
+            panic!("unregistered peer touched")
+        });
+        r.update(":1.1", "/Other", |_| panic!("unregistered path touched"));
+        r.update(":1.1", "/StatusNotifierItem", |endpoint| {
+            Some(Item {
+                endpoint,
+                title: "Late".into(),
+                menu: false,
+            })
+        });
+        assert_eq!(r.items.len(), 1);
+        assert_eq!(r.items[0].title, "Late");
+        r.owner_lost(":1.1", ":1.1");
+        r.update(":1.1", "/StatusNotifierItem", |_| {
+            panic!("stale endpoint touched")
+        });
+        assert!(r.items.is_empty());
+    }
+
+    #[test]
+    fn foreign_alias_loss_blocks_stale_address_but_not_other_registration() {
+        let endpoint = registration("org.app.One", ":1.1", "/StatusNotifierItem").endpoint;
+        let mut r = Roster {
+            registered: vec![
+                ("org.app.One/StatusNotifierItem".into(), endpoint.clone()),
+                (":1.1/StatusNotifierItem".into(), endpoint.clone()),
+            ],
+            items: vec![Item {
+                endpoint,
+                title: "Item".into(),
+                menu: false,
+            }],
+            ..Roster::default()
+        };
+        r.owner_lost("org.app.One", ":1.1");
+        assert_eq!(r.blocked, ["org.app.One/StatusNotifierItem"]);
+        assert_eq!(r.registered.len(), 1);
+        assert_eq!(r.items.len(), 1);
+        r.owner_lost(":1.1", ":1.1");
+        assert_eq!(r.blocked.len(), 2);
+        assert!(r.registered.is_empty());
+        assert!(r.items.is_empty());
+    }
+
+    #[test]
     fn only_registered_runtime_endpoints_and_owner_loss() {
         let mut r = Registry::default();
         assert!(r.keys().is_empty());
         assert_eq!(
             r.insert(registration("org.app.One", ":1.1", "/StatusNotifierItem")),
-            Ok(true)
+            Ok(Some(1))
         );
+        assert!(r.keys().is_empty());
+        assert!(r.validate(1));
         assert_eq!(
             r.insert(registration("org.app.Alias", ":1.1", "/StatusNotifierItem")),
-            Ok(false)
+            Ok(None)
         );
-        assert_eq!(r.insert(registration(":1.1", ":1.1", "/Other")), Ok(true));
+        assert_eq!(
+            r.insert(registration(":1.1", ":1.1", "/Other")),
+            Ok(Some(2))
+        );
+        assert!(r.validate(2));
         assert_eq!(
             r.insert(registration("org.app.Two", ":1.2", "/StatusNotifierItem")),
-            Ok(true)
+            Ok(Some(3))
         );
+        assert!(r.validate(3));
         assert!(r.remove_owner(":1.9", ":1.9").is_empty());
         assert_eq!(
             r.remove_owner("org.app.One", ":1.1"),
@@ -611,7 +787,7 @@ mod tests {
         for i in 0..MAX_ITEMS - 1 {
             assert_eq!(
                 r.insert(registration(":1.5", ":1.5", &format!("/N{i}"))),
-                Ok(true)
+                Ok(Some(i as u64 + 4))
             );
         }
         assert_eq!(r.insert(registration(":1.5", ":1.5", "/extra")), Err(()));
