@@ -1107,28 +1107,54 @@ fn pending_fence_disconnect_retires_only_this_clients_unsignalled_sources() {
 
 #[test]
 fn pending_fence_tokens_close_unsignalled_source_and_preserve_other_client() {
-    use smithay::reexports::calloop::{EventLoop, generic::Generic, Interest, Mode, PostAction};
+    use smithay::reexports::calloop::{channel, EventLoop, generic::Generic, Interest, Mode, PostAction};
     use std::{io::Write, os::unix::net::UnixStream, time::Duration};
     let mut loop_: EventLoop<usize> = EventLoop::try_new().unwrap();
     let handle = loop_.handle();
+    let (tx, rx) = channel::channel::<Vec<(u64, FenceToken)>>();
+    let tx = Arc::new(tx);
+    let cancel_handle = handle.clone();
+    handle.insert_source(rx, move |event, _, _| {
+        if let channel::Event::Msg(tokens) = event {
+            for (_, token) in tokens { cancel_handle.remove(token); }
+        }
+    }).unwrap();
+    let mut display = Display::<()>::new().unwrap();
+    let (server_a, peer_a) = UnixStream::pair().unwrap();
+    let (server_b, _peer_b) = UnixStream::pair().unwrap();
+    let a = Arc::new(ClientState::new(tx.clone()));
+    let b = Arc::new(ClientState::new(tx));
+    let _client_a = display.handle().insert_client(server_a, a.clone()).unwrap();
+    let _client_b = display.handle().insert_client(server_b, b.clone()).unwrap();
     let (reader_a, mut writer_a) = UnixStream::pair().unwrap();
     let (reader_b, mut writer_b) = UnixStream::pair().unwrap();
-    let mut a = PendingFences::default();
-    let mut b = PendingFences::default();
-    let slot_a = a.reserve().unwrap();
-    let slot_b = b.reserve().unwrap();
+    let slot_a = a.reserve_fence().unwrap();
+    let slot_b = b.reserve_fence().unwrap();
     let token_a = handle.insert_source(Generic::new(reader_a, Interest::READ, Mode::OneShot),
         |_, _, hits| { *hits += 10; Ok(PostAction::Remove) }).unwrap();
+    let finished_b = b.clone();
     let token_b = handle.insert_source(Generic::new(reader_b, Interest::READ, Mode::OneShot),
-        |_, _, hits| { *hits += 1; Ok(PostAction::Remove) }).unwrap();
-    assert!(a.track(slot_a, token_a)); assert!(b.track(slot_b, token_b));
-    for (_, token) in a.disconnect() { handle.remove(token); }
+        move |_, _, hits| { assert!(finished_b.finish_fence(slot_b)); *hits += 1; Ok(PostAction::Remove) }).unwrap();
+    assert!(a.track_fence(slot_a, token_a)); assert!(b.track_fence(slot_b, token_b));
+    // Real Wayland disconnect invokes ClientData, without a display,
+    // compositor GPU, native KMS or a manufactured call to disconnected().
+    drop(peer_a);
+    let mut hits = 0;
+    for _ in 0..8 {
+        display.dispatch_clients(&mut ()).unwrap();
+        loop_.dispatch(Duration::ZERO, &mut hits).unwrap();
+        if !a.fences.lock().unwrap().connected { break; }
+    }
+    assert!(!a.fences.lock().unwrap().connected);
+    assert!(a.reserve_fence().is_none());
+    assert!(!a.finish_fence(slot_a));
     assert_eq!(writer_a.write_all(b"a").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
     writer_b.write_all(b"b").unwrap();
-    let mut hits = 0;
     loop_.dispatch(Duration::ZERO, &mut hits).unwrap();
     assert_eq!(hits, 1);
-    assert!(b.finish(slot_b)); assert!(b.disconnect().is_empty());
+    assert!(!b.finish_fence(slot_b));
+    assert!(b.fences.lock().unwrap().connected);
+    assert!(b.fences.lock().unwrap().tokens.is_empty());
 }
 
 impl MyWm {
