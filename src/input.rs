@@ -231,6 +231,10 @@ impl MyWm {
                                     sym + 0x40000000
                                 } else if modifiers.logo && sym == 0x73 && modifiers.shift {
                                     0x20000004
+                                } else if modifiers.logo && sym == 0x73 {
+                                    // Distinguish a physical bank shortcut
+                                    // from a plain s intercepted by a modal.
+                                    0x20000006
                                 } else if modifiers.logo && sym == 0xff09 && modifiers.shift {
                                     0x20000003
                                 } else if modifiers.logo
@@ -290,6 +294,15 @@ impl MyWm {
                     return;
                 }
                 if event.state() == smithay::backend::input::KeyState::Pressed {
+                    // A deliberate bank switch must be able to retire a
+                    // picker or screenshot bound to the outgoing bank. The
+                    // ordinary modal's unmodified s remains consumed.
+                    if shortcut == Some(0x20000006) {
+                        if let Some(index) = self.workspace_selection.other_target(self.active_workspace) {
+                            self.switch_workspace(index);
+                        }
+                        return;
+                    }
                     if self.share.prompt().is_some() {
                         if shortcut == Some(0xff1b) {
                             self.share.stop();
@@ -580,12 +593,6 @@ impl MyWm {
                                 self.move_workspace(index, false);
                             }
                         }
-                        Some(0x73) => {
-                            if let Some(index) = self.workspace_selection.other_target(self.active_workspace) {
-                                self.switch_workspace(index);
-                            }
-                        }
-
                         Some(0x6c) => self.request_lock(),
                         Some(0x68) => {
                             self.history_query.clear();
