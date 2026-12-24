@@ -1162,12 +1162,13 @@ impl<T> PendingFences<T> {
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
     pub(crate) qos_peer: Option<Arc<crate::foreground_qos::Peer>>,
+    pub(crate) clipboard_terminal_exe: std::sync::OnceLock<crate::clipboard_access::ExeIdentity>,
     fences: std::sync::Mutex<PendingFences<FenceToken>>,
     fence_cancel: Arc<smithay::reexports::calloop::channel::Sender<Vec<(u64, FenceToken)>>>,
 }
 impl ClientState {
     fn new(fence_cancel: Arc<smithay::reexports::calloop::channel::Sender<Vec<(u64, FenceToken)>>>) -> Self {
-        Self { compositor_state: Default::default(), qos_peer: None, fences: Default::default(), fence_cancel }
+        Self { compositor_state: Default::default(), qos_peer: None, clipboard_terminal_exe:Default::default(), fences: Default::default(), fence_cancel }
     }
     pub(crate) fn reserve_fence(&self) -> Option<u64> {
         self.fences.lock().unwrap().reserve()

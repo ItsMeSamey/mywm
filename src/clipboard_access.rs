@@ -84,7 +84,7 @@ fn descendant(mut child: ProcStat, ancestor: &ProcStat) -> bool {
     false
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ExeIdentity {
+pub(crate) struct ExeIdentity {
     device: u64,
     inode: u64,
 }
@@ -104,13 +104,30 @@ fn running_executable(peer: &Peer, pid: u32) -> Option<ExeIdentity> {
     let exe = ExeIdentity::root_owned(&meta)?;
     (peer.pid_if_alive() == Some(pid)).then_some(exe)
 }
-fn authentic_terminal(peer: &Peer) -> Option<(ProcStat, ExeIdentity)> {
+fn authenticated_client(client: &Client) -> Option<(Arc<Peer>, ProcStat, ExeIdentity)> {
+    let state = client.get_data::<ClientState>()?;
+    let peer = state.qos_peer.as_ref()?;
     let stat = live(peer)?;
-    let installed = ExeIdentity::root_owned(&fs::metadata("/usr/bin/myterm").ok()?)?;
-    // Package-owned executable identity, not a client-supplied app-id or
-    // basename. A new lease on a replaced older executable requires a
-    // reopen; an already accepted instance retains its captured inode.
-    (running_executable(peer, stat.pid)? == installed).then_some((stat, installed))
+    let exe = running_executable(peer, stat.pid)?;
+    // First verification must match the installed root-owned executable.
+    // Thereafter this exact Wayland client retains only its authenticated
+    // executable identity (not clipboard authority). Package replacement
+    // cannot invalidate old running inode; in-place exec cannot gain trust.
+    if let Some(verified) = state.clipboard_terminal_exe.get() {
+        if *verified != exe {
+            return None;
+        }
+    } else {
+        let installed = ExeIdentity::root_owned(&fs::metadata("/usr/bin/myterm").ok()?)?;
+        if exe != installed {
+            return None;
+        }
+        let _ = state.clipboard_terminal_exe.set(exe);
+        if state.clipboard_terminal_exe.get() != Some(&exe) {
+            return None;
+        }
+    }
+    Some((peer.clone(), stat, exe))
 }
 #[derive(Clone)]
 pub(crate) struct Lease(Arc<UnixStream>);
@@ -168,33 +185,27 @@ impl Gate {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
-    pub(crate) fn focus(&self, peer: Option<Arc<Peer>>) -> bool {
-        // Fast path: do not re-stat unchanged authenticated focus on every
-        // intra-window Wayland surface change.
-        {
-            let s = self.lock();
-            if matches!((&s.focus, &peer), (None, None))
-                || s.focus
-                    .as_ref()
-                    .zip(peer.as_ref())
-                    .is_some_and(|(a, b)| Arc::ptr_eq(&a.peer, b))
-            {
-                return false;
-            }
-        }
-        let new = peer.and_then(|peer| {
-            authentic_terminal(&peer).map(|(stat, exe)| Focus {
-                peer,
-                stat,
-                exe,
-                last_seq: 0,
-            })
-        });
+    fn focus(&self, authenticated: Option<(Arc<Peer>, ProcStat, ExeIdentity)>) -> bool {
         let mut s = self.lock();
-        if s.focus.is_none() && new.is_none() {
+        // Callers have already checked the live executable and pidfd on
+        // this focus transition. Keep the active pane only for exact same
+        // verified Wayland client instance.
+        if s.focus
+            .as_ref()
+            .zip(authenticated.as_ref())
+            .is_some_and(|(old, (peer, stat, exe))| {
+                Arc::ptr_eq(&old.peer, peer) && old.stat.start == stat.start && old.exe == *exe
+            })
+            || (s.focus.is_none() && authenticated.is_none())
+        {
             return false;
         }
-        s.focus = new;
+        s.focus = authenticated.map(|(peer, stat, exe)| Focus {
+            peer,
+            stat,
+            exe,
+            last_seq: 0,
+        });
         s.pane = None;
         s.epoch = s.epoch.wrapping_add(1);
         true
@@ -209,7 +220,8 @@ impl Gate {
         if seq == 0 || shell_pid == 0 || !lease.alive() {
             return Err("invalid or closed clipboard pane lease".into());
         }
-        let (actual, exe) = authentic_terminal(peer).ok_or("untrusted terminal")?;
+        let actual = live(peer).ok_or("untrusted terminal")?;
+        let exe = running_executable(peer, actual.pid).ok_or("untrusted terminal executable")?;
         let mut s = self.lock();
         let focus = s.focus.as_mut().ok_or("no focused terminal")?;
         if focus.stat.pid != actual.pid
@@ -309,10 +321,8 @@ impl MyWm {
         smithay::wayland::selection::revoke_scoped_data_control(&self.seat);
     }
     pub(crate) fn clipboard_focus(&mut self, client: Option<&Client>) {
-        let peer = client
-            .and_then(|c| c.get_data::<ClientState>())
-            .and_then(|s| s.qos_peer.clone());
-        if self.clipboard_access.focus(peer) {
+        let authenticated = client.and_then(authenticated_client);
+        if self.clipboard_access.focus(authenticated) {
             self.finish_clipboard_lease();
         }
     }
