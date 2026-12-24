@@ -13,6 +13,7 @@
 #include "xdg-shell.h"
 #include "text-input-v3.h"
 #include "input-method-v2.h"
+#include "virtual-keyboard-v1.h"
 
 static struct wl_display *display;
 static struct wl_compositor *compositor;
@@ -21,6 +22,11 @@ static struct wl_seat *seat;
 static struct xdg_wm_base *wm;
 static struct zwp_text_input_manager_v3 *tm;
 static struct zwp_input_method_manager_v2 *mm;
+static struct zwp_virtual_keyboard_manager_v1 *vkmanager;
+static struct zwp_virtual_keyboard_v1 *vk;
+static struct wl_keyboard *keyboard;
+static unsigned editor_keys;
+static uint32_t last_time,last_key,last_state;
 static struct wl_surface *surface;
 static struct xdg_surface *xdg;
 static struct xdg_toplevel *top;
@@ -45,6 +51,10 @@ static void global(void *p,struct wl_registry *r,uint32_t id,const char *name,ui
     else if(!strcmp(name,"wl_seat")&&!seat)seat=wl_registry_bind(r,id,&wl_seat_interface,1);
     else if(!strcmp(name,"xdg_wm_base"))wm=wl_registry_bind(r,id,&xdg_wm_base_interface,1);
     else if(!strcmp(name,"zwp_text_input_manager_v3"))tm=wl_registry_bind(r,id,&zwp_text_input_manager_v3_interface,1);
+    else if(!strcmp(name,"zwp_virtual_keyboard_manager_v1")) {
+        if(!provider)die("ordinary editor saw privileged virtual keyboard");
+        vkmanager=wl_registry_bind(r,id,&zwp_virtual_keyboard_manager_v1_interface,1);
+    }
     else if(!strcmp(name,"zwp_input_method_manager_v2")) {
         if(!provider)die("ordinary editor saw privileged IME global");
         mm=wl_registry_bind(r,id,&zwp_input_method_manager_v2_interface,1);
@@ -92,8 +102,14 @@ static void mi_type(void *p,struct zwp_input_method_v2 *m,uint32_t hint,uint32_t
 static void mi_done(void *p,struct zwp_input_method_v2 *m) {(void)p;mi_event(m);if(m==method)method_done++;}
 static void mi_unavailable(void *p,struct zwp_input_method_v2 *m) {(void)p;if(m==method)method_unavailable++;else if(m==duplicate)duplicate_unavailable++;}
 static const struct zwp_input_method_v2_listener method_listener={.activate=mi_activate,.deactivate=mi_deactivate,.surrounding_text=mi_surrounding,.text_change_cause=mi_cause,.content_type=mi_type,.done=mi_done,.unavailable=mi_unavailable};
-static void grab_keymap(void *p,struct zwp_input_method_keyboard_grab_v2 *g,uint32_t format,int fd,uint32_t size) {(void)p;(void)g;(void)format;(void)size;close(fd);}
-static void grab_key(void *p,struct zwp_input_method_keyboard_grab_v2 *g,uint32_t serial,uint32_t time,uint32_t key,uint32_t state) {(void)p;(void)g;(void)serial;(void)time;(void)key;(void)state;grab_keys++;}
+static void editor_keymap(void *p,struct wl_keyboard *k,uint32_t f,int fd,uint32_t z){(void)p;(void)k;(void)f;(void)z;close(fd);}
+static void editor_enter(void *p,struct wl_keyboard *k,uint32_t serial,struct wl_surface *s,struct wl_array *keys){(void)p;(void)k;(void)serial;(void)s;(void)keys;}
+static void editor_leave(void *p,struct wl_keyboard *k,uint32_t serial,struct wl_surface *s){(void)p;(void)k;(void)serial;(void)s;}
+static void editor_key(void *p,struct wl_keyboard *k,uint32_t serial,uint32_t time,uint32_t key,uint32_t state){(void)p;(void)k;(void)serial;(void)time;(void)key;(void)state;editor_keys++;}
+static void editor_mods(void *p,struct wl_keyboard *k,uint32_t serial,uint32_t a,uint32_t b,uint32_t c,uint32_t g){(void)p;(void)k;(void)serial;(void)a;(void)b;(void)c;(void)g;}
+static const struct wl_keyboard_listener keyboard_listener={.keymap=editor_keymap,.enter=editor_enter,.leave=editor_leave,.key=editor_key,.modifiers=editor_mods};
+static void grab_keymap(void *p,struct zwp_input_method_keyboard_grab_v2 *g,uint32_t format,int fd,uint32_t size) {(void)p;(void)g;if(vk)zwp_virtual_keyboard_v1_keymap(vk,format,fd,size);close(fd);}
+static void grab_key(void *p,struct zwp_input_method_keyboard_grab_v2 *g,uint32_t serial,uint32_t time,uint32_t key,uint32_t state) {(void)p;(void)g;(void)serial;last_time=time;last_key=key;last_state=state;grab_keys++;}
 static void grab_mods(void *p,struct zwp_input_method_keyboard_grab_v2 *g,uint32_t serial,uint32_t a,uint32_t b,uint32_t c,uint32_t group) {(void)p;(void)g;(void)serial;(void)a;(void)b;(void)c;(void)group;}
 static void grab_repeat(void *p,struct zwp_input_method_keyboard_grab_v2 *g,int32_t rate,int32_t delay) {(void)p;(void)g;(void)rate;(void)delay;}
 static const struct zwp_input_method_keyboard_grab_v2_listener grab_listener={.keymap=grab_keymap,.key=grab_key,.modifiers=grab_mods,.repeat_info=grab_repeat};
@@ -101,7 +117,7 @@ static void popup_rect(void *p,struct zwp_input_popup_surface_v2 *q,int32_t x,in
 static const struct zwp_input_popup_surface_v2_listener popup_listener={.text_input_rectangle=popup_rect};
 static void report(void) {
     if(provider)printf("METHOD %u %u %u %u %u %u %u %u %u\n",activations,deactivations,method_done,method_unavailable,duplicate_unavailable,duplicate_other_events,primary_method_events,grab_keys,rectangles);
-    else printf("EDITOR %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",enters[0],leaves[0],preedits[0],commits[0],deletes[0],dones[0],last_done[0],enters[1],leaves[1],preedits[1],commits[1],deletes[1],dones[1],last_done[1]);
+    else printf("EDITOR %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",enters[0],leaves[0],preedits[0],commits[0],deletes[0],dones[0],last_done[0],enters[1],leaves[1],preedits[1],commits[1],deletes[1],dones[1],last_done[1],editor_keys);
     fflush(stdout);
 }
 static void create_window(void) {
@@ -118,8 +134,8 @@ int main(int argc,char **argv) {
     display=wl_display_connect(NULL);if(!display)die("connect");
     struct wl_registry *registry=wl_display_get_registry(display);wl_registry_add_listener(registry,&registry_listener,NULL);rounds();
     if(!compositor||!shm||!seat||!tm)die("missing ordinary globals");
-    if(provider){if(!mm)die("private provider not admitted");method=zwp_input_method_manager_v2_get_input_method(mm,seat);zwp_input_method_v2_add_listener(method,&method_listener,NULL);}
-    else {if(!wm)die("missing xdg shell");xdg_wm_base_add_listener(wm,&wm_listener,NULL);add_editor(0);}
+    if(provider){if(!mm||!vkmanager)die("private provider not admitted");vk=zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(vkmanager,seat);method=zwp_input_method_manager_v2_get_input_method(mm,seat);zwp_input_method_v2_add_listener(method,&method_listener,NULL);}
+    else {if(!wm)die("missing xdg shell");xdg_wm_base_add_listener(wm,&wm_listener,NULL);add_editor(0);keyboard=wl_seat_get_keyboard(seat);wl_keyboard_add_listener(keyboard,&keyboard_listener,NULL);}
     rounds();puts("READY");fflush(stdout);
     char line[128];
     while(fgets(line,sizeof line,stdin)) {
@@ -131,6 +147,8 @@ int main(int argc,char **argv) {
             else if(!strncmp(line,"stage",5)){zwp_input_method_v2_delete_surrounding_text(method,1,0);zwp_input_method_v2_commit_string(method,"synthetic-commit");zwp_input_method_v2_set_preedit_string(method,"pré",0,4);}
             else if(sscanf(line,"commit %u",&n)==1)zwp_input_method_v2_commit(method,n);
             else if(!strncmp(line,"grab",4)){if(grab)die("already grabbed");grab=zwp_input_method_v2_grab_keyboard(method);zwp_input_method_keyboard_grab_v2_add_listener(grab,&grab_listener,NULL);}
+            else if(!strncmp(line,"forward",7)){if(!grab_keys)die("no hardware event");zwp_virtual_keyboard_v1_key(vk,last_time,last_key,last_state);}
+            else if(!strncmp(line,"forge",5)){if(!grab_keys)die("no hardware event");zwp_virtual_keyboard_v1_key(vk,last_time,last_key^1u,last_state);}
             else if(!strncmp(line,"release",7)){if(!grab)die("no grab");zwp_input_method_keyboard_grab_v2_release(grab);grab=NULL;}
             else if(!strncmp(line,"popup",5)){if(popup)die("already popup");popup_surface=wl_compositor_create_surface(compositor);popup=zwp_input_method_v2_get_input_popup_surface(method,popup_surface);zwp_input_popup_surface_v2_add_listener(popup,&popup_listener,NULL);popup_buffer=pixels(100,42,0xff55aaee);wl_surface_attach(popup_surface,popup_buffer,0,0);wl_surface_damage(popup_surface,0,0,100,42);wl_surface_commit(popup_surface);}
             else if(strncmp(line,"round",5))die("unknown provider command");
