@@ -23,6 +23,7 @@ if [ -z "${MYWM_TEST_WESTON_PREFIX:-}" ] && ! command -v weston >/dev/null; then
     sibling="$(dirname "$repo")/myvid/.tmp/weston/usr"
     if [ -x "$sibling/bin/weston" ]; then export MYWM_TEST_WESTON_PREFIX="$sibling"; fi
 fi
-bwrap --ro-bind / / --bind "$work" "$work" --dev /dev --dev-bind /dev/fuse /dev/fuse --tmpfs /dev/shm --tmpfs /tmp --tmpfs /run/user --proc /proc --unshare-pid --unshare-ipc --unshare-net --die-with-parent \
-    /bin/sh -c '[ ! -e /dev/dri ] && [ ! -e /dev/nvidiactl ] && [ ! -e /dev/snd ] && exec python3 tests/dnd-qt-smoke.py "$1" "$2"' sh "$binary" "$work"
+# Existing ordinary-user fusermount can mount only the unique synthetic
+# doc path; bwrap child receives its exact bind and private bus, no FUSE device.
+python3 tests/dnd-private-host-portal.py "$binary" "$work"
 echo "Qt DnD fixture artifacts: $work"
