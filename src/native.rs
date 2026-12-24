@@ -828,10 +828,6 @@ impl Native {
             state.stats.allocation_retry_skips += 1;
             return Ok(());
         }
-        // Expire cache-only validation imports even while screen-off; no
-        // frame submission or client-buffer release is required.
-        state.stats.validation_import_evictions +=
-            self.renderer.expire_validation_imports(std::time::Instant::now())?;
         state.check_display_timeout();
         {
             let mut changed = false;
@@ -910,13 +906,27 @@ impl Native {
             self.display_cleanup.observe_retired(&mut state.retired_buffers);
         } else if self.screen_off {
             self.screen_off = false;
+            self.display_cleanup.resumed();
             state.visibility.output_active(true);
             self.surface.reset_buffer_ages();
             self.last_desktop_valid = false;
             self.last_desktop.clear();
             state.shm_dirty = true;
         }
-        // A wake/resume may arrive before a failed off-screen cleanup retry.
+        // Expire cache-only validation imports even while screen-off, after
+        // physical output transitions. An EGL context failure leaves the
+        // validation lease intact; share the retirement retry deadline so an
+        // overdue lease cannot bypass the cleanup backoff on every wake.
+        let now = std::time::Instant::now();
+        if !self.display_cleanup.waiting(now) {
+            match self.renderer.expire_validation_imports(now) {
+                Ok(retired) => state.stats.validation_import_evictions += retired,
+                Err(err) => {
+                    self.defer_display_cleanup(state);
+                    return Err(err.into());
+                }
+            }
+        }
         // Only touch GL after the active, flip and backoff guards above.
         self.drain_display_cleanup(state)?;
         if state.locked||self.screen_off||self.font.is_none(){
@@ -1810,6 +1820,7 @@ pub fn init(
                         n.last_desktop.clear();
                         n.surface.reset_buffers();
                         n.active = true;
+                        n.display_cleanup.resumed();
                         data.state.visibility.output_active(true);
                         n.screen_off = false;
                         if let Err(e) = n.draw(data) {
@@ -1910,8 +1921,10 @@ impl Native{
         if !self.screen_off&&!state.idle_inhibited()&&state.input_config.idle_screen_off_seconds!=0{
             plan.required(state.last_activity+Duration::from_secs(state.input_config.idle_screen_off_seconds));
         }
-        plan.import_deadline(self.renderer.validation_deadline());
-        if !self.display_cleanup.pending(){if let Some(at)=self.hidden_imports.deadline(){plan.required(at);}}
+        if !self.display_cleanup.pending(){
+            plan.import_deadline(self.renderer.validation_deadline());
+            if let Some(at)=self.hidden_imports.deadline(){plan.required(at);}
+        }
         if self.screen_off{return plan.next;}
         if state.input_config.cursor_hide_seconds!=0{
             if let Some(at)=state.cursor_activity{plan.boundary(at+Duration::from_secs(state.input_config.cursor_hide_seconds));}
@@ -1966,12 +1979,15 @@ fn offscreen_validation_deadline_is_one_shot() {
     let mut failed = WakePlan::new(expiry);
     failed.import_deadline(Some(expiry));
     assert_eq!(failed.next, expiry + Duration::from_millis(100));
-    // Hidden-import cleanup can fail before any allocator recovery. Its
-    // explicit non-allocator failure must establish a bounded retry itself.
-    let mut recovery = AllocationRecovery::default();
-    recovery.failure(expiry, false);
-    assert_eq!(recovery.retry_after, Some(expiry + Duration::from_millis(100)));
-    assert!(!recovery.take_fallback());
+    // Hidden-import cleanup can fail before any allocator recovery. A
+    // cleanup-only deadline must back off independently of scanout.
+    let recovery = AllocationRecovery::default();
+    let mut cleanup = DisplayCleanup::default();
+    cleanup.failed(expiry);
+    assert_eq!(cleanup.deadline(), Some(expiry + Duration::from_millis(100)));
+    assert!(!recovery.active());
+    cleanup.drain(|| Ok::<_, ()>(())).unwrap();
+    assert_eq!(cleanup.deadline(), None);
 }
 
 fn maintain_native(data:&mut CalloopData,housekeeping:&mut std::time::Instant){

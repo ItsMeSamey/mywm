@@ -13,8 +13,16 @@ impl DisplayCleanup {
     pub(super) fn failed(&mut self, now: Instant) {
         self.request();
         self.failures = self.failures.saturating_add(1);
-        let delay = (100u64 << self.failures.saturating_sub(1).min(4)).min(1000);
+        // Persistent context loss should not consume a permanent 100ms/1s
+        // timer. After the short recovery window, use the existing 30s
+        // housekeeping cadence, unless an actual display resume intervenes.
+        let delay = if self.failures >= 8 { 30_000 } else {
+            (100u64 << self.failures.saturating_sub(1).min(4)).min(1000)
+        };
         self.retry_after = Some(now + Duration::from_millis(delay));
+    }
+    pub(super) fn resumed(&mut self) {
+        if self.pending { self.retry_after = None; self.failures = 0; }
     }
     pub(super) fn observe_retired(&mut self, retired:&mut bool) {
         if std::mem::take(retired) { self.request(); }
@@ -52,12 +60,19 @@ mod tests {
         assert_eq!(cleanup.deadline(), Some(now + Duration::from_millis(100)));
         cleanup.request(); // another retirement coalesces; no postponed retry
         assert_eq!(cleanup.deadline(), Some(now + Duration::from_millis(100)));
-        for i in 0..20 {
+        for i in 0..6 {
             let at = now + Duration::from_secs(i + 1);
             cleanup.failed(at);
             assert!(cleanup.waiting(at));
             assert!(!cleanup.waiting(at + Duration::from_secs(1)));
         }
+        let parked = now + Duration::from_secs(7);
+        cleanup.failed(parked);
+        assert!(cleanup.waiting(parked + Duration::from_secs(29)));
+        assert_eq!(cleanup.deadline(), Some(parked + Duration::from_secs(30)));
+        cleanup.resumed(); // actual device/display wake
+        assert!(cleanup.pending());
+        assert!(!cleanup.waiting(parked));
         assert!(cleanup.drain(|| Ok::<_, ()>(())).unwrap());
         assert!(!cleanup.pending());
         assert_eq!(cleanup.deadline(), None);
