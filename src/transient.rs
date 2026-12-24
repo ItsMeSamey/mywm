@@ -283,10 +283,15 @@ impl MyWm {
             }
         }
         clear_tile_state(t, self.output_bounds().map(|r| r.size), natural);
+        let mut focused_popup = false;
         if let Some(ws) = self.window_workspace(&parent) {
             // A child belongs on the same workspace as its parent.
             let minimized = self.minimized.iter().any(|(v, _, _)| v == &parent);
             for (_, member) in &branch {
+                if self.space.element_location(member).is_some()
+                    && (minimized || ws != self.active_workspace) {
+                    focused_popup |= self.dismiss_window_popup_grab(member);
+                }
                 if self.window_workspace(member) != Some(ws)
                     || (minimized && self.space.element_location(member).is_some())
                 {
@@ -314,7 +319,7 @@ impl MyWm {
             // this workspace or beneath a minimized parent. Never leave
             // the keyboard on a window no longer in the active space.
             let keyboard = self.seat.get_keyboard().unwrap();
-            if keyboard.current_focus().as_ref().is_some_and(|focus| {
+            if focused_popup || keyboard.current_focus().as_ref().is_some_and(|focus| {
                 branch.iter().any(|(_, member)| {
                     member.toplevel().is_some_and(|t| t.wl_surface() == focus)
                         && self.space.element_location(member).is_none()
@@ -411,6 +416,7 @@ impl MyWm {
         } else {
             None
         };
+        let focused_popup = self.dismiss_window_popup_grab(w);
         self.cancel_window_grabs(w);
         self.detach(w);
         self.space.unmap_elem(w);
@@ -445,7 +451,7 @@ impl MyWm {
         self.retile();
         if !self.locked {
             let keyboard = self.seat.get_keyboard().unwrap();
-            if keyboard.current_focus().as_ref() == Some(t.wl_surface()) {
+            if focused_popup || keyboard.current_focus().as_ref() == Some(t.wl_surface()) {
                 let next = parent
                     .filter(|p| self.space.element_location(p).is_some())
                     .or_else(|| self.space.elements().next_back().cloned());

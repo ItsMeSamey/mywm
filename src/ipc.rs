@@ -493,12 +493,16 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
 }
 impl MyWm {
     pub(crate) fn ipc_move_workspace(&mut self, w: &Window, ws: usize) {
+        let mut focused_popup = false;
         for member in self.workspace_members(w) {
             if let Some(entry) = self.minimized.iter_mut().find(|(v, _, _)| v == &member) {
                 entry.1 = ws;
                 continue;
             }
             let mut loc = self.space.element_location(&member);
+            if loc.is_some() && ws != self.active_workspace {
+                focused_popup |= self.dismiss_window_popup_grab(&member);
+            }
             self.space.unmap_elem(&member);
             for list in &mut self.workspaces {
                 if let Some(i) = list.iter().position(|(v, _)| v == &member) {
@@ -514,6 +518,15 @@ impl MyWm {
             }
         }
         self.retile();
+        if focused_popup && !self.locked {
+            let next = self.space.elements().next_back().cloned();
+            let serial = SERIAL_COUNTER.next_serial();
+            if let Some(next) = next {
+                self.focus_client(&next, serial, true);
+            } else {
+                self.seat.get_keyboard().unwrap().set_focus(self, None, serial);
+            }
+        }
         self.refresh_hover_focus();
     }
 }

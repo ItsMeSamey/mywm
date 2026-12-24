@@ -85,7 +85,87 @@ try:
     before=command(a,"status")[3];ipc("input_sequence",events=[{"action":"key","code":30,"pressed":True},{"action":"key","code":30,"pressed":False}]);assert command(a,"status")[3]==before+1
     before=command(b,"status")[2];click(bid,True);release();accepted=command(b,"status");assert accepted[0]==0 and accepted[2]==before+1,accepted
     print("ROOT_KEY_AND_OTHER_CLIENT_FIRST_CLICK",flush=True)
-    ipc("focus",id=aid);click(aid,True);wait(lambda:command(a,"status")[0]==0);assert command(a,"popup 3 0")[0]==3;release()
+    def grab(pair):
+        command(pair,"clear")
+        ipc("focus",id=pair[2]);click(pair[2],True)
+        wait(lambda:command(pair,"status")[0]==0)
+        assert command(pair,"popup 1 0")[0]==1
+        release()
+        return command(pair,"status")
+    def hidden_and_peer(owner,peer,before):
+        # No popup/xdg_surface/wl_surface destroy, mouse motion or key
+        # precedes these observations. The compositor must send popup_done
+        # and remove the hidden owner's keyboard and pointer focus itself.
+        hidden=command(owner,"status")
+        assert hidden[0]==hidden[1]==-1 and hidden[5]==before[5]+1,hidden
+        assert command(peer,"status")[0]==0
+        peer_keys=command(peer,"status")[3]
+        ipc("input_sequence",events=[{"action":"key","code":30,"pressed":True},{"action":"key","code":30,"pressed":False}])
+        assert command(peer,"status")[3]==peer_keys+1
+        assert command(owner,"status")[3]==hidden[3],hidden
+
+    # Destination peer is independent: a compositor workspace transition
+    # must not leave the old popup consuming keyboard focus.
+    c=client();cid=c[2];ipc("move_workspace",id=cid,workspace=1)
+    before=grab(a)
+    # Unrelated window leaves/rejoins the current workspace while the
+    # popup owner remains visible. Its grab must not be dismissed.
+    ipc("move_workspace",id=bid,workspace=1)
+    ipc("move_workspace",id=bid,workspace=0)
+    visible=command(a,"status");assert visible[0]==1 and visible[5]==before[5],visible
+    ipc("workspace",workspace=1);hidden_and_peer(a,c,before)
+    ipc("workspace",workspace=0);command(a,"clear")
+    print("WORKSPACE_DISMISSES_ONLY_HIDDEN_POPUP",flush=True)
+
+    before=grab(a);ipc("minimize",id=aid);hidden_and_peer(a,b,before)
+    command(a,"clear");ipc("focus",id=aid);wait(lambda:windows()[aid]["rect"])
+    print("MINIMIZE_DISMISSES_HIDDEN_POPUP",flush=True)
+
+    before=grab(a);ipc("move_workspace",id=aid,workspace=1);hidden_and_peer(a,b,before)
+    command(a,"clear");ipc("move_workspace",id=aid,workspace=0)
+    print("IPC_MOVE_DISMISSES_HIDDEN_POPUP",flush=True)
+
+    # Use a separate client: after a client-driven null-buffer unmap the
+    # root stays alive but is no longer a mapped toplevel.
+    ipc("move_workspace",id=bid,workspace=1)
+    d=client();before=grab(d);command(d,"unmap");hidden_and_peer(d,a,before)
+    command(d,"clear")
+    assert d[2] not in windows(),windows()
+    print("NULL_UNMAP_DISMISSES_HIDDEN_POPUP",flush=True)
+
+    ipc("move_workspace",id=bid,workspace=0)
+    # A same-client, visible second toplevel must not authorize a new
+    # explicit grab on its first, compositor-hidden toplevel.
+    e=client();old=set(windows());command(e,"second")
+    second,=wait(lambda:set(windows())-old)
+    before=grab(e);ipc("move_workspace",id=e[2],workspace=1)
+    ipc("focus",id=second)
+    state=command(e,"status")
+    assert state[0]==4 and state[5]==before[5]+1,state
+    command(e,"clear")
+    rejected=command(e,"popup 1 0")
+    assert rejected[0]==4 and rejected[5]==state[5]+1,rejected
+    command(e,"clear")
+    print("HIDDEN_ROOT_CANNOT_REGRAB_FROM_VISIBLE_SAME_CLIENT",flush=True)
+
+    # A late parent relation can hide a mapped branch as well. Keep the
+    # parent on another workspace, and a separate visible recipient.
+    ipc("move_workspace",id=second,workspace=2)
+    ipc("move_workspace",id=bid,workspace=1)
+    ipc("move_workspace",id=e[2],workspace=0)
+    before=grab(e);command(e,"parent");hidden_and_peer(e,a,before)
+    assert windows()[e[2]]["workspace"]==2,windows()
+    command(e,"clear")
+    print("LATE_TRANSIENT_PARENT_DISMISSES_HIDDEN_POPUP",flush=True)
+
+    # Role teardown is distinct from a null buffer or wl_surface destroy.
+    f=client();before=grab(f);command(f,"destroyroot");hidden_and_peer(f,a,before)
+    assert f[2] not in windows(),windows()
+    command(f,"clear")
+    print("TOPLEVEL_ROLE_ONLY_DESTROY_RESTORES_PEER",flush=True)
+
+    ipc("move_workspace",id=bid,workspace=0)
+    grab(a)
     # Internal lock is only inside this isolated compositor's own session.
     # Popup grab must not keep focus on the previous client while locked.
     ipc("lock");locked=command(a,"status");assert locked[0]==-1 and locked[1]==-1,locked

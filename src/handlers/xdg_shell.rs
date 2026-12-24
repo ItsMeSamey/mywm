@@ -66,7 +66,7 @@ impl XdgShellHandler for MyWm {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        self.dismiss_tracked_popup_grab(Some(surface.wl_surface()));
+        let focused_popup = self.dismiss_tracked_popup_grab(Some(surface.wl_surface())).is_some();
         let closed = self
             .window_order
             .iter()
@@ -93,7 +93,7 @@ impl XdgShellHandler for MyWm {
             self.drag = None;
         }
         let keyboard = self.seat.get_keyboard().unwrap();
-        let focused = keyboard.current_focus().as_ref() == Some(surface.wl_surface());
+        let focused = focused_popup || keyboard.current_focus().as_ref() == Some(surface.wl_surface());
         self.minimized.retain(|(v, _, _)| v != &w);
         self.restore_rects.retain(|(v, _)| v != &w);
         self.detach(&w);
@@ -202,7 +202,10 @@ impl XdgShellHandler for MyWm {
         }
         let keyboard = self.seat.get_keyboard().unwrap();
         let members = self.workspace_members(&w);
-        let focused = keyboard.current_focus().is_some_and(|f| {
+        // A popup keyboard grab ignores other focus requests until ended.
+        // Retire only grabs whose owning window is about to become hidden.
+        let focused_popup = members.iter().any(|member| self.dismiss_window_popup_grab(member));
+        let focused = focused_popup || keyboard.current_focus().is_some_and(|f| {
             members
                 .iter()
                 .any(|m| m.toplevel().is_some_and(|t| t.wl_surface() == &f))
@@ -376,6 +379,20 @@ impl XdgShellHandler for MyWm {
         let Ok(root) = find_popup_root_surface(&popup) else {
             return;
         };
+        // A protocol-mapped surface can still be hidden on another
+        // compositor workspace. Another focused toplevel of that same
+        // client must not grant keyboard ownership to the hidden root.
+        if !self.popup_root_is_mapped(&root) {
+            // new_popup has already registered this role with the tree.
+            // Dismiss it there, not merely by sending a done event, so it
+            // cannot later be painted when the root's workspace returns.
+            if PopupManager::dismiss_popup(&root, &popup).is_err() {
+                surface.send_popup_done();
+            }
+            self.popups.cleanup();
+            self.retired_buffers = true;
+            return;
+        }
         let (Some(k), Some(p)) = (seat.get_keyboard(), seat.get_pointer()) else {
             return;
         };
@@ -509,6 +526,23 @@ impl MyWm {
             self.refresh_popup_pointer(true,serial);
         }
         self.active_popup_grab=Some(grab);
+    }
+
+    /// Resolve a keyboard grab to its mapped toplevel for compositor actions.
+    /// Ignore stale tracking if another keyboard grab replaced this one.
+    pub(crate) fn popup_keyboard_root(&self) -> Option<WlSurface> {
+        let grab = self.active_popup_grab.as_ref()?;
+        let root = grab.keyboard_grab_start_data().focus.as_ref()?;
+        let keyboard = self.seat.get_keyboard()?;
+        (grab.owns_keyboard_grab(&keyboard) && self.popup_root_is_mapped(root)).then(|| root.clone())
+    }
+
+    /// Dismiss only a popup grab owned by this window. Return whether it
+    /// held keyboard focus, before teardown clears that focus.
+    pub(crate) fn dismiss_window_popup_grab(&mut self, window: &Window) -> bool {
+        window.toplevel().is_some_and(|top| {
+            self.dismiss_tracked_popup_grab(Some(top.wl_surface())).is_some()
+        })
     }
 
     /// Root role teardown and session lock must not hand focus back to a

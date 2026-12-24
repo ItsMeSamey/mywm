@@ -957,7 +957,7 @@ impl MyWm {
             return;
         }
         self.drag = None;
-        let focus = self.seat.get_keyboard().unwrap().current_focus();
+        let focus = self.popup_keyboard_root().or_else(|| self.seat.get_keyboard().unwrap().current_focus());
         let mut windows: Vec<_> = self
             .space
             .elements()
@@ -971,7 +971,10 @@ impl MyWm {
             let item = windows.remove(i);
             windows.push(item);
         }
+        // Every outgoing mapped toplevel is hidden by this switch. End its
+        // own popup grab before setting focus in the destination workspace.
         for (window, _) in &windows {
+            self.dismiss_window_popup_grab(window);
             self.space.unmap_elem(window);
         }
         self.workspaces[self.active_workspace] = windows;

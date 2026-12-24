@@ -17,11 +17,11 @@ static struct wl_seat *seat;
 static struct wl_keyboard *keyboard;
 static struct wl_pointer *pointer;
 static struct xdg_wm_base *wm;
-struct window {struct wl_surface *surface;struct xdg_surface *xdg;struct xdg_toplevel *top;struct xdg_popup *popup;struct wl_buffer *buffer;int w,h,cw,ch,configured;};
-static struct window w[4];
-static int kfocus=-1,pfocus=-1,buttons,keys;
+struct window {struct wl_surface *surface;struct xdg_surface *xdg;struct xdg_toplevel *top;struct xdg_popup *popup;struct wl_buffer *buffer;int w,h,cw,ch,configured,dismissed;};
+static struct window w[5];
+static int kfocus=-1,pfocus=-1,buttons,keys,dismissals;
 static uint32_t pressed_serial;
-static int id(struct wl_surface *s){for(int i=0;i<4;i++)if(w[i].surface==s)return i;return -1;}
+static int id(struct wl_surface *s){for(int i=0;i<5;i++)if(w[i].surface==s)return i;return -1;}
 static void ping(void *p,struct xdg_wm_base *b,uint32_t serial){xdg_wm_base_pong(b,serial);}
 static const struct xdg_wm_base_listener wm_l={.ping=ping};
 static void keymap(void*p,struct wl_keyboard*k,uint32_t format,int fd,uint32_t size){close(fd);}
@@ -59,7 +59,7 @@ static struct wl_buffer *buffer(int width,int height){
  uint32_t *p=mmap(NULL,n,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);if(p==MAP_FAILED)abort();for(size_t i=0;i<n/4;i++)p[i]=0xff244b75;
  struct wl_shm_pool *pool=wl_shm_create_pool(shm,fd,n);struct wl_buffer *b=wl_shm_pool_create_buffer(pool,0,width,height,width*4,WL_SHM_FORMAT_ARGB8888);wl_shm_pool_destroy(pool);munmap(p,n);close(fd);return b;
 }
-static void configured(void*p,struct xdg_surface*s,uint32_t serial){struct window*v=p;xdg_surface_ack_configure(s,serial);int a=v->cw?v->cw:v->w,b=v->ch?v->ch:v->h;if(a<1)a=160;if(b<1)b=120;
+static void configured(void*p,struct xdg_surface*s,uint32_t serial){struct window*v=p;xdg_surface_ack_configure(s,serial);if(v->dismissed)return;int a=v->cw?v->cw:v->w,b=v->ch?v->ch:v->h;if(a<1)a=160;if(b<1)b=120;
  if(!v->buffer||v->w!=a||v->h!=b){if(v->buffer)wl_buffer_destroy(v->buffer);v->buffer=buffer(a,b);v->w=a;v->h=b;wl_surface_attach(v->surface,v->buffer,0,0);wl_surface_damage(v->surface,0,0,a,b);}xdg_surface_set_window_geometry(s,0,0,a,b);wl_surface_commit(v->surface);v->configured++;}
 static const struct xdg_surface_listener xdg_l={.configure=configured};
 static void top_config(void*p,struct xdg_toplevel*t,int32_t a,int32_t b,struct wl_array*s){struct window*v=p;v->cw=a;v->ch=b;}
@@ -68,17 +68,21 @@ static void top_bounds(void*p,struct xdg_toplevel*t,int32_t a,int32_t b){}
 static void top_caps(void*p,struct xdg_toplevel*t,struct wl_array*a){}
 static const struct xdg_toplevel_listener top_l={.configure=top_config,.close=top_close,.configure_bounds=top_bounds,.wm_capabilities=top_caps};
 static void popup_config(void*p,struct xdg_popup*x,int32_t a,int32_t b,int32_t c,int32_t e){struct window*v=p;v->cw=c;v->ch=e;}
-static void popup_done(void*p,struct xdg_popup*x){}
+static void popup_done(void*p,struct xdg_popup*x){struct window*v=p;v->dismissed=1;dismissals++;}
 static void repositioned(void*p,struct xdg_popup*x,uint32_t token){}
 static const struct xdg_popup_listener popup_l={.configure=popup_config,.popup_done=popup_done,.repositioned=repositioned};
-static void make_root(void){struct window*v=&w[0];v->w=320;v->h=240;v->surface=wl_compositor_create_surface(compositor);v->xdg=xdg_wm_base_get_xdg_surface(wm,v->surface);xdg_surface_add_listener(v->xdg,&xdg_l,v);v->top=xdg_surface_get_toplevel(v->xdg);xdg_toplevel_add_listener(v->top,&top_l,v);xdg_toplevel_set_title(v->top,"Owned popup regression");wl_surface_commit(v->surface);sync_display();if(!v->configured)abort();}
-static void make_popup(int index,int parent){if(!pressed_serial||!w[parent].xdg||w[index].surface)abort();struct window*v=&w[index];v->w=160;v->h=120;v->surface=wl_compositor_create_surface(compositor);v->xdg=xdg_wm_base_get_xdg_surface(wm,v->surface);xdg_surface_add_listener(v->xdg,&xdg_l,v);
+static void make_root(int index){struct window*v=&w[index];if(v->surface)abort();v->w=320;v->h=240;v->surface=wl_compositor_create_surface(compositor);v->xdg=xdg_wm_base_get_xdg_surface(wm,v->surface);xdg_surface_add_listener(v->xdg,&xdg_l,v);v->top=xdg_surface_get_toplevel(v->xdg);xdg_toplevel_add_listener(v->top,&top_l,v);xdg_toplevel_set_title(v->top,"Owned popup regression");wl_surface_commit(v->surface);sync_display();if(!v->configured)abort();}
+static void make_popup(int index,int parent){int prior_dismissals=dismissals;if(!pressed_serial||!w[parent].xdg||w[index].surface)abort();struct window*v=&w[index];v->w=160;v->h=120;v->surface=wl_compositor_create_surface(compositor);v->xdg=xdg_wm_base_get_xdg_surface(wm,v->surface);xdg_surface_add_listener(v->xdg,&xdg_l,v);
  struct xdg_positioner*pos=xdg_wm_base_create_positioner(wm);xdg_positioner_set_size(pos,160,120);xdg_positioner_set_anchor_rect(pos,20,20,30,30);xdg_positioner_set_anchor(pos,XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT);xdg_positioner_set_gravity(pos,XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);xdg_positioner_set_constraint_adjustment(pos,XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X|XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y);
- v->popup=xdg_surface_get_popup(v->xdg,w[parent].xdg,pos);xdg_popup_add_listener(v->popup,&popup_l,v);xdg_positioner_destroy(pos);xdg_popup_grab(v->popup,seat,pressed_serial);wl_surface_commit(v->surface);sync_display();if(!v->configured)abort();}
-int main(void){d=wl_display_connect(NULL);if(!d)return 1;struct wl_registry*r=wl_display_get_registry(d);wl_registry_add_listener(r,&reg_l,NULL);sync_display();if(!compositor||!shm||!wm||!seat||!keyboard||!pointer)return 2;make_root();puts("READY");fflush(stdout);
+ v->popup=xdg_surface_get_popup(v->xdg,w[parent].xdg,pos);xdg_popup_add_listener(v->popup,&popup_l,v);xdg_positioner_destroy(pos);xdg_popup_grab(v->popup,seat,pressed_serial);wl_surface_commit(v->surface);sync_display();if(!v->configured&&dismissals==prior_dismissals)abort();}
+static void clear_popups(void){
+ for(int i=3;i>=1;i--){struct window*v=&w[i];if(v->popup)xdg_popup_destroy(v->popup);if(v->xdg)xdg_surface_destroy(v->xdg);if(v->surface)wl_surface_destroy(v->surface);if(v->buffer)wl_buffer_destroy(v->buffer);memset(v,0,sizeof(*v));}
+}
+static void hide_root(void){struct window*v=&w[0];wl_surface_attach(v->surface,NULL,0,0);wl_surface_commit(v->surface);if(v->buffer)wl_buffer_destroy(v->buffer);v->buffer=NULL;v->configured=0;}
+int main(void){d=wl_display_connect(NULL);if(!d)return 1;struct wl_registry*r=wl_display_get_registry(d);wl_registry_add_listener(r,&reg_l,NULL);sync_display();if(!compositor||!shm||!wm||!seat||!keyboard||!pointer)return 2;make_root(0);puts("READY");fflush(stdout);
  char line[96],cmd[32];int a,b;
  while(1){if(wl_display_dispatch_pending(d)<0||wl_display_flush(d)<0)return 4;struct pollfd p[2]={{wl_display_get_fd(d),POLLIN,0},{STDIN_FILENO,POLLIN,0}};if(poll(p,2,-1)<0)continue;if(p[0].revents&POLLIN)if(wl_display_dispatch(d)<0)return 4;
  if(p[1].revents&(POLLIN|POLLHUP)){if(!fgets(line,sizeof(line),stdin))break;a=b=-1;if(sscanf(line,"%31s %d %d",cmd,&a,&b)<1)return 5;if(!strcmp(cmd,"quit"))break;
- if(!strcmp(cmd,"popup")){if(a<1||a>3||b<0||b>=a)return 5;make_popup(a,b);}else if(!strcmp(cmd,"destroy")){if(a<1||a>3||!w[a].popup)return 6;xdg_popup_destroy(w[a].popup);w[a].popup=NULL;}else if(strcmp(cmd,"status"))return 7;
- sync_display();printf("DONE %s %d %d %d %d %u\n",cmd,kfocus,pfocus,buttons,keys,pressed_serial);fflush(stdout);}}
+ if(!strcmp(cmd,"popup")){if(a<1||a>3||b<0||b>=a)return 5;make_popup(a,b);}else if(!strcmp(cmd,"destroy")){if(a<1||a>3||!w[a].popup)return 6;xdg_popup_destroy(w[a].popup);w[a].popup=NULL;}else if(!strcmp(cmd,"clear"))clear_popups();else if(!strcmp(cmd,"unmap"))hide_root();else if(!strcmp(cmd,"second"))make_root(4);else if(!strcmp(cmd,"parent")){if(!w[0].top||!w[4].top)return 8;xdg_toplevel_set_parent(w[0].top,w[4].top);}else if(!strcmp(cmd,"destroyroot")){xdg_toplevel_destroy(w[0].top);w[0].top=NULL;}else if(strcmp(cmd,"status"))return 7;
+ sync_display();printf("DONE %s %d %d %d %d %u %d\n",cmd,kfocus,pfocus,buttons,keys,pressed_serial,dismissals);fflush(stdout);}}
  wl_display_disconnect(d);return 0;}

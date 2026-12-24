@@ -1733,7 +1733,7 @@ impl MyWm {
         }
     }
     fn focused_window(&self) -> Option<smithay::desktop::Window> {
-        let focus = self.seat.get_keyboard()?.current_focus()?;
+        let focus = self.popup_keyboard_root().or_else(|| self.seat.get_keyboard()?.current_focus())?;
         self.space
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &focus))
