@@ -15,6 +15,7 @@ mod handlers;
 mod media;
 mod panel;
 mod portal;
+mod protocol_feedback;
 mod wireless;
 
 mod control_queue;

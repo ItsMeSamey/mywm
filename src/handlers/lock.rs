@@ -327,7 +327,7 @@ impl MyWm {
             );
         }
 
-        if !self.locked && self.input_config.idle_lock_seconds != 0
+        if !self.locked && !self.idle_inhibited() && self.input_config.idle_lock_seconds != 0
             && self.last_activity.elapsed()
                 >= std::time::Duration::from_secs(self.input_config.idle_lock_seconds)
         {
@@ -337,7 +337,7 @@ impl MyWm {
         }
     }
     pub fn screen_off_due(&self) -> bool {
-        self.input_config.idle_screen_off_seconds != 0
+        !self.idle_inhibited() && self.input_config.idle_screen_off_seconds != 0
             && self.last_activity.elapsed()
                 >= std::time::Duration::from_secs(self.input_config.idle_screen_off_seconds)
     }

@@ -35,6 +35,8 @@ pub enum ClipboardInput {
 }
 pub struct MyWm {
     pub(crate) visibility: crate::visibility::Visibility,
+    pub(crate) idle_inhibition: crate::protocol_feedback::IdleInhibition,
+    pub(crate) presentation_feedback: crate::protocol_feedback::PresentationPending,
     pub(crate) foreground_qos: Option<crate::foreground_qos::Qos>,
     pub stats: crate::diagnostics::Stats,
     pub share: crate::cast::Share,
@@ -241,6 +243,7 @@ impl MyWm {
 
         smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<Self>(&dh);
         smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh);
+        smithay::wayland::idle_inhibit::IdleInhibitManagerState::new::<Self>(&dh);
         let lock_manager =
             smithay::wayland::session_lock::SessionLockManagerState::new::<Self, _>(&dh, |_| true);
 
@@ -776,6 +779,8 @@ impl MyWm {
         share.portal.set_wakeup(loop_signal.clone());
         Self {
             visibility: Default::default(),
+            idle_inhibition: Default::default(),
+            presentation_feedback: Default::default(),
             foreground_qos: crate::foreground_qos::Qos::new(),
             stats: Default::default(),
             forwarded_keys: Default::default(),

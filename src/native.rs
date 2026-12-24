@@ -748,6 +748,7 @@ struct Native {
     composite_clients: bool,
     direct: bool,
     frames: FrameSubmission,
+    presentation_receipt: crate::protocol_feedback::PresentationReceipt,
     screen_off: bool,
     display_cleanup: DisplayCleanup,
     active: bool,
@@ -756,6 +757,10 @@ struct Native {
 impl Native {
     fn draw(&mut self, data: &mut CalloopData) -> Result<(), Box<dyn std::error::Error>> {
         let result = self.draw_inner(data);
+        // If there is no actually queued frame, pending callbacks cannot
+        // claim a presentation. Discard rather than fabricate a timestamp
+        // from a no-damage, off-screen, failed or cached-render path.
+        if !self.frames.pending(){data.state.presentation_feedback.discard();}
         data.state.stats.validation_pending_imports = self.renderer.validation_pending_count();
         let scanout = self.surface.diagnostic_slots();
         let (dmabuf,fbo)=self.renderer.diagnostic_cache_counts();
@@ -809,6 +814,8 @@ impl Native {
             if let Some(age) = self.frames.stall_once(now) {
                 state.stats.flip_stalls += 1;
                 eprintln!("DRM receipt still pending after {} ms; retaining scanout storage", age.as_millis());
+                self.presentation_receipt.discard();
+                state.presentation_feedback.discard();
             }
             // A clock or framebuffer query cannot prove the outstanding
             // receipt completed. Retain ownership and keep dispatching input.
@@ -1455,7 +1462,9 @@ impl Native {
             }
         } else {
             let receipt = self.frames.receipt(state.locked);
+            let feedback=state.presentation_feedback.collect(&result.states);
             self.surface.queue_frame(receipt)?;
+            self.presentation_receipt.queued(receipt.serial,feedback);
             self.hidden_imports.queued(state);
             self.frames.queued(receipt);
             self.allocation_recovery.queued();
@@ -1485,6 +1494,8 @@ pub fn init(
     let (session, session_notifier) = crate::logind::Session::new(&card.path)?;
     let fd = session.card()?;
     let fd = DrmDeviceFd::new(DeviceFd::from(fd));
+    let monotonic_timestamp=smithay::reexports::drm::Device::get_driver_capability(
+        &fd,smithay::reexports::drm::DriverCapability::MonotonicTimestamp).unwrap_or(0)==1;
     let (mut drm, notifier) = DrmDevice::new(fd.clone(), false)?;
     let resources = drm.resource_handles()?;
     let connector = resources
@@ -1582,6 +1593,11 @@ pub fn init(
         output.add_mode(Mode::from(*m));
     }
     data.state.space.map_output(&output, (0, 0));
+    if monotonic_timestamp {
+        smithay::wayland::presentation::PresentationState::new::<MyWm>(
+            &data.display_handle,libc::CLOCK_MONOTONIC as u32);
+        data.state.presentation_feedback.enabled=true;
+    }
     let feedback = smithay::wayland::dmabuf::DmabufFeedbackBuilder::new(
         drm.device_id(),
         renderer.dmabuf_formats().iter().copied(),
@@ -1632,6 +1648,7 @@ pub fn init(
         composite_clients: profile == "nvidia",
         direct: false,
         frames: FrameSubmission::default(),
+        presentation_receipt: Default::default(),
         screen_off: false,
         display_cleanup: DisplayCleanup::default(),
         active: true,
@@ -1640,7 +1657,7 @@ pub fn init(
     let n = native.clone();
     event_loop
         .handle()
-        .insert_source(notifier, move |event, _, data| match event {
+        .insert_source(notifier, move |event, metadata, data| match event {
             DrmEvent::VBlank(crtc) => {
                 let mut n = n.borrow_mut();
                 if crtc != n.surface.crtc() { return; }
@@ -1651,6 +1668,8 @@ pub fn init(
                     // lock until the actual matching flip completes.
                     let was_stalled = n.frames.stall_reported;
                     if !n.active || !n.frames.completed(receipt) { return; }
+                    let output=n.output.clone();
+                    n.presentation_receipt.presented(receipt.serial,&output,metadata.as_ref().copied());
                     n.hidden_imports.presented();
                     data.state.stats.pending_flip_ms = 0;
                     if was_stalled {
@@ -1690,6 +1709,7 @@ pub fn init(
                     }
                 } else {
                     if n.frames.cancel() { n.allocation_recovery.defer(std::time::Instant::now()); }
+                    n.presentation_receipt.discard();
                     data.state.stats.pending_flip_ms = 0;
                     if let Err(e) = completion { eprintln!("DRM frame completion: {e}"); }
                 }
@@ -1759,6 +1779,8 @@ pub fn init(
                     n.active = false;
                     data.state.visibility.output_active(false);
                     n.frames.cancel();
+                    n.presentation_receipt.reset();
+                    data.state.presentation_feedback.discard();
                     data.state.stats.pending_flip_ms = 0;
                     n.allocation_recovery.defer(std::time::Instant::now());
                     input.suspend();
@@ -1868,10 +1890,10 @@ impl Native{
         // Wall-clock alarms retain the old half-second recheck only while
         // actually scheduled, including clock jumps and failed persistence.
         if !state.timers.is_empty(){plan.after(Duration::from_millis(500));}
-        if !state.locked&&state.input_config.idle_lock_seconds!=0{
+        if !state.locked&&!state.idle_inhibited()&&state.input_config.idle_lock_seconds!=0{
             plan.required(state.last_activity+Duration::from_secs(state.input_config.idle_lock_seconds));
         }
-        if !self.screen_off&&state.input_config.idle_screen_off_seconds!=0{
+        if !self.screen_off&&!state.idle_inhibited()&&state.input_config.idle_screen_off_seconds!=0{
             plan.required(state.last_activity+Duration::from_secs(state.input_config.idle_screen_off_seconds));
         }
         plan.import_deadline(self.renderer.validation_deadline());

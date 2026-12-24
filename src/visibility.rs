@@ -117,6 +117,8 @@ impl MyWm {
     /// release: Wayland owns the last committed attachment until replaced.
     pub(crate) fn sync_visibility(&mut self) -> bool {
         let blocked = self.locked || !self.visibility.output_active;
+        let idle_visibility_changed=self.visibility.dirty||self.visibility.blocked!=blocked;
+        self.sync_idle_inhibition(idle_visibility_changed);
         let captured = self.share.window();
         let captured_workspace = self.share.captured_workspace();
         let visibility = &mut self.visibility;

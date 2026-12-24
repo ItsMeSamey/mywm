@@ -29,6 +29,7 @@ impl CompositorHandler for MyWm {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.stats.destroyed += 1;
+        self.forget_protocol_surface(surface);
         self.lock_surface_retired(surface);
         if self.dnd.as_ref().and_then(|d| d.surface.as_ref()) == Some(surface) {
             self.dnd = None;
@@ -49,6 +50,8 @@ impl CompositorHandler for MyWm {
 
     fn commit(&mut self, surface: &WlSurface) {
         self.stats.commits += 1;
+        self.presentation_feedback.committed(surface);
+        self.idle_inhibition_changed();
         self.update_surface_scale(surface);
         // Smithay already traverses the committed subtree. Capture DMA
         // identities there; no extra tree walk for ordinary visible frames.
