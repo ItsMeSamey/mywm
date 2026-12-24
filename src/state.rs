@@ -919,6 +919,15 @@ impl MyWm {
         let socket_name = listening_socket.socket_name().to_os_string();
 
         let loop_handle = event_loop.handle();
+        // A disconnected client can leave GPU fences permanently unsignalled.
+        // ClientData runs without mutable compositor state; transfer only its
+        // still-pending registration tokens to the event loop for removal.
+        let (fence_cancel_tx, fence_cancel_rx) = smithay::reexports::calloop::channel::channel::<Vec<(u64, FenceToken)>>();
+        loop_handle.insert_source(fence_cancel_rx, |event, _, data| {
+            if let smithay::reexports::calloop::channel::Event::Msg(tokens) = event {
+                for (_, token) in tokens { data.state.loop_handle.remove(token); }
+            }
+        }).expect("Failed to init fence cancellation source");
 
         loop_handle
             .insert_source(listening_socket, move |client_stream, _, state| {
@@ -927,7 +936,7 @@ impl MyWm {
                 // You may also associate some data with the client when inserting the client.
                 state
                     .display_handle
-                    .insert_client(client_stream, Arc::new(ClientState::default()))
+                    .insert_client(client_stream, Arc::new(ClientState::new(fence_cancel_tx.clone())))
                     .unwrap();
             })
             .expect("Failed to init the wayland event source.");
@@ -1015,14 +1024,107 @@ impl MyWm {
     }
 }
 
-#[derive(Default)]
-pub struct ClientState {
-    pub compositor_state: CompositorClientState,
+type FenceToken = smithay::reexports::calloop::RegistrationToken;
+
+struct PendingFences<T> {
+    connected: bool,
+    next_slot: u64,
+    tokens: Vec<(u64, T)>,
+}
+impl<T> Default for PendingFences<T> {
+    fn default() -> Self { Self { connected: true, next_slot: 0, tokens: Vec::new() } }
+}
+impl<T> PendingFences<T> {
+    fn reserve(&mut self) -> Option<u64> {
+        if !self.connected { return None; }
+        let slot = self.next_slot;
+        self.next_slot = self.next_slot.checked_add(1)?;
+        Some(slot)
+    }
+    fn track(&mut self, slot: u64, token: T) -> bool {
+        if !self.connected { return false; }
+        self.tokens.push((slot, token));
+        true
+    }
+    fn finish(&mut self, slot: u64) -> bool {
+        if let Some(i) = self.tokens.iter().position(|(id, _)| *id == slot) {
+            self.tokens.swap_remove(i);
+            true
+        } else { false }
+    }
+    fn disconnect(&mut self) -> Vec<(u64, T)> {
+        self.connected = false;
+        std::mem::take(&mut self.tokens)
+    }
 }
 
+pub struct ClientState {
+    pub compositor_state: CompositorClientState,
+    fences: std::sync::Mutex<PendingFences<FenceToken>>,
+    fence_cancel: smithay::reexports::calloop::channel::Sender<Vec<(u64, FenceToken)>>,
+}
+impl ClientState {
+    fn new(fence_cancel: smithay::reexports::calloop::channel::Sender<Vec<(u64, FenceToken)>>) -> Self {
+        Self { compositor_state: Default::default(), fences: Default::default(), fence_cancel }
+    }
+    pub(crate) fn reserve_fence(&self) -> Option<u64> {
+        self.fences.lock().unwrap().reserve()
+    }
+    pub(crate) fn track_fence(&self, slot: u64, token: FenceToken) -> bool {
+        self.fences.lock().unwrap().track(slot, token)
+    }
+    pub(crate) fn finish_fence(&self, slot: u64) -> bool {
+        self.fences.lock().unwrap().finish(slot)
+    }
+}
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
-    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {
+        let tokens = self.fences.lock().unwrap().disconnect();
+        if !tokens.is_empty() { let _ = self.fence_cancel.send(tokens); }
+    }
+}
+
+#[test]
+fn pending_fence_disconnect_retires_only_this_clients_unsignalled_sources() {
+    let mut a = PendingFences::default();
+    let mut b = PendingFences::default();
+    let first = a.reserve().unwrap();
+    let second = a.reserve().unwrap();
+    let other = b.reserve().unwrap();
+    assert!(a.track(first, 1)); assert!(a.track(second, 2)); assert!(b.track(other, 3));
+    assert!(a.finish(first)); assert!(!a.finish(first));
+    let racing = a.reserve().unwrap();
+    assert_eq!(a.disconnect(), vec![(second, 2)]);
+    assert!(!a.finish(second)); assert!(!a.track(racing, 4)); assert!(a.reserve().is_none());
+    assert!(a.disconnect().is_empty());
+    assert!(b.finish(other)); assert!(b.disconnect().is_empty());
+}
+
+#[test]
+fn pending_fence_tokens_close_unsignalled_source_and_preserve_other_client() {
+    use smithay::reexports::calloop::{EventLoop, generic::Generic, Interest, Mode, PostAction};
+    use std::{io::Write, os::unix::net::UnixStream, time::Duration};
+    let mut loop_: EventLoop<usize> = EventLoop::try_new().unwrap();
+    let handle = loop_.handle();
+    let (reader_a, mut writer_a) = UnixStream::pair().unwrap();
+    let (reader_b, mut writer_b) = UnixStream::pair().unwrap();
+    let mut a = PendingFences::default();
+    let mut b = PendingFences::default();
+    let slot_a = a.reserve().unwrap();
+    let slot_b = b.reserve().unwrap();
+    let token_a = handle.insert_source(Generic::new(reader_a, Interest::READ, Mode::OneShot),
+        |_, _, hits| { *hits += 10; Ok(PostAction::Remove) }).unwrap();
+    let token_b = handle.insert_source(Generic::new(reader_b, Interest::READ, Mode::OneShot),
+        |_, _, hits| { *hits += 1; Ok(PostAction::Remove) }).unwrap();
+    assert!(a.track(slot_a, token_a)); assert!(b.track(slot_b, token_b));
+    for (_, token) in a.disconnect() { handle.remove(token); }
+    assert_eq!(writer_a.write_all(b"a").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    writer_b.write_all(b"b").unwrap();
+    let mut hits = 0;
+    loop_.dispatch(Duration::ZERO, &mut hits).unwrap();
+    assert_eq!(hits, 1);
+    assert!(b.finish(slot_b)); assert!(b.disconnect().is_empty());
 }
 
 impl MyWm {

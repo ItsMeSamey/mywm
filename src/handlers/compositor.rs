@@ -253,19 +253,12 @@ fn wait_for_buffer(
     use smithay::{
         reexports::{calloop::Interest, wayland_server::Resource},
         wayland::{
-            compositor::{add_blocker, with_states, BufferAssignment, SurfaceAttributes},
+            compositor::{with_states, BufferAssignment, SurfaceAttributes},
             dmabuf::get_dmabuf,
         },
     };
     let Some(client) = surface.client() else {
         return;
-    };
-    let ready = move |data: &mut crate::CalloopData| {
-        if let Some(c) = client.get_data::<ClientState>() {
-            c.compositor_state
-                .blocker_cleared(&mut data.state, &data.display_handle);
-        }
-        Ok(())
     };
     let Some(dmabuf) = with_states(surface, |attrs| {
         let mut buffers = attrs.cached_state.get::<SurfaceAttributes>();
@@ -287,13 +280,7 @@ fn wait_for_buffer(
         });
         if let Some(point) = point {
             if let Ok((blocker, source)) = point.generate_blocker() {
-                if state
-                    .loop_handle
-                    .insert_source(source, move |_, _, data| ready(data))
-                    .is_ok()
-                {
-                    add_blocker(surface, blocker);
-                } else {
+                if !register_fence(state, surface, client, blocker, source) {
                     eprintln!("failed to register explicit GPU fence");
                 }
                 return;
@@ -302,12 +289,43 @@ fn wait_for_buffer(
     }
     // Legacy clients signal readiness through the DMA-BUF reservation fence.
     if let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ) {
-        if state
-            .loop_handle
-            .insert_source(source, move |_, _, data| ready(data))
-            .is_ok()
-        {
-            add_blocker(surface, blocker);
+        register_fence(state, surface, client, blocker, source);
+    }
+}
+
+
+// Preserve exact per-client fence ownership. The closure and the loop source
+// can hold GPU and ClientState resources until readiness; disconnect must
+// dispose of sources even if the GPU never signals. Never cancel just because
+// a wl_surface dies: a pending synchronized transaction may own live siblings.
+fn register_fence<S>(
+    state: &mut MyWm,
+    surface: &WlSurface,
+    client: Client,
+    blocker: impl smithay::wayland::compositor::Blocker + Send + 'static,
+    source: S,
+) -> bool
+where
+    S: smithay::reexports::calloop::EventSource<Event=(), Ret=std::io::Result<()>> + 'static,
+{
+    let Some(owner) = client.get_data::<ClientState>() else { return false; };
+    let Some(slot) = owner.reserve_fence() else { return false; };
+    // Insertion and callback dispatch share the compositor event thread.
+    // The per-client slot avoids allocating an extra token cell per fence.
+    let callback_client = client.clone();
+    let Ok(registration) = state.loop_handle.insert_source(source, move |_, _, data| {
+        if let Some(owner) = callback_client.get_data::<ClientState>() {
+            if owner.finish_fence(slot) {
+                owner.compositor_state.blocker_cleared(&mut data.state, &data.display_handle);
+            }
         }
+        Ok(())
+    }) else { return false; };
+    if owner.track_fence(slot, registration) {
+        smithay::wayland::compositor::add_blocker(surface, blocker);
+        true
+    } else {
+        state.loop_handle.remove(registration);
+        false
     }
 }
