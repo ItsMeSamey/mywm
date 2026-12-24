@@ -13,6 +13,7 @@ pub enum Action {
     Float,
 }
 impl Swipe {
+    pub(crate) fn reserved_fingers(fingers:u32)->bool {matches!(fingers,3|4)}
     pub fn begin(fingers: u32) -> Self {
         Self {
             fingers,
@@ -42,6 +43,10 @@ impl Swipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_three_and_four_finger_swipes_are_reserved() {
+        for n in 0..=10 { assert_eq!(Swipe::reserved_fingers(n),n==3||n==4); }
+    }
     #[test]
     fn swipes() {
         for (f, x, y, a) in [

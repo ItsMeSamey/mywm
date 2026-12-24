@@ -652,7 +652,7 @@ impl MyWm {
             InputEvent::GestureSwipeBegin { event, .. } => {
                 self.cancel_client_gesture();
                 self.swipe = crate::gesture::Swipe::begin(event.fingers());
-                if !matches!(event.fingers(),3|4) {
+                if !crate::gesture::Swipe::reserved_fingers(event.fingers()) {
                     if let Some(pointer)=self.seat.get_pointer() {
                         if self.protocol_focus(&pointer).is_some() {
                             self.client_gesture=Some(ClientGesture::Swipe);
@@ -662,7 +662,7 @@ impl MyWm {
                 }
             }
             InputEvent::GestureSwipeUpdate { event, .. } => {
-                if matches!(self.swipe.fingers,3|4) {self.swipe.update(event.delta_x(), event.delta_y());}
+                if crate::gesture::Swipe::reserved_fingers(self.swipe.fingers) {self.swipe.update(event.delta_x(), event.delta_y());}
                 else if self.client_gesture==Some(ClientGesture::Swipe) {
                     if let Some(pointer)=self.seat.get_pointer() {if self.protocol_focus(&pointer).is_some(){pointer.gesture_swipe_update(self,&pt::GestureSwipeUpdateEvent{time:event.time_msec(),delta:(event.delta_x(),event.delta_y()).into()});}}
                 }
