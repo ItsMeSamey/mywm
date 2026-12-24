@@ -41,6 +41,7 @@ pub struct MyWm {
     pub forwarded_keys: std::collections::HashSet<u32>,
     pub type_pending: bool,
     pub workspace_selection: mywm::policy::WorkspaceSelection,
+    pub workspace_page: Option<usize>,
     pub mode_list: Option<usize>,
     pub power_action: usize,
     pub boots: Vec<(String, String)>,
@@ -287,6 +288,11 @@ impl MyWm {
                 }
             }
         });
+        let count=crate::config::load_workspace_count().unwrap_or_else(|e|{
+            eprintln!("workspace config: {e}; using default");
+            mywm::policy::DEFAULT_WORKSPACES_PER_BANK
+        });
+        mywm::policy::configure_workspace_count(count);
         let input_config = crate::config::InputConfig::load().unwrap_or_else(|e| {
             eprintln!("input config: {e}");
             Default::default()
@@ -760,6 +766,7 @@ impl MyWm {
             type_pending: false,
             share,
             workspace_selection: Default::default(),
+            workspace_page: None,
             config_writer,
             input_config: input_config.clone(),
             mode_list: None,
@@ -817,10 +824,10 @@ impl MyWm {
             display_handle: dh,
 
             space,
-            workspaces: vec![Vec::new(); mywm::policy::WORKSPACES],
+            workspaces: vec![Vec::new(); mywm::policy::workspace_count()],
             native_wakeup: None,
             swipe: Default::default(),
-            splits: vec![Default::default(); mywm::policy::WORKSPACES],
+            splits: vec![Default::default(); mywm::policy::workspace_count()],
             active_workspace: 0,
             children: vec![],
             groups: vec![],
@@ -1038,6 +1045,7 @@ impl MyWm {
         }
         self.workspace_selection.select(index);
         self.active_workspace = index;
+        self.workspace_page=None;
         self.share.set_bank(destination_bank);
         let mut incoming = std::mem::take(&mut self.workspaces[index]);
         // Retile can remap a window while updating its geometry, which may

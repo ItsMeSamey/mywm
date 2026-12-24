@@ -50,9 +50,10 @@ For native use, select **mywm** in a session manager or run `mywm --native` from
 
 - **Super+G** toggles group mode on the focused window. New ordinary windows opened under the pointer join that group; existing neighbors stay separate. A group remains active with one member. **Super+Tab** cycles group members.
 - **Super+Space**, Super-drag, resize, fullscreen, minimise and workspace moves apply to the group.
-- **Super+S** toggles the Normal and Special workspace banks. Both have workspaces **1–5** and independently remember the last selected workspace (initially 1).
-- **Super+1–5** selects a workspace within the current bank. **Super+Shift+1–5** moves the focused window/group and follows it; **Super+Ctrl+1–5** moves it without following. **Super+Shift+S** sends the focused window/group to the other bank's remembered workspace without switching there.
-- The drawer header shows the current bank and its five workspaces. Click the bank name to toggle banks, a number to select that workspace, or the clock to open timers.
+- **Super+S** toggles the Normal and Special workspace banks. Both have **10 workspaces by default** and independently remember the last selected workspace (initially 1).
+- **Super+1–9/0** selects workspaces 1–10 within the current bank (0 means 10). **Super+Shift+1–9/0** moves the focused window/group and follows it; **Super+Ctrl+1–9/0** moves it without following. **Super+Shift+S** sends the focused window/group to the other bank's remembered workspace without switching there.
+- The drawer header shows the current bank and ten workspace slots per page. Click the bank name to toggle banks, a number to select that workspace, the page arrows to browse additional slots without switching, or the clock to open timers. Swipe wraps within all slots of the current bank.
+- Optional startup configuration: create `~/.config/mywm/workspaces.conf` (or `$XDG_CONFIG_HOME/mywm/workspaces.conf`) with `workspaces_per_bank = 24` to use 24 slots in each bank. Supported range 10–256; invalid settings report an error and use 10. Changes apply on next compositor start; MyWM never rewrites this file. Slots above ten are available through the drawer pages, swipe and IPC.
 - **Super+A** opens the launcher and controls. Type to search apps.
 - **Super+Q** launches MyTerm, **Super+E** launches MyFM, **Super+V** launches MyVid, and **Super+N** launches MyTed.
 - Select the clock for timers, alarms and the stopwatch.
@@ -103,10 +104,10 @@ Run `mywm ctl '{"action":"windows"}'` with the session's WAYLAND_DISPLAY and XDG
 The private socket accepts one newline-terminated JSON request per connection and returns
 `{"ok":true,"result":...}` or `{"ok":false,"error":"..."}`.
 Window IDs are stable for the compositor lifetime. The `workspace` field remains an
-absolute zero-based number: 0–4 address Normal 1–5; 5–9 address Special 1–5.
-Alternatively use `slot` (one-based 1–5) with an optional `bank` (`normal` or `special`,
+stable absolute zero-based number: 0–4 address Normal 1–5; 5–9 address Special 1–5. New slot pairs append without reinterpreting those existing IDs: Normal 6 = 10, Special 6 = 11, …, Normal 10 = 18, Special 10 = 19.
+Prefer `slot` (one-based 1 through configured count) with an optional `bank` (`normal` or `special`,
 defaulting to the active bank). Do not combine `workspace` and `slot`/`bank`.
-Status and window listings include `bank` and `slot` alongside the absolute number.
+Status and window listings include `bank` and `slot` alongside the absolute number; status also reports `workspaces_per_bank`.
 
 The mode-0600 socket is privileged same-user desktop control, not a bank-specific
 application API. Its standalone screenshot captures the currently selected output;

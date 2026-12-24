@@ -10,6 +10,11 @@ runtime=root/'runtime'; home=root/'home'
 for p in (runtime, home, root/'config', root/'data', root/'cache', root/'state'):
     p.mkdir(mode=0o700, exist_ok=True)
 assert not pathlib.Path('/dev/dri').exists() and not pathlib.Path('/dev/nvidiactl').exists()
+configured=int(os.environ.get('MYWM_TEST_WORKSPACES_PER_BANK','10'))
+assert 10<=configured<=256
+if configured!=10:
+    config=root/'config/mywm';config.mkdir(mode=0o700,exist_ok=True)
+    (config/'workspaces.conf').write_text(f'workspaces_per_bank = {configured}\n')
 weston_prefix=os.environ.get('MYWM_TEST_WESTON_PREFIX')
 if weston_prefix:
     base=pathlib.Path(weston_prefix); backend=next((base/'lib').rglob('headless-backend.so')); modules=backend.parent
@@ -62,11 +67,12 @@ try:
     def windows():return {w['id']:w for w in ipc('windows')}
     def row(id):return windows()[id]
     def status(bank,slot):
-        expect=slot-1+(5 if bank=='special' else 0)
-        actual=ipc('status');assert (actual['bank'],actual['slot'],actual['workspace'])==(bank,slot,expect),actual
+        expect=slot-1+(5 if bank=='special' else 0) if slot<=5 else 2*(slot-1)+(bank=='special')
+        actual=ipc('status');assert actual['workspaces_per_bank']==configured,actual
+        assert (actual['bank'],actual['slot'],actual['workspace'])==(bank,slot,expect),actual
     def key(*codes):
         ipc('input_sequence', events=[dict(action='key',code=c,pressed=True) for c in codes]+[dict(action='key',code=c,pressed=False) for c in reversed(codes)])
-    def slot(n): key(125,n+1) # evdev KEY_1=2 ... KEY_5=6
+    def slot(n): key(125,n+1 if n<10 else 11) # evdev KEY_1=2 ... KEY_0=11
     def bank(): key(125,31) # KEY_S
     def move_bank(): key(125,42,31) # LEFTMETA+LEFTSHIFT+S
     def client():
@@ -82,7 +88,7 @@ try:
         c=client();before=set(windows());cmd(c,'make');new=wait(lambda:set(windows())-before);assert len(new)==1,new
         id=new.pop();wait(lambda:row(id)['rect']);return c,id
     def metadata(id,bank,slot,visible,focused=False):
-        w=row(id);expected=slot-1+(5 if bank=='special' else 0)
+        w=row(id);expected=slot-1+(5 if bank=='special' else 0) if slot<=5 else 2*(slot-1)+(bank=='special')
         assert (w['bank'],w['slot'],w['workspace'])==(bank,slot,expected),w
         assert (w['rect'] is not None)==visible,w
         if not visible or focused:assert w['focused']==focused,w
@@ -114,10 +120,37 @@ try:
     before=[cmd(client,'status')['test_keys'] for client in (a,b,c)]
     press_a();wait(lambda:cmd(c,'status')['test_keys']==before[2]+1)
     assert cmd(a,'status')['test_keys']==before[0] and cmd(b,'status')['test_keys']==before[1]
-    assert not request('workspace',workspace=10)['ok'];assert not request('workspace',workspace=0,slot=1)['ok']
+    assert not request('workspace',workspace=2*configured)['ok'];assert not request('workspace',workspace=0,slot=1)['ok']
+    key(125,42,11);status('normal',10);metadata(cid,'normal',10,True,True) # Super+Shift+0 follows
+    key(125,29,2);status('normal',10);metadata(cid,'normal',1,False) # move without follow
+    slot(1);status('normal',1);ipc('focus',id=cid);key_focus(c,True)
+    key(125,29,11);status('normal',1);metadata(cid,'normal',10,False) # Super+Ctrl+0
+    slot(10);status('normal',10);key_focus(c,True);bank();status('special',4);slot(10);status('special',10);bank();status('normal',10)
+    ipc('workspace',workspace=5);status('special',1) # legacy IPC numeric ID keeps bank
+    ipc('workspace',workspace=18);status('normal',10)
+    ipc('workspace',bank='special',slot=9);status('special',9)
+    slot(10);status('special',10)
     ipc('workspace',bank='special',slot=4);status('special',4)
     ipc('workspace',slot=2);status('special',2)
-    print('BANK_WAYLAND_PASS independent selection and previous slots, cross-bank move, actual keyboard delivery and hidden metadata',flush=True)
+    if configured>10:
+        ipc('workspace',bank='normal',slot=configured);status('normal',configured)
+        bank();status('special',2)
+        ipc('workspace',slot=configured);status('special',configured)
+        bank();status('normal',configured)
+        assert not request('workspace',slot=configured+1)['ok']
+        # Real private drawer pointer input: the pager changes only the
+        # display page until a number is clicked. Use actual output geometry.
+        ipc('workspace',bank='normal',slot=1);status('normal',1)
+        key(125,30) # Super+A opens drawer
+        output=ipc('outputs')[0]['rect'];ox,oy,ow,oh=output
+        fit=min(ow/1090,oh/790,1)
+        def header_click(x):
+            ipc('pointer',x=round(ox+ow/2+(x-200)*fit),y=round(oy+48*fit))
+            ipc('input_sequence',events=[dict(action='button',code=272,pressed=True),dict(action='button',code=272,pressed=False)])
+        header_click(337);status('normal',1) # page forward stays on current workspace
+        header_click(140);status('normal',11)
+        bank();status('special',configured)
+    print(f'BANK_WAYLAND_PASS count={configured} independent selection and previous slots, ten number keys, cross-bank move, actual keyboard delivery and hidden metadata',flush=True)
     print('BANK_CAPTURE_LIMITATION nested software compositor has no native DRM/PipeWire share; use capture policy unit tests, not this fixture as capture evidence',flush=True)
 finally:
     for p in reversed(processes):

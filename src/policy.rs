@@ -5,12 +5,29 @@ use std::time::Duration;
 
 pub const HISTORY_COUNT: usize = 10_000;
 pub const HISTORY_BYTES: usize = 100_000_000;
-pub const WORKSPACES_PER_BANK: usize = 5;
-pub const WORKSPACES: usize = 2 * WORKSPACES_PER_BANK;
+pub const DEFAULT_WORKSPACES_PER_BANK: usize = 10;
+pub const MAX_WORKSPACES_PER_BANK: usize = 256;
+const LEGACY_WORKSPACES_PER_BANK: usize = 5;
+static WORKSPACE_COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// The slot mapping and vector lengths are immutable for one compositor
+/// session. A later config change takes effect on the next start.
+pub fn configure_workspace_count(count:usize)->bool{
+    (DEFAULT_WORKSPACES_PER_BANK..=MAX_WORKSPACES_PER_BANK).contains(&count)
+        && WORKSPACE_COUNT.set(count).is_ok()
+}
+pub fn workspaces_per_bank()->usize{WORKSPACE_COUNT.get().copied().unwrap_or(DEFAULT_WORKSPACES_PER_BANK)}
+pub fn workspace_count()->usize{2*workspaces_per_bank()}
+/// XKB number-row keysyms: 1–9 select slots 1–9, 0 selects slot 10.
+pub fn workspace_digit(sym:u32)->Option<usize>{
+    match sym{0x30=>Some(9),0x31..=0x39=>Some((sym-0x31) as usize),_=>None}
+}
+
 
 /// Absolute workspace IDs stay flat for IPC, layouts, minimized windows,
-/// transients and groups. A bank is only the selection policy over those
-/// existing workspace slots, never a second copy of the windows.
+/// transients and groups. Preserve the original Normal1..5 IDs 0..4 and
+/// Special1..5 IDs 5..9. Append new slot pairs, so increasing the configured
+/// count can never reinterpret an old Special ID as a Normal window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceBank {
     Normal,
@@ -22,20 +39,32 @@ impl WorkspaceBank {
         match self { Self::Normal => 0, Self::Special => 1 }
     }
 
-    pub const fn of(index: usize) -> Option<Self> {
-        if index < WORKSPACES_PER_BANK { Some(Self::Normal) }
-        else if index < WORKSPACES { Some(Self::Special) }
-        else { None }
+    pub fn of(index: usize) -> Option<Self> {
+        Self::of_count(index,workspaces_per_bank())
+    }
+    fn of_count(index:usize,count:usize)->Option<Self>{
+        if index>=2*count{return None;}
+        if index<LEGACY_WORKSPACES_PER_BANK {Some(Self::Normal)}
+        else if index<2*LEGACY_WORKSPACES_PER_BANK {Some(Self::Special)}
+        else if index%2==0 {Some(Self::Normal)} else {Some(Self::Special)}
     }
 
-    pub const fn index(self, slot: usize) -> Option<usize> {
-        if slot < WORKSPACES_PER_BANK {
-            Some(self.ordinal() * WORKSPACES_PER_BANK + slot)
-        } else { None }
+    pub fn index(self, slot: usize) -> Option<usize> {
+        self.index_count(slot,workspaces_per_bank())
+    }
+    fn index_count(self,slot:usize,count:usize)->Option<usize>{
+        if slot>=count{return None;}
+        Some(if slot<LEGACY_WORKSPACES_PER_BANK {
+            self.ordinal()*LEGACY_WORKSPACES_PER_BANK+slot
+        } else {2*slot+self.ordinal()})
     }
 
-    pub const fn slot_of(index: usize) -> Option<usize> {
-        if index < WORKSPACES { Some(index % WORKSPACES_PER_BANK) } else { None }
+    pub fn slot_of(index: usize) -> Option<usize> {
+        Self::slot_of_count(index,workspaces_per_bank())
+    }
+    fn slot_of_count(index:usize,count:usize)->Option<usize>{
+        if index>=2*count{return None;}
+        Some(if index<2*LEGACY_WORKSPACES_PER_BANK {index%LEGACY_WORKSPACES_PER_BANK} else {index/2})
     }
 
     pub const fn other(self) -> Self {
@@ -53,7 +82,7 @@ pub struct WorkspaceSelection {
 
 impl Default for WorkspaceSelection {
     fn default() -> Self {
-        Self { selected: [0, WORKSPACES_PER_BANK], previous: [0, WORKSPACES_PER_BANK] }
+        Self { selected: [0, LEGACY_WORKSPACES_PER_BANK], previous: [0, LEGACY_WORKSPACES_PER_BANK] }
     }
 }
 
@@ -88,8 +117,9 @@ impl WorkspaceSelection {
     pub fn cycle_target(&self, active: usize, delta: i32) -> Option<usize> {
         let bank = WorkspaceBank::of(active)?;
         let slot = WorkspaceBank::slot_of(active)? as i32;
-        let offset = delta.rem_euclid(WORKSPACES_PER_BANK as i32);
-        bank.index((slot + offset).rem_euclid(WORKSPACES_PER_BANK as i32) as usize)
+        let count=workspaces_per_bank() as i32;
+        let offset = delta.rem_euclid(count);
+        bank.index((slot + offset).rem_euclid(count) as usize)
     }
 }
 
@@ -504,14 +534,14 @@ mod workspace_bank_tests {
     #[test]
     fn workspace_ids_are_bounded_and_bijective() {
         for bank in [WorkspaceBank::Normal, WorkspaceBank::Special] {
-            for slot in 0..WORKSPACES_PER_BANK {
+            for slot in 0..workspaces_per_bank() {
                 let absolute = bank.index(slot).unwrap();
                 assert_eq!(WorkspaceBank::of(absolute), Some(bank));
                 assert_eq!(WorkspaceBank::slot_of(absolute), Some(slot));
             }
-            assert_eq!(bank.index(WORKSPACES_PER_BANK), None);
+            assert_eq!(bank.index(workspaces_per_bank()), None);
         }
-        assert_eq!(WorkspaceBank::of(WORKSPACES), None);
+        assert_eq!(WorkspaceBank::of(workspace_count()), None);
         assert_eq!(WorkspaceBank::slot_of(usize::MAX), None);
     }
 
@@ -530,20 +560,50 @@ mod workspace_bank_tests {
         assert_eq!(selection.other_target(3), Some(7));
         assert_eq!(selection.previous(WorkspaceBank::Special), 5);
         let snapshot=selection;
-        assert!(!selection.select(WORKSPACES));
+        assert!(!selection.select(workspace_count()));
         assert_eq!(selection, snapshot);
+    }
+
+    #[test]
+    fn all_number_keys_including_zero_have_unique_slots(){
+        for n in 1..=9{assert_eq!(workspace_digit(0x30+n),Some((n-1) as usize));}
+        assert_eq!(workspace_digit(0x30),Some(9));
+        assert_eq!(workspace_digit(0x2f),None);assert_eq!(workspace_digit(0x3a),None);
+    }
+    #[test]
+    fn workspace_ids_append_without_reinterpreting_legacy_or_configured_slots(){
+        for count in [10,11,32,MAX_WORKSPACES_PER_BANK]{
+            for bank in [WorkspaceBank::Normal,WorkspaceBank::Special]{
+                for slot in 0..count{
+                    let id=bank.index_count(slot,count).unwrap();
+                    assert!(id<2*count);
+                    assert_eq!(WorkspaceBank::of_count(id,count),Some(bank));
+                    assert_eq!(WorkspaceBank::slot_of_count(id,count),Some(slot));
+                    assert_eq!(bank.index_count(slot,MAX_WORKSPACES_PER_BANK),Some(id));
+                }
+            }
+            assert_eq!(WorkspaceBank::of_count(2*count,count),None);
+        }
+        assert_eq!(WorkspaceBank::Normal.index(4),Some(4));
+        assert_eq!(WorkspaceBank::Special.index(0),Some(5));
+        assert_eq!(WorkspaceBank::Special.index(4),Some(9));
+        assert_eq!(WorkspaceBank::Normal.index(9),Some(18));
+        assert_eq!(WorkspaceBank::Special.index(9),Some(19));
     }
 
     #[test]
     fn relative_cycle_never_crosses_bank_and_handles_large_delta() {
         let selection=WorkspaceSelection::default();
-        assert_eq!(selection.cycle_target(0, -1), Some(4));
-        assert_eq!(selection.cycle_target(4, 1), Some(0));
-        assert_eq!(selection.cycle_target(5, -1), Some(9));
-        assert_eq!(selection.cycle_target(9, 1), Some(5));
-        assert_eq!(selection.cycle_target(6, i32::MAX), Some(8));
+        assert_eq!(selection.cycle_target(0, -1), Some(18));
+        assert_eq!(selection.cycle_target(4, 1), Some(10));
+        assert_eq!(selection.cycle_target(18, 1), Some(0));
+        assert_eq!(selection.cycle_target(5, -1), Some(19));
+        assert_eq!(selection.cycle_target(9, 1), Some(11));
+        assert_eq!(selection.cycle_target(19, 1), Some(5));
+        assert_eq!(selection.cycle_target(6, i32::MAX), Some(17));
         assert_eq!(selection.cycle_target(0, i32::MIN), Some(2));
-        assert_eq!(selection.relative_target(5, 5), None);
-        assert_eq!(selection.other_target(10), None);
+        assert_eq!(selection.relative_target(5, 5), Some(11));
+        assert_eq!(selection.relative_target(5, workspaces_per_bank()), None);
+        assert_eq!(selection.other_target(workspace_count()), None);
     }
 }

@@ -145,7 +145,7 @@ pub(crate) mod cache_tests {
     #[test]
     fn drawer_and_lock_header_cache_hits_allocate_nothing(){
         let names=vec!["Browser".to_owned(),"Player".to_owned()];
-        let key=ClockRegionKey{time:crate::panel::clock_text(),raster:1,workspace:0};
+        let key=ClockRegionKey{time:crate::panel::clock_text(),raster:1,workspace:0,page:0};
         let warm=cached_region(1,1,key,|old,new|matches!(old,CachedRegionKey::Clock(k) if k==new),|k|(CachedRegionKey::Clock(k),tiny_skia::Pixmap::new(2,2).unwrap()));
         let hit=count_allocations(||{for _ in 0..100{
             assert!(name_set_matches(&names,|visit|{visit("Player");visit("Browser");visit("Player");}));
@@ -161,6 +161,11 @@ pub(crate) mod cache_tests {
             rebuilt=true;(CachedRegionKey::Clock(k),tiny_skia::Pixmap::new(2,2).unwrap())
         }));
         assert!(rebuilt,"bank switch must invalidate the cached header");
+        rebuilt=false;
+        drop(cached_region(1,1,ClockRegionKey{page:1,..next},|old,new|matches!(old,CachedRegionKey::Clock(k) if k==new),|k|{
+            rebuilt=true;(CachedRegionKey::Clock(k),tiny_skia::Pixmap::new(2,2).unwrap())
+        }));
+        assert!(rebuilt,"workspace page must invalidate the cached header");
         REGIONS.with(|c|c.borrow_mut()[1]=None);
     }
     #[test]
@@ -864,7 +869,7 @@ pub fn overlays(
                 ));
             }
             if !state.history_expanded && state.settings_menu.is_none() && !state.submenu_open() {
-                let clock = clock_region(crate::panel::clock_text(),raster,font,state.active_workspace);
+                let clock = clock_region(crate::panel::clock_text(),raster,font,state.active_workspace,mywm::ui::workspace_header_page(state.active_workspace,state.workspace_page));
                 regions[3]=Some((clock,size.w as f64/2.-200.*fit,0.,64.,400.,fit));
                 let running=running_region(state,raster,font);
                 regions[4]=Some((running,0.,0.,64.,400.,fit));
@@ -1861,7 +1866,7 @@ struct HistoryRegionKey { meta:HistoryMeta, query:String, rows:Vec<(String,Strin
 #[derive(Clone,Copy,PartialEq,Eq)]
 struct ClipboardRegionKey {generation:u64,image_present:bool,raster:u32,height:u32}
 #[derive(Clone,Copy,PartialEq,Eq)]
-struct ClockRegionKey {time:crate::panel::TimeText,raster:u32,workspace:usize}
+struct ClockRegionKey {time:crate::panel::TimeText,raster:u32,workspace:usize,page:usize}
 struct RunningRegionKey {names:Vec<String>,raster:u32}
 enum CachedRegionKey { Generic(RegionKey), History(HistoryRegionKey), Clipboard(ClipboardRegionKey),Clock(ClockRegionKey),Running(RunningRegionKey) }
 impl CachedRegionKey { fn raster(&self)->u32 { match self { Self::Generic(k)=>k.2,Self::History(k)=>k.meta.raster,Self::Clipboard(k)=>k.raster,Self::Clock(k)=>k.raster,Self::Running(k)=>k.raster } } }
@@ -1901,9 +1906,9 @@ fn region(index:usize,key:RegionKey,draw:impl FnOnce(&RegionKey)->tiny_skia::Pix
         let pix=draw(&key);(CachedRegionKey::Generic(key),pix)
     })
 }
-fn clock_region(time:crate::panel::TimeText,raster:u32,font:&fontdue::Font,workspace:usize)->MemoryRenderBuffer{
-    let incoming=ClockRegionKey{time,raster,workspace};cached_region(1,raster,incoming,|old,key|matches!(old,CachedRegionKey::Clock(prev) if prev==key),|key|{
-        let pix=mywm::ui::workspace_header(font,raster,&key.time.display(),key.workspace);(CachedRegionKey::Clock(key),pix)
+fn clock_region(time:crate::panel::TimeText,raster:u32,font:&fontdue::Font,workspace:usize,page:usize)->MemoryRenderBuffer{
+    let incoming=ClockRegionKey{time,raster,workspace,page};cached_region(1,raster,incoming,|old,key|matches!(old,CachedRegionKey::Clock(prev) if prev==key),|key|{
+        let pix=mywm::ui::workspace_header(font,raster,&key.time.display(),key.workspace,key.page);(CachedRegionKey::Clock(key),pix)
     })
 }
 fn running_label_matches(old:&str,prefix:&str,name:&str)->bool{old.strip_prefix(prefix)==Some(name)}

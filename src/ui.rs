@@ -2012,53 +2012,91 @@ pub fn header(font: &fontdue::Font, scale: u32, items: &[String], clock: bool) -
 pub enum WorkspaceHeaderHit {
     Bank,
     Slot(usize),
+    PreviousPage,
+    NextPage,
 }
 
-// Coordinates are local to the existing 400x64 drawer clock buffer.
-// Keep the occupied width below 260 so it cannot cover running titles or
-// controls at the drawer's smallest fitted desktop width.
-pub fn workspace_header_hit(x: f64, y: f64) -> Option<WorkspaceHeaderHit> {
-    if !(34.0..64.0).contains(&y) {
-        return None;
-    }
-    if (72.0..144.0).contains(&x) {
-        return Some(WorkspaceHeaderHit::Bank);
-    }
-    (144.0..304.0).contains(&x).then(|| WorkspaceHeaderHit::Slot(((x - 144.0) / 32.0) as usize))
+const WORKSPACE_PAGE_SIZE:usize=10;
+const BANK_LEFT:f64=55.;
+const BANK_RIGHT:f64=115.;
+const SLOT_LEFT:f64=130.;
+const SLOT_WIDTH:f64=20.;
+const SLOT_RIGHT:f64=SLOT_LEFT+SLOT_WIDTH*WORKSPACE_PAGE_SIZE as f64;
+const PAGE_RIGHT:f64=SLOT_RIGHT+15.;
+
+// Keep the existing 400x64 logical header surface and its 55px side
+// margins (avoid adjacent running/control headers on the tightest fit),
+// independent of total
+// workspace count. Only the visible page of at most ten slots is rendered.
+pub fn workspace_header_page(workspace:usize,requested:Option<usize>)->usize{
+    let count=crate::policy::workspaces_per_bank();
+    requested.unwrap_or_else(||crate::policy::WorkspaceBank::slot_of(workspace).unwrap_or(0)/WORKSPACE_PAGE_SIZE).min((count-1)/WORKSPACE_PAGE_SIZE)
 }
 
-pub fn workspace_header(font: &fontdue::Font, scale: u32, clock: &str, workspace: usize) -> Pixmap {
-    use crate::policy::{WorkspaceBank, WORKSPACES_PER_BANK};
-    let mut p = Pixmap::new(400 * scale, 64 * scale).unwrap();
-    let c = Palette::new(crate::theme::system_theme());
-    let width = clock.chars().map(|ch| font.metrics(ch, 18.).advance_width).sum::<f32>();
-    text(&mut p, font, clock, 200 - (width / 2.) as i32, 24, 18., c.text);
-    let bank = match WorkspaceBank::of(workspace) {
-        Some(WorkspaceBank::Normal) => "Normal",
-        Some(WorkspaceBank::Special) => "Special",
-        None => return p,
+pub fn workspace_header_hit(x:f64,y:f64,page:usize)->Option<WorkspaceHeaderHit>{
+    workspace_header_hit_count(x,y,page,crate::policy::workspaces_per_bank())
+}
+fn workspace_header_hit_count(x:f64,y:f64,page:usize,count:usize)->Option<WorkspaceHeaderHit>{
+    if !(34.0..64.0).contains(&y)||count==0||page>(count-1)/WORKSPACE_PAGE_SIZE{return None;}
+    if (BANK_LEFT..BANK_RIGHT).contains(&x){return Some(WorkspaceHeaderHit::Bank);}
+    if (BANK_RIGHT..SLOT_LEFT).contains(&x)&&page>0{return Some(WorkspaceHeaderHit::PreviousPage);}
+    if (SLOT_RIGHT..PAGE_RIGHT).contains(&x)&&page<(count-1)/WORKSPACE_PAGE_SIZE{return Some(WorkspaceHeaderHit::NextPage);}
+    if (SLOT_LEFT..SLOT_RIGHT).contains(&x){
+        let slot=page*WORKSPACE_PAGE_SIZE+((x-SLOT_LEFT)/SLOT_WIDTH) as usize;
+        return (slot<count).then_some(WorkspaceHeaderHit::Slot(slot));
+    }
+    None
+}
+
+fn workspace_number(mut value:usize,storage:&mut[u8;3])->&str{
+    let mut i=storage.len();
+    loop{i-=1;storage[i]=b'0'+(value%10) as u8;value/=10;if value==0{break;}}
+    std::str::from_utf8(&storage[i..]).expect("ASCII workspace digits")
+}
+
+pub fn workspace_header(font:&fontdue::Font,scale:u32,clock:&str,workspace:usize,page:usize)->Pixmap{
+    use crate::policy::{WorkspaceBank,workspaces_per_bank};
+    let mut p=Pixmap::new(400*scale,64*scale).unwrap();let c=Palette::new(crate::theme::system_theme());
+    let width=clock.chars().map(|ch|font.metrics(ch,18.).advance_width).sum::<f32>();
+    text(&mut p,font,clock,200-(width/2.) as i32,24,18.,c.text);
+    let bank=match WorkspaceBank::of(workspace){
+        Some(WorkspaceBank::Normal)=>"Normal",Some(WorkspaceBank::Special)=>"Special",None=>return p,
     };
-    text(&mut p, font, bank, 80, 53, 15., c.text);
-    for (i, label) in ["1", "2", "3", "4", "5"].iter().enumerate() {
-        let x = 144 + 32 * i as i32;
-        let selected = workspace % WORKSPACES_PER_BANK == i;
-        text(&mut p, font, label, x + 12, 53, 15., if selected { c.text } else { c.muted });
-        if selected {
-            round(&mut p, (x + 7) as f32, 58., 18., 2., 1., c.accent);
-        }
+    let count=workspaces_per_bank();
+    let page=page.min((count-1)/WORKSPACE_PAGE_SIZE);
+    let bank_width=bank.chars().map(|ch|font.metrics(ch,15.).advance_width).sum::<f32>();
+    text(&mut p,font,bank,((BANK_LEFT+BANK_RIGHT) as f32*0.5-bank_width*0.5).round() as i32,53,15.,c.text);
+    if page>0{text(&mut p,font,"‹",((BANK_RIGHT+SLOT_LEFT)*0.5) as i32-4,53,15.,c.text);}
+    if page<(count-1)/WORKSPACE_PAGE_SIZE{text(&mut p,font,"›",((SLOT_RIGHT+PAGE_RIGHT)*0.5) as i32-4,53,15.,c.text);}
+    let first=page*WORKSPACE_PAGE_SIZE;
+    for slot in first..(first+WORKSPACE_PAGE_SIZE).min(count){
+        let x=SLOT_LEFT as f32+SLOT_WIDTH as f32*(slot-first) as f32;
+        let selected=WorkspaceBank::slot_of(workspace)==Some(slot);
+        let mut storage=[0;3];let label=workspace_number(slot+1,&mut storage);
+        let size=if slot>=99{10.}else{14.};
+        let width=label.chars().map(|ch|font.metrics(ch,size).advance_width).sum::<f32>();
+        text(&mut p,font,label,(x+(SLOT_WIDTH as f32-width)*0.5).round() as i32,53,size,if selected{c.text}else{c.muted});
+        if selected{round(&mut p,x+4.,58.,SLOT_WIDTH as f32-8.,2.,1.,c.accent);}
     }
     p
 }
 
 #[test]
-fn workspace_header_hits_match_five_visible_slots() {
-    assert_eq!(workspace_header_hit(100., 48.), Some(WorkspaceHeaderHit::Bank));
-    for i in 0..5 {
-        assert_eq!(workspace_header_hit(160. + 32. * i as f64, 48.), Some(WorkspaceHeaderHit::Slot(i)));
-    }
-    assert_eq!(workspace_header_hit(200., 20.), None);
-    assert_eq!(workspace_header_hit(304., 48.), None);
-    assert_eq!(workspace_header_hit(0., 48.), None);
+fn workspace_header_hits_match_ten_visible_slots_and_paging(){
+    use WorkspaceHeaderHit::*;
+    assert_eq!(workspace_header_hit(85.,48.,0),Some(Bank));
+    for i in 0..10{assert_eq!(workspace_header_hit(SLOT_LEFT+SLOT_WIDTH*(i as f64+0.5),48.,0),Some(Slot(i)));}
+    assert_eq!(workspace_header_hit(122.,48.,0),None);
+    assert_eq!(workspace_header_hit(337.,48.,0),None);
+    assert_eq!(workspace_header_hit(200.,20.,0),None);
+    assert_eq!(workspace_header_hit_count(337.,48.,0,23),Some(NextPage));
+    assert_eq!(workspace_header_hit_count(122.,48.,2,23),Some(PreviousPage));
+    assert_eq!(workspace_header_hit_count(140.,48.,2,23),Some(Slot(20)));
+    assert_eq!(workspace_header_hit_count(180.,48.,2,23),Some(Slot(22)));
+    assert_eq!(workspace_header_hit_count(200.,48.,2,23),None);
+    assert_eq!(workspace_header_hit_count(337.,48.,2,23),None);
+    assert_eq!(workspace_header_hit_count(140.,48.,3,23),None);
+    let mut storage=[0;3];assert_eq!(workspace_number(256,&mut storage),"256");
 }
 pub fn clock_height(len: usize) -> u32 {
     456.max(136 + 62 * len.saturating_sub(4) as u32)

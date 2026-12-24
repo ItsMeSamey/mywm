@@ -18,6 +18,7 @@ use crate::state::MyWm;
 impl MyWm {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         self.last_activity = std::time::Instant::now();
+        if self.menu.is_none()&&self.quick_panel.is_none(){self.workspace_page=None;}
         match &event {
             InputEvent::Keyboard { event, .. }
                 if event.state() == smithay::backend::input::KeyState::Pressed
@@ -195,7 +196,7 @@ impl MyWm {
                                 || state.notice_history
                                 || state.clipboard_menu.is_some()
                                 || (modifiers.logo
-                                    && ((0x31..=0x35).contains(&sym)
+                                    && (mywm::policy::workspace_digit(sym).is_some()
                                         || sym == 0x67
                                         || sym == 0x63
                                         || sym == 0x61
@@ -220,12 +221,12 @@ impl MyWm {
                                 FilterResult::Intercept(if modifiers.logo && sym == 0x61 {
                                     0x20000005
                                 } else if modifiers.logo
-                                    && (0x31..=0x35).contains(&sym)
+                                    && mywm::policy::workspace_digit(sym).is_some()
                                     && modifiers.shift
                                 {
                                     sym + 0x30000000
                                 } else if modifiers.logo
-                                    && (0x31..=0x35).contains(&sym)
+                                    && mywm::policy::workspace_digit(sym).is_some()
                                     && modifiers.ctrl
                                 {
                                     sym + 0x40000000
@@ -619,11 +620,11 @@ impl MyWm {
                         Some(n @ 0x3000ff51..=0x3000ff54) => {
                             self.directional_window(n - 0x30000000, true)
                         }
-                        Some(n @ 0x30000031..=0x30000035) => {
-                            self.move_workspace_slot((n - 0x30000031) as usize, true)
+                        Some(n @ 0x30000030..=0x30000039) => {
+                            if let Some(slot)=mywm::policy::workspace_digit(n-0x30000000){self.move_workspace_slot(slot,true);}
                         }
-                        Some(n @ 0x40000031..=0x40000035) => {
-                            self.move_workspace_slot((n - 0x40000031) as usize, false)
+                        Some(n @ 0x40000030..=0x40000039) => {
+                            if let Some(slot)=mywm::policy::workspace_digit(n-0x40000000){self.move_workspace_slot(slot,false);}
                         }
                         Some(0x61) => {
                             self.menu.get_or_insert((String::new(), 0));
@@ -631,7 +632,7 @@ impl MyWm {
                             let _ = self.refresh_apps.try_send(());
                             self.refresh_panel_controls();
                         }
-                        Some(n @ 0x31..=0x35) => self.select_workspace((n - 0x31) as usize),
+                        Some(n @ 0x30..=0x39) => {if let Some(slot)=mywm::policy::workspace_digit(n){self.select_workspace(slot);}},
                         Some(0x63) => {
                             if let Some(w) = self.focused_window() {
                                 if let Some(t) = w.toplevel() {
@@ -1023,8 +1024,11 @@ impl MyWm {
                     if self.settings_menu.is_none() && py < 64. * drawer.fit {
                         let header_x = (px - g.size.w as f64 / 2.) / drawer.fit + 200.;
                         let header_y = py / drawer.fit;
-                        if let Some(hit) = mywm::ui::workspace_header_hit(header_x, header_y) {
+                        let page=mywm::ui::workspace_header_page(self.active_workspace,self.workspace_page);
+                        if let Some(hit) = mywm::ui::workspace_header_hit(header_x, header_y,page) {
                             let target = match hit {
+                                mywm::ui::WorkspaceHeaderHit::PreviousPage => {self.workspace_page=Some(page.saturating_sub(1));self.notice_buttons|=1;return;}
+                                mywm::ui::WorkspaceHeaderHit::NextPage => {self.workspace_page=Some(page+1);self.notice_buttons|=1;return;}
                                 mywm::ui::WorkspaceHeaderHit::Bank => self.workspace_selection.other_target(self.active_workspace),
                                 mywm::ui::WorkspaceHeaderHit::Slot(slot) => mywm::policy::WorkspaceBank::of(self.active_workspace).and_then(|bank| bank.index(slot)),
                             };
@@ -1034,6 +1038,7 @@ impl MyWm {
                                 self.notice_buttons |= 1;
                                 self.menu = None;
                                 self.quick_panel = None;
+                                self.workspace_page=None;
                                 if target == self.active_workspace {
                                     self.refresh_workspace_pointer();
                                 } else {

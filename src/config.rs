@@ -46,6 +46,43 @@ impl Default for InputConfig {
         }
     }
 }
+/// Optional startup-only workspace count. No automatic write, no runtime
+/// remapping of bank identities and no interaction with input settings rows.
+fn parse_workspace_count(text:&str)->io::Result<usize>{
+    use mywm::policy::{DEFAULT_WORKSPACES_PER_BANK,MAX_WORKSPACES_PER_BANK};
+    let mut value=None;
+    for line in text.lines(){
+        let line=line.split('#').next().unwrap_or("").trim();
+        if line.is_empty(){continue;}
+        let (key,raw)=line.split_once('=').ok_or_else(||io::Error::other("expected workspaces_per_bank=count"))?;
+        if key.trim()!="workspaces_per_bank"||value.is_some(){return Err(io::Error::other("invalid or duplicate workspace setting"));}
+        let count=raw.trim().parse::<usize>().map_err(io::Error::other)?;
+        if !(DEFAULT_WORKSPACES_PER_BANK..=MAX_WORKSPACES_PER_BANK).contains(&count){
+            return Err(io::Error::other("workspaces_per_bank outside 10..256"));
+        }
+        value=Some(count);
+    }
+    Ok(value.unwrap_or(DEFAULT_WORKSPACES_PER_BANK))
+}
+
+pub fn load_workspace_count()->io::Result<usize>{
+    let path=InputConfig::path()?.with_file_name("workspaces.conf");
+    match std::fs::read_to_string(path){
+        Ok(text)=>parse_workspace_count(&text),
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(mywm::policy::DEFAULT_WORKSPACES_PER_BANK),
+        Err(e)=>Err(e),
+    }
+}
+
+#[test]
+fn workspace_count_configuration_is_bounded_and_ignores_comments(){
+    assert_eq!(parse_workspace_count("").unwrap(),10);
+    assert_eq!(parse_workspace_count("# comment\nworkspaces_per_bank = 37 # example").unwrap(),37);
+    assert_eq!(parse_workspace_count("workspaces_per_bank=256").unwrap(),256);
+    for invalid in ["workspaces_per_bank=9","workspaces_per_bank=257","workspaces_per_bank=-1","foo=12","workspaces_per_bank=10\nworkspaces_per_bank=12"]{
+        assert!(parse_workspace_count(invalid).is_err());
+    }
+}
 impl InputConfig {
     fn path() -> io::Result<PathBuf> {
         Ok(std::env::var_os("XDG_CONFIG_HOME")
