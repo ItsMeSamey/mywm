@@ -141,8 +141,6 @@ try:
     def core_reader():
         for line in cp.stdout:messages.put(line.strip())
     threading.Thread(target=core_reader,daemon=True).start()
-    cid=wait(lambda:next(iter(set(windows())-old),None))
-    focus(cid)
     def core_cmd(text):
         cp.stdin.write(text+"\n");cp.stdin.flush()
         prefix="DONE "+text.split()[0]
@@ -151,6 +149,10 @@ try:
             result=messages.get(timeout=5)
             if result.startswith(prefix):return result
         raise AssertionError("core reply timeout")
+    assert messages.get(timeout=5)=="READY"
+    core_cmd("make")
+    cid=wait(lambda:next(iter(set(windows())-old),None))
+    focus(cid)
     wait(lambda:core_cmd("status").split()[2]=="1")
     core_cmd("setc-raw core_clip")
     assert core_cmd("readc-raw")=="DONE readc-raw core_clip"
@@ -172,6 +174,7 @@ try:
     write(second,"e","p","locked_primary")
     assert reply(second,"save")=="SAVED"
     ipc("lock")
+    assert ipc("status")["locked"],"private lock was not active"
     read(second,"w","c","EOF",saved=True);read(second,"e","p","EOF",saved=True)
     denied(second)
     print("SCOPED_DATA_CONTROL PASS actual MyTerm lease, WLR/ext clipboard+primary, replacement/EOF, inactive/same UID/focus/bank/lock denied, core selection intact",flush=True)
