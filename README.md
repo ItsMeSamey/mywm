@@ -157,3 +157,7 @@ source samples) before the existing Gaussian blur, without a new render
 target or temporal history. Set `MY_WM_SPATIAL_BLUR=0` for the legacy
 point-sampling path. Unsupported shader variants automatically use legacy
 sampling.
+
+### CPU scheduling
+
+On a native session MyWM requests a modest normal-scheduler nice priority of -5 for its own input/render event loop. Existing authorization suffices; otherwise the optional RealtimeKit (rtkit) service handles the request. Denial or an unavailable service leaves normal scheduling unchanged. MyWM does not request real-time execution or change CPU frequencies, affinities, or other processes. Its own background workers and application launches are kept at ordinary priority. Set `MYWM_DISABLE_SCHEDULER_QOS=1` before launch to disable the request. This improves relative CPU share during contention, not a guarantee of frame deadlines (GPU/driver stalls, I/O and cgroup limits remain relevant).

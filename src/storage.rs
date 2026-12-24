@@ -344,7 +344,7 @@ impl<T: Clone + Send + 'static> SnapshotWriter<T> {
             std::sync::Condvar::new(),
         ));
         let shared = pending.clone();
-        let worker = std::thread::spawn(move || {
+        let worker = crate::worker::spawn(move || {
             let mut write = init();
             loop {
                 let (lock, cv) = &*shared;

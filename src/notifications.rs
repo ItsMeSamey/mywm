@@ -180,7 +180,7 @@ impl NotificationService {
         let (Some(bus), Some(owner)) = (self.bus.get().and_then(|b| b.upgrade()), owner) else {
             return;
         };
-        std::thread::spawn(move || {
+        crate::worker::spawn(move || {
             let path = "/org/freedesktop/Notifications";
             let iface = "org.freedesktop.Notifications";
             // Activation tokens are one-use transferable capabilities. Never broadcast them.
@@ -247,7 +247,7 @@ impl NotificationService {
         let expiry=Arc::downgrade(&self.expiry_wake);
         let revision=self.revision.clone();
         let compositor_wake=self.compositor_wake.clone();
-        std::thread::Builder::new().name("mywm-notice-expiry".into()).spawn(move || loop {
+        crate::worker::spawn_named("mywm-notice-expiry", move || loop {
             let wait={
                 let (Some(state),Some(writer),Some(expiry_wake))=(state.upgrade(),writer.upgrade(),expiry.upgrade()) else { break };
                 let service=Self{bus:bus.clone(),state,writer,revision:revision.clone(),expiry_wake,compositor_wake:compositor_wake.clone()};

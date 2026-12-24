@@ -122,7 +122,7 @@ impl SelectionHandler for MyWm {
         let tx = self.clipboard_tx.clone();
         self.pending_clipboard = Some((seat, mime.to_string(), writer.into()));
         let image = mime == "image/png";
-        std::thread::spawn(move || {
+        mywm::worker::spawn(move || {
             let mut bytes = Vec::new();
             if reader
                 .take(mywm::policy::HISTORY_BYTES as u64 + 1)
@@ -148,7 +148,7 @@ impl SelectionHandler for MyWm {
             return;
         }
         let bytes = data.clone();
-        std::thread::spawn(move || {
+        mywm::worker::spawn(move || {
             let _ = std::fs::File::from(fd).write_all(&bytes);
         });
     }

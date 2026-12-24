@@ -2002,7 +2002,7 @@ struct Previews {
 impl Default for Previews {
     fn default() -> Self {
         let (jobs,rx)=std::sync::mpsc::sync_channel::<(ImageRef,u32,Preview,Option<smithay::reexports::calloop::LoopSignal>)>(32);
-        std::thread::spawn(move||{
+        mywm::worker::spawn(move||{
             while let Ok((source,size,slot,wake))=rx.recv(){
                 let image=source.load().and_then(|bytes|mywm::ui::thumbnail(&bytes,size));
                 let _=slot.set(image);

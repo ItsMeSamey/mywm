@@ -37,6 +37,7 @@ pkgbase = itsmesamey.mywm
 	optdepends = xdg-desktop-portal-kde: KDE file chooser
 	optdepends = efibootmgr: UEFI boot selection
 	optdepends = sudo: privileged UEFI boot selection
+	optdepends = rtkit: best-effort normal compositor scheduling priority
 	conflicts = mywm
 	options = !debug
 	options = !strip

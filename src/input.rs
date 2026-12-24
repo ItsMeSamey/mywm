@@ -95,7 +95,7 @@ impl MyWm {
                                 self.auth_failed = false;
                                 let password = std::mem::take(&mut self.lock_password);
                                 let tx = self.auth_tx.clone();
-                                std::thread::spawn(move || {
+                                mywm::worker::spawn(move || {
                                     let _ = tx.send(crate::auth::authenticate(password));
                                 });
                             }

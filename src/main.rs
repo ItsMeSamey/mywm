@@ -24,6 +24,7 @@ mod layout;
 mod logind;
 mod native;
 mod render;
+mod scheduler;
 mod shm;
 mod hidden_imports;
 mod state;
@@ -271,6 +272,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .map_err(|e| e.error)?;
     }
+    if std::env::args().any(|a| a == "--native") { scheduler::prioritize_event_loop(); }
     event_loop.run(None, &mut data, move |data| {
         data.state.stats.wakeups += 1;
         let configured = data.state.sync_visibility();

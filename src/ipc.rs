@@ -54,7 +54,7 @@ pub fn listen(ev: &EventLoop<CalloopData>, state: &MyWm) -> io::Result<()> {
     for _ in 0..4 {
         let rx = rx.clone();
         let requests = requests.clone();
-        std::thread::spawn(move || loop {
+        mywm::worker::spawn(move || loop {
             let Ok(mut stream) = rx.lock().unwrap().recv() else {
                 break;
             };

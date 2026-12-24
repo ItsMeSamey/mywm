@@ -570,7 +570,7 @@ impl crate::state::MyWm {
         };
         let notices = self.notices.clone();
         let boot = self.power_action == 15;
-        std::thread::spawn(move || {
+        mywm::worker::spawn(move || {
             let success = cmd.status().is_ok_and(|s| s.success());
             if let Some(n) = notices {
                 if !success {

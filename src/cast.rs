@@ -321,7 +321,7 @@ impl Portal {
         // If the portal itself vanishes, it cannot send Session.Close.
         let guard = iface.get().await.closed.clone();
         let connection = bus.clone();
-        std::thread::spawn(move || {
+        mywm::worker::spawn(move || {
             let connection = zbus::blocking::Connection::from(connection);
             while !guard.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_secs(1));
@@ -710,7 +710,7 @@ impl Share {
     fn retire_active(a: Active) {
         let p = a.prompt;
         if !p.closed.swap(true, Ordering::AcqRel) {
-            std::thread::spawn(move || {
+            mywm::worker::spawn(move || {
                 let bus = zbus::blocking::Connection::from(p.bus);
                 let _ = bus.emit_signal(
                     None::<&str>,

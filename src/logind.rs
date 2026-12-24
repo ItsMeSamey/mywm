@@ -47,7 +47,7 @@ impl Session {
         let mut signals = proxy.receive_all_signals()?;
         proxy.call::<_, _, ()>("TakeControl", &(false,))?;
         let (tx, rx) = channel();
-        std::thread::spawn(move || {
+        mywm::worker::spawn(move || {
             for msg in &mut signals {
                 let header = msg.header();
                 let event = match header.member().map(|m| m.as_str()) {

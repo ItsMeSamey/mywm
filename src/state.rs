@@ -276,7 +276,7 @@ impl MyWm {
         // Notify clients that we have a keyboard, for the sake of the example we assume that keyboard is always present.
         // You may want to track keyboard hot-plug in real compositor.
         let (config_writer, pending) = std::sync::mpsc::channel::<crate::config::InputConfig>();
-        std::thread::spawn(move || {
+        mywm::worker::spawn(move || {
             while let Ok(mut cfg) = pending.recv() {
                 for newer in pending.try_iter() {
                     cfg = newer;
@@ -371,7 +371,7 @@ impl MyWm {
         let clipboard_writer = writer.clone();
         // Group key presses that land on the same frame. Keep raw 4K frames bounded.
         let (capture_jobs, jobs) = std::sync::mpsc::sync_channel::<mywm::capture::Frame>(2);
-        std::thread::spawn(move || {
+        mywm::worker::spawn(move || {
             while let Ok(frame) = jobs.recv() {
                 let count = frame.copies;
                 let remote = frame.remote;
@@ -433,7 +433,7 @@ impl MyWm {
         let (media_refresh, refresh_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (media_tx, media_results) = smithay::reexports::calloop::channel::channel();
         let refresh = media_refresh.clone();
-        std::thread::spawn(move || {
+        mywm::worker::spawn(move || {
             let mut connection = zbus::blocking::Connection::session().ok();
             while let Ok((bus, method)) = media_rx.recv() {
                 if connection.is_none() {
@@ -447,7 +447,7 @@ impl MyWm {
                 let _ = refresh.try_send(());
             }
         });
-        std::thread::spawn(move || {
+        mywm::worker::spawn(move || {
             while refresh_rx.recv().is_ok() {
                 if media_tx.send(crate::media::players()).is_err() {
                     break;
@@ -469,7 +469,7 @@ impl MyWm {
             .unwrap();
         let (radio_refresh, requests) = std::sync::mpsc::sync_channel::<()>(1);
         let (updates, receiver) = smithay::reexports::calloop::channel::channel();
-        std::thread::spawn(move || {
+        mywm::worker::spawn(move || {
             while requests.recv().is_ok() {
                 if updates
                     .send((
@@ -524,7 +524,7 @@ impl MyWm {
         let wireless_jobs = crate::wireless::Jobs(std::array::from_fn(|_| {
             let (sender, rx) = std::sync::mpsc::sync_channel::<crate::wireless::Job>(4);
             let tx = tx.clone();
-            std::thread::spawn(move || {
+            mywm::worker::spawn(move || {
                 while let Ok(job) = rx.recv() {
                     let _ = tx.send((
                         job.bluetooth(),
@@ -577,7 +577,7 @@ impl MyWm {
         for audio in [false, true] {
             let jobs = control_jobs.clone();
             let control_tx = control_tx.clone();
-            std::thread::spawn(move || loop {
+            mywm::worker::spawn(move || loop {
                 let job = jobs.recv(audio);
                 let (kind, output, read_only) = (job.kind, job.output.clone(), job.read_only);
                 use mywm::ui::Control;
@@ -682,7 +682,7 @@ impl MyWm {
         let apps = mywm::launcher::apps();
         let (boot_refresh, boot_requests) = std::sync::mpsc::sync_channel::<()>(1);
         let (boot_tx, boot_rx) = smithay::reexports::calloop::channel::channel();
-        std::thread::spawn(move || {
+        mywm::worker::spawn(move || {
             while boot_requests.recv().is_ok() {
                 let entries = std::process::Command::new("/usr/bin/efibootmgr")
                     .output()
@@ -724,7 +724,7 @@ impl MyWm {
                 }
             })
             .unwrap();
-        std::thread::spawn(move || {
+        mywm::worker::spawn(move || {
             let mut last = None;
             while requests.recv().is_ok() {
                 let apps = mywm::launcher::apps();
@@ -1365,6 +1365,7 @@ impl MyWm {
 impl MyWm {
     pub fn spawn_client(&mut self, cmd: &mut std::process::Command) -> std::io::Result<()> {
         use smithay::reexports::calloop::{generic::Generic, Interest, Mode, PostAction};
+        crate::scheduler::normalize_client(cmd);
         let child = cmd.spawn()?;
         let pid=child.id();
         let watched=child_pidfd(pid).ok().is_some_and(|fd|{
