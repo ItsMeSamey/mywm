@@ -943,14 +943,16 @@ pub fn overlays(
             }
         }
         if state.settings_menu.is_some() {
-            with_theme_solid(0,mywm::theme::snapshot().edge(),|b| {
+            // Reuse the former one-pixel divider texture as the sidebar
+            // backing; the rest of the settings area uses the view role.
+            with_theme_solid(0,mywm::theme::snapshot().window,|b| {
                 if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
-                    ((drawer.settings_x + 250. * drawer.settings_fit) * scale, 0.),
+                    (0., 0.),
                     b,
                     None,
                     Some(Rectangle::from_size((1., 1.).into())),
-                    Some((1, size.h).into()),
+                    Some((((drawer.settings_x + 250. * drawer.settings_fit).round() as i32).max(1), size.h).into()),
                     Kind::Unspecified,
                 ) {
                     overlays.push(e);
@@ -962,7 +964,8 @@ pub fn overlays(
             || state.history_expanded
             || state.wireless_menu.is_some()
         {
-            with_theme_solid(1,mywm::theme::snapshot().window,|b| {
+            let roles=mywm::theme::snapshot();
+            with_theme_solid(1,if state.settings_menu.is_some(){roles.view}else{roles.window},|b| {
                 if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     (0., 0.),

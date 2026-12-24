@@ -46,6 +46,18 @@ impl SystemTheme {
     }
     pub fn edge(self)->Color {self.mix(self.button,self.text,38)}
     pub fn selected(self)->Color {self.mix(self.window,self.accent,180)}
+    // Related chrome, rather than a new independent accent or a fixed shade.
+    pub fn chrome(self)->Color {self.mix(self.window,self.button,128)}
+}
+
+#[test]
+fn chrome_uses_the_configured_surface_roles() {
+    for mode in [Theme::Dark, Theme::Light] {
+        let mut roles=SystemTheme::fallback(mode);
+        roles.window=[20,40,60,255];
+        roles.button=[40,60,80,255];
+        assert_eq!(roles.chrome(),[30,50,70,255]);
+    }
 }
 fn mode_for(c:Color)->Theme {
     // Integer luminance classification; only used to pick missing-role fallbacks.

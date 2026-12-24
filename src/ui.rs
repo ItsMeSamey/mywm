@@ -314,7 +314,7 @@ pub fn menu(
         456.
     };
     round(&mut p, 0., 0., 640., height, 18., role(|theme|theme.edge()));
-    round(&mut p, 1., 1., 638., height - 2., 17., c.panel);
+    round(&mut p, 1., 1., 638., height - 2., 17., c.roles.tinted(c.roles.chrome(),c.panel[3]));
     let wifi = query.starts_with("Wi-Fi");
     let wireless = wifi || query.starts_with("Bluetooth");
     let clipboard = query.starts_with("Clipboard history");
@@ -1176,7 +1176,9 @@ pub fn quick_panel(
 ) -> Pixmap {
     let mut p = Pixmap::new(400 * scale, PANEL_HEIGHT * scale).unwrap();
     let c = Palette::new(crate::theme::system_theme());
-    round(&mut p, 0., 0., 400., PANEL_HEIGHT as f32, 0., c.panel);
+    // Header and body share the same opacity and the same raster surface.
+    round(&mut p, 0., 0., 400., 43., 0., c.roles.tinted(c.roles.chrome(),c.panel[3]));
+    round(&mut p, 0., 43., 400., PANEL_HEIGHT as f32-43., 0., c.panel);
     round(&mut p, 0., 0., 1., PANEL_HEIGHT as f32, 0., c.track);
     if let Some((pct, mode)) = battery.split_once(' ').filter(|(p, _)| p.ends_with('%')) {
         round(&mut p, 15., 13., 32., 20., 4., c.text);
@@ -2215,7 +2217,7 @@ pub fn share_notice(font: &fontdue::Font, scale: u32, app: &str) -> Pixmap {
     let mut p = Pixmap::new(400 * scale, 360 * scale).unwrap();
     let c = Palette::new(crate::theme::system_theme());
     round(&mut p, 0., 0., 400., 360., 16., role(|theme|theme.edge()));
-    round(&mut p, 1., 1., 398., 358., 15., c.panel);
+    round(&mut p, 1., 1., 398., 358., 15., c.roles.tinted(c.roles.chrome(),c.panel[3]));
     text(&mut p, font, "Choose what to share", 18, 32, 21., c.text);
     let mut lines = app.lines();
     text(
