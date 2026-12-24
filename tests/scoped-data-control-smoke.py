@@ -178,13 +178,16 @@ try:
     messages=queue.Queue()
     def core_reader():
         for line in cp.stdout:messages.put(line.strip())
+        messages.put(None)
     threading.Thread(target=core_reader,daemon=True).start()
     def core_cmd(text):
         cp.stdin.write(text+"\n");cp.stdin.flush()
         prefix="DONE "+text.split()[0]
         end=time.monotonic()+5
         while time.monotonic()<end:
-            result=messages.get(timeout=5)
+            result=messages.get(timeout=max(.01,end-time.monotonic()))
+            if result is None:
+                raise AssertionError(f"core client exited while waiting for {prefix}: {cp.poll()}")
             if result.startswith(prefix):return result
         raise AssertionError("core reply timeout")
     assert messages.get(timeout=5)=="READY"
@@ -194,6 +197,7 @@ try:
     wait(lambda:core_cmd("status").split()[2]=="1")
     core_cmd("setc-raw core_clip")
     assert core_cmd("readc-raw")=="DONE readc-raw core_clip"
+    core_cmd("bindp")
     core_cmd("setp core_primary")
     assert core_cmd("readp")=="DONE readp core_primary"
     read(second,"w","c","EOF",saved=True);read(second,"e","p","EOF",saved=True)
