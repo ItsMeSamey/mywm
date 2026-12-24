@@ -123,6 +123,24 @@ try:
     cmd(m,"forward");assert cmd(a,"round")[14]==before+1
     g0=cmd(m,"round")[7];ipc("key",code=30,pressed=False);wait(lambda:cmd(m,"round")[7]>g0);cmd(m,"forward");assert cmd(a,"round")[14]==before+2
     cmd(m,"popup");assert cmd(m,"round")[8]>=1
+    # The launcher drawer owns input while wl_keyboard focus deliberately
+    # remains on the editor. Pending composition and the real grab must be
+    # invalidated, not merely hidden. Super+A is the compositor drawer toggle.
+    cmd(m,"stage");old=cmd(m,"round");editor0=cmd(a,"round")
+    def drawer_toggle():
+        for code,down in ((125,True),(30,True),(30,False),(125,False)):
+            ipc("key",code=code,pressed=down)
+    drawer_toggle()
+    wait(lambda:cmd(m,"round")[1]>old[1]);wait(lambda:cmd(a,"round")[1]>editor0[1])
+    assert windows()[aid]["focused"],"drawer unexpectedly changed actual core focus"
+    blocked=cmd(a,"round");cmd(m,f"commit {old[2]}");cmd(m,"stage");cmd(m,f"commit {cmd(m,'round')[2]}");cmd(m,"forward")
+    denied=cmd(a,"round");assert denied[2:6]==blocked[2:6] and denied[14]==blocked[14],(blocked,denied)
+    drawer_toggle();wait(lambda:cmd(a,"round")[0]>blocked[0]);cmd(m,"release")
+    restored=cmd(m,"round");cmd(a,"enable 0");wait(lambda:cmd(m,"round")[0]>restored[0])
+    before=cmd(a,"round");serial=cmd(m,"round")[2];cmd(m,"stage");cmd(m,f"commit {serial}")
+    assert cmd(a,"round")[2:6]==[v+1 for v in before[2:6]],"new generation did not resume"
+    cmd(m,"grab")
+    print("IME_MODAL_OWNERSHIP_PASS drawer retained core focus, old/pending edits and replay denied, fresh enable resumed",flush=True)
     # Focus replacement revokes staged edits/grab generation. The old
     # provider object must not send text or replay the stale hardware tuple.
     cmd(m,"stage");stale=cmd(m,"round")[2];b,bid=editor();focus(b,bid);cmd(b,"enable 0");new=cmd(m,"round");assert new[2]!=stale and new[1]>m0[1],new
