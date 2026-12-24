@@ -45,24 +45,36 @@ try:
     # No host D-Bus name or document grants: all private config/cache,
     # private mount namespace, private bus socket. Test the actual Qt file
     # transfer portal rather than relying on a pretend MIME response.
-    bus=launch(["dbus-daemon","--session","--nofork",
-                f"--address={env['DBUS_SESSION_BUS_ADDRESS']}"],env,
+    bus_config=root/"bus.conf"
+    bus_config.write_text(f"""<busconfig><type>session</type>
+      <listen>{env['DBUS_SESSION_BUS_ADDRESS']}</listen><auth>EXTERNAL</auth>
+      <policy context="default"><allow send_destination="*"/><allow receive_sender="*"/>
+      <allow own="*"/></policy></busconfig>""")
+    # Do not include inherited session service directories or systemd
+    # activation. Explicit private helpers are the only portal services.
+    bus=launch(["dbus-daemon",f"--config-file={bus_config}","--nofork"],env,
                stdout=open(root/"bus.log","w"),stderr=subprocess.STDOUT)
     wait(lambda:(runtime/"bus").is_socket())
+    permission_store=launch(["/usr/lib/xdg-permission-store"],env,
+                            stdout=open(root/"permissions.log","w"),stderr=subprocess.STDOUT)
+    def name_owned(name):
+        result=subprocess.run(["gdbus","call","--session","--dest","org.freedesktop.DBus",
+            "--object-path","/org/freedesktop/DBus","--method","org.freedesktop.DBus.NameHasOwner",
+            name],env=env,capture_output=True,text=True,timeout=2)
+        return result.returncode==0 and "true" in result.stdout
+    wait(lambda:name_owned("org.freedesktop.impl.portal.PermissionStore"),8)
     portal=launch(["/usr/lib/xdg-document-portal","--verbose"],env,
                   stdout=open(root/"documents.log","w"),stderr=subprocess.STDOUT)
     def portal_ready():
         if portal.poll() is not None:
             raise AssertionError("private Documents portal exited: "+(root/"documents.log").read_text(errors="replace"))
-        result=subprocess.run(["gdbus","call","--session","--dest","org.freedesktop.DBus",
-            "--object-path","/org/freedesktop/DBus","--method","org.freedesktop.DBus.NameHasOwner",
-            "org.freedesktop.portal.Documents"],env=env,capture_output=True,text=True,timeout=2)
-        return result.returncode==0 and "true" in result.stdout
+        return name_owned("org.freedesktop.portal.Documents")
     wait(portal_ready,8)
     interface=subprocess.check_output(["gdbus","introspect","--session","--dest",
         "org.freedesktop.portal.Documents","--object-path","/org/freedesktop/portal/documents"],
         env=env,text=True,timeout=4)
     assert all(s in interface for s in ("org.freedesktop.portal.FileTransfer","StartTransfer","RetrieveFiles")),interface
+    wait(lambda:os.path.ismount(runtime/"doc"),5)
     print("PRIVATE_DOCUMENT_TRANSFER_PORTAL_READY",flush=True)
     we=dict(env)
     if weston_prefix:
