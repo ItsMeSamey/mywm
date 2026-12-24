@@ -1,5 +1,8 @@
 // Native xdg-shell v6 state and actual wl_surface.frame lifecycle fixture.
 #define _GNU_SOURCE
+#if defined(MYWM_TEST_ACTIVATION) && defined(MYWM_TEST_BANK_KEYS)
+#error "Build the activation and bank-key fixtures separately"
+#endif
 #include <wayland-client.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -35,6 +38,9 @@ struct window {
     uint32_t color;
 #ifdef MYWM_TEST_ACTIVATION
     unsigned key_enter,key_leave,key_events,pointer_enter,pointer_leave,motions,buttons,axes;
+#endif
+#ifdef MYWM_TEST_BANK_KEYS
+    unsigned test_keys;
 #endif
 };
 static struct window windows[2];
@@ -84,11 +90,35 @@ static void seat_caps(void*data,struct wl_seat*s,uint32_t caps){
 }
 static const struct wl_seat_listener seat_l={.capabilities=seat_caps};
 #endif
+#ifdef MYWM_TEST_BANK_KEYS
+static struct wl_seat *seat;
+static struct wl_keyboard *keyboard;
+static struct wl_surface *key_focus;
+static void keymap(void*p,struct wl_keyboard*k,uint32_t f,int fd,uint32_t n){close(fd);}
+static void enter(void*p,struct wl_keyboard*k,uint32_t s,struct wl_surface*w,struct wl_array*keys){key_focus=w;}
+static void leave(void*p,struct wl_keyboard*k,uint32_t s,struct wl_surface*w){if(key_focus==w)key_focus=NULL;}
+static void key(void*p,struct wl_keyboard*k,uint32_t s,uint32_t t,uint32_t code,uint32_t state){
+    if(code!=30||state!=WL_KEYBOARD_KEY_STATE_PRESSED||!key_focus)return;
+    for(int i=0;i<2;i++)if(windows[i].surface==key_focus)windows[i].test_keys++;
+}
+static void mods(void*p,struct wl_keyboard*k,uint32_t s,uint32_t a,uint32_t b,uint32_t c,uint32_t g){}
+static void repeat(void*p,struct wl_keyboard*k,int32_t rate,int32_t delay){}
+static const struct wl_keyboard_listener keyboard_l={.keymap=keymap,.enter=enter,.leave=leave,.key=key,.modifiers=mods,.repeat_info=repeat};
+static void seat_caps(void*p,struct wl_seat*s,uint32_t caps){
+    if((caps&WL_SEAT_CAPABILITY_KEYBOARD)&&!keyboard){keyboard=wl_seat_get_keyboard(s);wl_keyboard_add_listener(keyboard,&keyboard_l,NULL);}
+}
+static void seat_name(void*p,struct wl_seat*s,const char*n){}
+static const struct wl_seat_listener seat_l={.capabilities=seat_caps,.name=seat_name};
+#endif
+
 static void ping(void *p,struct xdg_wm_base *x,uint32_t serial){xdg_wm_base_pong(x,serial);}
 static const struct xdg_wm_base_listener wm_l={.ping=ping};
 static void global(void *p,struct wl_registry *r,uint32_t name,const char *iface,uint32_t version){
     if(!strcmp(iface,"wl_compositor"))compositor=wl_registry_bind(r,name,&wl_compositor_interface,4);
     else if(!strcmp(iface,"wl_shm"))shm=wl_registry_bind(r,name,&wl_shm_interface,1);
+#ifdef MYWM_TEST_BANK_KEYS
+    else if(!strcmp(iface,"wl_seat")){seat=wl_registry_bind(r,name,&wl_seat_interface,version<5?version:5);wl_seat_add_listener(seat,&seat_l,NULL);}
+#endif
 #ifdef MYWM_TEST_ACTIVATION
     else if(!strcmp(iface,"xdg_activation_v1"))activation=wl_registry_bind(r,name,&xdg_activation_v1_interface,1);
     else if(!strcmp(iface,"wl_seat")){
@@ -191,6 +221,9 @@ static void report(char*action,int i){
     printf(" %u %u %u %u %u %u %u %u",v->key_enter,v->key_leave,v->key_events,
            v->pointer_enter,v->pointer_leave,v->motions,v->buttons,v->axes);
 #endif
+#ifdef MYWM_TEST_BANK_KEYS
+    printf(" %d %u",v->surface&&key_focus==v->surface,v->test_keys);
+#endif
     putchar('\n');
     fflush(stdout);
 }
@@ -199,6 +232,9 @@ int main(int argc,char**argv){
     display=wl_display_connect(NULL);if(!display)return 1;
     struct wl_registry*r=wl_display_get_registry(display);wl_registry_add_listener(r,&reg_l,NULL);sync_roundtrips();
     if(!wm||!shm||!compositor)return 2;
+#ifdef MYWM_TEST_BANK_KEYS
+    if(!keyboard)return 8;
+#endif
 #ifdef MYWM_TEST_ACTIVATION
     if(!activation)return 3;
 #endif
