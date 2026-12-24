@@ -317,7 +317,10 @@ mod tests {
         assert!(splits.insert_at_cursor(area, 2, (1,1).into()).is_some());
         let before=splits.tiles(area,3);
         for size in [(0,0),(0,10),(10,0),(-1,10),(10,-1)] {
-            let invalid=Rectangle::new((0,0).into(),size.into());
+            // Smithay's constructor debug-asserts nonnegative dimensions;
+            // direct public field writes model a corrupted external size.
+            let mut invalid=Rectangle::new((0,0).into(),(0,0).into());
+            invalid.size.w=size.0;invalid.size.h=size.1;
             splits.adjust(invalid,before[0],(0.,0.).into(),(1,1).into());
             assert_eq!(splits.cuts.len(),1);
         }
