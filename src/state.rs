@@ -243,6 +243,7 @@ impl MyWm {
         let dh = display.handle();
 
         smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<Self>(&dh);
+        smithay::wayland::text_input::TextInputManagerState::new::<Self>(&dh);
         smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh);
         smithay::wayland::idle_inhibit::IdleInhibitManagerState::new::<Self>(&dh);
         // Advisory committed surface metadata. Accept the hint without
@@ -981,6 +982,29 @@ impl MyWm {
             }
         }).expect("Failed to init fence cancellation source");
 
+        // The IME is not a same-UID public-socket privilege. Only the
+        // explicitly chosen inherited private connection gets this capability;
+        // without a provider, text-input-v3 remains ordinary focus only.
+        match crate::ime_connection::configured_endpoint() {
+            Ok(Some((stream,mut child)))=>{
+                let mut client=ClientState::new(fence_cancel_tx.clone());
+                client.trusted_ime=true;
+                let mut dh=display.handle();
+                if dh.insert_client(stream,Arc::new(client)).is_ok(){
+                    smithay::wayland::input_method::InputMethodManagerState::new::<Self,_>(&dh,crate::handlers::ime::trusted_ime_client);
+                    crate::handlers::ime::register_passthrough(&dh);
+                    if let Some(process)=child.take(){
+                        // Only an explicitly configured foreground provider
+                        // has this sleeping reaper; no polling or auto-restart.
+                        let child=Arc::new(std::sync::Mutex::new(Some(process)));let waiter=child.clone();
+                        if std::thread::Builder::new().name("mywm-ime-reaper".into()).stack_size(64*1024).spawn(move||{if let Some(mut process)=waiter.lock().unwrap().take(){let _=process.wait();}}).is_err(){if let Some(mut process)=child.lock().unwrap().take(){let _=process.kill();let _=process.wait();}}
+                    }
+                }else if let Some(mut process)=child.take(){let _=process.kill();let _=process.wait();}
+            }
+            Ok(None)=>{}
+            Err(error)=>eprintln!("configured input method unavailable: {error}"),
+        }
+
         loop_handle
             .insert_source(listening_socket, move |client_stream, _, state| {
                 // Inside the callback, you should insert the client into the display.
@@ -1162,13 +1186,14 @@ impl<T> PendingFences<T> {
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
     pub(crate) qos_peer: Option<Arc<crate::foreground_qos::Peer>>,
+    pub(crate) trusted_ime: bool,
     pub(crate) clipboard_terminal_exe: std::sync::OnceLock<crate::clipboard_access::ExeIdentity>,
     fences: std::sync::Mutex<PendingFences<FenceToken>>,
     fence_cancel: Arc<smithay::reexports::calloop::channel::Sender<Vec<(u64, FenceToken)>>>,
 }
 impl ClientState {
     fn new(fence_cancel: Arc<smithay::reexports::calloop::channel::Sender<Vec<(u64, FenceToken)>>>) -> Self {
-        Self { compositor_state: Default::default(), qos_peer: None, clipboard_terminal_exe:Default::default(), fences: Default::default(), fence_cancel }
+        Self { compositor_state: Default::default(), qos_peer: None, trusted_ime:false, clipboard_terminal_exe:Default::default(), fences: Default::default(), fence_cancel }
     }
     pub(crate) fn reserve_fence(&self) -> Option<u64> {
         self.fences.lock().unwrap().reserve()

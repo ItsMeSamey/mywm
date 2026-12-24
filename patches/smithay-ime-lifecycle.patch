@@ -42,16 +42,42 @@
      }
 --- a/src/wayland/input_method/input_method_handle.rs
 +++ b/src/wayland/input_method/input_method_handle.rs
-@@ -21,7 +21,7 @@
+@@ -9,19 +9,30 @@
+     zwp_input_method_v2::{self, ZwpInputMethodV2},
+     zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2,
+ };
+-use wayland_server::{backend::ClientId, protocol::wl_surface::WlSurface};
++use wayland_server::{
++    backend::{ClientId, ObjectId},
++    protocol::wl_surface::WlSurface,
++};
+ use wayland_server::{
+     protocol::wl_keyboard::KeymapFormat, Client, DataInit, Dispatch, DisplayHandle, Resource,
+ };
+ 
+ use crate::{
+-    input::{keyboard::KeyboardHandle, SeatHandler},
++    backend::input::KeyState,
++    input::{
++        keyboard::{KeyboardHandle, KeyboardTarget},
++        Seat, SeatHandler,
++    },
+     utils::{alive_tracker::AliveTracker, Logical, Rectangle, SERIAL_COUNTER},
+-    wayland::{compositor, seat::WaylandFocus, text_input::TextInputHandle},
++    wayland::{
++        compositor,
++        seat::{keyboard::for_each_focused_kbds, WaylandFocus},
++        text_input::TextInputHandle,
++    },
  };
  
  use super::{
 -    input_method_keyboard_grab::InputMethodKeyboardGrab,
-+    input_method_keyboard_grab::{GrabOwner, InputMethodKeyboardGrab},
++    input_method_keyboard_grab::{take_forwarded, GrabOwner, InputMethodKeyboardGrab},
      input_method_popup_surface::{PopupHandle, PopupParent, PopupSurface},
      InputMethodHandler, InputMethodKeyboardUserData, InputMethodManagerState,
      InputMethodPopupSurfaceUserData, INPUT_POPUP_SURFACE_ROLE,
-@@ -34,17 +34,54 @@
+@@ -34,17 +45,54 @@
      pub keyboard_grab: InputMethodKeyboardGrab,
  }
  
@@ -108,7 +134,7 @@
      }
  }
  
-@@ -55,19 +92,32 @@
+@@ -55,19 +103,32 @@
  }
  
  impl InputMethodHandle {
@@ -145,7 +171,7 @@
      /// Whether there's an acitve instance of input-method.
      pub(crate) fn has_instance(&self) -> bool {
          self.inner.lock().unwrap().instance.is_some()
-@@ -97,7 +147,10 @@
+@@ -97,7 +158,82 @@
      pub fn keyboard_grabbed(&self) -> bool {
          let inner = self.inner.lock().unwrap();
          let keyboard = inner.keyboard_grab.inner.lock().unwrap();
@@ -154,10 +180,82 @@
 +            .grab
 +            .as_ref()
 +            .is_some_and(|g| keyboard.text_input_handle.active_generation() == Some(g.generation))
++    }
++
++    /// Return a real hardware event sent to this provider exactly once. A
++    /// virtual keyboard must not be able to invent, remap or replay keys, or
++    /// choose another editor. The caller separately admits the private
++    /// provider connection and rejects locked or hidden focus.
++    pub fn forward_hardware_key<D: SeatHandler + 'static>(
++        &self,
++        state: &mut D,
++        seat: &Seat<D>,
++        object: &ObjectId,
++        time: u32,
++        key: u32,
++        key_state: KeyState,
++    ) -> bool
++    where
++        <D as SeatHandler>::KeyboardFocus: WaylandFocus,
++    {
++        let (event, surface, generation, handle) = {
++            let im = self.inner.lock().unwrap();
++            if !im
++                .instance
++                .as_ref()
++                .is_some_and(|i| i.active && i.object.id().same_client_as(object))
++            {
++                return false;
++            }
++            let mut keyboard = im.keyboard_grab.inner.lock().unwrap();
++            let handle = keyboard.text_input_handle.clone();
++            let Some(generation) = handle.active_generation() else {
++                return false;
++            };
++            let Some(surface) = handle.focus() else {
++                return false;
++            };
++            let Some(owner) = keyboard.grab.as_mut().filter(|owner| {
++                owner.generation == generation && owner.resource.id().same_client_as(object)
++            }) else {
++                return false;
++            };
++            let Some(event) = take_forwarded(&mut owner.forwarded, time, key, key_state) else {
++                return false;
++            };
++            (event, surface, generation, handle)
++        };
++        if handle.active_generation() != Some(generation)
++            || !state.text_input_allowed(seat, &surface)
++        {
++            return false;
++        }
++        let Some(keyboard) = seat.get_keyboard() else {
++            return false;
++        };
++        let mut internal = keyboard.arc.internal.lock().unwrap();
++        let focus = internal.focus.as_mut().map(|(focus, _)| focus);
++        if focus.as_ref().and_then(|f| f.wl_surface()).as_deref() != Some(&surface) {
++            return false;
++        }
++        // Original hardware keymap and modifiers only. A supplied virtual
++        // keymap or modifier mask is never used to reconfigure the seat.
++        let keymap = keyboard.arc.keymap.lock().unwrap();
++        let keymap_changed = keyboard.send_keymap(state, &focus, &keymap, event.mods);
++        drop(keymap);
++        if !keymap_changed {
++            if let Some(focus) = focus {
++                focus.modifiers(seat, state, event.mods, event.serial);
++            }
++        }
++        for_each_focused_kbds(seat, &surface, |kbd| {
++            kbd.key(event.serial.0, event.time, event.key, event.state.into())
++        });
++        true
      }
  
      pub(crate) fn set_text_input_rectangle<D: SeatHandler + 'static>(
-@@ -108,6 +161,14 @@
+@@ -108,6 +244,14 @@
          let mut inner = self.inner.lock().unwrap();
          inner.popup_handle.rectangle = rect;
  
@@ -172,7 +270,7 @@
          let mut popup_surface = match inner.popup_handle.surface.clone() {
              Some(popup_surface) => popup_surface,
              None => return,
-@@ -122,10 +183,24 @@
+@@ -122,10 +266,24 @@
      }
  
      /// Activate input method on the given surface.
@@ -199,7 +297,7 @@
                  if let Some(popup) = im.popup_handle.surface.as_mut() {
                      let data = instance.object.data::<InputMethodUserData<D>>().unwrap();
                      let location = (data.popup_geometry_callback)(state, surface);
-@@ -150,8 +225,20 @@
+@@ -150,8 +308,20 @@
      pub(crate) fn deactivate_input_method<D: SeatHandler + 'static>(&self, state: &mut D) {
          self.with_input_method(|im| {
              if let Some(instance) = im.instance.as_mut() {
@@ -220,7 +318,7 @@
                  if let Some(popup) = im.popup_handle.surface.as_mut() {
                      let data = instance.object.data::<InputMethodUserData<D>>().unwrap();
                      if popup.get_parent().is_some() {
-@@ -204,52 +291,109 @@
+@@ -204,52 +374,109 @@
          _dh: &DisplayHandle,
          data_init: &mut DataInit<'_, D>,
      ) {
@@ -251,14 +349,15 @@
              zwp_input_method_v2::Request::CommitString { text } => {
 -                data.text_input_handle.with_active_text_input(|ti, _surface| {
 -                    ti.commit_string(Some(text.clone()));
+-                });
 +                if let Some(generation) = data.text_input_handle.active_generation() {
 +                    data.handle.with_instance(|instance| {
 +                        if instance.active && text.len() <= 4000 {
 +                            instance.edit(generation).commit = Some(text);
 +                        }
-                 });
++                    });
++                }
              }
-+            }
              zwp_input_method_v2::Request::SetPreeditString {
                  text,
                  cursor_begin,
@@ -266,29 +365,31 @@
              } => {
 -                data.text_input_handle.with_active_text_input(|ti, _surface| {
 -                    ti.preedit_string(Some(text.clone()), cursor_begin, cursor_end);
+-                });
 +                if let Some(generation) = data.text_input_handle.active_generation() {
 +                    data.handle.with_instance(|instance| {
 +                        if instance.active && valid_preedit(&text, cursor_begin, cursor_end) {
 +                            instance.edit(generation).preedit =
 +                                Some((text, cursor_begin, cursor_end));
 +                        }
-                 });
++                    });
++                }
              }
-+            }
              zwp_input_method_v2::Request::DeleteSurroundingText {
                  before_length,
                  after_length,
              } => {
 -                data.text_input_handle.with_active_text_input(|ti, _surface| {
 -                    ti.delete_surrounding_text(before_length, after_length);
+-                });
 +                if let Some(generation) = data.text_input_handle.active_generation() {
 +                    data.handle.with_instance(|instance| {
 +                        if instance.active && before_length <= 4000 && after_length <= 4000 {
 +                            instance.edit(generation).delete = Some((before_length, after_length));
 +                        }
-                 });
++                    });
++                }
              }
-+            }
              zwp_input_method_v2::Request::Commit { serial } => {
 -                let current_serial = data
 -                    .handle
@@ -351,7 +452,7 @@
                      Some(parent) => {
                          let location = state.parent_geometry(&parent);
                          Some(PopupParent {
-@@ -269,28 +413,63 @@
+@@ -269,28 +496,64 @@
                  );
                  let popup_rect = Arc::new(Mutex::new(input_method.popup_handle.rectangle));
                  let popup = PopupSurface::new(instance, surface, popup_rect, parent);
@@ -383,6 +484,7 @@
                  );
 -                let mut keyboard = input_method.keyboard_grab.inner.lock().unwrap();
 -                keyboard.grab = Some(instance.clone());
+-                keyboard.text_input_handle = data.text_input_handle.clone();
 +                // No active editor or other compositor-owned grab: do not
 +                // take the keyboard. The inert object can be safely released.
 +                let Some(generation) = data.text_input_handle.active_generation() else {
@@ -419,13 +521,14 @@
 +                        resource: instance.clone(),
 +                        serial,
 +                        generation,
++                        forwarded: Default::default(),
 +                    });
-                 keyboard.text_input_handle = data.text_input_handle.clone();
++                    keyboard.text_input_handle = data.text_input_handle.clone();
 +                }
                  let guard = data.keyboard_handle.arc.internal.lock().unwrap();
                  instance.repeat_info(guard.repeat_rate, guard.repeat_delay);
                  let keymap_file = data.keyboard_handle.arc.keymap.lock().unwrap();
-@@ -321,12 +500,80 @@
+@@ -321,12 +584,80 @@
      }
  
      fn destroyed(
@@ -461,8 +564,8 @@
 +        }
          data.text_input_handle.leave();
 +        data.text_input_handle.enter();
-+    }
-+}
+     }
+ }
 +
 +fn valid_preedit(text: &str, begin: i32, end: i32) -> bool {
 +    text.len() <= 4000
@@ -470,7 +573,7 @@
 +            || [begin, end]
 +                .into_iter()
 +                .all(|n| n >= 0 && text.is_char_boundary(n as usize)))
-     }
++}
 +
 +#[test]
 +fn preedit_cursor_indices_are_safe() {
@@ -508,10 +611,16 @@
 +        Some("synthetic")
 +    );
 +    assert!(pending.commit.is_none());
- }
++}
 --- a/src/wayland/input_method/input_method_keyboard_grab.rs
 +++ b/src/wayland/input_method/input_method_keyboard_grab.rs
-@@ -7,7 +7,7 @@
+@@ -1,4 +1,5 @@
+ use std::{
++    collections::VecDeque,
+     fmt,
+     sync::{Arc, Mutex},
+ };
+@@ -7,7 +8,7 @@
      self, ZwpInputMethodKeyboardGrabV2,
  };
  use wayland_server::backend::ClientId;
@@ -520,7 +629,7 @@
  
  use crate::input::{
      keyboard::{
-@@ -24,9 +24,16 @@
+@@ -24,9 +25,63 @@
  
  use super::InputMethodManagerState;
  
@@ -529,6 +638,53 @@
 +    pub resource: ZwpInputMethodKeyboardGrabV2,
 +    pub serial: Serial,
 +    pub generation: u64,
++    pub forwarded: VecDeque<ForwardedKey>,
++}
++
++/// An actual hardware event sent to the current method. The provider can
++/// return it once, in order, without inventing a key or choosing a focus.
++#[derive(Debug, Copy, Clone)]
++pub(crate) struct ForwardedKey {
++    pub key: u32,
++    pub time: u32,
++    pub state: KeyState,
++    pub serial: Serial,
++    pub mods: ModifiersState,
++}
++
++pub(crate) fn take_forwarded(
++    queue: &mut VecDeque<ForwardedKey>,
++    time: u32,
++    key: u32,
++    state: KeyState,
++) -> Option<ForwardedKey> {
++    let at = queue
++        .iter()
++        .position(|event| event.time == time && event.key == key && event.state == state)?;
++    // Earlier events were either consumed by the method or already late.
++    queue.drain(..at);
++    queue.pop_front()
++}
++
++#[test]
++fn hardware_passthrough_is_exact_once_and_ordered() {
++    let event = |time, key, state| ForwardedKey {
++        time,
++        key,
++        state,
++        serial: Serial::from(time),
++        mods: ModifiersState::default(),
++    };
++    let mut q = VecDeque::from([
++        event(1, 30, KeyState::Pressed),
++        event(2, 30, KeyState::Released),
++        event(3, 31, KeyState::Pressed),
++    ]);
++    assert!(take_forwarded(&mut q, 1, 31, KeyState::Pressed).is_none());
++    assert!(take_forwarded(&mut q, 2, 30, KeyState::Released).is_some());
++    assert!(take_forwarded(&mut q, 1, 30, KeyState::Pressed).is_none());
++    assert!(take_forwarded(&mut q, 2, 30, KeyState::Released).is_none());
++    assert!(take_forwarded(&mut q, 3, 31, KeyState::Pressed).is_some());
 +}
 +
  #[derive(Default, Debug)]
@@ -538,7 +694,7 @@
      pub text_input_handle: TextInputHandle,
  }
  
-@@ -42,8 +49,8 @@
+@@ -42,30 +97,51 @@
  {
      fn input(
          &mut self,
@@ -549,19 +705,32 @@
          keycode: Keycode,
          key_state: KeyState,
          modifiers: Option<ModifiersState>,
-@@ -51,21 +58,29 @@
+         serial: Serial,
          time: u32,
      ) {
-         let inner = self.inner.lock().unwrap();
+-        let inner = self.inner.lock().unwrap();
 -        let keyboard = inner.grab.as_ref().unwrap();
 -        inner
 -            .text_input_handle
 -            .active_text_input_serial_or_default(serial.0, |serial| {
 -                keyboard.key(serial, time, keycode.raw() - 8, key_state.into());
-+        let Some(owner) = inner.grab.as_ref().filter(|g| {
-+            g.resource.is_alive()
-+                && inner.text_input_handle.active_generation() == Some(g.generation)
-+        }) else {
+-                if let Some(serialized) = modifiers.map(|m| m.serialized) {
+-                    keyboard.modifiers(
+-                        serial,
+-                        serialized.depressed,
+-                        serialized.latched,
+-                        serialized.locked,
+-                        serialized.layout_effective,
+-                    )
+-                }
+-            });
++        let mut inner = self.inner.lock().unwrap();
++        let generation = inner.text_input_handle.active_generation();
++        let Some(owner) = inner
++            .grab
++            .as_mut()
++            .filter(|g| g.resource.is_alive() && generation == Some(g.generation))
++        else {
 +            // A previous editor's grab must not consume keys from a new
 +            // focus (particularly lock/authentication), even if its client
 +            // has not yet processed deactivation or destroyed the resource.
@@ -570,24 +739,32 @@
 +            handle.input(data, keycode, key_state, modifiers, serial, time);
 +            return;
 +        };
++        // Small bounded replay fence. Composition need not keep old keys.
++        if owner.forwarded.len() >= 64 {
++            owner.forwarded.pop_front();
++        }
++        owner.forwarded.push_back(ForwardedKey {
++            key: keycode.raw() - 8,
++            time,
++            state: key_state,
++            serial,
++            mods: handle.modifier_state(),
++        });
 +        let keyboard = &owner.resource;
 +        keyboard.key(serial.0, time, keycode.raw() - 8, key_state.into());
-                 if let Some(serialized) = modifiers.map(|m| m.serialized) {
-                     keyboard.modifiers(
--                        serial,
++        if let Some(serialized) = modifiers.map(|m| m.serialized) {
++            keyboard.modifiers(
 +                serial.0,
-                         serialized.depressed,
-                         serialized.latched,
-                         serialized.locked,
-                         serialized.layout_effective,
--                    )
++                serialized.depressed,
++                serialized.latched,
++                serialized.locked,
++                serialized.layout_effective,
 +            );
-                 }
--            });
++        }
      }
  
      fn set_focus(
-@@ -82,7 +97,9 @@
+@@ -82,7 +158,9 @@
          &KeyboardGrabStartData { focus: None }
      }
  
@@ -598,7 +775,7 @@
  }
  
  /// User data of ZwpInputKeyboardGrabV2 object
-@@ -100,18 +117,27 @@
+@@ -100,17 +178,26 @@
      }
  }
  
@@ -615,6 +792,7 @@
          data: &InputMethodKeyboardUserData<D>,
      ) {
 -        data.handle.inner.lock().unwrap().grab = None;
+-        data.keyboard_handle.unset_grab(state);
 +        let serial = {
 +            let mut inner = data.handle.inner.lock().unwrap();
 +            if !inner.grab.as_ref().is_some_and(|g| g.resource == *object) {
@@ -623,12 +801,11 @@
 +            inner.grab.take().map(|g| g.serial)
 +        };
 +        if serial.is_some_and(|serial| data.keyboard_handle.has_grab(serial)) {
-         data.keyboard_handle.unset_grab(state);
++            data.keyboard_handle.unset_grab(state);
++        }
      }
-+    }
  
      fn request(
-         _state: &mut D,
 --- a/src/wayland/input_method/input_method_popup_surface.rs
 +++ b/src/wayland/input_method/input_method_popup_surface.rs
 @@ -53,9 +53,12 @@

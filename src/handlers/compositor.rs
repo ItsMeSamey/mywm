@@ -180,6 +180,9 @@ impl CompositorHandler for MyWm {
         };
 
         xdg_shell::handle_commit(&mut self.popups, surface);
+        if let Some(smithay::desktop::PopupKind::InputMethod(popup))=self.popups.find_popup(surface){
+            if !self.position_ime_popup(&popup){smithay::wayland::input_method::InputMethodHandler::dismiss_popup(self,popup);}
+        }
         resize_grab::handle_commit(self, surface);
         // Region/input changes are double buffered; refresh only if the
         // actual pointer-focus surface committed, not every video frame.

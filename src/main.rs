@@ -22,7 +22,6 @@ mod control_queue;
 mod grabs;
 mod input;
 mod pointer_protocol;
-#[cfg(test)]
 mod ime_connection;
 mod ipc;
 mod ipc_input;

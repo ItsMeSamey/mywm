@@ -1,7 +1,7 @@
-//! Explicit trusted IME connection primitive. Not registered by the compositor
-//! until native provider and two-client protocol acceptance are complete.
+//! Explicit trusted IME connection. No provider or privileged global is enabled
+//! without a deliberately configured private inherited socket.
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::{fs::MetadataExt, net::UnixStream, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -17,7 +17,7 @@ fn trusted_program(path: &Path) -> io::Result<PathBuf> {
     }
     let resolved = path.canonicalize()?;
     let meta = resolved.metadata()?;
-    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 || meta.mode() & 0o111 == 0 {
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o6022 != 0 || meta.mode() & 0o111 == 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "IME executable is not a trusted system program",
@@ -48,6 +48,13 @@ pub(crate) fn spawn_opt_in(program: &Path) -> io::Result<(UnixStream, Child)> {
     let mut command = Command::new(program);
     command
         .env_remove("WAYLAND_DISPLAY")
+        .env_remove("LD_PRELOAD")
+        .env_remove("LD_AUDIT")
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("GCONV_PATH")
+        .env_remove("BASH_ENV")
+        .env_remove("ENV")
+        .env_remove("PYTHONPATH")
         .env("WAYLAND_SOCKET", fd.to_string());
     // Socket pair descriptors are CLOEXEC before fork. Only the chosen
     // provider child clears its endpoint's flag. No public listener, UID
@@ -55,6 +62,9 @@ pub(crate) fn spawn_opt_in(program: &Path) -> io::Result<(UnixStream, Child)> {
     // The root-owned program is launched as this compositor's ordinary UID.
     unsafe {
         command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
             if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -70,6 +80,90 @@ pub(crate) fn spawn_opt_in(program: &Path) -> io::Result<(UnixStream, Child)> {
     let child = command.spawn()?;
     drop(client);
     Ok((server, child))
+}
+
+/// The test-only inherited server socket is an explicit nested-fixture
+/// capability, never accepted from a public client or in native mode.
+fn inherited_test_socket(fd: i32) -> io::Result<UnixStream> {
+    if fd <= 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid private IME fd",
+        ));
+    }
+    let mut kind = 0i32;
+    let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut kind as *mut i32).cast(),
+            &mut len,
+        )
+    } < 0
+        || kind != libc::SOCK_STREAM
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "IME fixture requires a stream socket",
+        ));
+    }
+    let mut domain = 0i32;
+    let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            (&mut domain as *mut i32).cast(),
+            &mut len,
+        )
+    } < 0
+        || domain != libc::AF_UNIX
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "IME fixture requires Unix socket",
+        ));
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Explicit fixture ownership transfer; the fd was validated before
+    // constructing the owning descriptor, and cannot escape to subprocesses.
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    if !stream.local_addr()?.is_unnamed() || !stream.peer_addr()?.is_unnamed() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "IME fixture requires an unnamed connected socketpair",
+        ));
+    }
+    Ok(stream)
+}
+
+pub(crate) fn configured_endpoint() -> io::Result<Option<(UnixStream, Option<Child>)>> {
+    if let Some(fd) = std::env::var_os("MYWM_PRIVATE_IME_SERVER_FD") {
+        let nested = !std::env::args().any(|arg| arg == "--native")
+            && std::env::args().any(|arg| arg == "--test-ime-private")
+            && std::env::var_os("MYWM_PRIVATE_IME_FIXTURE").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
+        if !nested {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private IME fixture is nested-test only",
+            ));
+        }
+        let fd = fd
+            .to_str()
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid private IME fd"))?;
+        return inherited_test_socket(fd).map(|stream| Some((stream, None)));
+    }
+    let Some(path) = std::env::var_os("MYWM_IME_EXEC") else {
+        return Ok(None);
+    };
+    spawn_opt_in(Path::new(&path)).map(|(stream, child)| Some((stream, Some(child))))
 }
 
 #[cfg(test)]

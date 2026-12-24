@@ -2,6 +2,7 @@ mod compositor;
 mod lock;
 pub(crate) use lock::LockOwner;
 mod xdg_shell;
+pub(crate) mod ime;
 
 use crate::MyWm;
 
@@ -28,6 +29,8 @@ impl SeatHandler for MyWm {
     fn seat_state(&mut self) -> &mut SeatState<MyWm> {
         &mut self.seat_state
     }
+
+    fn text_input_allowed(&self,_seat:&Seat<Self>,surface:&WlSurface)->bool {self.ime_focus_allowed(surface)}
 
     fn cursor_image(
         &mut self,
