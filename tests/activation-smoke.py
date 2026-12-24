@@ -81,6 +81,10 @@ try:
         focus(a)
         command("token",0)
         assert stats()["activation_tokens"]==1
+        ipc("workspace",workspace=1) # same bank, token remains valid
+        assert stats()["activation_tokens"]==1
+        ipc("workspace",workspace=0)
+        assert stats()["activation_tokens"]==1
         command("activate",1)
         assert windows()[a]["focused"] and windows()[b]["rect"] is None
         assert stats()["activation_tokens"]==0

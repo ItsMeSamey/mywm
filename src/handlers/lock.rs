@@ -202,8 +202,11 @@ impl MyWm {
     /// particular an implicit click/DnD grab could otherwise keep delivering
     /// motion, scroll and button events to a now invisible client.
     /// Remembering logical workspace focus is the caller's responsibility.
-    pub(crate) fn prepare_universe_switch(&mut self) {
-        self.clear_activation_tokens();
+    pub(crate) fn prepare_universe_switch(&mut self, bank_changed: bool) {
+        // A bank boundary revokes all outstanding activation capabilities.
+        // Ordinary numbered workspaces preserve valid same-bank tokens;
+        // real keyboard/pointer grabs must still be retired on any switch.
+        if bank_changed { self.clear_activation_tokens(); }
         self.type_pending = false;
         self.cancel_text_repeat();
         self.drag = None;

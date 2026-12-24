@@ -992,7 +992,9 @@ impl MyWm {
         // its logical last focus remains preserved in the ordered list.
         // The same rule applies to within-bank switches: a hidden pointer
         // grab must never receive events after the transition.
-        self.prepare_universe_switch();
+        let bank_changed = mywm::policy::WorkspaceBank::of(self.active_workspace)
+            != mywm::policy::WorkspaceBank::of(index);
+        self.prepare_universe_switch(bank_changed);
         for (window, _) in &windows {
             self.space.unmap_elem(window);
         }
