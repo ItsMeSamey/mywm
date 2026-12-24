@@ -876,6 +876,7 @@ impl Native {
                 self.last_desktop_valid = false;
                 self.last_desktop.clear();
                 self.surface.reset_buffers();
+                self.hidden_imports.display_cleared();
                 self.backdrop = None;
                 self.frost.clear();
                 self.lock_image = None;
@@ -890,6 +891,12 @@ impl Native {
             // them into the same successful-clear GL cleanup obligation.
             self.display_cleanup.observe_retired(&mut state.retired_buffers);
             self.drain_display_cleanup(state)?;
+            if let Err(e) = self.hidden_imports.reclaim(state, &mut self.renderer, true) {
+                // Imports may already have been detached when GL cleanup
+                // failed. Preserve the no-frame cleanup obligation.
+                self.display_cleanup.request();
+                return Err(e.into());
+            }
             return Ok(());
         }
         if self.screen_off {
@@ -898,6 +905,7 @@ impl Native {
             self.surface.reset_buffer_ages();
             self.last_desktop_valid = false;
             self.last_desktop.clear();
+            state.shm_dirty = true;
         }
         // A wake/resume may arrive before a failed off-screen cleanup retry.
         // Only touch GL after the active, flip and backoff guards above.
@@ -914,7 +922,7 @@ impl Native {
                 notifier.failed();
             }
         }
-        self.hidden_imports.reclaim(state, &mut self.renderer)?;
+        self.hidden_imports.reclaim(state, &mut self.renderer, false)?;
         let scale = self.output.current_scale().fractional_scale();
         let drawer = crate::render::drawer_open(state) && !state.locked && state.frozen.is_none();
         if drawer || state.internal_lock {
@@ -1823,8 +1831,8 @@ impl Native{
             plan.required(state.last_activity+Duration::from_secs(state.input_config.idle_screen_off_seconds));
         }
         plan.import_deadline(self.renderer.validation_deadline());
-        if self.screen_off{return plan.next;}
         if let Some(at)=self.hidden_imports.deadline(){plan.required(at);}
+        if self.screen_off{return plan.next;}
         if state.input_config.cursor_hide_seconds!=0{
             if let Some(at)=state.cursor_activity{plan.boundary(at+Duration::from_secs(state.input_config.cursor_hide_seconds));}
         }

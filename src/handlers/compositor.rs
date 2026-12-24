@@ -137,6 +137,11 @@ impl CompositorHandler for MyWm {
                         }
                         self.center_transient_commit(&owner);
                     }
+                }
+                // A successfully cleared output has no visible mapped
+                // clients either. Record commits so an off-screen candidate
+                // already reclaimed once can retire new imports as needed.
+                if hidden || self.screen_off_due() {
                     self.hidden_import_dirty.insert(owner.clone());
                 }
                 if !attached.is_empty() {

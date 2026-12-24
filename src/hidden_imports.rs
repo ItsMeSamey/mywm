@@ -73,6 +73,12 @@ struct Candidate {
     evicted: bool,
 }
 
+fn protected_by_display(
+    mapped: bool, presented: bool, pending: bool, captured: bool, display_cleared: bool,
+) -> bool {
+    captured || (!display_cleared && (mapped || presented || pending))
+}
+
 #[derive(Default)]
 pub struct HiddenImports {
     presented: Vec<Window>,
@@ -91,6 +97,12 @@ impl HiddenImports {
         std::mem::swap(&mut self.presented, &mut self.pending);
         self.pending.clear();
     }
+    /// Only after the backend successfully clears the output and retires
+    /// its submitted scanout. Neither old frame then protects an import.
+    pub fn display_cleared(&mut self) {
+        self.presented.clear();
+        self.pending.clear();
+    }
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
@@ -98,11 +110,12 @@ impl HiddenImports {
         &mut self,
         state: &mut MyWm,
         renderer: &mut GlesRenderer,
+        display_cleared: bool,
     ) -> Result<(), GlesError> {
         self.deadline = None;
         // Selection, freeze, lock and drag scenes may retain additional
         // render elements not represented by the regular mapped window set.
-        if state.locked || state.selecting || state.screenshot || state.frozen.is_some()
+        if (state.locked && !display_cleared) || state.selecting || state.screenshot || state.frozen.is_some()
             || state.drag.is_some() || state.dnd.is_some() {
             return Ok(());
         }
@@ -111,12 +124,10 @@ impl HiddenImports {
         let share_window = state.share.window();
         let presented = &self.presented;
         let pending = &self.pending;
-        let protected = |w: &Window| {
-            space.element_location(w).is_some()
-                || presented.contains(w)
-                || pending.contains(w)
-                || share_window == Some(w)
-        };
+        let protected = |w: &Window| protected_by_display(
+            space.element_location(w).is_some(), presented.contains(w),
+            pending.contains(w), share_window == Some(w), display_cleared,
+        );
         // Keep history only for live windows that actually needed a reimport.
         // Decay lazily on transitions, never wake the compositor just to age it.
         self.backoff.retain(|w, b| state.window_order.contains(w) && b.aged(now) != 0);
@@ -229,6 +240,15 @@ impl HiddenImports {
         }
         Ok(())
     }
+}
+
+#[test]
+fn cleared_display_no_longer_protects_mapped_or_submitted_windows() {
+    assert!(protected_by_display(true, false, false, false, false));
+    assert!(protected_by_display(false, true, true, false, false));
+    assert!(!protected_by_display(true, true, true, false, true));
+    assert!(protected_by_display(false, false, false, true, true));
+    assert!(!protected_by_display(false, false, false, false, false));
 }
 
 #[test]

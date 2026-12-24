@@ -140,7 +140,7 @@ pub fn init_winit(
                             Ok(count) => state.stats.validation_import_evictions += count,
                             Err(e) => eprintln!("validation import cleanup: {e}"),
                         }
-                        if let Err(e) = hidden_imports.reclaim(state, renderer) {
+                        if let Err(e) = hidden_imports.reclaim(state, renderer, false) {
                             eprintln!("hidden import cleanup: {e}");
                         }
                         if std::env::args().any(|a|a=="--test-cursor"){
