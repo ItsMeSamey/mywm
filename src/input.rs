@@ -1541,7 +1541,7 @@ impl MyWm {
                             }else{
                                 // At most one pending cold selection; rapid
                                 // choices supersede old results by generation.
-                                self.clipboard_loader.submit(&(blob,self.clipboard_generation));
+                                self.clipboard_loader.submit_owned(crate::state::ClipboardWork::History(blob,self.clipboard_generation));
                             }
                         }
                     }

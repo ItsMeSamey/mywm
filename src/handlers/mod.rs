@@ -117,9 +117,11 @@ impl SelectionHandler for MyWm {
         ]
         .into_iter()
         .find(|m| types.iter().any(|t| t == m)) else {
+            if let Some(w)=&self.clipboard_writer{w.submit(&self.clipboard);}
             return;
         };
         let Ok((reader, writer)) = std::os::unix::net::UnixStream::pair() else {
+            if let Some(w)=&self.clipboard_writer{w.submit(&self.clipboard);}
             return;
         };
         let _ = reader.set_read_timeout(Some(std::time::Duration::from_secs(2)));
@@ -129,15 +131,14 @@ impl SelectionHandler for MyWm {
         let image = mime == "image/png";
         mywm::worker::spawn(move || {
             let mut bytes = Vec::new();
-            if reader
+            let valid=reader
                 .take(mywm::policy::HISTORY_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)
                 .is_ok()
+                && !bytes.is_empty()
                 && bytes.len() <= mywm::policy::HISTORY_BYTES
-                && (image || std::str::from_utf8(&bytes).is_ok())
-            {
-                let _ = tx.send(crate::state::ClipboardInput::External(bytes,image,generation));
-            }
+                && (image || std::str::from_utf8(&bytes).is_ok());
+            let _ = tx.send(crate::state::ClipboardInput::External(valid.then_some((bytes,image)),generation));
         });
     }
     fn send_selection(

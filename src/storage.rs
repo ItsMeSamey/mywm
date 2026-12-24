@@ -367,8 +367,11 @@ impl<T: Clone + Send + 'static> SnapshotWriter<T> {
         }
     }
     pub fn submit(&self, c: &T) {
+        self.submit_owned(c.clone());
+    }
+    pub fn submit_owned(&self, c: T) {
         let (lock, cv) = &*self.pending;
-        lock.lock().unwrap().0 = Some(c.clone());
+        lock.lock().unwrap().0 = Some(c);
         cv.notify_one();
     }
 }
@@ -500,9 +503,33 @@ mod cold_clipboard_tests {
         // Content equality dedup of a truly cold entry retains its original
         // disk ID and does not append another copy.
         let cold=restored.history.iter().find(|b|b.hot().is_none()).unwrap().clone();
-        let cold_id=cold.disk().unwrap().0.id;let raw=cold.load().unwrap();
-        let mut restored=restored;restored.copy_shared(raw,true);
+        let cold_disk=cold.disk().unwrap().0;let cold_id=cold_disk.id;
+        let raw=cold.load().unwrap();
+        let mut restored=restored;
+        let job=restored.copy_job(raw,true).unwrap();
+        let prepared=std::thread::spawn(move||job.prepare()).join().unwrap();
+        // Main-thread application uses only prepared identities, not an
+        // extra cold read. Existing on-disk blob ID remains unchanged.
+        restored.apply_prepared_copy(prepared);
         assert_eq!(restored.history.len(),9);assert_eq!(restored.history[0].disk().unwrap().0.id,cold_id);
+        assert!(std::sync::Arc::ptr_eq(&restored.history[0],&cold));
+    }
+    #[test]
+    fn failed_capture_clear_is_durable_without_rewriting_history() {
+        let dir=tempfile::tempdir().unwrap();let p=dir.path();
+        let (mut c,writer)=ClipboardWriter::open(p.into()).unwrap();
+        c.copy(b"previous clipboard".to_vec());writer.submit(&c);drop(writer);
+        let (mut restored,writer)=ClipboardWriter::open(p.into()).unwrap();
+        let disk=restored.history[0].disk().unwrap().0;
+        let before=fs::metadata(&disk.path).unwrap();
+        restored.clear_current();writer.submit(&restored);drop(writer);
+        let (_,restored)=BlobStore::open(p).unwrap();
+        assert!(restored.current.is_none());
+        assert_eq!(restored.history.len(),1);
+        assert_eq!(restored.history[0].load().unwrap().as_slice(),b"previous clipboard");
+        let after=fs::metadata(&disk.path).unwrap();
+        assert_eq!((before.ino(),before.mtime(),before.mtime_nsec()),
+                   (after.ino(),after.mtime(),after.mtime_nsec()));
     }
     #[test]
     fn old_duplicate_rows_normalize_on_restore_without_blob_rewrites() {

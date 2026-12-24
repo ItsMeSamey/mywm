@@ -231,6 +231,32 @@ pub struct Clipboard {
     #[serde(skip)]
     pub limit: Option<usize>,
 }
+/// An immutable set of same-length, same-kind candidate identities. Only
+/// the clipboard worker resolves hashes or reads cold blob files. Keeping
+/// Arc identities alive also protects their backing files during comparison.
+#[derive(Clone)]
+pub struct ClipboardCopyJob {
+    bytes: crate::clipboard_blob::Bytes,
+    image: bool,
+    candidates: Vec<crate::clipboard_blob::Blob>,
+}
+pub struct PreparedClipboardCopy {
+    bytes: crate::clipboard_blob::Bytes,
+    image: bool,
+    fingerprint: Option<[u8;32]>,
+    matched: Vec<crate::clipboard_blob::Blob>,
+}
+impl ClipboardCopyJob {
+    pub fn prepare(&self) -> PreparedClipboardCopy {
+        let mut fingerprint=None;
+        let mut matched: Vec<_>=self.candidates.iter()
+            .filter(|blob|blob.matches(&self.bytes,&mut fingerprint)).cloned().collect();
+        // O(log n) identity lookup on the compositor for even imported
+        // histories with many duplicates; never compare payloads there.
+        matched.sort_unstable_by_key(|b|std::sync::Arc::as_ptr(b) as usize);
+        PreparedClipboardCopy{bytes:self.bytes.clone(),image:self.image,fingerprint,matched}
+    }
+}
 impl Clipboard {
     pub fn copy(&mut self, bytes: Vec<u8>) { self.copy_typed(bytes, false); }
     pub fn copy_typed(&mut self, bytes: Vec<u8>, image: bool) {
@@ -272,23 +298,38 @@ impl Clipboard {
         let blob=self.history.get(index).cloned().ok_or_else(||std::io::Error::other("clipboard entry unavailable"))?;
         let bytes=blob.load()?;self.select_loaded(&blob,bytes)
     }
-    pub fn copy_shared(&mut self, bytes: crate::clipboard_blob::Bytes, image: bool) {
-        if bytes.is_empty() || (!image && bytes.len() > HISTORY_BYTES) {return;}
+    pub fn copy_job(&self, bytes: crate::clipboard_blob::Bytes, image: bool) -> Option<ClipboardCopyJob> {
+        if bytes.is_empty() || bytes.len() > HISTORY_BYTES {return None;}
+        let candidates=self.history.iter().enumerate().filter(|(i,b)|
+            self.is_image(*i)==image && b.len()==bytes.len()).map(|(_,b)|b.clone()).collect();
+        Some(ClipboardCopyJob{bytes,image,candidates})
+    }
+    /// Apply a worker result only after the caller confirms its clipboard
+    /// generation is still current. Identity lookup tolerates intervening
+    /// pruning without reintroducing removed rows or touching their files.
+    pub fn apply_prepared_copy(&mut self, prepared: PreparedClipboardCopy) {
+        let PreparedClipboardCopy{bytes,image,fingerprint,matched}=prepared;
         self.images.resize(self.history.len(), false);
-        let mut candidate_hash=None;
-        let mut matched=None;
-        // Remove every equal row, retaining the newest original identity.
-        // Walking backwards avoids shifting unchecked rows.
-        for i in (0..self.history.len()).rev() {
-            if self.images[i]==image && self.history[i].matches(&bytes,&mut candidate_hash) {
-                self.images.remove(i);
-                matched=self.history.remove(i);
+        let mut existing=None;
+        if !matched.is_empty() {
+            for i in (0..self.history.len()).rev() {
+                if self.images[i]==image && matched.binary_search_by_key(
+                    &(std::sync::Arc::as_ptr(&self.history[i]) as usize),
+                    |b|std::sync::Arc::as_ptr(b) as usize).is_ok() {
+                    self.images.remove(i);
+                    existing=self.history.remove(i);
+                }
             }
         }
-        let blob=matched.unwrap_or_else(||crate::clipboard_blob::ClipboardBlob::owned_with_fingerprint(bytes.clone(),candidate_hash));
+        let blob=existing.unwrap_or_else(||crate::clipboard_blob::ClipboardBlob::owned_with_fingerprint(bytes.clone(),fingerprint));
         let bytes=blob.hot().unwrap_or(bytes);
         self.set_current(blob.clone(),bytes,image);
         self.images.push_front(image);self.history.push_front(blob);self.prune();
+    }
+    pub fn copy_shared(&mut self, bytes: crate::clipboard_blob::Bytes, image: bool) {
+        if let Some(job)=self.copy_job(bytes,image) {
+            self.apply_prepared_copy(job.prepare());
+        }
     }
     /// Repair previously persisted duplicate rows, preserving MRU order and
     /// existing blob identities. Only fingerprint same-size, same-kind groups;
@@ -431,6 +472,26 @@ mod tests {
         c.copy(b"\n\n".to_vec());assert_eq!(c.history.len(),4);
         assert!(Arc::ptr_eq(&c.history[0],&original));
         c.copy(Vec::new());assert_eq!(c.history.len(),4);
+    }
+    #[test]
+    fn worker_copy_applies_only_retained_exact_identity_after_pruning() {
+        use std::sync::Arc;
+        let mut c=Clipboard::default();
+        c.copy(vec![1;256]);let original=c.history[0].clone();
+        c.copy(vec![2;256]);c.copy_typed(vec![1;256],true);
+        let job=c.copy_job(Arc::new(vec![1;256]),false).unwrap();
+        let result=std::thread::spawn(move||job.prepare()).join().unwrap();
+        c.apply_prepared_copy(result);
+        assert_eq!(c.history.len(),3);
+        assert!(Arc::ptr_eq(&c.history[0],&original));
+        assert!(!c.images[0]&&c.images[1]);
+        let job=c.copy_job(Arc::new(vec![1;256]),false).unwrap();
+        let result=job.prepare();
+        c.history.remove(0);c.images.remove(0);
+        c.apply_prepared_copy(result);
+        assert_eq!(c.history.len(),3);
+        assert!(!Arc::ptr_eq(&c.history[0],&original));
+        assert!(!c.images[0]&&c.images[1]);
     }
     #[test]
     fn locked_session_denies_capture_and_injection() {

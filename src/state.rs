@@ -30,8 +30,17 @@ pub enum PanelDrag {
     History,
 }
 pub enum ClipboardInput {
-    External(Vec<u8>,bool,u64),
+    External(Option<(Vec<u8>,bool)>,u64),
+    Prepared(mywm::policy::PreparedClipboardCopy,u64,bool),
     History(mywm::clipboard_blob::Blob,std::io::Result<mywm::clipboard_blob::Bytes>,u64),
+}
+#[derive(Clone)]
+pub enum ClipboardWork {
+    Copy(mywm::policy::ClipboardCopyJob,u64,bool),
+    History(mywm::clipboard_blob::Blob,u64),
+}
+fn clipboard_result_current(locked:bool,current:u64,result:u64)->bool {
+    !locked && current==result
 }
 pub struct MyWm {
     pub(crate) visibility: crate::visibility::Visibility,
@@ -179,7 +188,7 @@ pub struct MyWm {
     pub clipboard_menu: Option<usize>,
     pub pending_clipboard: Option<(Seat<Self>, String, std::os::fd::OwnedFd)>,
     pub clipboard_tx: smithay::reexports::calloop::channel::Sender<ClipboardInput>,
-    pub clipboard_loader: mywm::storage::SnapshotWriter<(mywm::clipboard_blob::Blob,u64)>,
+    pub clipboard_loader: mywm::storage::SnapshotWriter<ClipboardWork>,
     pub clipboard_generation: u64,
 
     pub menu: Option<(String, usize)>,
@@ -384,11 +393,9 @@ impl MyWm {
                     if !data.state.locked {
                         data.state.clipboard_generation =
                             data.state.clipboard_generation.wrapping_add(1);
-                        data.state.clipboard.copy_typed(png, true);
-                        data.state.history_cache = Default::default();
-                        data.state.publish_clipboard();
-                        if let Some(w) = &data.state.clipboard_writer {
-                            w.submit(&data.state.clipboard);
+                        let state=&mut data.state;
+                        if let Some(job)=state.clipboard.copy_job(std::sync::Arc::new(png),true) {
+                            state.clipboard_loader.submit_owned(ClipboardWork::Copy(job,state.clipboard_generation,true));
                         }
                     }
                 }
@@ -447,21 +454,48 @@ impl MyWm {
         });
         let (clipboard_tx,clipboard_rx)=smithay::reexports::calloop::channel::channel::<ClipboardInput>();
         let loader_tx=clipboard_tx.clone();
-        let clipboard_loader=mywm::storage::SnapshotWriter::start(move||move |(blob,generation):&(mywm::clipboard_blob::Blob,u64)|{
-            let result=blob.load();
-            let _=loader_tx.send(ClipboardInput::History(blob.clone(),result,*generation));
+        // One existing sleeping worker, one pending latest clipboard job:
+        // cold history loads and exact content matching both happen here.
+        let clipboard_loader=mywm::storage::SnapshotWriter::start(move||move |work:&ClipboardWork|{
+            let result=match work {
+                ClipboardWork::Copy(job,generation,publish)=>
+                    ClipboardInput::Prepared(job.prepare(),*generation,*publish),
+                ClipboardWork::History(blob,generation)=>
+                    ClipboardInput::History(blob.clone(),blob.load(),*generation),
+            };
+            let _=loader_tx.send(result);
             Ok(())
         });
         event_loop.handle().insert_source(clipboard_rx,move |event,_,data|{
             if let smithay::reexports::calloop::channel::Event::Msg(input)=event{
                 let state=&mut data.state;
                 let publish=match input {
-                    ClipboardInput::External(bytes,image,generation)=>{
-                        if state.locked||generation!=state.clipboard_generation{return;}
-                        state.clipboard.copy_shared(std::sync::Arc::new(bytes),image);false
+                    ClipboardInput::External(capture,generation)=>{
+                        if generation!=state.clipboard_generation{return;}
+                        if !state.locked {
+                            if let Some((bytes,image))=capture {
+                                if let Some(job)=state.clipboard.copy_job(std::sync::Arc::new(bytes),image) {
+                                    state.clipboard_loader.submit_owned(ClipboardWork::Copy(job,generation,false));
+                                    return;
+                                }
+                            }
+                        }
+                        // Unsupported/failed/empty captures never resurrect
+                        // the preceding persisted selection on the next boot.
+                        if let Some(writer)=&writer{writer.submit(&state.clipboard);}
+                        return;
+                    }
+                    ClipboardInput::Prepared(copy,generation,publish)=>{
+                        if !clipboard_result_current(state.locked,state.clipboard_generation,generation){
+                            if state.locked&&generation==state.clipboard_generation&&state.clipboard.current.is_none() {
+                                if let Some(writer)=&writer{writer.submit(&state.clipboard);}
+                            }
+                            return;
+                        }
+                        state.clipboard.apply_prepared_copy(copy);publish
                     }
                     ClipboardInput::History(blob,result,generation)=>{
-                        if state.locked||generation!=state.clipboard_generation{return;}
+                        if !clipboard_result_current(state.locked,state.clipboard_generation,generation){return;}
                         let result=result.and_then(|bytes|state.clipboard.select_loaded(&blob,bytes));
                         if let Err(e)=result{
                             eprintln!("clipboard history image: {e}");
@@ -1555,4 +1589,12 @@ fn child_pidfd_notifies_without_polling(){
     let mut result=None;
     ev.dispatch(Some(std::time::Duration::from_secs(2)),&mut result).unwrap();
     assert_eq!(result,Some(17));
+}
+
+#[cfg(test)]
+#[test]
+fn clipboard_worker_generation_fences_replaced_and_locked_results() {
+    assert!(clipboard_result_current(false,7,7));
+    assert!(!clipboard_result_current(false,8,7));
+    assert!(!clipboard_result_current(true,7,7));
 }
