@@ -1030,6 +1030,12 @@ impl MyWm {
         self.active_workspace = index;
         self.share.set_bank(destination_bank);
         let mut incoming = std::mem::take(&mut self.workspaces[index]);
+        // Retile can remap a window while updating its geometry, which may
+        // change Space's stacking order. Read the remembered focus before
+        // draining the saved order, not from the post-retile stack.
+        let remembered_focus = incoming.iter().rev()
+            .find(|(w, _)| w.toplevel().is_some_and(|t| t.alive()))
+            .map(|(w, _)| w.clone());
         for (window, location) in incoming.drain(..) {
             if window.toplevel().is_some_and(|t| t.alive()) {
                 self.space.map_element(window, location, false);
@@ -1038,7 +1044,8 @@ impl MyWm {
         self.workspaces[index] = incoming;
         self.refresh_capture_bank();
         self.retile();
-        let focus = self.space.elements().last().cloned();
+        let focus = remembered_focus.filter(|w| self.space.element_location(w).is_some())
+            .or_else(|| self.space.elements().last().cloned());
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         if let Some(w)=focus { self.focus_client(&w,serial,true); }
         else { self.seat.get_keyboard().unwrap().set_focus(self,None,serial); }
