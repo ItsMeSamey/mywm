@@ -6,7 +6,11 @@ pub(super) struct DisplayCleanup { pending: bool, failures: u32, retry_after: Op
 impl DisplayCleanup {
     pub(super) fn request(&mut self) { self.pending = true; }
     pub(super) fn pending(&self) -> bool { self.pending }
+    #[cfg(test)]
     pub(super) fn deadline(&self) -> Option<Instant> { self.retry_after }
+    pub(super) fn maintenance_deadline(&self, validation: Option<Instant>, hidden: Option<Instant>) -> Option<Instant> {
+        if self.pending { self.retry_after } else { validation.into_iter().chain(hidden).min() }
+    }
     pub(super) fn waiting(&self, now: Instant) -> bool {
         self.retry_after.is_some_and(|until| now < until)
     }
@@ -70,12 +74,18 @@ mod tests {
         cleanup.failed(parked);
         assert!(cleanup.waiting(parked + Duration::from_secs(29)));
         assert_eq!(cleanup.deadline(), Some(parked + Duration::from_secs(30)));
+        // Actual scheduler projection: neither overdue resource deadline
+        // can short-circuit parked context recovery.
+        assert_eq!(cleanup.maintenance_deadline(Some(now), Some(now)),
+            Some(parked + Duration::from_secs(30)));
         cleanup.resumed(); // actual device/display wake
         assert!(cleanup.pending());
         assert!(!cleanup.waiting(parked));
         assert!(cleanup.drain(|| Ok::<_, ()>(())).unwrap());
         assert!(!cleanup.pending());
         assert_eq!(cleanup.deadline(), None);
+        assert_eq!(cleanup.maintenance_deadline(None, None), None);
+        assert_eq!(cleanup.maintenance_deadline(Some(now+Duration::from_secs(4)), Some(now)), Some(now));
     }
 
     /// Real private GBM/EGL render targets; never opens a KMS card or changes

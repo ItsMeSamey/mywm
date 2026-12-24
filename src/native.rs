@@ -1910,7 +1910,6 @@ impl Native{
         if let Some(at)=self.allocation_recovery.retry_after.filter(|at|*at>now){
             plan.required(at);return plan.next;
         }
-        if let Some(at)=self.display_cleanup.deadline(){plan.required(at);}
         if let Some((_,_,at))=state.display_rollback{plan.required(at);}
         // Wall-clock alarms retain the old half-second recheck only while
         // actually scheduled, including clock jumps and failed persistence.
@@ -1921,10 +1920,8 @@ impl Native{
         if !self.screen_off&&!state.idle_inhibited()&&state.input_config.idle_screen_off_seconds!=0{
             plan.required(state.last_activity+Duration::from_secs(state.input_config.idle_screen_off_seconds));
         }
-        if !self.display_cleanup.pending(){
-            plan.import_deadline(self.renderer.validation_deadline());
-            if let Some(at)=self.hidden_imports.deadline(){plan.required(at);}
-        }
+        plan.import_deadline(self.display_cleanup.maintenance_deadline(
+            self.renderer.validation_deadline(), self.hidden_imports.deadline()));
         if self.screen_off{return plan.next;}
         if state.input_config.cursor_hide_seconds!=0{
             if let Some(at)=state.cursor_activity{plan.boundary(at+Duration::from_secs(state.input_config.cursor_hide_seconds));}
