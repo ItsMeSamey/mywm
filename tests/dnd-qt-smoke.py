@@ -48,9 +48,21 @@ try:
     assert os.environ.get("DBUS_SESSION_BUS_ADDRESS")==env["DBUS_SESSION_BUS_ADDRESS"]
     assert os.environ["MYWM_DND_PARENT_MOUNT_NS"]!=os.readlink("/proc/self/ns/mnt")
     assert (runtime/"bus").is_socket() and os.path.ismount(runtime/"doc")
-    mounts=[line.split(" - ",1)[1].split() for line in pathlib.Path("/proc/self/mountinfo").read_text().splitlines()
-            if line.split(" - ",1)[0].split()[4]==str(runtime/"doc")]
-    assert len(mounts)==1 and mounts[0][0]=="fuse.portal" and f"user_id={os.getuid()}" in mounts[0][2].split(","),mounts
+    mounts=[]
+    for line in pathlib.Path("/proc/self/mountinfo").read_text().splitlines():
+        left,right=line.split(" - ",1)
+        fields=left.split()
+        if fields[4]==str(runtime/"doc"):
+            mounts.append((fields[2],fields[3],right.split()))
+    expected=(os.environ["MYWM_DND_EXPECT_DEVICE"],os.environ["MYWM_DND_EXPECT_ROOT"])
+    # Recursive root/work binds and the explicit document bind can stack
+    # multiple views of the SAME private filesystem at this exact path.
+    # Every view must identify the verified outer FUSE instance; separately
+    # verify the device of the actual visible mount.
+    assert mounts and all((device,mount_root)==expected and f[0:2]==["fuse.portal","portal"]
+                          and f"user_id={os.getuid()}" in f[2].split(",") for device,mount_root,f in mounts),mounts
+    visible=os.stat(runtime/"doc").st_dev
+    assert f"{os.major(visible)}:{os.minor(visible)}"==expected[0]
     print("PRIVATE_DOCUMENT_TRANSFER_PORTAL_READY",flush=True)
     we=dict(env)
     if weston_prefix:

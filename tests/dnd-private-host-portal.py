@@ -28,15 +28,16 @@ def mount_row():
     for line in pathlib.Path("/proc/self/mountinfo").read_text().splitlines():
         left,right=line.split(" - ",1)
         fields=left.split()
-        if fields[4]==str(doc): found.append((fields[0],right.split()))
+        if fields[4]==str(doc): found.append((fields[0],fields[2],fields[3],right.split()))
     assert len(found)<=1,found
     return found[0] if found else None
 def validate_mount(row):
     assert row is not None
-    mid,fields=row
+    mid,device,mount_root,fields=row
+    assert mount_root=="/",row
     assert fields[0]=="fuse.portal" and fields[1]=="portal",row
     assert f"user_id={os.getuid()}" in fields[2].split(","),row
-    return mid
+    return (mid,device,mount_root)
 def launch(command,log):
     with open(root/log,"w") as f:
         p=subprocess.Popen(command,env=env,stdout=f,stderr=subprocess.STDOUT)
@@ -82,6 +83,8 @@ try:
          "org.freedesktop.portal.FileTransfer","version"],env=env,text=True,timeout=4)
     assert "uint32 1" in version,version
     print("PRIVATE_HOST_DOCUMENT_PORTAL_READY",mount_identity,flush=True)
+    env["MYWM_DND_EXPECT_DEVICE"]=mount_identity[1]
+    env["MYWM_DND_EXPECT_ROOT"]=mount_identity[2]
     command=["bwrap","--ro-bind","/","/","--bind",str(root),str(root),
         "--bind",str(doc),str(doc),"--dev","/dev","--tmpfs","/dev/shm","--tmpfs","/tmp",
         "--tmpfs","/run/user","--proc","/proc","--unshare-pid","--unshare-ipc","--unshare-net","--die-with-parent",
