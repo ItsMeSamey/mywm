@@ -27,14 +27,12 @@
 +                    let mut modern_target = false;
 @@ -173,0 +191 @@
 +                        modern_target |= device.version() >= 3;
-@@ -184,0 +203 @@
-+                                    enter_serial: serial.into(),
-@@ -196 +215,3 @@
+@@ -196 +214,3 @@
 -                            offer.source_actions(meta.dnd_action);
 +                            if offer.version() >= 3 {
 +                                offer.source_actions(if source.version() < 3 { DndAction::Copy } else { meta.dnd_action });
 +                            }
-@@ -202 +223,16 @@
+@@ -202 +222,16 @@
 -                    self.offer_data = Some(offer_data);
 +                    if !self.pending_offers.is_empty() {
 +                        offer_data.lock().unwrap().live_offers = self.pending_offers.len();
@@ -52,22 +50,22 @@
 +                        }
 +                        self.offer_data = Some(offer_data);
 +                    }
-@@ -237 +273 @@
+@@ -237 +272 @@
 -            data.accepted && (!data.chosen_action.is_empty())
 +            data.accepted() && self.data_source.as_ref().is_some_and(|s| s.alive())
-@@ -253,0 +290 @@
+@@ -253,0 +289 @@
 +                data.dropped_ask = data.chosen_action == DndAction::Ask;
-@@ -258 +295 @@
+@@ -258 +294 @@
 -        if let Some(ref source) = self.data_source {
 +        if let Some(source) = self.data_source.as_ref().filter(|s| s.alive()) {
-@@ -503 +540,5 @@
+@@ -503 +539,5 @@
 -    accepted: bool,
 +    accepted_mime: Option<String>,
 +    target_reported: bool,
 +    legacy_target: bool,
 +    live_offers: usize,
 +    dropped_ask: bool,
-@@ -507,0 +549,53 @@
+@@ -507,0 +548,57 @@
 +impl OfferData {
 +    fn can_update(&self) -> bool {
 +        self.active && !self.finished && (!self.dropped || self.dropped_ask)
@@ -118,12 +116,14 @@
 +        assert!(modern.update_target(Some("text/uri-list".into())).is_some());
 +        modern.finished=true;
 +        assert_eq!(modern.update_target(None),None);
++        assert_eq!(final_ask_action(DndAction::Copy | DndAction::Move, DndAction::Move), Some(DndAction::Move));
++        assert_eq!(final_ask_action(DndAction::Copy, DndAction::Move), None);
++        assert_eq!(final_ask_action(DndAction::Copy, DndAction::Ask), None);
++        assert_eq!(final_ask_action(DndAction::Copy, DndAction::None), None);
 +    }
 +}
 +
-@@ -511,0 +606 @@
-+    enter_serial: u32,
-@@ -540,0 +636,21 @@
+@@ -540,0 +638,21 @@
 +        let mut data = self.offer_data.lock().unwrap();
 +        data.live_offers = data.live_offers.saturating_sub(1);
 +        if data.live_offers != 0 || !data.active || data.finished {
@@ -145,16 +145,19 @@
 +                source.action(DndAction::empty());
 +            }
 +        }
-@@ -543,0 +660,5 @@
+@@ -543,0 +662,11 @@
 +fn source_actions(source: &WlDataSource) -> DndAction {
 +    if source.version() < 3 { DndAction::Copy }
 +    else { with_source_metadata(source, |meta| meta.dnd_action).unwrap_or_else(|_| DndAction::empty()) }
 +}
 +
-@@ -550,0 +672 @@
-+    let enter_serial = data.enter_serial;
-@@ -553,9 +675,9 @@
--        Request::Accept { mime_type, .. } => {
++fn final_ask_action(possible: DndAction, preferred: DndAction) -> Option<DndAction> {
++    if [DndAction::Copy, DndAction::Move].contains(&preferred) && possible.contains(preferred) {
++        Some(preferred)
++    } else { None }
++}
++
+@@ -554,8 +683,11 @@
 -            if let Some(mtype) = mime_type {
 -                if let Err(crate::utils::UnmanagedResource) = with_source_metadata(source, |meta| {
 -                    data.accepted = meta.mime_types.contains(&mtype);
@@ -163,8 +166,10 @@
 -                }
 -            } else {
 -                data.accepted = false;
-+        Request::Accept { serial, mime_type } => {
-+            if !data.can_update() || serial != enter_serial || !source.alive() {
++            // The current offer resource and its active lifetime authorize
++            // feedback. The protocol does not require exact enter serial
++            // equality; don't reject compatible clients that use another.
++            if !data.can_update() || !source.alive() {
 +                return;
 +            }
 +            let accepted = mime_type.filter(|mtype| with_source_metadata(source, |meta| meta.mime_types.contains(mtype)).unwrap_or(false));
@@ -172,34 +177,58 @@
 +                // Qt (and other clients) require target feedback as well
 +                // as action feedback to recognize a successful drag.
 +                source.target(feedback);
-@@ -575,3 +697,2 @@
+@@ -575,3 +707,2 @@
 -            if source.version() >= 3 && data.dropped && !data.finished {
 -                source.cancelled();
 -            }
 +            // The ObjectData destructor handles explicit destruction and
 +            // disconnected clients identically, and only once.
-@@ -587 +708 @@
+@@ -587 +718 @@
 -            if !data.accepted {
 +            if data.accepted_mime.is_none() {
-@@ -601 +722 @@
+@@ -601 +732 @@
 -            if data.chosen_action.is_empty() {
 +            if data.chosen_action.is_empty() || data.chosen_action == DndAction::Ask {
-@@ -608 +729,4 @@
+@@ -608 +739,4 @@
 -            source.dnd_finished();
 +            if source.version() >= 3 && source.alive() {
 +                if data.dropped_ask { source.action(data.chosen_action); }
 +                source.dnd_finished();
 +            }
-@@ -615,0 +740,3 @@
+@@ -616,2 +750,11 @@
+-            let dnd_actions = dnd_actions.into_result().unwrap_or(DndAction::None);
+-            let preferred_action = preferred_action.into_result().unwrap_or(DndAction::None);
 +            if !data.can_update() || !source.alive() {
 +                return;
 +            }
-@@ -627,3 +754 @@
++            let Ok(dnd_actions) = dnd_actions.into_result() else {
++                offer.post_error(wl_data_offer::Error::InvalidActionMask, "Invalid action mask.");
++                return;
++            };
++            let Ok(preferred_action) = preferred_action.into_result() else {
++                offer.post_error(wl_data_offer::Error::InvalidAction, "Invalid preferred action.");
++                return;
++            };
+@@ -627,4 +770,14 @@
 -            let source_actions =
 -                with_source_metadata(source, |meta| meta.dnd_action).unwrap_or_else(|_| DndAction::empty());
 -            let possible_actions = source_actions & dnd_actions;
+-            let chosen_action = handler.action_choice(possible_actions, preferred_action);
 +            let possible_actions = source_actions(source) & dnd_actions;
-@@ -638,2 +763,7 @@
++            let chosen_action = if data.dropped_ask {
++                // The final choice following a physical ASK drop is
++                // authoritative user selection, not a fresh negotiation.
++                // Never substitute Copy for an unsupported Move or vice
++                // versa: the destination already knows its chosen action.
++                let Some(action) = final_ask_action(possible_actions, preferred_action) else {
++                    offer.post_error(wl_data_offer::Error::InvalidAction, "Final ASK action must be a supported Copy or Move.");
++                    return;
++                };
++                action
++            } else {
++                handler.action_choice(possible_actions, preferred_action)
++            };
+@@ -638,2 +791,7 @@
 -                offer.action(chosen_action);
 -                source.action(chosen_action);
 +                // After a physical ASK drop the source gets the final
