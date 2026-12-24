@@ -122,12 +122,18 @@ impl HiddenImports {
         let now = Instant::now();
         let space = &state.space;
         let share_window = state.share.window();
+        let captured_workspace = state.share.captured_workspace();
+        let captured = |w: &Window, mapped: bool| share_window == Some(w) || crate::visibility::workspace_captures(
+            captured_workspace, state.active_workspace, mapped,
+            &state.workspaces, w,
+        );
         let presented = &self.presented;
         let pending = &self.pending;
-        let protected = |w: &Window| protected_by_display(
-            space.element_location(w).is_some(), presented.contains(w),
-            pending.contains(w), share_window == Some(w), display_cleared,
-        );
+        let protected = |w: &Window| {
+            let mapped = space.element_location(w).is_some();
+            protected_by_display(mapped, presented.contains(w), pending.contains(w),
+                captured(w, mapped), display_cleared)
+        };
         // Keep history only for live windows that actually needed a reimport.
         // Decay lazily on transitions, never wake the compositor just to age it.
         self.backoff.retain(|w, b| state.window_order.contains(w) && b.aged(now) != 0);
@@ -136,7 +142,7 @@ impl HiddenImports {
             if !state.window_order.contains(&c.window) { return false; }
             if protected(&c.window) {
                 if c.evicted && (state.space.element_location(&c.window).is_some()
-                    || state.share.window() == Some(&c.window)) {
+                    || captured(&c.window, false)) {
                     misses += 1;
                     // Only learn from misses that a larger grace could have
                     // prevented. A window hidden for minutes should still

@@ -10,6 +10,24 @@ use smithay::{
 };
 use std::collections::HashSet;
 
+/// A live desktop capture may target an inactive workspace without mapping
+/// it on the physical output. Only the exact selected absolute workspace
+/// participates; other workspaces in the same bank are not visible. A frozen
+/// or fail-closed stream reports None and owns no live window imports.
+pub(crate) fn workspace_captures<T: PartialEq, L>(
+    captured_workspace: Option<usize>, active_workspace: usize, mapped: bool,
+    workspaces: &[Vec<(T, L)>], window: &T,
+) -> bool {
+    let Some(workspace) = captured_workspace.filter(|&index| index < workspaces.len()) else {
+        return false;
+    };
+    if workspace == active_workspace {
+        mapped
+    } else {
+        workspaces[workspace].iter().any(|(member, _)| member == window)
+    }
+}
+
 fn suspended(mapped: bool, captured: bool, blocked: bool) -> bool {
     blocked || !(mapped || captured)
 }
@@ -21,6 +39,7 @@ pub(crate) struct Visibility {
     output_active: bool,
     blocked: bool,
     captured: Option<Window>,
+    captured_workspace: Option<usize>,
     suspended: HashSet<Window>,
 }
 impl Default for Visibility {
@@ -30,6 +49,7 @@ impl Default for Visibility {
             output_active: true,
             blocked: false,
             captured: None,
+            captured_workspace: None,
             suspended: HashSet::new(),
         }
     }
@@ -80,11 +100,11 @@ impl Visibility {
 }
 impl MyWm {
     pub(crate) fn initial_visibility(&mut self, w: &Window) {
-        let want = suspended(
-            self.space.element_location(w).is_some(),
-            self.share.window() == Some(w),
-            self.locked || !self.visibility.output_active,
+        let mapped = self.space.element_location(w).is_some();
+        let captured = self.share.window() == Some(w) || workspace_captures(
+            self.share.captured_workspace(), self.active_workspace, mapped, &self.workspaces, w,
         );
+        let want = suspended(mapped, captured, self.locked || !self.visibility.output_active);
         self.visibility.set(w, want, true);
         self.visibility.changed();
     }
@@ -97,16 +117,19 @@ impl MyWm {
     pub(crate) fn sync_visibility(&mut self) -> bool {
         let blocked = self.locked || !self.visibility.output_active;
         let captured = self.share.window();
+        let captured_workspace = self.share.captured_workspace();
         let visibility = &mut self.visibility;
         if !visibility.dirty
             && visibility.blocked == blocked
             && visibility.captured.as_ref() == captured
+            && visibility.captured_workspace == captured_workspace
         {
             return false;
         }
         visibility.dirty = false;
         visibility.blocked = blocked;
         visibility.captured = captured.cloned();
+        visibility.captured_workspace = captured_workspace;
         visibility
             .suspended
             .retain(|w| self.window_order.contains(w));
@@ -115,11 +138,11 @@ impl MyWm {
             // Space contains every active desktop window including visible
             // unfocused/side-by-side windows, subsurfaces and their popups.
             // Do not infer occlusion from a rectangle or opaque decoration.
-            let want = suspended(
-                self.space.element_location(w).is_some(),
-                captured == Some(w),
-                blocked,
+            let mapped = self.space.element_location(w).is_some();
+            let live_capture = captured == Some(w) || workspace_captures(
+                captured_workspace, self.active_workspace, mapped, &self.workspaces, w,
             );
+            let want = suspended(mapped, live_capture, blocked);
             sent |= visibility.set(w, want, false);
         }
         if visibility.suspended.capacity() > 64
@@ -132,7 +155,21 @@ impl MyWm {
 }
 #[cfg(test)]
 mod tests {
-    use super::suspended;
+    use super::{suspended, workspace_captures};
+    #[test]
+    fn exact_captured_workspace_not_whole_bank_is_protected() {
+        let mut workspaces = vec![Vec::<(u32, ())>::new(); 10];
+        workspaces[1].push((11, ()));
+        workspaces[6].push((66, ()));
+        workspaces[7].push((77, ()));
+        assert!(workspace_captures(Some(6), 0, false, &workspaces, &66));
+        assert!(!workspace_captures(Some(6), 0, true, &workspaces, &11));
+        assert!(!workspace_captures(Some(6), 0, false, &workspaces, &77));
+        assert!(workspace_captures(Some(0), 0, true, &workspaces, &1));
+        assert!(!workspace_captures(Some(0), 0, false, &workspaces, &11));
+        assert!(!workspace_captures(None, 0, true, &workspaces, &66));
+        assert!(!workspace_captures(Some(10), 0, false, &workspaces, &66));
+    }
     #[test]
     fn genuine_visibility_not_focus() {
         assert!(!suspended(true, false, false));
