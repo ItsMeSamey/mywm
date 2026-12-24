@@ -40,6 +40,7 @@ static struct wl_buffer *popup_buffer;
 static unsigned enters[2],leaves[2],preedits[2],commits[2],deletes[2],dones[2],last_done[2];
 static unsigned activations,deactivations,method_done,method_unavailable,duplicate_unavailable,grab_keys,rectangles;
 static unsigned primary_method_events,duplicate_other_events;
+static int32_t rect_x,rect_y,rect_width,rect_height;
 static int provider;
 
 static void die(const char *reason) { fprintf(stderr,"IME_FIXTURE %s\n",reason); exit(4); }
@@ -113,10 +114,10 @@ static void grab_key(void *p,struct zwp_input_method_keyboard_grab_v2 *g,uint32_
 static void grab_mods(void *p,struct zwp_input_method_keyboard_grab_v2 *g,uint32_t serial,uint32_t a,uint32_t b,uint32_t c,uint32_t group) {(void)p;(void)g;(void)serial;(void)a;(void)b;(void)c;(void)group;}
 static void grab_repeat(void *p,struct zwp_input_method_keyboard_grab_v2 *g,int32_t rate,int32_t delay) {(void)p;(void)g;(void)rate;(void)delay;}
 static const struct zwp_input_method_keyboard_grab_v2_listener grab_listener={.keymap=grab_keymap,.key=grab_key,.modifiers=grab_mods,.repeat_info=grab_repeat};
-static void popup_rect(void *p,struct zwp_input_popup_surface_v2 *q,int32_t x,int32_t y,int32_t width,int32_t height) {(void)p;(void)q;(void)x;(void)y;(void)width;(void)height;rectangles++;}
+static void popup_rect(void *p,struct zwp_input_popup_surface_v2 *q,int32_t x,int32_t y,int32_t width,int32_t height) {(void)p;(void)q;rect_x=x;rect_y=y;rect_width=width;rect_height=height;rectangles++;}
 static const struct zwp_input_popup_surface_v2_listener popup_listener={.text_input_rectangle=popup_rect};
 static void report(void) {
-    if(provider)printf("METHOD %u %u %u %u %u %u %u %u %u\n",activations,deactivations,method_done,method_unavailable,duplicate_unavailable,duplicate_other_events,primary_method_events,grab_keys,rectangles);
+    if(provider)printf("METHOD %u %u %u %u %u %u %u %u %u %d %d %d %d\n",activations,deactivations,method_done,method_unavailable,duplicate_unavailable,duplicate_other_events,primary_method_events,grab_keys,rectangles,rect_x,rect_y,rect_width,rect_height);
     else printf("EDITOR %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",enters[0],leaves[0],preedits[0],commits[0],deletes[0],dones[0],last_done[0],enters[1],leaves[1],preedits[1],commits[1],deletes[1],dones[1],last_done[1],editor_keys);
     fflush(stdout);
 }
@@ -155,6 +156,7 @@ int main(int argc,char **argv) {
         } else {
             if(!strncmp(line,"make",4))create_window();
             else if(!strncmp(line,"late",4))add_editor(1);
+            else if(sscanf(line,"enable-nocaret %u",&n)==1){if(n>1||!editor[n])die("bad editor");zwp_text_input_v3_enable(editor[n]);zwp_text_input_v3_commit(editor[n]);}
             else if(sscanf(line,"enable %u",&n)==1){if(n>1||!editor[n])die("bad editor");zwp_text_input_v3_enable(editor[n]);zwp_text_input_v3_set_surrounding_text(editor[n],"aé",3,1);zwp_text_input_v3_set_cursor_rectangle(editor[n],12,12,4,16);zwp_text_input_v3_commit(editor[n]);}
             else if(sscanf(line,"disable %u",&n)==1){if(n>1||!editor[n])die("bad editor");zwp_text_input_v3_disable(editor[n]);zwp_text_input_v3_commit(editor[n]);}
             else if(sscanf(line,"bad %u",&n)==1){if(n>1||!editor[n])die("bad editor");zwp_text_input_v3_set_surrounding_text(editor[n],"aé",2,-1);zwp_text_input_v3_set_text_change_cause(editor[n],UINT32_MAX);zwp_text_input_v3_set_content_type(editor[n],UINT32_MAX,UINT32_MAX);zwp_text_input_v3_commit(editor[n]);}

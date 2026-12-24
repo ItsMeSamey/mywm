@@ -122,7 +122,7 @@ try:
     cmd(m,"forward");assert cmd(a,"round")[14]==before+1
     cmd(m,"forward");assert cmd(a,"round")[14]==before+1
     g0=cmd(m,"round")[7];ipc("key",code=30,pressed=False);wait(lambda:cmd(m,"round")[7]>g0);cmd(m,"forward");assert cmd(a,"round")[14]==before+2
-    cmd(m,"popup");assert cmd(m,"round")[8]>=1
+    cmd(m,"popup");rect=cmd(m,"round");assert rect[8]>=1 and rect[9:13]==[12,12,4,16],rect
     # The launcher drawer owns input while wl_keyboard focus deliberately
     # remains on the editor. Pending composition and the real grab must be
     # invalidated, not merely hidden. Super+A is the compositor drawer toggle.
@@ -143,7 +143,7 @@ try:
     print("IME_MODAL_OWNERSHIP_PASS drawer retained core focus, old/pending edits and replay denied, fresh enable resumed",flush=True)
     # Focus replacement revokes staged edits/grab generation. The old
     # provider object must not send text or replay the stale hardware tuple.
-    cmd(m,"stage");stale=cmd(m,"round")[2];b,bid=editor();focus(b,bid);cmd(b,"enable 0");new=cmd(m,"round");assert new[2]!=stale and new[1]>m0[1],new
+    cmd(m,"stage");stale=cmd(m,"round")[2];b,bid=editor();focus(b,bid);cmd(b,"enable-nocaret 0");new=cmd(m,"round");assert new[2]!=stale and new[1]>m0[1] and new[9:13]==[0,0,0,0],new
     aa=cmd(a,"round");bb=cmd(b,"round");cmd(m,f"commit {stale}");cmd(m,"forward")
     assert cmd(a,"round")[2:6]==aa[2:6] and cmd(b,"round")[2:6]==bb[2:6]
     assert cmd(b,"round")[14]==bb[14]
