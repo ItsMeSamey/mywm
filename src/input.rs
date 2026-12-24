@@ -18,8 +18,11 @@ use crate::pointer_protocol::ClientGesture;
 
 impl MyWm {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        let ime_before=self.sync_ime_input_owner();
         self.process_input_event_inner(event);
         self.refresh_pointer_protocol();
+        let ime_after=self.sync_ime_input_owner();
+        if ime_before||ime_after{let _=self.display_handle.flush_clients();}
     }
     fn process_input_event_inner<I: InputBackend>(&mut self, event: InputEvent<I>) {
         self.last_activity = std::time::Instant::now();
@@ -190,16 +193,7 @@ impl MyWm {
                                     | 0xffca
                                     | 0xffcb
                             ) || sym == 0xff61
-                                || state.selecting
-                                || state.share.prompt().is_some()
-                                || state.menu.is_some()
-                                || state.settings_menu.is_some()
-                                || state.quick_panel.is_some()
-                                || state.wireless_menu.is_some()
-                                || state.logout_confirm
-                                || state.timer_menu.is_some()
-                                || state.notice_history
-                                || state.clipboard_menu.is_some()
+                                || state.compositor_text_input_owned()
                                 || (modifiers.logo
                                     && (mywm::policy::workspace_digit(sym).is_some()
                                         || sym == 0x67

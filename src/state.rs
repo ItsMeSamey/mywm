@@ -207,6 +207,7 @@ pub struct MyWm {
     pub ext_data_control_state: smithay::wayland::selection::ext_data_control::DataControlState,
     pub(crate) clipboard_access: crate::clipboard_access::Gate,
     pub(crate) clipboard_lease_token: Option<smithay::reexports::calloop::RegistrationToken>,
+    pub(crate) ime_input_blocked: bool,
     pub popups: PopupManager,
     pub(crate) active_popup_grab: Option<smithay::desktop::PopupGrab<MyWm>>,
 
@@ -950,6 +951,7 @@ impl MyWm {
             ext_data_control_state,
             clipboard_access,
             clipboard_lease_token:None,
+            ime_input_blocked:false,
             popups,
             active_popup_grab: None,
             seat,

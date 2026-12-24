@@ -37,11 +37,41 @@ smithay::delegate_text_input_manager!(MyWm);
 smithay::delegate_input_method_manager!(MyWm);
 
 impl MyWm {
+    /// Exactly the modal/drawer predicates used by the normal keyboard
+    /// interception path. No inference from visual overlap or hidden focus.
+    pub(crate) fn compositor_text_input_owned(&self)->bool {
+        self.selecting || self.share.prompt().is_some() || crate::render::drawer_open(self)
+    }
+    fn ime_input_blocked_now(&self)->bool {
+        self.locked || !self.visibility.is_output_active() || self.compositor_text_input_owned()
+    }
+    /// A drawer/capture can own input while the actual wl_keyboard surface
+    /// remains focused. End the editor generation and its scoped keyboard
+    /// grab at that authoritative transition. Re-enter only the actual
+    /// current surface on the reverse transition; never fake core focus.
+    pub(crate) fn sync_ime_input_owner(&mut self)->bool {
+        let blocked=self.ime_input_blocked_now();
+        if blocked==self.ime_input_blocked{return false;}
+        self.ime_input_blocked=blocked;
+        let seat=self.seat.clone();
+        let text=seat.text_input().clone();
+        if blocked {
+            seat.input_method().clone().suspend_for_compositor(self,&seat);
+            if text.focus().is_some(){text.leave();text.set_focus(None);}
+        } else if let Some(surface)=seat.get_keyboard().and_then(|k|k.current_focus())
+            .filter(|surface|self.ime_focus_allowed(surface))
+        {
+            if text.focus().as_ref()!=Some(&surface){
+                text.set_focus(Some(surface));text.enter();
+            }
+        }
+        true
+    }
     /// Only a surface belonging to the mapped workspace can have text focus.
     /// This is invoked by Smithay *before* text-input.enter, including for
     /// external lock surfaces. No kernel keyboard-lock recursion here.
     pub(crate) fn ime_focus_allowed(&self, surface: &WlSurface) -> bool {
-        if self.locked || !surface.alive() {
+        if self.ime_input_blocked_now() || !surface.alive() {
             return false;
         }
         let root = if let Some(kind) = self.popups.find_popup(surface) {

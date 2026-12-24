@@ -281,6 +281,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::time::Instant::now() + std::time::Duration::from_secs(30),
             ));
         } else if flag == "--test-data-control" || flag == "--test-cursor" {
+        } else if flag == "--test-ime-private" {
+            // The inherited server endpoint is admitted exclusively by
+            // configured_endpoint; this parser must accept its explicit
+            // nested fixture marker without making it a native bypass.
+            if std::env::args().any(|arg|arg=="--native")
+                || std::env::var_os("MYWM_PRIVATE_IME_FIXTURE").as_deref()!=Some(std::ffi::OsStr::new("1"))
+                || std::env::var_os("MYWM_PRIVATE_IME_SERVER_FD").is_none() || args.next().is_some()
+            { return Err("private IME fixture requires an inherited nested endpoint".into()); }
         } else if flag == "--preview-panel" {
             data.state.quick_panel = Some(0);
             data.state.refresh_panel_controls();

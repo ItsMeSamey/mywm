@@ -116,6 +116,9 @@ impl MyWm {
     /// No polling timer, no configuration for focus changes, no buffer
     /// release: Wayland owns the last committed attachment until replaced.
     pub(crate) fn sync_visibility(&mut self) -> bool {
+        // Event-batch boundary covers non-input modal/DPMS transitions too;
+        // the IME checks actual ownership again on incoming requests.
+        let ime_changed=self.sync_ime_input_owner();
         let blocked = self.locked || !self.visibility.output_active;
         let idle_visibility_changed=self.visibility.dirty||self.visibility.blocked!=blocked;
         self.sync_idle_inhibition(idle_visibility_changed);
@@ -127,7 +130,7 @@ impl MyWm {
             && visibility.captured.as_ref() == captured
             && visibility.captured_workspace == captured_workspace
         {
-            return false;
+            return ime_changed;
         }
         if let Some(qos)=self.foreground_qos.as_mut() {qos.changed();}
         visibility.dirty = false;
@@ -154,7 +157,7 @@ impl MyWm {
         {
             visibility.suspended.shrink_to_fit();
         }
-        sent
+        sent||ime_changed
     }
 }
 #[cfg(test)]

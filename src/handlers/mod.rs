@@ -30,7 +30,7 @@ impl SeatHandler for MyWm {
         &mut self.seat_state
     }
 
-    fn text_input_allowed(&self,_seat:&Seat<Self>,surface:&WlSurface)->bool {self.ime_focus_allowed(surface)}
+    fn text_input_allowed(&self,surface:&WlSurface)->bool {self.ime_focus_allowed(surface)}
 
     fn cursor_image(
         &mut self,
