@@ -2,6 +2,7 @@
 import json, os, pathlib, queue, re, shutil, socket, struct, subprocess, sys, threading, time, zlib
 binary, root = map(pathlib.Path, sys.argv[1:3])
 single = os.environ.get("MYWM_POPUP_TEST_SINGLE") == "1"
+baseline_negative = os.environ.get("MYWM_POPUP_TEST_BASELINE_NEGATIVE") == "1"
 runtime = root/"runtime"; home=root/"home"
 for p in (runtime,home,root/"config",root/"data",root/"cache"):
     p.mkdir(mode=0o700,exist_ok=True)
@@ -113,7 +114,21 @@ try:
     ipc("move_workspace",id=bid,workspace=1)
     ipc("move_workspace",id=bid,workspace=0)
     visible=command(a,"status");assert visible[0]==1 and visible[5]==before[5],visible
-    ipc("workspace",workspace=1);hidden_and_peer(a,c,before)
+    ipc("workspace",workspace=1)
+    if baseline_negative:
+        # Demonstrate the exact old failure, not just a failed general
+        # assertion or a setup crash. The old grab continues delivering an
+        # actual key to a now-hidden popup and none to the visible client.
+        old_owner=command(a,"status");old_peer=command(c,"status")
+        assert windows()[aid]["rect"] is None and windows()[cid]["rect"] is not None
+        assert old_owner[0]==1 and old_owner[5]==before[5],old_owner
+        assert old_peer[0]==-1,old_peer
+        ipc("input_sequence",events=[{"action":"key","code":30,"pressed":True},{"action":"key","code":30,"pressed":False}])
+        assert command(a,"status")[3]==old_owner[3]+1
+        assert command(c,"status")[3]==old_peer[3]
+        print("BASELINE_HIDDEN_POPUP_REPRODUCED",flush=True)
+        sys.exit(0)
+    hidden_and_peer(a,c,before)
     ipc("workspace",workspace=0);command(a,"clear")
     print("WORKSPACE_DISMISSES_ONLY_HIDDEN_POPUP",flush=True)
 

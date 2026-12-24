@@ -3,7 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 binary=$(realpath "${1:-target/debug/mywm}")
 test -x "$binary"
-work=$(mktemp -d "$PWD/.tmp/pop.XXXXXX")
+repo=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+mkdir -p "$repo/.tmp"
+work=$(mktemp -d "$repo/.tmp/pop.XXXXXX")
 protocols=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -path '*/wayland-protocols-0.32.13/protocols' -type d -print -quit)
 test -n "$protocols"
 wayland-scanner client-header "$protocols/stable/xdg-shell/xdg-shell.xml" "$work/xdg-shell.h"
@@ -14,6 +16,6 @@ if [ -z "${MYWM_TEST_WESTON_PREFIX:-}" ] && ! command -v weston >/dev/null; then
     sibling="$(dirname "$repo")/myvid/.tmp/weston/usr"
     if [ -x "$sibling/bin/weston" ]; then export MYWM_TEST_WESTON_PREFIX="$sibling"; fi
 fi
-bwrap --ro-bind / / --bind "$work" "$work" --dev /dev --tmpfs /dev/shm --proc /proc --unshare-pid --unshare-ipc --unshare-net --die-with-parent \
+bwrap --ro-bind / / --bind "$work" "$work" --dev /dev --tmpfs /dev/shm --tmpfs /tmp --tmpfs /run/user --proc /proc --unshare-pid --unshare-ipc --unshare-net --die-with-parent \
     /bin/sh -c '[ ! -e /dev/dri ] && [ ! -e /dev/nvidiactl ] && [ ! -e /dev/snd ] && exec python3 tests/popup-lifecycle-smoke.py "$1" "$2"' sh "$binary" "$work"
 echo "Popup lifecycle test artifacts: $work"
