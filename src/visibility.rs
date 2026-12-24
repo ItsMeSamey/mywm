@@ -58,6 +58,7 @@ impl Visibility {
     pub(crate) fn changed(&mut self) {
         self.dirty = true;
     }
+    pub(crate) fn is_output_active(&self) -> bool { self.output_active }
     pub(crate) fn output_active(&mut self, active: bool) {
         if self.output_active != active {
             self.output_active = active;
@@ -126,6 +127,7 @@ impl MyWm {
         {
             return false;
         }
+        if let Some(qos)=self.foreground_qos.as_mut() {qos.changed();}
         visibility.dirty = false;
         visibility.blocked = blocked;
         visibility.captured = captured.cloned();

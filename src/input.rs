@@ -1742,7 +1742,7 @@ impl MyWm {
         else {
             return;
         };
-        if let Err(e) = self.spawn_client(
+        if let Err(e) = self.spawn_application(
             mywm::launcher::client("gio", &self.socket_name)
                 .arg("launch")
                 .arg(file),
@@ -1754,7 +1754,7 @@ impl MyWm {
         self.quick_panel = None;
     }
     fn launch_app(&mut self, program: &str) {
-        if let Err(e) = self.spawn_client(&mut mywm::launcher::client(program, &self.socket_name)) {
+        if let Err(e) = self.spawn_application(&mut mywm::launcher::client(program, &self.socket_name)) {
             eprintln!("{program}: {e}");
         }
     }

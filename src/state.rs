@@ -35,6 +35,7 @@ pub enum ClipboardInput {
 }
 pub struct MyWm {
     pub(crate) visibility: crate::visibility::Visibility,
+    pub(crate) foreground_qos: Option<crate::foreground_qos::Qos>,
     pub stats: crate::diagnostics::Stats,
     pub share: crate::cast::Share,
     pub forwarded_keys: std::collections::HashSet<u32>,
@@ -753,6 +754,7 @@ impl MyWm {
         share.portal.set_wakeup(loop_signal.clone());
         Self {
             visibility: Default::default(),
+            foreground_qos: crate::foreground_qos::Qos::new(),
             stats: Default::default(),
             forwarded_keys: Default::default(),
             type_pending: false,
@@ -940,9 +942,13 @@ impl MyWm {
                 // Inside the callback, you should insert the client into the display.
                 //
                 // You may also associate some data with the client when inserting the client.
+                let mut client = ClientState::new(fence_cancel_tx.clone());
+                if state.state.foreground_qos.is_some() {
+                    client.qos_peer = crate::foreground_qos::Peer::from_socket(&client_stream);
+                }
                 state
                     .display_handle
-                    .insert_client(client_stream, Arc::new(ClientState::new(fence_cancel_tx.clone())))
+                    .insert_client(client_stream, Arc::new(client))
                     .unwrap();
             })
             .expect("Failed to init the wayland event source.");
@@ -1108,12 +1114,13 @@ impl<T> PendingFences<T> {
 
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    pub(crate) qos_peer: Option<Arc<crate::foreground_qos::Peer>>,
     fences: std::sync::Mutex<PendingFences<FenceToken>>,
     fence_cancel: Arc<smithay::reexports::calloop::channel::Sender<Vec<(u64, FenceToken)>>>,
 }
 impl ClientState {
     fn new(fence_cancel: Arc<smithay::reexports::calloop::channel::Sender<Vec<(u64, FenceToken)>>>) -> Self {
-        Self { compositor_state: Default::default(), fences: Default::default(), fence_cancel }
+        Self { compositor_state: Default::default(), qos_peer: None, fences: Default::default(), fence_cancel }
     }
     pub(crate) fn reserve_fence(&self) -> Option<u64> {
         self.fences.lock().unwrap().reserve()
@@ -1381,13 +1388,21 @@ impl MyWm {
         let (name,child,_)=&mut self.children[index];
         if !child_finished(name,child){return false;}
         self.children.swap_remove(index);
+        if let Some(qos)=self.foreground_qos.as_mut() {qos.exited(pid);}
         true
     }
     pub fn has_polled_children(&self)->bool{
         self.children.iter().any(|(_,_,watched)|!*watched)
     }
     pub fn reap(&mut self) {
-        self.children.retain_mut(|(name,child,watched)|*watched||!child_finished(name,child));
+        let qos=&mut self.foreground_qos;
+        self.children.retain_mut(|(name,child,watched)|{
+            if *watched || !child_finished(name,child) {true}
+            else {
+                if let Some(qos)=qos.as_mut() {qos.exited(child.id());}
+                false
+            }
+        });
     }
 }
 

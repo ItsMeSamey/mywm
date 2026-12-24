@@ -161,3 +161,24 @@ sampling.
 ### CPU scheduling
 
 On a native session MyWM requests a modest normal-scheduler nice priority of -5 for its own input/render event loop. Existing authorization suffices; otherwise the optional RealtimeKit (rtkit) service handles the request. Denial or an unavailable service leaves normal scheduling unchanged. MyWM does not request real-time execution or change CPU frequencies, affinities, or other processes. Its own background workers and application launches are kept at ordinary priority. Set `MYWM_DISABLE_SCHEDULER_QOS=1` before launch to disable the request. This improves relative CPU share during contention, not a guarantee of frame deadlines (GPU/driver stalls, I/O and cgroup limits remain relevant).
+
+Native desktop app launches (the launcher and app shortcuts) also attempt
+an ordinary transient user scope when a delegated cgroup-v2 CPU controller
+and the standard user manager are available. The compositor's worker
+raises only its own verified scope weights: 200 for the focused mapped
+app, 150 for other mapped apps, and the normal 100 otherwise. Multiple
+windows of one app share the maximum weight; hidden banks, lock and
+output suspension do not retain an elevated weight. The worker wakes on
+presentation/focus or child lifetime changes, not a timer. No application
+nice values, CPU affinity, global scheduler or foreign scopes are changed.
+
+The launch helper execs the original program once, including when the user
+manager is unavailable. Unsupported delegation, kernel peer identity
+support, or controller permissions make this feature a no-op; arbitrary IPC
+commands, startup commands, existing independently launched apps and
+D-Bus activations outside the managed scope are not adjusted. CPU weights
+affect relative scheduling within their cgroup hierarchy, not unrelated
+system slices. Graceful shutdown restores the weights; an abrupt compositor
+kill can leave an elevated transient scope until that app exits. Set
+`MYWM_DISABLE_FOREGROUND_QOS=1` before launch to disable app scope management
+independently of the compositor's own scheduling preference.

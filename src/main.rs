@@ -25,6 +25,7 @@ mod logind;
 mod native;
 mod render;
 mod scheduler;
+mod foreground_qos;
 mod shm;
 mod hidden_imports;
 mod state;
@@ -73,6 +74,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } < 0
     {
         return Err(std::io::Error::last_os_error().into());
+    }
+    if let Some(result) = foreground_qos::launch_helper() {
+        return result.map_err(Into::into);
     }
     if let Ok(env_filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
         tracing_subscriber::fmt().with_env_filter(env_filter).init();
@@ -288,6 +292,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("Wayland visibility flush: {e}");
             }
         }
+        data.state.sync_foreground_qos();
         ipc::publish(&mut data.state);
         if let Some((seat, mime, fd)) = data.state.pending_clipboard.take() {
             let _ = smithay::wayland::selection::data_device::request_data_device_client_selection(

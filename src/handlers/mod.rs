@@ -54,6 +54,7 @@ impl SeatHandler for MyWm {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        self.qos_changed();
         if !self.locked {
             if let Some(w)=focused.and_then(|f|self.space.elements().find(|w|w.toplevel().is_some_and(|t|t.wl_surface()==f)).cloned()){
                 self.raise_transient_family(&w);
