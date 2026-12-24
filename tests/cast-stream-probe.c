@@ -84,7 +84,30 @@ static bool same_nodes(struct cast *a,struct cast*b,uint32_t an,uint32_t bn){
     return cast_status(a,&x)>=0&&cast_status(b,&y)>=0&&x==an&&y==bn&&x!=y;
 }
 static bool separated(struct counts a,struct counts b){return !a.bad&&!b.bad&&!a.count[1]&&!b.count[0]&&!b.count[2];}
-int main(void){
+/* Receiver-only mode used by the real Rust Share routing acceptance test. */
+static int receivers_only(void){
+    struct receiver x={0},y={0};int rc=1;
+    if(!receiver_start(&x,"mywm-test-normal-consumer")||!receiver_start(&y,"mywm-test-special-consumer"))goto done;
+    uint32_t xn=UINT32_MAX,yn=UINT32_MAX;
+    for(unsigned i=0;i<200;i++){
+        xn=receiver_node(&x);yn=receiver_node(&y);
+        if(xn!=UINT32_MAX&&yn!=UINT32_MAX)break;
+        usleep(20000);
+    }
+    if(xn==UINT32_MAX||yn==UINT32_MAX||xn==yn)goto done;
+    printf("RECEIVERS %u %u\n",xn,yn);fflush(stdout);
+    char line[32];
+    while(fgets(line,sizeof(line),stdin)){
+        if(!strcmp(line,"quit\n")){rc=0;break;}
+        if(strcmp(line,"counts\n"))goto done;
+        struct counts a=received(&x),b=received(&y);
+        printf("COUNTS %u %u %u %u %u %u %u %u\n",a.count[0],a.count[1],a.count[2],a.bad,b.count[0],b.count[1],b.count[2],b.bad);fflush(stdout);
+    }
+done:receiver_stop(&x);receiver_stop(&y);return rc;
+}
+int main(int argc,char **argv){
+    if(argc==2&&!strcmp(argv[1],"receivers")){pw_init(NULL,NULL);return receivers_only();}
+    if(argc!=1)return 2;
     int rc=1;struct cast*a=cast_create(W,H),*b=cast_create(W,H);struct receiver x={0},y={0};
     if(!a||!b||!receiver_start(&x,"mywm-test-normal-consumer")||!receiver_start(&y,"mywm-test-special-consumer")){fprintf(stderr,"producer/receiver create failed\n");goto done;}
     uint32_t an=UINT32_MAX,bn=UINT32_MAX,xn=UINT32_MAX,yn=UINT32_MAX;

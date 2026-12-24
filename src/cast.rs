@@ -1113,3 +1113,7 @@ mod tests {
         share.stop();
     }
 }
+
+#[cfg(test)]
+#[path = "cast_acceptance_test.rs"]
+mod acceptance;

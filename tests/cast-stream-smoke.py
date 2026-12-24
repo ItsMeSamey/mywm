@@ -2,12 +2,15 @@
 No live screens, no portals, no KMS, no session manager, no hardware. Pure
 Share routing guard tests remain necessary for the pending-DRM bank switch.
 """
-import json, os, pathlib, select, subprocess, sys, time
+import json, os, pathlib, select, subprocess, sys, tempfile, time
 root=pathlib.Path(sys.argv[1]).resolve()
 assert not pathlib.Path('/dev/dri').exists() and not pathlib.Path('/dev/snd').exists()
-for name in ('runtime','home','config','data','cache','state','daemon-config'):
+for name in ('home','config','data','cache','state','daemon-config'):
     (root/name).mkdir(mode=0o700,exist_ok=True)
-runtime=root/'runtime'; remote='mywm-test-cast'
+# Unix-domain sockets need a short pathname, even in a deeply nested worktree.
+# The runner supplies a new isolated /tmp. This path cannot reference host sockets.
+runtime=pathlib.Path(tempfile.mkdtemp(prefix='mywm-cast-',dir='/tmp')); remote='mywm-test-cast'
+test_binary=sys.argv[2] if len(sys.argv)>2 else ''
 # Explicit private config only: no discovery daemons, hardware, rtkit or
 # context.exec commands. The producer nodes are real PipeWire video drivers.
 (root/'daemon-config'/'fixture.conf').write_text('''
@@ -26,7 +29,7 @@ context.objects = [
     { factory = spa-node-factory args = { factory.name = support.node.driver node.name = Dummy-Driver priority.driver = 20000 } }
 ]
 ''')
-env=dict(os.environ, HOME=str(root/'home'), XDG_RUNTIME_DIR=str(runtime), PIPEWIRE_RUNTIME_DIR=str(runtime), PIPEWIRE_REMOTE=remote,
+env=dict(os.environ, TMPDIR='/tmp', HOME=str(root/'home'), XDG_RUNTIME_DIR=str(runtime), PIPEWIRE_RUNTIME_DIR=str(runtime), PIPEWIRE_REMOTE=remote,
          XDG_CONFIG_HOME=str(root/'config'), XDG_DATA_HOME=str(root/'data'), XDG_CACHE_HOME=str(root/'cache'), XDG_STATE_HOME=str(root/'state'),
          DBUS_SESSION_BUS_ADDRESS=f'unix:path={runtime}/no-session-bus', DBUS_SYSTEM_BUS_ADDRESS=f'unix:path={runtime}/no-system-bus')
 # Never let inherited session endpoints/config overrides escape private scope.
@@ -45,6 +48,16 @@ def wait(predicate,timeout=8):
 try:
     daemon=launch(['pipewire','-c','fixture.conf'],dict(env,PIPEWIRE_CONFIG_DIR=str(root/'daemon-config')),stdout=open(root/'daemon.log','w'),stderr=subprocess.STDOUT)
     wait(lambda:daemon.poll() is None and (runtime/remote).is_socket())
+    if test_binary:
+        # A genuine Share test runs the production Rust set_bank/send methods
+        # and FFI producer, linking the same two C receiver probes. The bus
+        # is private, needed only for harmless synthetic Prompt construction.
+        testenv=dict(env,MYWM_PRIVATE_CAST_TEST='1',MYWM_CAST_RECEIVER_PROBE=str(root/'probe'))
+        result=launch(['dbus-run-session','--',test_binary,'cast::acceptance::synthetic_live_share_boundary','--exact','--ignored','--nocapture'],
+            testenv,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        output,_=result.communicate(timeout=35);print(output,end='',flush=True)
+        assert result.returncode==0 and 'SHARE_PIPEWIRE_BOUNDARY_PASS' in output,result.returncode
+        sys.exit(0)
     probe=launch([root/'probe'],env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=open(root/'probe.err','w'),text=True,bufsize=1)
     def nodes():
         ready,_,_=select.select([probe.stdout],[],[],0)
