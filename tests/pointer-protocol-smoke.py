@@ -74,6 +74,12 @@ try:
     def status(pair):return command(pair,"status")
     def position():
         p=ipc("pointer_position");return p["x"],p["y"]
+    def select_bank(bank):
+        # Absolute IDs are intentionally stable across enlarged banks:
+        # configured count is not the Special-bank offset.
+        ipc("workspace",bank=bank,slot=1)
+        state=ipc("status")
+        assert state["bank"]==bank and state["slot"]==1,state
     def move(x,y):ipc("pointer",x=int(x),y=int(y));return position()
     def center(w):
         x,y,width,height=windows()[w]["rect"]
@@ -101,10 +107,10 @@ try:
     b0=focus_at(b);a0=status(a);bx,by=position();move(bx-8,by+4);b1=changed(b,"relative",b0["relative"])
     assert status(a)["relative"]==a0["relative"] and (b1["dx"],b1["dy"])==(-8*256,4*256),b1
     l2=focus_at(a);l2=changed(a,"locks",l["locks"]);assert l2["locks"]==l["locks"]+1,l2
-    bank=ipc("status")["workspaces_per_bank"];ipc("workspace",workspace=bank)
+    select_bank("special")
     u2=changed(a,"unlocks",u["unlocks"]);assert u2["unlocks"]==u["unlocks"]+1,u2
     hx,hy=position();move(hx+5,hy+5);assert status(a)["relative"]==u2["relative"]
-    ipc("workspace",workspace=0);focus_at(a);l3=changed(a,"locks",l2["locks"])
+    select_bank("normal");focus_at(a);l3=changed(a,"locks",l2["locks"])
     assert l3["locks"]==l2["locks"]+1,l3;command(a,"clear")
     print("PERSISTENT_LOCK_FOCUS_AND_BANK_LIFETIME",flush=True)
 
@@ -120,8 +126,8 @@ try:
     s=focus_at(a);x,y=position();q=command(a,"lock 60 8");assert q["locks"]==s["locks"] and q["unlocks"]==s["unlocks"],q
     focus_at(b);left=status(a);assert left["unlocks"]==q["unlocks"],left
     focus_at(a);move(x+60,y);one=changed(a,"locks",q["locks"]);assert one["locks"]==q["locks"]+1,one
-    ipc("workspace",workspace=bank);released=changed(a,"unlocks",one["unlocks"])
-    ipc("workspace",workspace=0);focus_at(a);move(x+60,y);old=status(a)
+    select_bank("special");released=changed(a,"unlocks",one["unlocks"])
+    select_bank("normal");focus_at(a);move(x+60,y);old=status(a)
     assert old["locks"]==one["locks"] and old["unlocks"]==released["unlocks"],old
     command(a,"clear");print("INACTIVE_ONESHOT_SURVIVES_LEAVE_BUT_NOT_ACTIVE_RELEASE",flush=True)
 
