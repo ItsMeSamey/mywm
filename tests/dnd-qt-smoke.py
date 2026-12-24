@@ -18,7 +18,7 @@ else:
     assert weston_bin,"set MYWM_TEST_WESTON_PREFIX or install Weston before private fixture"
 env=dict(os.environ,HOME=str(home),XDG_RUNTIME_DIR=str(runtime),XDG_CONFIG_HOME=str(root/"config"),
          XDG_DATA_HOME=str(root/"data"),XDG_CACHE_HOME=str(root/"cache"),XDG_STATE_HOME=str(root/"state"),
-         DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/no-session-bus",DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={runtime}/no-system-bus",LIBGL_ALWAYS_SOFTWARE="1",LP_NUM_THREADS="1",
+         DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/bus",DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={runtime}/no-system-bus",LIBGL_ALWAYS_SOFTWARE="1",LP_NUM_THREADS="1",
          __EGL_VENDOR_LIBRARY_FILENAMES="/usr/share/glvnd/egl_vendor.d/50_mesa.json")
 env.pop("DISPLAY",None);env.pop("WAYLAND_DISPLAY",None);env.pop("WAYLAND_SOCKET",None)
 processes=[]
@@ -42,6 +42,28 @@ def get(q,what,timeout=6):
     assert line and line.startswith(what),(what,line)
     return line.split()
 try:
+    # No host D-Bus name or document grants: all private config/cache,
+    # private mount namespace, private bus socket. Test the actual Qt file
+    # transfer portal rather than relying on a pretend MIME response.
+    bus=launch(["dbus-daemon","--session","--nofork",
+                f"--address={env['DBUS_SESSION_BUS_ADDRESS']}"],env,
+               stdout=open(root/"bus.log","w"),stderr=subprocess.STDOUT)
+    wait(lambda:(runtime/"bus").is_socket())
+    portal=launch(["/usr/lib/xdg-document-portal","--verbose"],env,
+                  stdout=open(root/"documents.log","w"),stderr=subprocess.STDOUT)
+    def portal_ready():
+        if portal.poll() is not None:
+            raise AssertionError("private Documents portal exited: "+(root/"documents.log").read_text(errors="replace"))
+        result=subprocess.run(["gdbus","call","--session","--dest","org.freedesktop.DBus",
+            "--object-path","/org/freedesktop/DBus","--method","org.freedesktop.DBus.NameHasOwner",
+            "org.freedesktop.portal.Documents"],env=env,capture_output=True,text=True,timeout=2)
+        return result.returncode==0 and "true" in result.stdout
+    wait(portal_ready,8)
+    interface=subprocess.check_output(["gdbus","introspect","--session","--dest",
+        "org.freedesktop.portal.Documents","--object-path","/org/freedesktop/portal/documents"],
+        env=env,text=True,timeout=4)
+    assert all(s in interface for s in ("org.freedesktop.portal.FileTransfer","StartTransfer","RetrieveFiles")),interface
+    print("PRIVATE_DOCUMENT_TRANSFER_PORTAL_READY",flush=True)
     we=dict(env)
     if weston_prefix:
         we.update(LD_LIBRARY_PATH=f"{base}/lib:{base}/lib/weston",
@@ -62,8 +84,16 @@ try:
         assert reply["ok"],reply
         return reply["result"]
     def windows():return {w["id"]:w for w in ipc("windows")}
+    def stats():
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+            s.settimeout(4);s.connect(str(runtime/f"mywm-{display}.stats"))
+            return json.loads(s.makefile().read())
+    wait(lambda:(runtime/f"mywm-{display}.stats").is_socket())
+    def wait_drag(before):
+        wait(lambda:(v if (v:=stats())["drags"]==before+1 and v["drag_active"] else None))
+
     payload=root/"payload.txt";payload.write_text("private dnd fixture\n")
-    qt_env=dict(clientenv,QT_QPA_PLATFORM="wayland",QT_QPA_PLATFORMTHEME="",QT_STYLE_OVERRIDE="")
+    qt_env=dict(clientenv,QT_QPA_PLATFORM="wayland",QT_QPA_PLATFORMTHEME="",QT_STYLE_OVERRIDE="",WAYLAND_DEBUG="client")
     qt_env.pop("MYWM_QT_THEME_DEFAULT",None)
     def client(kind,action):
         old=set(windows())
@@ -93,8 +123,10 @@ try:
         sid=source[2];tid=target[2]
         sx,sy=center(sid);tx,ty=center(tid)
         assert abs(sx-tx)+abs(sy-ty)>30,(windows(),sx,sy,tx,ty)
+        before=stats()["drags"]
         move(sx,sy);button(True);expect(source[1],"PRESS")
         move(sx+18,sy);expect(source[1],"START")
+        wait_drag(before)
         move(tx,ty)
         expect(target[1],"ENTER",value)
         # Allow actual target's wl_data_offer.set_actions/accept to dispatch.
@@ -107,8 +139,10 @@ try:
     source=client("source","copy");target=client("target","copy")
     sx,sy=center(source[2]);tx,ty=center(target[2])
     def begin_drag():
+        before=stats()["drags"]
         move(sx,sy);button(True);expect(source[1],"PRESS")
         move(sx+18,sy);expect(source[1],"START")
+        wait_drag(before)
         move(tx,ty);expect(target[1],"ENTER",1);time.sleep(.15)
     def drawer():
         # Private default Super+A opens/closes the compositor drawer.
@@ -116,6 +150,7 @@ try:
             ipc("key",code=code,pressed=pressed)
     begin_drag();drawer();button(False)
     expect(source[1],"RESULT",0)
+    assert not stats()["drag_active"]
     try:
         unexpected=target[1].get(timeout=.25)
     except queue.Empty:
