@@ -98,6 +98,44 @@ try:
     # Unrelated same-UID headless client is not a child of the focused pane.
     outside=subprocess.run([root/"client","--denied"],env=clientenv,capture_output=True,text=True,timeout=5)
     assert outside.returncode==0 and outside.stdout.strip()=="GLOBALS 0 0 1 1",outside
+    # A real subprocess in the SAME controlling tty is still denied while
+    # background. Moving its pgrp to the foreground admits both protocols
+    # without a new terminal lease or an artificial focus/pane event.
+    shell_pid=int(first.stem.removeprefix("pane-"))
+    command=reply(first,"spawn-job").split()
+    assert len(command)==2 and command[0]=="JOB",command
+    job_pid=int(command[1]);job=root/f"job-{job_pid}.sock"
+    wait(job.is_socket)
+    def proc_group(pid):
+        # Synthetic process only; kernel stat fields 4..8.
+        return tuple(map(int,pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")",1)[1].split()[1:6]))
+    shell=proc_group(shell_pid);child=proc_group(job_pid)
+    assert child[0]==shell_pid and shell[2]==child[2]==shell_pid and shell[3]!=0 and child[3]==shell[3],(shell,child)
+    assert shell[1]==shell[4]==shell_pid and child[1]==job_pid and child[4]==shell_pid,(shell,child)
+    denied(job)
+    assert reply(first,"foreground-job")==f"GROUP {job_pid}"
+    assert proc_group(job_pid)[4]==job_pid
+    wait(lambda:connected(job))
+    denied(first)
+    write(job,"w","c","foreground_child")
+    read(job,"e","c","VALUE foreground_child")
+    write(job,"e","p","foreground_child_primary")
+    read(job,"w","p","VALUE foreground_child_primary")
+    assert reply(job,"save")=="SAVED"
+    assert reply(first,"foreground-root")==f"GROUP {shell_pid}"
+    assert proc_group(job_pid)[4]==shell_pid
+    # Existing offers from the previously authorized foreground subprocess
+    # must fail before reconnecting, even though its pane lease is unchanged.
+    read(job,"w","c","EOF",saved=True);read(job,"e","p","EOF",saved=True)
+    denied(job)
+    assert reply(job,"quit")=="BYE"
+    def reaped():
+        result=reply(first,"reap-job")
+        assert result in ("RUNNING","REAPED"),result
+        return result=="REAPED"
+    wait(reaped)
+    wait(lambda:connected(first))
+    print("SAME_TTY_FOREGROUND_JOB PASS actual child, background pgrp denied, foreground pgrp admitted, old offer revoked",flush=True)
     # Both actual protocols and both selection targets.
     write(first,"w","c","WLR_clip")
     read(first,"e","c","VALUE WLR_clip")

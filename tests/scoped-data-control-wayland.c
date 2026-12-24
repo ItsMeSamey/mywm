@@ -12,6 +12,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include "wlr-data-control.h"
 #include "ext-data-control.h"
 static struct wl_display *display;
@@ -23,6 +24,8 @@ static struct ext_data_control_device_v1 *ed;
 static struct zwlr_data_control_offer_v1 *wo[2],*wsaved[2];
 static struct ext_data_control_offer_v1 *eo[2],*esaved[2];
 static int core,primary,wfinished,efinished;
+static pid_t job_pid;
+static int is_job;
 static const char raw_mime[]="application/x-mywm-private-clipboard-fixture";
 static const char text_mime[]="text/plain;charset=utf-8";
 struct payload { char value[96]; struct payload *next; };
@@ -116,12 +119,52 @@ static void receive_value(int fd,char protocol,int target,int saved,const char*m
     char value[128]={0};ssize_t n=read(p[0],value,sizeof value-1);close(p[0]);
     if(n==0)dprintf(fd,"EOF\n");else if(n>0)dprintf(fd,"VALUE %s\n",value);else dprintf(fd,"READ ERROR\n");
 }
+// Simulate an actual terminal shell starting a foreground job without a
+// pane switch or new lease. Both have the same controlling tty; only the
+// kernel foreground process group distinguishes them.
+static void spawn_job(int fd){
+    if(is_job||job_pid>0||!isatty(STDIN_FILENO)||tcgetpgrp(STDIN_FILENO)!=getpgrp()){
+        dprintf(fd,"JOB ERROR\n");return;
+    }
+    pid_t pid=fork();
+    if(pid<0){dprintf(fd,"JOB ERROR\n");return;}
+    if(pid==0){
+        if(setpgid(0,0)<0)_exit(18);
+        char *const argv[]={(char*)"scoped-data-control-wayland",(char*)"--job",NULL};
+        execv("/proc/self/exe",argv);_exit(19);
+    }
+    // Either side can win the setpgid race, but the child must be in its
+    // separate group before we acknowledge that it is available.
+    if(setpgid(pid,pid)<0&&getpgid(pid)!=pid){
+        kill(pid,SIGTERM);waitpid(pid,NULL,0);dprintf(fd,"JOB ERROR\n");return;
+    }
+    job_pid=pid;dprintf(fd,"JOB %ld\n",(long)pid);
+}
+static void focus_group(int fd,pid_t group){
+    if(group<=0||tcsetpgrp(STDIN_FILENO,group)<0||tcgetpgrp(STDIN_FILENO)!=group){
+        dprintf(fd,"GROUP ERROR\n");return;
+    }
+    dprintf(fd,"GROUP %ld\n",(long)group);
+}
+static void reap_job(int fd){
+    if(job_pid<=0){dprintf(fd,"NO JOB\n");return;}
+    int status;pid_t reaped=waitpid(job_pid,&status,WNOHANG);
+    if(reaped==0){dprintf(fd,"RUNNING\n");return;}
+    if(reaped!=job_pid||!WIFEXITED(status)||WEXITSTATUS(status)!=0){
+        dprintf(fd,"REAP ERROR\n");job_pid=0;return;
+    }
+    job_pid=0;dprintf(fd,"REAPED\n");
+}
 static int command(int fd){
     char buffer[256]={0};ssize_t n=read(fd,buffer,sizeof buffer-1);
     if(n<=0)return 1;
     char op[24]={0},mode[24]={0},value[96]={0},proto=0,target=0;
     if(sscanf(buffer,"%23s",op)!=1)return 1;
     if(!strcmp(op,"connect")){connect_display();globals(fd);}
+    else if(!strcmp(op,"spawn-job"))spawn_job(fd);
+    else if(!strcmp(op,"foreground-job"))focus_group(fd,job_pid);
+    else if(!strcmp(op,"foreground-root"))focus_group(fd,getpgrp());
+    else if(!strcmp(op,"reap-job"))reap_job(fd);
     else if(!strcmp(op,"status")){rounds();dprintf(fd,"FINISHED %d %d\n",wfinished,efinished);}
     else if(!strcmp(op,"save")){memcpy(wsaved,wo,sizeof wo);memcpy(esaved,eo,sizeof eo);dprintf(fd,"SAVED\n");}
     else if(!strcmp(op,"set")&&sscanf(buffer,"%*s %c %c %23s %95s",&proto,&target,mode,value)==4)
@@ -134,12 +177,16 @@ static int command(int fd){
 }
 int main(int argc,char**argv){
     signal(SIGPIPE,SIG_IGN);
+    // The shell is temporarily a background group while it controls its
+    // child. Do not let tcsetpgrp suspend this synthetic command surface.
+    signal(SIGTTOU,SIG_IGN);
+    is_job=argc==2&&!strcmp(argv[1],"--job");
     if(argc==2&&!strcmp(argv[1],"--denied")){
         connect_display();globals(1);int ok=!wm&&!em&&core&&primary;disconnect();return ok?0:17;
     }
     const char *root=getenv("MYWM_SCOPED_TEST_ROOT");if(!root)return 2;
     struct sockaddr_un addr={.sun_family=AF_UNIX};
-    if(snprintf(addr.sun_path,sizeof addr.sun_path,"%s/pane-%ld.sock",root,(long)getpid())>=(int)sizeof addr.sun_path)return 3;
+    if(snprintf(addr.sun_path,sizeof addr.sun_path,"%s/%s-%ld.sock",root,is_job?"job":"pane",(long)getpid())>=(int)sizeof addr.sun_path)return 3;
     int listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
     if(listener<0||bind(listener,(struct sockaddr*)&addr,sizeof addr)||listen(listener,4))return 4;
     // Source events are dispatched even when the test controller is idle.
@@ -152,5 +199,10 @@ int main(int argc,char**argv){
             int keep=command(fd);close(fd);if(!keep)break;
         }
     }
-    disconnect();close(listener);unlink(addr.sun_path);return 0;
+    disconnect();close(listener);unlink(addr.sun_path);
+    if(job_pid>0){
+        // Only our own unreaped synthetic child, never another terminal.
+        kill(job_pid,SIGTERM);waitpid(job_pid,NULL,0);
+    }
+    return 0;
 }
