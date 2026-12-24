@@ -265,6 +265,7 @@ impl MyWm {
             }
         }
         branch.sort_by_key(|(depth, _)| *depth);
+        let visible_before = branch.iter().any(|(_, member)| self.space.element_location(member).is_some());
         self.detach(&w);
         if self.drag.as_ref().is_some_and(|d| {
             branch.iter().any(|(_, member)| {
@@ -302,7 +303,8 @@ impl MyWm {
                 self.place_transient_workspace(member, ws, minimized);
             }
         }
-        self.retile();
+        let visible_after = branch.iter().any(|(_, member)| self.space.element_location(member).is_some());
+        self.retile_with_hover_focus(visible_before && visible_after);
         if t.is_initial_configure_sent() {
             t.send_pending_configure();
         }
@@ -394,6 +396,7 @@ impl MyWm {
         let Some(t) = w.toplevel().cloned() else {
             return false;
         };
+        let was_visible = self.space.element_location(w).is_some();
         let ws = self.window_workspace(w).unwrap_or(self.active_workspace);
         let parent = self.parent_window(w);
         let restore_float = if parent.is_none() && self.floating.contains(w) {
@@ -448,7 +451,7 @@ impl MyWm {
             group: None,
             restore_float,
         });
-        self.retile();
+        self.retile_with_hover_focus(was_visible);
         if !self.locked {
             let keyboard = self.seat.get_keyboard().unwrap();
             if focused_popup || keyboard.current_focus().as_ref() == Some(t.wl_surface()) {
@@ -463,7 +466,7 @@ impl MyWm {
                 }
             }
         }
-        self.refresh_hover_focus();
+        if was_visible { self.refresh_hover_focus(); }
         true
     }
     pub(crate) fn center_transient_commit(&mut self, w: &Window) {

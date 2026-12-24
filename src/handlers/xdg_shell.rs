@@ -84,6 +84,7 @@ impl XdgShellHandler for MyWm {
             }
             return;
         };
+        let was_visible = self.space.element_location(&w).is_some();
         let parent = self.parent_window(&w);
         self.cancel_window_grabs(&w);
         self.reparent_children(&surface);
@@ -104,7 +105,7 @@ impl XdgShellHandler for MyWm {
             workspace.retain(|(v, _)| v != &w);
         }
         self.space.unmap_elem(&w);
-        self.retile();
+        self.retile_with_hover_focus(was_visible);
         if focused && !self.locked {
             let next = parent
                 .filter(|p| self.space.element_location(p).is_some())
@@ -116,7 +117,7 @@ impl XdgShellHandler for MyWm {
                 keyboard.set_focus(self, None, serial);
             }
         }
-        self.refresh_hover_focus();
+        if was_visible { self.refresh_hover_focus(); }
     }
 
     fn fullscreen_request(
