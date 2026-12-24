@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.mywm
 	pkgdesc = Minimal integrated Wayland compositor
 	pkgver = 0.1.0
-	pkgrel = 33
+	pkgrel = 34
 	arch = x86_64
 	license = MIT
 	makedepends = rust
