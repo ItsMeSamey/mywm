@@ -10,9 +10,10 @@ use smithay::{
         },
         gles::GlesRenderer,
     },
+    input::pointer as pt,
     output::Output,
     reexports::wayland_server::{protocol::wl_surface::WlSurface, Resource},
-    utils::{Logical, Point, Rectangle, Transform},
+    utils::{Logical, Point, Rectangle, Serial, Transform},
     wayland::compositor::{with_states, SurfaceAttributes},
 };
 pub struct Icon {
@@ -52,6 +53,83 @@ pub(crate) fn pointer_grab_active(pointer: &smithay::input::pointer::PointerHand
         grab.downcast_ref::<DnDGrab<MyWm>>().is_some() ||
         grab.downcast_ref::<ServerDnDGrab<MyWm>>().is_some()
     ).unwrap_or(false)
+}
+
+/// After compositor cancellation, absorb the remaining physical button
+/// stream. Restoring ordinary pointer focus immediately could send a release
+/// (without its press) to another client or let a modal consume the release
+/// before Smithay updates its physical pressed-button set.
+struct CancelledDndDrain {
+    start: pt::GrabStartData<MyWm>,
+}
+
+macro_rules! drain_gestures {
+    ($($method:ident: $kind:ident),+ $(,)?) => {
+        $(fn $method(&mut self, _: &mut MyWm, _: &mut pt::PointerInnerHandle<'_, MyWm>,
+                      _: &pt::$kind) {})+
+    };
+}
+
+impl pt::PointerGrab<MyWm> for CancelledDndDrain {
+    fn motion(&mut self, state: &mut MyWm, handle: &mut pt::PointerInnerHandle<'_, MyWm>,
+              _: Option<(WlSurface, Point<f64, Logical>)>, event: &pt::MotionEvent) {
+        handle.motion(state, None, event);
+        if handle.current_pressed().is_empty() {
+            handle.unset_grab(self, state, event.serial, event.time, true);
+        }
+    }
+    fn relative_motion(&mut self, _: &mut MyWm, _: &mut pt::PointerInnerHandle<'_, MyWm>,
+                       _: Option<(WlSurface, Point<f64, Logical>)>, _: &pt::RelativeMotionEvent) {}
+    fn button(&mut self, state: &mut MyWm, handle: &mut pt::PointerInnerHandle<'_, MyWm>,
+              event: &pt::ButtonEvent) {
+        // PointerHandle::button has already updated the physical pressed list.
+        if handle.current_pressed().is_empty() {
+            handle.unset_grab(self, state, event.serial, event.time, true);
+        }
+    }
+    fn axis(&mut self, _: &mut MyWm, _: &mut pt::PointerInnerHandle<'_, MyWm>, _: pt::AxisFrame) {}
+    fn frame(&mut self, state: &mut MyWm, handle: &mut pt::PointerInnerHandle<'_, MyWm>) {
+        handle.frame(state);
+    }
+    drain_gestures!(
+        gesture_swipe_begin: GestureSwipeBeginEvent,
+        gesture_swipe_update: GestureSwipeUpdateEvent,
+        gesture_swipe_end: GestureSwipeEndEvent,
+        gesture_pinch_begin: GesturePinchBeginEvent,
+        gesture_pinch_update: GesturePinchUpdateEvent,
+        gesture_pinch_end: GesturePinchEndEvent,
+        gesture_hold_begin: GestureHoldBeginEvent,
+        gesture_hold_end: GestureHoldEndEvent,
+    );
+    fn start_data(&self) -> &pt::GrabStartData<MyWm> { &self.start }
+    fn unset(&mut self, _: &mut MyWm) {}
+}
+
+pub(crate) fn cancel_drain_active(pointer: &pt::PointerHandle<MyWm>) -> bool {
+    pointer.with_grab(|_, grab| grab.downcast_ref::<CancelledDndDrain>().is_some())
+        .unwrap_or(false)
+}
+
+/// Escape must be authoritative at the compositor: forwarding the key to
+/// the drag source and awaiting its destroy request races a physical release.
+/// Smithay's DnD unset hook can commit an accepted target, so first leave it.
+pub(crate) fn cancel_pointer_dnd(state: &mut MyWm, pointer: &pt::PointerHandle<MyWm>,
+                                 serial: Serial, time: u32) -> bool {
+    if !pointer_grab_active(pointer) { return false; }
+    let Some(mut start) = pointer.grab_start_data() else { return false; };
+    let event = pt::MotionEvent { location: pointer.current_location(), serial, time };
+    pointer.motion(state, None, &event);
+    // Do not associate the discard grab with the former source surface:
+    // destroying that surface must not bypass release draining.
+    start.focus = None;
+    pointer.set_grab(state, CancelledDndDrain { start }, serial, pt::Focus::Clear);
+    state.dnd = None;
+    state.retired_buffers = true;
+    // A compositor-controlled drag may already have no held buttons. In
+    // that case the drain's motion retires it immediately.
+    pointer.motion(state, None, &event);
+    pointer.frame(state);
+    true
 }
 
 /// Real desktop drop target. Modal compositor UI never receives a client's

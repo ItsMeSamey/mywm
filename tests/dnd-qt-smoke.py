@@ -148,15 +148,38 @@ try:
         # Private default Super+A opens/closes the compositor drawer.
         for code,pressed in ((125,True),(30,True),(30,False),(125,False)):
             ipc("key",code=code,pressed=pressed)
+    def escape():
+        ipc("key",code=1,pressed=True)
+        ipc("key",code=1,pressed=False)
+    def no_drop(label):
+        try:
+            unexpected=target[1].get(timeout=.25)
+        except queue.Empty:
+            pass
+        else:
+            raise AssertionError((label,unexpected))
+    # Escape must win even when release immediately follows it, before
+    # the source can process or send a Wayland destruction request.
+    begin_drag();escape();button(False)
+    expect(source[1],"RESULT",0)
+    assert not stats()["drag_active"]
+    no_drop("unexpected drop after Escape")
+    # Also exercise the cancellation drain while the physical button is
+    # still down. A source may disappear before its user releases it.
+    begin_drag();escape()
+    expect(source[1],"RESULT",0)
+    assert not stats()["drag_active"]
+    move(tx-8,ty)
+    button(False)
+    assert not stats()["drag_active"]
+    no_drop("unexpected drop while draining cancelled drag")
+    begin_drag();button(False)
+    expect(target[1],"DROP",1);expect(source[1],"RESULT",1)
+    print("QT_NATIVE_DND_ESCAPE_CANCEL_AND_RELEASE_PASS",flush=True)
     begin_drag();drawer();button(False)
     expect(source[1],"RESULT",0)
     assert not stats()["drag_active"]
-    try:
-        unexpected=target[1].get(timeout=.25)
-    except queue.Empty:
-        pass
-    else:
-        raise AssertionError(("unexpected drop behind modal",unexpected))
+    no_drop("unexpected drop behind modal")
     drawer()
     begin_drag();button(False)
     expect(target[1],"DROP",1);expect(source[1],"RESULT",1)

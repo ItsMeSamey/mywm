@@ -56,6 +56,21 @@ impl MyWm {
             _ => {}
         }
         if self.locked {
+            // An Escape cancellation can still have a physical press to
+            // drain when the lock appears. Keep it local, never to a client.
+            if let InputEvent::PointerButton { event, .. } = &event {
+                if let Some(pointer) = self.seat.get_pointer().filter(crate::drag::cancel_drain_active) {
+                    let serial = SERIAL_COUNTER.next_serial();
+                    let time = event.time_msec();
+                    let location = pointer.current_location();
+                    pointer.motion(self, None, &MotionEvent { location, serial, time });
+                    pointer.button(self, &ButtonEvent {
+                        button: event.button_code(), state: event.state(), serial, time,
+                    });
+                    pointer.frame(self);
+                    return;
+                }
+            }
             if self.internal_lock && !matches!(&event, InputEvent::Keyboard { .. }) {
                 // Keep lock movement local. Never dispatch it to a client or a pre-lock grab.
                 let Some(g) = self
@@ -181,6 +196,10 @@ impl MyWm {
                             } else {
                                 key.modified_sym().raw()
                             };
+                            if sym == 0xff1b && state.seat.get_pointer().is_some_and(|pointer|
+                                crate::drag::pointer_grab_active(&pointer) || crate::drag::cancel_drain_active(&pointer)) {
+                                return FilterResult::Intercept(0x20000007);
+                            }
                             if matches!(
                                 sym,
                                 0x1008ff02
@@ -294,6 +313,14 @@ impl MyWm {
                     return;
                 }
                 if event.state() == smithay::backend::input::KeyState::Pressed {
+                    if shortcut == Some(0x20000007) {
+                        // The intercepted press is not recorded in
+                        // forwarded_keys, so its release is consumed too.
+                        if let Some(pointer) = self.seat.get_pointer() {
+                            crate::drag::cancel_pointer_dnd(self, &pointer, serial, time);
+                        }
+                        return;
+                    }
                     // A deliberate bank switch must be able to retire a
                     // picker or screenshot bound to the outgoing bank. The
                     // ordinary modal's unmodified s remains consumed.
@@ -835,8 +862,8 @@ impl MyWm {
                 let button = event.button_code();
 
                 let button_state = event.state();
-                if crate::drag::pointer_grab_active(&pointer) {
-                    // The implicit data-device grab owns its button stream,
+                if crate::drag::pointer_grab_active(&pointer) || crate::drag::cancel_drain_active(&pointer) {
+                    // The data-device grab and its cancellation drain own their button stream,
                     // even if a compositor prompt appeared after start_drag.
                     // Revalidate the current target before release, cancel if
                     // UI took over or the target vanished, then deliver the

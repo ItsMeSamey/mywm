@@ -236,10 +236,13 @@ impl MyWm {
         if let Some(pointer)=self.seat.get_pointer(){
             let time=self.start_time.elapsed().as_millis()as u32;
             let event=smithay::input::pointer::MotionEvent{location:pointer.current_location(),serial,time};
-            // A DnD grab's unset hook finalizes the drop. Clear its target
-            // first so a lock transition cancels rather than commits a drag.
-            if crate::drag::pointer_grab_active(&pointer){pointer.motion(self,None,&event);}
-            if pointer.is_grabbed(){pointer.unset_grab(self,serial,time);}
+            // Cancel DnD without committing its target, and preserve an
+            // existing release drain across lock/workspace transitions.
+            // It has no client focus, but Smithay still needs the release.
+            if !crate::drag::cancel_pointer_dnd(self,&pointer,serial,time)
+                && pointer.is_grabbed() && !crate::drag::cancel_drain_active(&pointer) {
+                pointer.unset_grab(self,serial,time);
+            }
             pointer.motion(self,None,&event);
             pointer.frame(self);
         }
