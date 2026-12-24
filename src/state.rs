@@ -923,6 +923,10 @@ impl MyWm {
         // ClientData runs without mutable compositor state; transfer only its
         // still-pending registration tokens to the event loop for removal.
         let (fence_cancel_tx, fence_cancel_rx) = smithay::reexports::calloop::channel::channel::<Vec<(u64, FenceToken)>>();
+        // Keep one sender alive for the listening socket. Calloop pings on
+        // Sender drop: Arc clones avoid an otherwise pointless extra wake
+        // whenever an ordinary fence-free client disconnects.
+        let fence_cancel_tx = Arc::new(fence_cancel_tx);
         loop_handle.insert_source(fence_cancel_rx, |event, _, data| {
             if let smithay::reexports::calloop::channel::Event::Msg(tokens) = event {
                 for (_, token) in tokens { data.state.loop_handle.remove(token); }
@@ -1061,10 +1065,10 @@ impl<T> PendingFences<T> {
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
     fences: std::sync::Mutex<PendingFences<FenceToken>>,
-    fence_cancel: smithay::reexports::calloop::channel::Sender<Vec<(u64, FenceToken)>>,
+    fence_cancel: Arc<smithay::reexports::calloop::channel::Sender<Vec<(u64, FenceToken)>>>,
 }
 impl ClientState {
-    fn new(fence_cancel: smithay::reexports::calloop::channel::Sender<Vec<(u64, FenceToken)>>) -> Self {
+    fn new(fence_cancel: Arc<smithay::reexports::calloop::channel::Sender<Vec<(u64, FenceToken)>>>) -> Self {
         Self { compositor_state: Default::default(), fences: Default::default(), fence_cancel }
     }
     pub(crate) fn reserve_fence(&self) -> Option<u64> {
