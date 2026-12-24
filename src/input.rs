@@ -1033,9 +1033,16 @@ impl MyWm {
                                 mywm::ui::WorkspaceHeaderHit::Slot(slot) => mywm::policy::WorkspaceBank::of(self.active_workspace).and_then(|bank| bank.index(slot)),
                             };
                             if let Some(target) = target {
+                                // The drawer owns this press; consume its
+                                // release even after switching to a client.
+                                self.notice_buttons |= 1;
                                 self.menu = None;
                                 self.quick_panel = None;
-                                self.switch_workspace(target);
+                                if target == self.active_workspace {
+                                    self.refresh_workspace_pointer();
+                                } else {
+                                    self.switch_workspace(target);
+                                }
                             }
                             return;
                         }
