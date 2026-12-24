@@ -1113,10 +1113,10 @@ fn pending_fence_tokens_close_unsignalled_source_and_preserve_other_client() {
     let handle = loop_.handle();
     let (tx, rx) = channel::channel::<Vec<(u64, FenceToken)>>();
     let tx = Arc::new(tx);
-    let cancel_handle = handle.clone();
+    let cancel_handle = handle.downgrade();
     handle.insert_source(rx, move |event, _, _| {
         if let channel::Event::Msg(tokens) = event {
-            for (_, token) in tokens { cancel_handle.remove(token); }
+            for (_, token) in tokens { cancel_handle.upgrade().unwrap().remove(token); }
         }
     }).unwrap();
     let mut display = Display::<()>::new().unwrap();
@@ -1136,7 +1136,7 @@ fn pending_fence_tokens_close_unsignalled_source_and_preserve_other_client() {
     let token_b = handle.insert_source(Generic::new(reader_b, Interest::READ, Mode::OneShot),
         move |_, _, hits| { assert!(finished_b.finish_fence(slot_b)); *hits += 1; Ok(PostAction::Remove) }).unwrap();
     assert!(a.track_fence(slot_a, token_a)); assert!(b.track_fence(slot_b, token_b));
-    // Real Wayland disconnect invokes ClientData, without a display,
+    // Real Wayland disconnect invokes ClientData, without a graphical display,
     // compositor GPU, native KMS or a manufactured call to disconnected().
     drop(peer_a);
     let mut hits = 0;
