@@ -85,6 +85,26 @@ impl IdleInhibition {
         }
     }
 }
+// Match Smithay's render tree: any ancestor lacking a surface view prunes
+// the entire subtree, even if the leaf keeps its own attached buffer.
+// Only run this on complex inhibitors; ordinary root frames retain the
+// direct attachment cache. The Wayland subsurface graph is acyclic.
+fn rendered_subsurface_root<T>(
+    mut surface: T,
+    mut parent: impl FnMut(&T) -> Option<T>,
+    mut has_view: impl FnMut(&T) -> bool,
+) -> Option<T> {
+    loop {
+        if !has_view(&surface) {
+            return None;
+        }
+        match parent(&surface) {
+            Some(next) => surface = next,
+            None => return Some(surface),
+        }
+    }
+}
+
 fn admitted_inhibitor(output_active: bool, locked: bool, mapped: bool, attached: bool) -> bool {
     output_active && !locked && mapped && attached
 }
@@ -166,12 +186,15 @@ impl MyWm {
                 complex=true;
                 // Preserve the old conservative ancestry logic for roles
                 // whose actual attachment can change in a parent commit.
-                let mut root=surface.clone();
-                while let Some(parent)=get_parent(&root){root=parent;}
-                let top=self.popups.find_popup(&root)
-                    .and_then(|popup|smithay::desktop::find_popup_root_surface(&popup).ok()).unwrap_or(root);
-                self.space.elements().any(|w|w.toplevel().is_some_and(|t|t.wl_surface()==&top)
-                    && self.space.element_location(w).is_some()&&!w.geometry().size.is_empty())
+                let root=rendered_subsurface_root(surface.clone(),get_parent,|ancestor| {
+                    ancestor.is_alive() && with_renderer_surface_state(ancestor,|s|s.view().is_some()).unwrap_or(false)
+                });
+                root.is_some_and(|root| {
+                    let top=self.popups.find_popup(&root)
+                        .and_then(|popup|smithay::desktop::find_popup_root_surface(&popup).ok()).unwrap_or(root);
+                    self.space.elements().any(|w|w.toplevel().is_some_and(|t|t.wl_surface()==&top)
+                        && self.space.element_location(w).is_some()&&!w.geometry().size.is_empty())
+                })
             };
             active|=admitted_inhibitor(output_active,locked,mapped,attached);
         }
@@ -367,6 +390,25 @@ mod tests {
         ] {
             assert!(!admitted_inhibitor(a, b, c, d));
         }
+    }
+    #[test]
+    fn hidden_intermediate_or_detached_subsurface_cannot_inhibit() {
+        // The leaf remains attached throughout. The intermediate ancestor
+        // may lose its renderer view or be detached without a leaf commit.
+        let mut parents = [None, None, Some(1usize), Some(2usize)];
+        let mut views = [false, true, true, true];
+        let root = |parents: &[Option<usize>], views: &[bool]|
+            rendered_subsurface_root(3, |surface| parents[*surface], |surface| views[*surface]);
+        let allowed = |root| admitted_inhibitor(true, false, root == Some(1), true);
+        assert!(allowed(root(&parents, &views)));
+        views[2] = false;
+        assert!(!allowed(root(&parents, &views)));
+        views[2] = true;
+        assert!(allowed(root(&parents, &views)));
+        parents[2] = None;
+        assert!(!allowed(root(&parents, &views)));
+        parents[2] = Some(1);
+        assert!(allowed(root(&parents, &views)));
     }
     #[test]
     fn direct_frame_attachment_cache_changes_only_on_real_transition(){

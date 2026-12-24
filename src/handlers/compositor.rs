@@ -54,6 +54,12 @@ impl CompositorHandler for MyWm {
         self.idle_inhibition_hierarchy_changed();
     }
 
+    fn subsurface_destroyed(&mut self, _surface: &WlSurface) {
+        // wl_subsurface.destroy unmaps immediately without requiring a
+        // subsequent wl_surface commit or destruction.
+        self.idle_inhibition_hierarchy_changed();
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         self.stats.commits += 1;
         self.presentation_feedback.committed(surface);

@@ -1,0 +1,14 @@
+--- a/src/wayland/compositor/mod.rs
++++ b/src/wayland/compositor/mod.rs
+@@ -588,0 +589,4 @@
++    /// A subsurface role was destroyed and its surface detached from its parent.
++    /// The underlying wl_surface can remain alive and need not commit again.
++    fn subsurface_destroyed(&mut self, _surface: &WlSurface) {}
++
+--- a/src/wayland/compositor/handlers.rs
++++ b/src/wayland/compositor/handlers.rs
+@@ -633 +633 @@
+-        _state: &mut D,
++        state: &mut D,
+@@ -650,0 +651 @@
++        state.subsurface_destroyed(&data.surface);

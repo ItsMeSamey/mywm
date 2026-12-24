@@ -20,7 +20,8 @@ scoped="$root/patches/smithay-scoped-data-control.patch"
 pointer="$root/patches/smithay-pointer-constraint-lifetime.patch"
 ime="$root/patches/smithay-ime-lifecycle.patch"
 dnd="$root/patches/smithay-dnd-target-feedback.patch"
-key=$(sha256sum "$patch" "$accounting" "$popup" "$primary" "$lock" "$clipboard" "$sampling" "$idle" "$dpms" "$retired" "$scoped" "$pointer" "$ime" "$dnd" | cut -d' ' -f1 | sha256sum | cut -d' ' -f1)
+subsurface="$root/patches/smithay-subsurface-detach.patch"
+key=$(sha256sum "$patch" "$accounting" "$popup" "$primary" "$lock" "$clipboard" "$sampling" "$idle" "$dpms" "$retired" "$scoped" "$pointer" "$ime" "$dnd" "$subsurface" | cut -d' ' -f1 | sha256sum | cut -d' ' -f1)
 mkdir -p "$work"
 if [ -f "$work/$crate/.mywm-patch" ] && [ "$(cat "$work/$crate/.mywm-patch")" = "$key" ]; then exit 0; fi
 valid() { [ -f "$1" ] && printf '%s  %s\n' "$sha" "$1" | sha256sum -c --status -; }
@@ -50,6 +51,7 @@ patch -d "$stage/$crate" --batch -p1 < "$scoped"
 patch -d "$stage/$crate" --batch -p1 < "$pointer"
 patch -d "$stage/$crate" --batch -p1 < "$ime"
 patch -d "$stage/$crate" --batch -p1 < "$dnd"
+patch -d "$stage/$crate" --batch -p1 < "$subsurface"
 printf '%s\n' "$key" > "$stage/$crate/.mywm-patch"
 if [ -e "$work/$crate" ]; then mv "$work/$crate" "$work/$crate.old.$$"; fi
 mv "$stage/$crate" "$work/$crate"
