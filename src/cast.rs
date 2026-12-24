@@ -399,6 +399,7 @@ pub struct Share {
     bank: Option<WorkspaceBank>,
     admitted: bool,
     fresh_needed: bool,
+    next_parked_check: Option<Instant>,
     parked: [Option<Active>; 2],
     pub pressed: bool,
     choices: Vec<(String, Option<Window>)>,
@@ -414,6 +415,7 @@ impl Default for Share {
             bank: Some(WorkspaceBank::Normal),
             admitted: true,
             fresh_needed: false,
+            next_parked_check: None,
             parked: [None, None],
             pressed: false,
             choices: Vec::new(),
@@ -438,6 +440,10 @@ impl Share {
     pub fn has_parked(&self) -> bool {
         self.parked.iter().any(Option::is_some) || self.active.as_ref().is_some_and(|a| a.blocked)
     }
+    pub fn parked_deadline(&self) -> Option<Instant> {
+        self.has_parked()
+            .then(|| self.next_parked_check.unwrap_or_else(Instant::now))
+    }
     pub fn live_active(&self) -> bool {
         self.active.as_ref().is_some_and(|a| !a.blocked)
     }
@@ -456,6 +462,7 @@ impl Share {
             if a.blocked != blocked {
                 a.blocked = blocked;
                 a.dirty = true;
+                self.next_parked_check = None;
                 self.texture = None;
             }
         }
@@ -484,6 +491,7 @@ impl Share {
             if a.blocked != blocked {
                 a.blocked = blocked;
                 a.dirty = true;
+                self.next_parked_check = None;
                 if safe {
                     self.fresh_needed = true;
                 }
@@ -495,6 +503,7 @@ impl Share {
             return;
         }
         self.fresh_needed = true;
+        self.next_parked_check = None;
         self.portal
             .bind_bank(if self.admitted { bank } else { None });
         {
@@ -506,7 +515,8 @@ impl Share {
         self.choices.clear();
         self.request = None;
         self.index = 0;
-        self.pressed = false;
+        // A picker may have consumed a pointer press before this switch.
+        // Preserve the release debt so it cannot leak to the destination bank.
         self.texture = None;
         switch_slots(
             &mut self.active,
@@ -582,6 +592,32 @@ impl Share {
         if pages > 0 {
             self.index = ((self.index / 5 + if next { 1 } else { pages - 1 }) % pages) * 5;
         }
+    }
+    pub fn validate_choices(&mut self, allowed: impl Fn(&Window) -> bool) {
+        if !self
+            .choices
+            .iter()
+            .filter_map(|(_, w)| w.as_ref())
+            .any(|w| !allowed(w))
+        {
+            return;
+        }
+        // Never shift stale rows underneath a user's pointer. Cancel only
+        // the pending picker, not an already-established capture stream.
+        if self.pending().is_some() {
+            self.retire();
+        }
+        {
+            let mut q = self.portal.0.lock().unwrap();
+            if q.as_ref()
+                .is_some_and(|p| Some(p.bank) == self.bank && Some(p.since) == self.request)
+            {
+                q.take().unwrap().cancel();
+            }
+        }
+        self.choices.clear();
+        self.request = None;
+        self.index = 0;
     }
     pub fn pick(&mut self, row: usize, size: Size<i32, Physical>, scale: f64) {
         let index = self.index / 5 * 5 + row;
@@ -854,6 +890,18 @@ impl Share {
     // No renderer or output buffer is reachable from this loop. A hidden
     // bank submits no producer frames; the consumer holds its previous frame.
     pub fn tick_parked(&mut self) {
+        if !self.has_parked() {
+            self.next_parked_check = None;
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .next_parked_check
+            .is_some_and(|deadline| deadline > now)
+        {
+            return;
+        }
+        self.next_parked_check = Some(now + Duration::from_secs(1));
         if self.active.as_ref().is_some_and(|a| a.blocked) {
             Self::tick_frozen(&mut self.active);
         }
@@ -867,7 +915,14 @@ impl Share {
         };
         let mut node = u32::MAX;
         let status = unsafe { cast_status(a.stream.0.as_ptr(), &mut node) };
-        let mut retire = a.prompt.closed.load(Ordering::Acquire)
+        let dead = match &a.source {
+            Source::Window(w) => {
+                w.toplevel().is_none_or(|t| !t.alive()) || w.geometry().size.is_empty()
+            }
+            _ => false,
+        };
+        let mut retire = dead
+            || a.prompt.closed.load(Ordering::Acquire)
             || status < 0
             || (!a.ready && a.started.elapsed() > Duration::from_secs(5));
         if !retire && !a.ready && node != u32::MAX {
@@ -1014,7 +1069,12 @@ mod tests {
         let mut share = Share::default();
         let portal = share.portal.clone();
         assert_eq!(portal.bank(), Some(Normal));
+        share.pressed = true;
         share.set_bank(Some(Special));
+        assert!(
+            share.pressed,
+            "consumed pointer press must retain release debt"
+        );
         assert_eq!(portal.bank(), Some(Special));
         assert!(share.take_fresh_needed());
         share.suspend();

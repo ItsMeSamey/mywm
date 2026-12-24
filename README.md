@@ -62,7 +62,7 @@ For native use, select **mywm** in a session manager or run `mywm --native` from
 
 The native session publishes its Wayland socket to D-Bus and systemd before reconnecting installed KDE or GTK portal backends and the desktop broker. Install either xdg-desktop-portal-kde or xdg-desktop-portal-gtk for file chooser dialogs; KDE is preferred when both are installed. Other supported portal interfaces fall back to GTK. The compositor provides appearance settings and screen capture. Clients can export a window through xdg-foreign v2 to parent a dialog across processes. Parented Wayland toplevels float at their chosen size, including xdg-foreign parent relationships; the xdg-dialog modal hint is applied only with a mapped parent. A parentless window follows the ordinary layout, regardless of application name or size hints. Moving a floating window with Super-drag never joins or retile-converts it. XDG shell v6 clients receive the standard suspended state on inactive workspaces, minimization, lock or an unavailable native output, except a hidden window actively selected for capture when presentation is running. Keyboard focus does not control exposure. Current client attachments are retained for a safe, immediate restore; the signal enables cooperative apps to stop repainting, not forcibly reclaim shared client buffers.
 
-Screen sharing uses PipeWire and the desktop portal. The compositor currently accepts capture requests automatically. Only run trusted clients in the session.
+Screen sharing uses PipeWire and the desktop portal. Each sharing session is pinned to the Normal or Special bank visible when admitted. The other bank never becomes its capture source; switching away pauses producer frames so the receiver can hold the last frame, and returning resumes the original bank. Display sharing also pauses during unscoped compositor overlays such as global notifications, clipboard history and the drawer. Moving a shared window into the other bank freezes that window stream. This is capture routing, not process isolation: an app can still share content it owns directly, and trusted desktop clients can request a separate new capture. The compositor accepts unambiguous portal requests automatically; only run trusted clients in the session.
 
 ## Diagnostics
 
@@ -107,6 +107,12 @@ absolute zero-based number: 0–4 address Normal 1–5; 5–9 address Special 1�
 Alternatively use `slot` (one-based 1–5) with an optional `bank` (`normal` or `special`,
 defaulting to the active bank). Do not combine `workspace` and `slot`/`bank`.
 Status and window listings include `bank` and `slot` alongside the absolute number.
+
+The mode-0600 socket is privileged same-user desktop control, not a bank-specific
+application API. Its standalone screenshot captures the currently selected output;
+it can also switch workspaces and inject input. A portal session's bank isolation
+does not constrain this intentional control interface. Do not expose it to untrusted
+software or treat workspace banks as a same-user security sandbox.
 
 Examples:
 

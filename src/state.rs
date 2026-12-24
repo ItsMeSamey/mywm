@@ -985,6 +985,10 @@ impl MyWm {
         owner
     }
     pub(crate) fn refresh_capture_bank(&mut self){
+        let active=self.active_workspace;
+        let bank=mywm::policy::WorkspaceBank::of(active);
+        let (space,workspaces)=(&self.space,&self.workspaces);
+        self.share.validate_choices(|w|bank.is_some()&&Self::capture_membership(space,workspaces,active,w)==bank);
         let Some(window)=self.share.source_window().cloned() else{return;};
         if !self.window_order.contains(&window)||window.geometry().size.is_empty(){self.share.stop();return;}
         let bank=self.capture_bank_of(&window);

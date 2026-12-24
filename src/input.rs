@@ -900,11 +900,9 @@ impl MyWm {
                         self.share.pressed = true;
                         if prompt && (76.0..306.).contains(&y) && (14.0..386.).contains(&x) {
                             if let Some(mode) = out.current_mode() {
-                                self.share.pick(
-                                    ((y - 76.) / 46.) as usize,
-                                    mode.size,
-                                    out.current_scale().fractional_scale(),
-                                );
+                                let scale=out.current_scale().fractional_scale();
+                                self.refresh_capture_bank();
+                                self.share.pick(((y - 76.) / 46.) as usize,mode.size,scale);
                             }
                         } else if prompt && y >= 309. && x >= 230. {
                             self.share.cycle(x >= 309.);

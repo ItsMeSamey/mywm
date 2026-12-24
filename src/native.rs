@@ -799,6 +799,9 @@ impl Native {
         crate::cursor::clear_deadline();
         if !self.active { return Ok(()); }
         let state = &mut data.state;
+        // Closed/frozen PipeWire sessions don't require a KMS receipt or GL.
+        // Service their bounded deadline even during a stalled flip.
+        state.share.tick_parked();
         if self.frames.pending() {
             let now = std::time::Instant::now();
             state.stats.pending_flip_ms = self.frames.pending_age(now)
@@ -869,6 +872,9 @@ impl Native {
         }
         state.check_idle();
         if state.screen_off_due() {
+            // Stop portal admission before an optional KMS clear/GL cleanup
+            // can fail. An unavailable output cannot retain a producer.
+            state.share.suspend();
             if !self.screen_off {
                 self.surface.clear()?;
                 if let Some(c) = state.lock_confirmation.take() {
@@ -905,12 +911,11 @@ impl Native {
         // Only touch GL after the active, flip and backoff guards above.
         self.drain_display_cleanup(state)?;
         if state.locked||self.screen_off||self.font.is_none(){
-            state.share.suspend();
+            if !self.screen_off {state.share.suspend();}
         }else{
             state.share.resume_admission();
             if state.selecting&&!state.share.active(){state.share.stop();}
             state.refresh_capture_bank();
-            state.share.tick_parked();
         }
 
         // Protocol import requests still need their terminal result while
@@ -1847,6 +1852,7 @@ impl Native{
         }
         if crate::render::drawer_open(state){plan.after(Duration::from_millis(100));}
         if !self.active{return plan.next;}
+        if let Some(at)=state.share.parked_deadline(){plan.required(at);}
         if self.frames.pending(){
             if !self.frames.stall_reported{
                 if let Some(at)=self.frames.queued_at{plan.required(at+Duration::from_secs(1));}
@@ -1876,7 +1882,6 @@ impl Native{
         }
         if let Some(at)=crate::cursor::deadline(){plan.after(at.saturating_duration_since(now));}
         if let Some((_,_,until))=state.osd{plan.required(until);}
-        if state.share.has_parked(){plan.after(Duration::from_secs(1));}
         if state.share.live_active()||state.capture_flash.is_some()||state.pending_frame.is_some()||state.screenshot||state.full_shots!=0||state.ipc_capture_inflight{
             plan.after(Duration::from_millis(16));
         }
