@@ -50,6 +50,9 @@ For native use, select **mywm** in a session manager or run `mywm --native` from
 
 - **Super+G** toggles group mode on the focused window. New ordinary windows opened under the pointer join that group; existing neighbors stay separate. A group remains active with one member. **Super+Tab** cycles group members.
 - **Super+Space**, Super-drag, resize, fullscreen, minimise and workspace moves apply to the group.
+- **Super+S** toggles the Normal and Special workspace banks. Both have workspaces **1–5** and independently remember the last selected workspace (initially 1).
+- **Super+1–5** selects a workspace within the current bank. **Super+Shift+1–5** moves the focused window/group and follows it; **Super+Ctrl+1–5** moves it without following. **Super+Shift+S** sends the focused window/group to the other bank's remembered workspace without switching there.
+- The drawer header shows the current bank and its five workspaces. Click the bank name to toggle banks, a number to select that workspace, or the clock to open timers.
 - **Super+A** opens the launcher and controls. Type to search apps.
 - **Super+Q** launches MyTerm, **Super+E** launches MyFM, **Super+V** launches MyVid, and **Super+N** launches MyTed.
 - Select the clock for timers, alarms and the stopwatch.
@@ -99,13 +102,18 @@ Clipboard data, notifications and timers live under `$XDG_STATE_HOME/mywm` (norm
 Run `mywm ctl '{"action":"windows"}'` with the session's WAYLAND_DISPLAY and XDG_RUNTIME_DIR.
 The private socket accepts one newline-terminated JSON request per connection and returns
 `{"ok":true,"result":...}` or `{"ok":false,"error":"..."}`.
-Window IDs are stable for the compositor lifetime. Workspace numbers are zero-based.
+Window IDs are stable for the compositor lifetime. The `workspace` field remains an
+absolute zero-based number: 0–4 address Normal 1–5; 5–9 address Special 1–5.
+Alternatively use `slot` (one-based 1–5) with an optional `bank` (`normal` or `special`,
+defaulting to the active bank). Do not combine `workspace` and `slot`/`bank`.
+Status and window listings include `bank` and `slot` alongside the absolute number.
 
 Examples:
 
 ```sh
 mywm ctl '{"action":"launch","program":"kitty","args":[],"workspace":2}'
 mywm ctl '{"action":"move_workspace","id":1,"workspace":2}'
+mywm ctl '{"action":"workspace","bank":"special","slot":3}'
 mywm ctl '{"action":"geometry","id":1,"x":100,"y":100,"width":800,"height":600}'
 mywm ctl '{"action":"pointer","x":400,"y":300}'
 mywm ctl '{"action":"key","code":30,"pressed":true}'

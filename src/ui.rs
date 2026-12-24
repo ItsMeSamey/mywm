@@ -1957,6 +1957,59 @@ pub fn header(font: &fontdue::Font, scale: u32, items: &[String], clock: bool) -
     }
     p
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceHeaderHit {
+    Bank,
+    Slot(usize),
+}
+
+// Coordinates are local to the existing 400x64 drawer clock buffer.
+// Keep the occupied width below 260 so it cannot cover running titles or
+// controls at the drawer's smallest fitted desktop width.
+pub fn workspace_header_hit(x: f64, y: f64) -> Option<WorkspaceHeaderHit> {
+    if !(34.0..64.0).contains(&y) {
+        return None;
+    }
+    if (72.0..144.0).contains(&x) {
+        return Some(WorkspaceHeaderHit::Bank);
+    }
+    (144.0..304.0).contains(&x).then(|| WorkspaceHeaderHit::Slot(((x - 144.0) / 32.0) as usize))
+}
+
+pub fn workspace_header(font: &fontdue::Font, scale: u32, clock: &str, workspace: usize) -> Pixmap {
+    use crate::policy::{WorkspaceBank, WORKSPACES_PER_BANK};
+    let mut p = Pixmap::new(400 * scale, 64 * scale).unwrap();
+    let c = Palette::new(crate::theme::system_theme());
+    let width = clock.chars().map(|ch| font.metrics(ch, 18.).advance_width).sum::<f32>();
+    text(&mut p, font, clock, 200 - (width / 2.) as i32, 24, 18., c.text);
+    let bank = match WorkspaceBank::of(workspace) {
+        Some(WorkspaceBank::Normal) => "Normal",
+        Some(WorkspaceBank::Special) => "Special",
+        None => return p,
+    };
+    text(&mut p, font, bank, 80, 53, 15., c.text);
+    for (i, label) in ["1", "2", "3", "4", "5"].iter().enumerate() {
+        let x = 144 + 32 * i as i32;
+        let selected = workspace % WORKSPACES_PER_BANK == i;
+        text(&mut p, font, label, x + 12, 53, 15., if selected { c.text } else { c.muted });
+        if selected {
+            round(&mut p, (x + 7) as f32, 58., 18., 2., 1., c.accent);
+        }
+    }
+    p
+}
+
+#[test]
+fn workspace_header_hits_match_five_visible_slots() {
+    assert_eq!(workspace_header_hit(100., 48.), Some(WorkspaceHeaderHit::Bank));
+    for i in 0..5 {
+        assert_eq!(workspace_header_hit(160. + 32. * i as f64, 48.), Some(WorkspaceHeaderHit::Slot(i)));
+    }
+    assert_eq!(workspace_header_hit(200., 20.), None);
+    assert_eq!(workspace_header_hit(304., 48.), None);
+    assert_eq!(workspace_header_hit(0., 48.), None);
+}
 pub fn clock_height(len: usize) -> u32 {
     456.max(136 + 62 * len.saturating_sub(4) as u32)
 }

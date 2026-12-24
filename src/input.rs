@@ -1025,7 +1025,21 @@ impl MyWm {
                         eprintln!("Drawer click {px:.1} {py:.1}");
                     }
                     if self.settings_menu.is_none() && py < 64. * drawer.fit {
-                        if (px - g.size.w as f64 / 2.).abs() < 140. * drawer.fit {
+                        let header_x = (px - g.size.w as f64 / 2.) / drawer.fit + 200.;
+                        let header_y = py / drawer.fit;
+                        if let Some(hit) = mywm::ui::workspace_header_hit(header_x, header_y) {
+                            let target = match hit {
+                                mywm::ui::WorkspaceHeaderHit::Bank => self.workspace_selection.other_target(self.active_workspace),
+                                mywm::ui::WorkspaceHeaderHit::Slot(slot) => mywm::policy::WorkspaceBank::of(self.active_workspace).and_then(|bank| bank.index(slot)),
+                            };
+                            if let Some(target) = target {
+                                self.menu = None;
+                                self.quick_panel = None;
+                                self.switch_workspace(target);
+                            }
+                            return;
+                        }
+                        if header_y < 34. && (header_x - 200.).abs() < 140. {
                             self.open_alarm();
                             return;
                         }

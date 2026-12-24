@@ -1,4 +1,5 @@
 use crate::{CalloopData, MyWm};
+use mywm::policy::{WorkspaceBank, WORKSPACES_PER_BANK};
 use serde_json::{json, Value};
 use smithay::{
     backend::input::{ButtonState, InputEvent, KeyState},
@@ -157,18 +158,58 @@ fn window(s: &MyWm, v: &Value, key: &str) -> Result<Window, String> {
         .map(|(w, _)| w.clone())
         .ok_or_else(|| "unknown window".into())
 }
+fn bank_name(index: usize) -> &'static str {
+    match WorkspaceBank::of(index) {
+        Some(WorkspaceBank::Normal) => "normal",
+        Some(WorkspaceBank::Special) => "special",
+        None => "unknown",
+    }
+}
+fn workspace_target(active: usize, v: &Value) -> Result<usize, String> {
+    // Preserve the existing absolute, zero-based IPC field. The optional
+    // human-facing slot is one-based and never changes its meaning by bank.
+    if v.get("workspace").is_some() {
+        if v.get("bank").is_some() || v.get("slot").is_some() {
+            return Err("use workspace or bank/slot, not both".into());
+        }
+        let index = usize::try_from(number(v, "workspace")?).map_err(|_| "invalid workspace")?;
+        return WorkspaceBank::of(index).map(|_| index).ok_or_else(|| "invalid workspace".into());
+    }
+    let bank = match v.get("bank") {
+        None => WorkspaceBank::of(active).ok_or("invalid active workspace")?,
+        Some(bank) => match bank.as_str() {
+            Some("normal") => WorkspaceBank::Normal,
+            Some("special") => WorkspaceBank::Special,
+            _ => return Err("invalid bank".into()),
+        },
+    };
+    let slot = number(v, "slot")?.checked_sub(1).and_then(|x| usize::try_from(x).ok()).ok_or("invalid slot")?;
+    bank.index(slot).ok_or_else(|| "invalid slot".into())
+}
 fn workspace(s: &MyWm, v: &Value) -> Result<usize, String> {
-    let n = number(v, "workspace")?;
-    if n >= s.workspaces.len() as u64 {
-        Err("invalid workspace".into())
-    } else {
-        Ok(n as usize)
+    let index = workspace_target(s.active_workspace, v)?;
+    if index >= s.workspaces.len() { return Err("invalid workspace".into()); }
+    Ok(index)
+}
+
+#[test]
+fn workspace_ipc_accepts_absolute_or_bank_relative_targets() {
+    for i in 0..10 {
+        assert_eq!(workspace_target(7, &json!({"workspace":i})).unwrap(), i);
+    }
+    assert_eq!(workspace_target(8, &json!({"slot":1})).unwrap(), 5);
+    assert_eq!(workspace_target(1, &json!({"slot":5})).unwrap(), 4);
+    assert_eq!(workspace_target(0, &json!({"bank":"special","slot":3})).unwrap(), 7);
+    assert_eq!(workspace_target(7, &json!({"bank":"normal","slot":3})).unwrap(), 2);
+    for v in [json!({"workspace":10}), json!({"slot":0}), json!({"slot":6}),
+        json!({"bank":"other","slot":1}), json!({"workspace":2,"slot":1}), json!({"workspace":2,"bank":"special"})] {
+        assert!(workspace_target(0, &v).is_err());
     }
 }
 pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
     let action = v["action"].as_str().ok_or("missing action")?;
     if action == "status" {
-        return Ok(json!({"locked":s.locked,"workspace":s.active_workspace}));
+        return Ok(json!({"locked":s.locked,"workspace":s.active_workspace,"bank":bank_name(s.active_workspace),"slot":s.active_workspace%WORKSPACES_PER_BANK+1}));
     }
     if s.locked {
         return Err("session locked".into());
@@ -282,7 +323,7 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
                 let rect=s.space.element_geometry(w).map(|r|[r.loc.x,r.loc.y,r.size.w,r.size.h]);
                 let ws=s.workspaces.iter().position(|list|list.iter().any(|(x,_)|x==w)).or_else(||s.minimized.iter().find(|(x,_,_)|x==w).map(|(_,ws,_)|*ws)).unwrap_or(s.active_workspace);
                 let parent=s.parent_window(w).and_then(|p|s.ipc_ids.iter().find_map(|(v,id)|(v==&p).then_some(*id)));
-                json!({"id":id,"workspace":ws,"rect":rect,"floating":s.floating.contains(w),"group":s.groups.iter().position(|g|g.contains(w)),"parent":parent,"modal":s.is_modal_dialog(w),"focused":w.toplevel().is_some_and(|t|Some(t.wl_surface())==focus.as_ref())})
+                json!({"id":id,"workspace":ws,"bank":bank_name(ws),"slot":ws%WORKSPACES_PER_BANK+1,"rect":rect,"floating":s.floating.contains(w),"group":s.groups.iter().position(|g|g.contains(w)),"parent":parent,"modal":s.is_modal_dialog(w),"focused":w.toplevel().is_some_and(|t|Some(t.wl_surface())==focus.as_ref())})
             }).collect::<Vec<_>>()));
         }
         "workspace" => {
@@ -493,15 +534,37 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
 }
 impl MyWm {
     pub(crate) fn ipc_move_workspace(&mut self, w: &Window, ws: usize) {
+        if ws >= self.workspaces.len() { return; }
+        let members = self.workspace_members(w);
+        let leaves_visible = |member: &Window| ws != self.active_workspace && self.space.element_location(member).is_some();
+        let focus = self.popup_keyboard_root().or_else(|| self.seat.get_keyboard().and_then(|k|k.current_focus()));
+        let keyboard_departing = members.iter().any(|member| leaves_visible(member) &&
+            member.toplevel().is_some_and(|top| Some(top.wl_surface()) == focus.as_ref()));
+        let grab_focus = self.seat.get_pointer().filter(|p| p.is_grabbed()).and_then(|p|
+            p.grab_start_data().and_then(|start| start.focus.map(|(surface, _)| surface)).or_else(||p.current_focus()));
+        let pointer_departing = grab_focus.as_ref().is_some_and(|surface| members.iter().any(|member| {
+            if !leaves_visible(member) { return false; }
+            let mut owns = false;
+            member.with_surfaces(|s, _| { owns |= s == surface; });
+            owns
+        }));
+        let clear_focus = keyboard_departing || pointer_departing;
+        if clear_focus { self.prepare_universe_switch(); }
         let mut focused_popup = false;
-        for member in self.workspace_members(w) {
+        let mut moved = false;
+        for member in members {
             if let Some(entry) = self.minimized.iter_mut().find(|(v, _, _)| v == &member) {
-                entry.1 = ws;
+                if entry.1 != ws { entry.1 = ws; moved = true; }
                 continue;
             }
             let mut loc = self.space.element_location(&member);
+            if (loc.is_some() && ws == self.active_workspace)
+                || (loc.is_none() && self.workspaces[ws].iter().any(|(v,_)| v == &member)) {
+                continue;
+            }
             if loc.is_some() && ws != self.active_workspace {
                 focused_popup |= self.dismiss_window_popup_grab(&member);
+                self.cancel_window_grabs(&member);
             }
             self.space.unmap_elem(&member);
             for list in &mut self.workspaces {
@@ -510,6 +573,7 @@ impl MyWm {
                 }
             }
             if let Some(loc) = loc {
+                moved = true;
                 if ws == self.active_workspace {
                     self.space.map_element(member, loc, false);
                 } else {
@@ -517,9 +581,12 @@ impl MyWm {
                 }
             }
         }
+        if !moved && !clear_focus && !focused_popup { return; }
+        self.refresh_capture_bank();
         self.retile();
-        if focused_popup && !self.locked {
-            let next = self.space.elements().next_back().cloned();
+        if (clear_focus || focused_popup) && !self.locked {
+            let next = self.space.elements().find(|w| w.toplevel().is_some_and(|top| Some(top.wl_surface()) == focus.as_ref())).cloned()
+                .or_else(|| self.space.elements().next_back().cloned());
             let serial = SERIAL_COUNTER.next_serial();
             if let Some(next) = next {
                 self.focus_client(&next, serial, true);
@@ -527,7 +594,7 @@ impl MyWm {
                 self.seat.get_keyboard().unwrap().set_focus(self, None, serial);
             }
         }
-        self.refresh_hover_focus();
+        self.refresh_workspace_pointer();
     }
 }
 
@@ -539,7 +606,7 @@ pub fn publish(s: &mut MyWm) {
         json!({"locked":true})
     } else {
         let focus = s.seat.get_keyboard().unwrap().current_focus();
-        json!({"locked":false,"workspace":s.active_workspace,"windows":s.ipc_ids.iter().filter(|(w,_)|s.window_order.contains(w)).map(|(w,id)|json!({"id":id,"focused":w.toplevel().is_some_and(|t|Some(t.wl_surface())==focus.as_ref()),"rect":s.space.element_geometry(w).map(|r|[r.loc.x,r.loc.y,r.size.w,r.size.h]),"group":s.groups.iter().position(|g|g.contains(w))})).collect::<Vec<_>>()})
+        json!({"locked":false,"workspace":s.active_workspace,"bank":bank_name(s.active_workspace),"slot":s.active_workspace%WORKSPACES_PER_BANK+1,"windows":s.ipc_ids.iter().filter(|(w,_)|s.window_order.contains(w)).map(|(w,id)|json!({"id":id,"focused":w.toplevel().is_some_and(|t|Some(t.wl_surface())==focus.as_ref()),"rect":s.space.element_geometry(w).map(|r|[r.loc.x,r.loc.y,r.size.w,r.size.h]),"group":s.groups.iter().position(|g|g.contains(w))})).collect::<Vec<_>>()})
     };
     s.ipc_subscribers.retain(|(start, since, reply)| {
         let changed = *since != snapshot;
@@ -556,9 +623,9 @@ const CLI_HELP: &str = r#"Usage: mywm cli '<JSON request>' (ctl is an alias)
 Set WAYLAND_DISPLAY and XDG_RUNTIME_DIR to the target session.
 Actions and JSON fields:
   status, windows, outputs, pointer_position, settings, screenshot, lock
-  workspace: workspace
-  move_workspace: id, workspace
-  launch: program, args (string array), workspace
+  workspace: workspace (absolute 0..9), or slot (1..5) [bank: normal/special]
+  move_workspace: id, workspace or slot [bank]
+  launch: program, args (string array), workspace or slot [bank]
   focus, close, minimize, tile: id
   fullscreen, maximize, group: id, enabled (boolean)
   join, swap: id, target
