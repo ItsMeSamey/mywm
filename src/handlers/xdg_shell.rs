@@ -25,6 +25,34 @@ use crate::{
     MyWm,
 };
 
+// An independent toplevel from an already-running client should not
+// surprise the user by appearing in the other bank when the client is
+// hidden. Known windows constrain bank only, not the normal within-bank
+// placement policy. A client with windows in both banks is ambiguous and
+// deliberately gets the original launch/current workspace policy.
+fn placement_for_client(
+    active: usize,
+    selection: &mywm::policy::WorkspaceSelection,
+    launch: Option<usize>,
+    known: impl Iterator<Item = usize>,
+) -> usize {
+    use mywm::policy::WorkspaceBank;
+    let launch = launch.filter(|&ws| WorkspaceBank::of(ws).is_some());
+    let mut bank = None;
+    for owner in known.filter_map(WorkspaceBank::of) {
+        if bank.is_some_and(|previous| previous != owner) {
+            return launch.unwrap_or(active);
+        }
+        bank = Some(owner);
+    }
+    let Some(bank) = bank else { return launch.unwrap_or(active); };
+    launch.filter(|&ws| WorkspaceBank::of(ws) == Some(bank))
+        .unwrap_or_else(|| {
+            if WorkspaceBank::of(active) == Some(bank) { active }
+            else { selection.selected(bank) }
+        })
+}
+
 impl XdgShellHandler for MyWm {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg_shell_state
@@ -34,8 +62,7 @@ impl XdgShellHandler for MyWm {
         self.stats.opened += 1;
         // Surface role creation precedes set_parent and the first commit.
         // Capture placement intent but do not assign tile/group geometry yet.
-        let group = self.hovered_group();
-        let workspace = surface
+        let launch = surface
             .wl_surface()
             .client()
             .and_then(|c| c.get_credentials(&self.display_handle).ok())
@@ -49,13 +76,27 @@ impl XdgShellHandler for MyWm {
                 })
             })
             .filter(|ws| *ws < self.workspaces.len());
+        let new_surface = surface.wl_surface().id();
+        // Borrow the existing workspace lists once (including minimized and
+        // concurrently-created pending surfaces). No copied window lists,
+        // processes, application IDs, or separate per-client caches.
+        let known = self.space.elements().map(|w| (w, self.active_workspace))
+            .chain(self.workspaces.iter().enumerate().flat_map(|(ws, list)|
+                list.iter().map(move |(w, _)| (w, ws))))
+            .chain(self.minimized.iter().map(|(w, ws, _)| (w, *ws)))
+            .chain(self.pending_toplevels.iter().map(|p| (&p.window, p.workspace)))
+            .filter_map(|(window, ws)| window.toplevel()
+                .filter(|t| t.alive() && t.wl_surface().id().same_client_as(&new_surface))
+                .map(|_| ws));
+        let workspace = placement_for_client(self.active_workspace, &self.workspace_selection, launch, known);
+        let group = (workspace == self.active_workspace).then(|| self.hovered_group()).flatten();
         let window = Window::new_wayland_window(surface);
         self.ipc_ids.push((window.clone(), self.ipc_next_id));
         self.ipc_next_id += 1;
         self.pending_toplevels
             .push(crate::transient::PendingToplevel {
                 window,
-                workspace: workspace.unwrap_or(self.active_workspace),
+                workspace,
                 group,
                 restore_float: None,
             });
@@ -1002,3 +1043,32 @@ impl XdgForeignHandler for MyWm {
     }
 }
 smithay::delegate_xdg_foreign!(MyWm);
+
+#[cfg(test)]
+#[test]
+fn independent_client_window_placement_preserves_unambiguous_bank() {
+    use mywm::policy::WorkspaceSelection;
+    let mut selection = WorkspaceSelection::default();
+    assert!(selection.select(2));
+    assert!(selection.select(8));
+    let choose = |active, launch, known: &[usize]| {
+        placement_for_client(active, &selection, launch, known.iter().copied())
+    };
+    // First window retains its explicit process launch hint or normal active.
+    assert_eq!(choose(8, Some(1), &[]), 1);
+    assert_eq!(choose(8, None, &[]), 8);
+    // Existing single-bank windows use its remembered slot, not stale hint
+    // from when the process was initially launched in the other bank.
+    assert_eq!(choose(2, Some(1), &[5, 7]), 8);
+    assert_eq!(choose(8, Some(5), &[0, 1]), 2);
+    assert_eq!(choose(2, None, &[5]), 8);
+    // Explicit launch hint from the same bank keeps old same-bank policy.
+    assert_eq!(choose(2, Some(7), &[5]), 7);
+    assert_eq!(choose(2, Some(1), &[0, 1]), 1);
+    assert_eq!(choose(2, None, &[0]), 2);
+    // Multiple known banks are genuinely ambiguous; don't guess based on
+    // whichever surface happened to be encountered first.
+    assert_eq!(choose(2, None, &[5, 0]), 2);
+    assert_eq!(choose(2, Some(6), &[0, 8]), 6);
+    assert_eq!(choose(2, Some(99), &[99]), 2);
+}

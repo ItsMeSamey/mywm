@@ -68,8 +68,30 @@ try:
         p.stdin.write(f"{action} {index}\n");p.stdin.flush();return get(q,"DONE "+action,10)
     def make(index):
         previous=set(windows());command("make",index);new=wait(lambda:set(windows())-previous);assert len(new)==1;return new.pop()
+    placement_only=os.environ.get("MYWM_TEST_PLACEMENT_ONLY")=="1"
+    if placement_only:
+        # First window's explicit launch intent starts in Normal 2 even
+        # though Normal 1 is currently visible.
+        clientenv=dict(clientenv,MYWM_LAUNCH_WORKSPACE="1")
     p=launch([root/"client"],clientenv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=open(root/"client.err","w"),text=True,bufsize=1)
-    q=lines(p);get(q,"READY");a=make(0);b=make(1)
+    q=lines(p);get(q,"READY");a=make(0)
+    if placement_only:
+        assert windows()[a]["workspace"]==1 and windows()[a]["rect"] is None,windows()
+        ipc("move_workspace",id=a,workspace=5)
+        ipc("workspace",workspace=8)
+        ipc("workspace",workspace=0)
+        # Same hidden client creates independent surface with stale Normal
+        # launch hint. It must use remembered Special 4 instead.
+        b=make(1)
+        assert ipc("status")["workspace"]==0,ipc("status")
+        assert windows()[a]["workspace"]==5 and windows()[b]["workspace"]==8,windows()
+        assert all(w["rect"] is None and not w["focused"] for w in windows().values()),windows()
+        ipc("workspace",workspace=8)
+        wait(lambda:windows()[b]["focused"] and windows()[b]["rect"])
+        print("UNIVERSE_CLIENT_WINDOW_AFFINITY_STALE_LAUNCH_HINT",flush=True)
+        p.stdin.write("quit\n");p.stdin.flush();p.wait(timeout=3);assert p.returncode==0
+        raise SystemExit(0)
+    b=make(1)
     if os.environ.get("MYWM_TEST_UNIVERSE_ONLY")=="1":
         def counts(i):
             return dict(zip(("keye","keyl","keys","ptre","ptrl","motions","buttons","axes"),
