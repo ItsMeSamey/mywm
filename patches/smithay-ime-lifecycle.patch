@@ -1,0 +1,997 @@
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -156,6 +156,17 @@
+     /// Callback that will be notified whenever the focus of the seat changes.
+     fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&Self::KeyboardFocus>) {}
+ 
++    /// Whether this surface may participate in client text input. A compositor
++    /// can deny credential/lock surfaces before any text-input enter is sent.
++    #[cfg(feature = "wayland_frontend")]
++    fn text_input_allowed(
++        &self,
++        _seat: &Seat<Self>,
++        _surface: &crate::reexports::wayland_server::protocol::wl_surface::WlSurface,
++    ) -> bool {
++        true
++    }
++
+     /// Callback that will be notified whenever a client requests to set a custom cursor image.
+     fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {}
+ 
+@@ -171,7 +182,9 @@
+ 
+ impl<D: SeatHandler> fmt::Debug for SeatState<D> {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        f.debug_struct("SeatState").field("seats", &self.seats).finish()
++        f.debug_struct("SeatState")
++            .field("seats", &self.seats)
++            .finish()
+     }
+ }
+ 
+@@ -688,7 +701,9 @@
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         match self {
+             GrabStatus::None => f.debug_tuple("GrabStatus::None").finish(),
+-            GrabStatus::Active(serial, _) => f.debug_tuple("GrabStatus::Active").field(&serial).finish(),
++            GrabStatus::Active(serial, _) => {
++                f.debug_tuple("GrabStatus::Active").field(&serial).finish()
++            }
+             GrabStatus::Borrowed => f.debug_tuple("GrabStatus::Borrowed").finish(),
+         }
+     }
+--- a/src/wayland/input_method/input_method_handle.rs
++++ b/src/wayland/input_method/input_method_handle.rs
+@@ -21,7 +21,7 @@
+ };
+ 
+ use super::{
+-    input_method_keyboard_grab::InputMethodKeyboardGrab,
++    input_method_keyboard_grab::{GrabOwner, InputMethodKeyboardGrab},
+     input_method_popup_surface::{PopupHandle, PopupParent, PopupSurface},
+     InputMethodHandler, InputMethodKeyboardUserData, InputMethodManagerState,
+     InputMethodPopupSurfaceUserData, INPUT_POPUP_SURFACE_ROLE,
+@@ -34,17 +34,54 @@
+     pub keyboard_grab: InputMethodKeyboardGrab,
+ }
+ 
++#[derive(Debug, Default)]
++struct PendingEdit {
++    generation: Option<u64>,
++    commit: Option<String>,
++    preedit: Option<(String, i32, i32)>,
++    delete: Option<(u32, u32)>,
++}
++
++impl PendingEdit {
++    fn take_for_commit(
++        &mut self,
++        active: bool,
++        expected: u32,
++        requested: u32,
++        generation: Option<u64>,
++    ) -> Option<Self> {
++        let pending = std::mem::take(self);
++        (active
++            && expected == requested
++            && generation.is_some()
++            && pending.generation == generation)
++            .then_some(pending)
++    }
++}
++
+ #[derive(Debug)]
+ pub(crate) struct Instance {
+     pub object: ZwpInputMethodV2,
+     pub serial: u32,
++    active: bool,
++    pending: PendingEdit,
+ }
+ 
+ impl Instance {
+-    /// Send the done incrementing the serial.
++    /// Every compositor done invalidates edits accumulated for the old state.
+     pub(crate) fn done(&mut self) {
++        self.pending = PendingEdit::default();
+         self.object.done();
+-        self.serial += 1;
++        self.serial = self.serial.wrapping_add(1);
++    }
++    fn edit(&mut self, generation: u64) -> &mut PendingEdit {
++        if self.pending.generation != Some(generation) {
++            self.pending = PendingEdit {
++                generation: Some(generation),
++                ..Default::default()
++            };
++        }
++        &mut self.pending
+     }
+ }
+ 
+@@ -55,19 +92,32 @@
+ }
+ 
+ impl InputMethodHandle {
+-    pub(super) fn add_instance(&self, instance: &ZwpInputMethodV2) {
++    pub(super) fn add_instance(&self, instance: &ZwpInputMethodV2) -> bool {
+         let mut inner = self.inner.lock().unwrap();
+-        if let Some(instance) = inner.instance.as_mut() {
+-            instance.serial = 0;
+-            instance.object.unavailable();
++        if inner.instance.is_some() {
++            // Only the newly rejected object is unavailable, never incumbent.
++            instance.unavailable();
++            false
+         } else {
+             inner.instance = Some(Instance {
+                 object: instance.clone(),
+                 serial: 0,
++                active: false,
++                pending: Default::default(),
+             });
++            true
+         }
+     }
+ 
++    fn owns(&self, resource: &ZwpInputMethodV2) -> bool {
++        self.inner
++            .lock()
++            .unwrap()
++            .instance
++            .as_ref()
++            .is_some_and(|i| i.object == *resource)
++    }
++
+     /// Whether there's an acitve instance of input-method.
+     pub(crate) fn has_instance(&self) -> bool {
+         self.inner.lock().unwrap().instance.is_some()
+@@ -97,7 +147,10 @@
+     pub fn keyboard_grabbed(&self) -> bool {
+         let inner = self.inner.lock().unwrap();
+         let keyboard = inner.keyboard_grab.inner.lock().unwrap();
+-        keyboard.grab.is_some()
++        keyboard
++            .grab
++            .as_ref()
++            .is_some_and(|g| keyboard.text_input_handle.active_generation() == Some(g.generation))
+     }
+ 
+     pub(crate) fn set_text_input_rectangle<D: SeatHandler + 'static>(
+@@ -108,6 +161,14 @@
+         let mut inner = self.inner.lock().unwrap();
+         inner.popup_handle.rectangle = rect;
+ 
++        if inner
++            .popup_handle
++            .surface
++            .as_ref()
++            .is_some_and(|popup| !popup.alive())
++        {
++            inner.popup_handle.surface = None;
++        }
+         let mut popup_surface = match inner.popup_handle.surface.clone() {
+             Some(popup_surface) => popup_surface,
+             None => return,
+@@ -122,10 +183,24 @@
+     }
+ 
+     /// Activate input method on the given surface.
+-    pub(crate) fn activate_input_method<D: SeatHandler + 'static>(&self, state: &mut D, surface: &WlSurface) {
++    pub(crate) fn activate_input_method<D: SeatHandler + 'static>(
++        &self,
++        state: &mut D,
++        surface: &WlSurface,
++    ) {
+         self.with_input_method(|im| {
+-            if let Some(instance) = im.instance.as_ref() {
++            if let Some(instance) = im.instance.as_mut() {
++                instance.active = true;
++                instance.pending = PendingEdit::default();
+                 instance.object.activate();
++                if im
++                    .popup_handle
++                    .surface
++                    .as_ref()
++                    .is_some_and(|popup| !popup.alive())
++                {
++                    im.popup_handle.surface = None;
++                }
+                 if let Some(popup) = im.popup_handle.surface.as_mut() {
+                     let data = instance.object.data::<InputMethodUserData<D>>().unwrap();
+                     let location = (data.popup_geometry_callback)(state, surface);
+@@ -150,8 +225,20 @@
+     pub(crate) fn deactivate_input_method<D: SeatHandler + 'static>(&self, state: &mut D) {
+         self.with_input_method(|im| {
+             if let Some(instance) = im.instance.as_mut() {
++                if !instance.active {
++                    return;
++                }
++                instance.active = false;
+                 instance.object.deactivate();
+                 instance.done();
++                if im
++                    .popup_handle
++                    .surface
++                    .as_ref()
++                    .is_some_and(|popup| !popup.alive())
++                {
++                    im.popup_handle.surface = None;
++                }
+                 if let Some(popup) = im.popup_handle.surface.as_mut() {
+                     let data = instance.object.data::<InputMethodUserData<D>>().unwrap();
+                     if popup.get_parent().is_some() {
+@@ -204,52 +291,109 @@
+         _dh: &DisplayHandle,
+         data_init: &mut DataInit<'_, D>,
+     ) {
++        if !data.handle.owns(seat) {
++            match request {
++                zwp_input_method_v2::Request::GetInputPopupSurface { id, .. } => {
++                    data_init.init(
++                        id,
++                        InputMethodPopupSurfaceUserData {
++                            alive_tracker: AliveTracker::default(),
++                        },
++                    );
++                }
++                zwp_input_method_v2::Request::GrabKeyboard { keyboard } => {
++                    data_init.init(
++                        keyboard,
++                        InputMethodKeyboardUserData {
++                            handle: InputMethodKeyboardGrab::default(),
++                            keyboard_handle: data.keyboard_handle.clone(),
++                        },
++                    );
++                }
++                _ => {}
++            }
++            return;
++        }
+         match request {
+             zwp_input_method_v2::Request::CommitString { text } => {
+-                data.text_input_handle.with_active_text_input(|ti, _surface| {
+-                    ti.commit_string(Some(text.clone()));
++                if let Some(generation) = data.text_input_handle.active_generation() {
++                    data.handle.with_instance(|instance| {
++                        if instance.active && text.len() <= 4000 {
++                            instance.edit(generation).commit = Some(text);
++                        }
+                 });
+             }
++            }
+             zwp_input_method_v2::Request::SetPreeditString {
+                 text,
+                 cursor_begin,
+                 cursor_end,
+             } => {
+-                data.text_input_handle.with_active_text_input(|ti, _surface| {
+-                    ti.preedit_string(Some(text.clone()), cursor_begin, cursor_end);
++                if let Some(generation) = data.text_input_handle.active_generation() {
++                    data.handle.with_instance(|instance| {
++                        if instance.active && valid_preedit(&text, cursor_begin, cursor_end) {
++                            instance.edit(generation).preedit =
++                                Some((text, cursor_begin, cursor_end));
++                        }
+                 });
+             }
++            }
+             zwp_input_method_v2::Request::DeleteSurroundingText {
+                 before_length,
+                 after_length,
+             } => {
+-                data.text_input_handle.with_active_text_input(|ti, _surface| {
+-                    ti.delete_surrounding_text(before_length, after_length);
++                if let Some(generation) = data.text_input_handle.active_generation() {
++                    data.handle.with_instance(|instance| {
++                        if instance.active && before_length <= 4000 && after_length <= 4000 {
++                            instance.edit(generation).delete = Some((before_length, after_length));
++                        }
+                 });
+             }
++            }
+             zwp_input_method_v2::Request::Commit { serial } => {
+-                let current_serial = data
+-                    .handle
+-                    .inner
+-                    .lock()
+-                    .unwrap()
+-                    .instance
+-                    .as_ref()
+-                    .map(|i| i.serial)
+-                    .unwrap_or(0);
+-
+-                data.text_input_handle.done(serial != current_serial);
++                // Never emit text before validating ownership, activity, compositor
++                // serial and editor generation. A stale request consumes its own
++                // pending buffer without delivering any partial events.
++                let generation = data.text_input_handle.active_generation();
++                let pending = {
++                    let mut im = data.handle.inner.lock().unwrap();
++                    im.instance.as_mut().and_then(|instance| {
++                        instance.pending.take_for_commit(
++                            instance.active,
++                            instance.serial,
++                            serial,
++                            generation,
++                        )
++                    })
++                };
++                if let Some(pending) = pending {
++                    if let Some(generation) = pending.generation {
++                        data.text_input_handle.apply_ime_edit(generation, |ti| {
++                            if let Some((before, after)) = pending.delete {
++                                ti.delete_surrounding_text(before, after);
++                            }
++                            if let Some(text) = pending.commit {
++                                ti.commit_string(Some(text));
++                            }
++                            if let Some((text, begin, end)) = pending.preedit {
++                                ti.preedit_string(Some(text), begin, end);
++                            }
++                        });
++                    }
++                }
+             }
+             zwp_input_method_v2::Request::GetInputPopupSurface { id, surface } => {
+-                if compositor::give_role(&surface, INPUT_POPUP_SURFACE_ROLE).is_err()
+-                    && compositor::get_role(&surface) != Some(INPUT_POPUP_SURFACE_ROLE)
+-                {
++                if compositor::give_role(&surface, INPUT_POPUP_SURFACE_ROLE).is_err() {
+                     // Protocol requires this raise an error, but doesn't define an error enum
+                     seat.post_error(0u32, "Surface already has a role.");
+                     return;
+                 }
+ 
+-                let parent = match data.text_input_handle.focus().clone() {
++                let parent = match data
++                    .text_input_handle
++                    .focus()
++                    .filter(|_| data.text_input_handle.active_generation().is_some())
++                {
+                     Some(parent) => {
+                         let location = state.parent_geometry(&parent);
+                         Some(PopupParent {
+@@ -269,28 +413,63 @@
+                 );
+                 let popup_rect = Arc::new(Mutex::new(input_method.popup_handle.rectangle));
+                 let popup = PopupSurface::new(instance, surface, popup_rect, parent);
+-                input_method.popup_handle.surface = Some(popup.clone());
++                if let Some(old) = input_method.popup_handle.surface.replace(popup.clone()) {
++                    if old.get_parent().is_some() {
++                        state.dismiss_popup(old);
++                    }
++                }
+                 if popup.get_parent().is_some() {
+                     state.new_popup(popup);
+                 }
+             }
+             zwp_input_method_v2::Request::GrabKeyboard { keyboard } => {
+-                let input_method = data.handle.inner.lock().unwrap();
+-                data.keyboard_handle.set_grab(
+-                    state,
+-                    input_method.keyboard_grab.clone(),
+-                    SERIAL_COUNTER.next_serial(),
+-                );
++                let grab = data.handle.inner.lock().unwrap().keyboard_grab.clone();
+                 let instance = data_init.init(
+                     keyboard,
+                     InputMethodKeyboardUserData {
+-                        handle: input_method.keyboard_grab.clone(),
++                        handle: grab.clone(),
+                         keyboard_handle: data.keyboard_handle.clone(),
+                     },
+                 );
+-                let mut keyboard = input_method.keyboard_grab.inner.lock().unwrap();
+-                keyboard.grab = Some(instance.clone());
++                // No active editor or other compositor-owned grab: do not
++                // take the keyboard. The inert object can be safely released.
++                let Some(generation) = data.text_input_handle.active_generation() else {
++                    return;
++                };
++                if data.keyboard_handle.is_grabbed() {
++                    let retired = data
++                        .keyboard_handle
++                        .with_grab(|_, current| {
++                            current
++                                .downcast_ref::<InputMethodKeyboardGrab>()
++                                .is_some_and(|current| {
++                                    Arc::ptr_eq(&current.inner, &grab.inner)
++                                        && current
++                                            .inner
++                                            .lock()
++                                            .unwrap()
++                                            .grab
++                                            .as_ref()
++                                            .is_none_or(|owner| owner.generation != generation)
++                                })
++                        })
++                        .unwrap_or(false);
++                    if !retired {
++                        return;
++                    }
++                    data.keyboard_handle.unset_grab(state);
++                }
++                let serial = SERIAL_COUNTER.next_serial();
++                data.keyboard_handle.set_grab(state, grab.clone(), serial);
++                {
++                    let mut keyboard = grab.inner.lock().unwrap();
++                    keyboard.grab = Some(GrabOwner {
++                        resource: instance.clone(),
++                        serial,
++                        generation,
++                    });
+                 keyboard.text_input_handle = data.text_input_handle.clone();
++                }
+                 let guard = data.keyboard_handle.arc.internal.lock().unwrap();
+                 instance.repeat_info(guard.repeat_rate, guard.repeat_delay);
+                 let keymap_file = data.keyboard_handle.arc.keymap.lock().unwrap();
+@@ -321,12 +500,80 @@
+     }
+ 
+     fn destroyed(
+-        _state: &mut D,
++        state: &mut D,
+         _client: ClientId,
+-        _input_method: &ZwpInputMethodV2,
++        input_method: &ZwpInputMethodV2,
+         data: &InputMethodUserData<D>,
+     ) {
+-        data.handle.inner.lock().unwrap().instance = None;
++        // Rejected and retired objects cannot tear down the incumbent.
++        let (popup, grab) = {
++            let mut im = data.handle.inner.lock().unwrap();
++            if !im
++                .instance
++                .as_ref()
++                .is_some_and(|i| i.object == *input_method)
++            {
++                return;
++            }
++            im.instance = None;
++            (im.popup_handle.surface.take(), im.keyboard_grab.clone())
++        };
++        let serial = grab.inner.lock().unwrap().grab.take().map(|g| g.serial);
++        if serial.is_some_and(|serial| data.keyboard_handle.has_grab(serial)) {
++            data.keyboard_handle.unset_grab(state);
++        }
++        if let Some(popup) = popup {
++            if popup.get_parent().is_some() {
++                state.dismiss_popup(popup);
++            }
++        }
+         data.text_input_handle.leave();
++        data.text_input_handle.enter();
++    }
++}
++
++fn valid_preedit(text: &str, begin: i32, end: i32) -> bool {
++    text.len() <= 4000
++        && ((begin == -1 && end == -1)
++            || [begin, end]
++                .into_iter()
++                .all(|n| n >= 0 && text.is_char_boundary(n as usize)))
+     }
++
++#[test]
++fn preedit_cursor_indices_are_safe() {
++    assert!(valid_preedit("é", -1, -1));
++    assert!(valid_preedit("é", 0, 2));
++    assert!(!valid_preedit("é", 1, 2));
++    assert!(!valid_preedit("é", -1, 2));
++    assert!(!valid_preedit("é", 0, 3));
++}
++
++#[test]
++fn stale_ime_commit_consumes_pending_without_publication() {
++    let edit = || PendingEdit {
++        generation: Some(9),
++        commit: Some("synthetic".into()),
++        ..Default::default()
++    };
++    let mut pending = edit();
++    assert!(pending.take_for_commit(true, 12, 11, Some(9)).is_none());
++    assert!(pending.commit.is_none());
++    let mut pending = edit();
++    assert!(pending.take_for_commit(true, 12, 12, Some(10)).is_none());
++    assert!(pending.commit.is_none());
++    let mut pending = edit();
++    assert!(pending.take_for_commit(false, 12, 12, Some(9)).is_none());
++    let mut pending = edit();
++    assert!(pending.take_for_commit(true, 12, 12, None).is_none());
++    let mut pending = edit();
++    assert_eq!(
++        pending
++            .take_for_commit(true, 12, 12, Some(9))
++            .unwrap()
++            .commit
++            .as_deref(),
++        Some("synthetic")
++    );
++    assert!(pending.commit.is_none());
+ }
+--- a/src/wayland/input_method/input_method_keyboard_grab.rs
++++ b/src/wayland/input_method/input_method_keyboard_grab.rs
+@@ -7,7 +7,7 @@
+     self, ZwpInputMethodKeyboardGrabV2,
+ };
+ use wayland_server::backend::ClientId;
+-use wayland_server::Dispatch;
++use wayland_server::{Dispatch, Resource};
+ 
+ use crate::input::{
+     keyboard::{
+@@ -24,9 +24,16 @@
+ 
+ use super::InputMethodManagerState;
+ 
++#[derive(Debug)]
++pub(crate) struct GrabOwner {
++    pub resource: ZwpInputMethodKeyboardGrabV2,
++    pub serial: Serial,
++    pub generation: u64,
++}
++
+ #[derive(Default, Debug)]
+ pub(crate) struct InputMethodKeyboard {
+-    pub grab: Option<ZwpInputMethodKeyboardGrabV2>,
++    pub grab: Option<GrabOwner>,
+     pub text_input_handle: TextInputHandle,
+ }
+ 
+@@ -42,8 +49,8 @@
+ {
+     fn input(
+         &mut self,
+-        _data: &mut D,
+-        _handle: &mut KeyboardInnerHandle<'_, D>,
++        data: &mut D,
++        handle: &mut KeyboardInnerHandle<'_, D>,
+         keycode: Keycode,
+         key_state: KeyState,
+         modifiers: Option<ModifiersState>,
+@@ -51,21 +58,29 @@
+         time: u32,
+     ) {
+         let inner = self.inner.lock().unwrap();
+-        let keyboard = inner.grab.as_ref().unwrap();
+-        inner
+-            .text_input_handle
+-            .active_text_input_serial_or_default(serial.0, |serial| {
+-                keyboard.key(serial, time, keycode.raw() - 8, key_state.into());
++        let Some(owner) = inner.grab.as_ref().filter(|g| {
++            g.resource.is_alive()
++                && inner.text_input_handle.active_generation() == Some(g.generation)
++        }) else {
++            // A previous editor's grab must not consume keys from a new
++            // focus (particularly lock/authentication), even if its client
++            // has not yet processed deactivation or destroyed the resource.
++            drop(inner);
++            handle.unset_grab(self, data, serial, false);
++            handle.input(data, keycode, key_state, modifiers, serial, time);
++            return;
++        };
++        let keyboard = &owner.resource;
++        keyboard.key(serial.0, time, keycode.raw() - 8, key_state.into());
+                 if let Some(serialized) = modifiers.map(|m| m.serialized) {
+                     keyboard.modifiers(
+-                        serial,
++                serial.0,
+                         serialized.depressed,
+                         serialized.latched,
+                         serialized.locked,
+                         serialized.layout_effective,
+-                    )
++            );
+                 }
+-            });
+     }
+ 
+     fn set_focus(
+@@ -82,7 +97,9 @@
+         &KeyboardGrabStartData { focus: None }
+     }
+ 
+-    fn unset(&mut self, _data: &mut D) {}
++    fn unset(&mut self, _data: &mut D) {
++        self.inner.lock().unwrap().grab = None;
++    }
+ }
+ 
+ /// User data of ZwpInputKeyboardGrabV2 object
+@@ -100,18 +117,27 @@
+     }
+ }
+ 
+-impl<D: SeatHandler + 'static> Dispatch<ZwpInputMethodKeyboardGrabV2, InputMethodKeyboardUserData<D>, D>
++impl<D: SeatHandler + 'static>
++    Dispatch<ZwpInputMethodKeyboardGrabV2, InputMethodKeyboardUserData<D>, D>
+     for InputMethodManagerState
+ {
+     fn destroyed(
+         state: &mut D,
+         _client: ClientId,
+-        _object: &ZwpInputMethodKeyboardGrabV2,
++        object: &ZwpInputMethodKeyboardGrabV2,
+         data: &InputMethodKeyboardUserData<D>,
+     ) {
+-        data.handle.inner.lock().unwrap().grab = None;
++        let serial = {
++            let mut inner = data.handle.inner.lock().unwrap();
++            if !inner.grab.as_ref().is_some_and(|g| g.resource == *object) {
++                return;
++            }
++            inner.grab.take().map(|g| g.serial)
++        };
++        if serial.is_some_and(|serial| data.keyboard_handle.has_grab(serial)) {
+         data.keyboard_handle.unset_grab(state);
+     }
++    }
+ 
+     fn request(
+         _state: &mut D,
+--- a/src/wayland/input_method/input_method_popup_surface.rs
++++ b/src/wayland/input_method/input_method_popup_surface.rs
+@@ -53,9 +53,12 @@
+     /// Is the input method popup surface referred by this handle still alive?
+     #[inline]
+     pub fn alive(&self) -> bool {
+-        // TODO other things to check? This may not sufice.
+-        let role_data: &InputMethodPopupSurfaceUserData = self.surface_role.data().unwrap();
+-        self.surface.alive() && role_data.alive_tracker.alive()
++        self.surface.alive()
++            && self.surface_role.is_alive()
++            && self
++                .surface_role
++                .data::<InputMethodPopupSurfaceUserData>()
++                .is_some_and(|data| data.alive_tracker.alive())
+     }
+ 
+     /// Access to the underlying `wl_surface` of this popup
+@@ -129,7 +132,9 @@
+     pub(super) alive_tracker: AliveTracker,
+ }
+ 
+-impl<D> Dispatch<ZwpInputPopupSurfaceV2, InputMethodPopupSurfaceUserData, D> for InputMethodManagerState {
++impl<D> Dispatch<ZwpInputPopupSurfaceV2, InputMethodPopupSurfaceUserData, D>
++    for InputMethodManagerState
++{
+     fn request(
+         _state: &mut D,
+         _client: &wayland_server::Client,
+--- a/src/wayland/input_method/mod.rs
++++ b/src/wayland/input_method/mod.rs
+@@ -162,7 +162,8 @@
+     }
+ }
+ 
+-impl<D> GlobalDispatch<ZwpInputMethodManagerV2, InputMethodManagerGlobalData, D> for InputMethodManagerState
++impl<D> GlobalDispatch<ZwpInputMethodManagerV2, InputMethodManagerGlobalData, D>
++    for InputMethodManagerState
+ where
+     D: GlobalDispatch<ZwpInputMethodManagerV2, InputMethodManagerGlobalData>,
+     D: Dispatch<ZwpInputMethodManagerV2, ()>,
+@@ -211,9 +212,6 @@
+                 user_data.insert_if_missing(InputMethodHandle::default);
+                 let handle = user_data.get::<InputMethodHandle>().unwrap();
+                 let text_input_handle = user_data.get::<TextInputHandle>().unwrap();
+-                text_input_handle.with_focused_text_input(|ti, surface| {
+-                    ti.enter(surface);
+-                });
+                 let keyboard_handle = seat.get_keyboard().unwrap();
+                 let instance = data_init.init(
+                     input_method,
+@@ -227,7 +225,12 @@
+                         dismiss_popup: D::dismiss_popup,
+                     },
+                 );
+-                handle.add_instance(&instance);
++                if handle.add_instance(&instance) {
++                    // A new provider starts with a fresh editor epoch; clients
++                    // which enabled input before provider startup re-enable now.
++                    text_input_handle.leave();
++                    text_input_handle.enter();
++                }
+             }
+             zwp_input_method_manager_v2::Request::Destroy => {
+                 // Nothing to do
+--- a/src/wayland/seat/keyboard.rs
++++ b/src/wayland/seat/keyboard.rs
+@@ -39,7 +39,10 @@
+     }
+ 
+     /// Return all raw [`WlKeyboard`] instances for a particular [`Client`]
+-    pub fn client_keyboards<'a>(&'a self, client: &Client) -> impl Iterator<Item = WlKeyboard> + 'a {
++    pub fn client_keyboards<'a>(
++        &'a self,
++        client: &Client,
++    ) -> impl Iterator<Item = WlKeyboard> + 'a {
+         let guard = self.arc.known_kbds.lock().unwrap();
+ 
+         new_locked_obj_iter_from_vec(guard, client.id())
+@@ -128,7 +131,12 @@
+     ) {
+     }
+ 
+-    fn destroyed(_state: &mut D, _client_id: ClientId, keyboard: &WlKeyboard, data: &KeyboardUserData<D>) {
++    fn destroyed(
++        _state: &mut D,
++        _client_id: ClientId,
++        keyboard: &WlKeyboard,
++        data: &KeyboardUserData<D>,
++    ) {
+         if let Some(ref handle) = data.handle {
+             handle
+                 .arc
+@@ -184,11 +192,11 @@
+ 
+         // NOTE: Always set focus regardless whether the client actually has the
+         // text-input global bound due to clients doing lazy global binding.
++        if state.text_input_allowed(seat, self) {
+         text_input.set_focus(Some(self.clone()));
+-
+-        // Only notify on `enter` once we have an actual IME.
+-        if input_method.has_instance() {
+             text_input.enter();
++        } else {
++            text_input.set_focus(None);
+         }
+     }
+ 
+@@ -200,9 +208,8 @@
+ 
+         if input_method.has_instance() {
+             input_method.deactivate_input_method(state);
+-            text_input.leave();
+         }
+-
++        text_input.leave();
+         text_input.set_focus(None);
+     }
+ 
+--- a/src/wayland/text_input/mod.rs
++++ b/src/wayland/text_input/mod.rs
+@@ -55,7 +55,9 @@
+     zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
+     zwp_text_input_v3::ZwpTextInputV3,
+ };
+-use wayland_server::{backend::GlobalId, Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New};
++use wayland_server::{
++    backend::GlobalId, Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New,
++};
+ 
+ use crate::input::{Seat, SeatHandler};
+ 
+@@ -160,9 +162,6 @@
+                     },
+                 );
+                 handle.add_instance(&instance);
+-                if input_method_handle.has_instance() {
+-                    handle.enter();
+-                }
+             }
+             zwp_text_input_manager_v3::Request::Destroy => {
+                 // Nothing to do
+--- a/src/wayland/text_input/text_input_handle.rs
++++ b/src/wayland/text_input/text_input_handle.rs
+@@ -19,6 +19,7 @@
+     instances: Vec<Instance>,
+     focus: Option<WlSurface>,
+     active_text_input_id: Option<ObjectId>,
++    generation: u64,
+ }
+ 
+ impl TextInput {
+@@ -31,7 +32,6 @@
+                 let instance_id = text_input.instance.id();
+                 if instance_id.same_client_as(&surface.id()) {
+                     f(&text_input.instance, surface, text_input.serial);
+-                    break;
+                 }
+             }
+         };
+@@ -77,6 +77,13 @@
+             serial: 0,
+             pending_state: Default::default(),
+         });
++        if let Some(focus) = inner
++            .focus
++            .as_ref()
++            .filter(|focus| focus.is_alive() && focus.id().same_client_as(&instance.id()))
++        {
++            instance.enter(focus);
++        }
+     }
+ 
+     fn increment_serial(&self, text_input: &ZwpTextInputV3) {
+@@ -101,7 +108,15 @@
+     ///
+     /// This doesn't send any 'enter' or 'leave' events.
+     pub fn set_focus(&self, surface: Option<WlSurface>) {
+-        self.inner.lock().unwrap().focus = surface;
++        let mut inner = self.inner.lock().unwrap();
++        if inner.focus != surface {
++            inner.generation = inner.generation.wrapping_add(1);
++            inner.active_text_input_id = None;
++            for instance in &mut inner.instances {
++                instance.pending_state = Default::default();
++            }
++            inner.focus = surface;
++        }
+     }
+ 
+     /// Send `leave` on the text-input instance for the currently focused
+@@ -110,6 +125,10 @@
+         let mut inner = self.inner.lock().unwrap();
+         // Leaving clears the active text input.
+         inner.active_text_input_id = None;
++        inner.generation = inner.generation.wrapping_add(1);
++        for instance in &mut inner.instances {
++            instance.pending_state = Default::default();
++        }
+         // NOTE: we implement it in a symmetrical way with `enter`.
+         inner.with_focused_client_all_text_inputs(|text_input, focus, _| {
+             text_input.leave(focus);
+@@ -164,6 +183,31 @@
+         });
+     }
+ 
++    /// Generation of the active editor. A focus/enable/disable boundary invalidates
++    /// previously buffered IME requests and any associated hardware grab.
++    pub(crate) fn active_generation(&self) -> Option<u64> {
++        let mut inner = self.inner.lock().unwrap();
++        let mut active = false;
++        inner.with_active_text_input(|_, _, _| active = true);
++        active.then_some(inner.generation)
++    }
++
++    /// Publish a complete IME edit to one active editor only. The caller has
++    /// already checked the method resource and method commit serial.
++    pub(crate) fn apply_ime_edit(&self, generation: u64, f: impl FnOnce(&ZwpTextInputV3)) {
++        let mut inner = self.inner.lock().unwrap();
++        if inner.generation != generation {
++            return;
++        }
++        let mut f = Some(f);
++        inner.with_active_text_input(|ti, _, serial| {
++            if let Some(edit) = f.take() {
++                edit(ti);
++                ti.done(serial);
++            }
++        });
++    }
++
+     /// Call the callback with the serial of the active text_input or with the passed
+     /// `default` one when empty.
+     pub(crate) fn active_text_input_serial_or_default<F>(&self, default: u32, mut callback: F)
+@@ -209,7 +253,8 @@
+             data.handle.increment_serial(resource);
+         }
+ 
+-        // Discard requsets without any active input method instance.
++        // No provider: no composition is claimed, but serials and focus
++        // events remain valid. Binding a provider re-enters the focused editor.
+         if !data.input_method_handle.has_instance() {
+             debug!("discarding text-input request without IME running");
+             return;
+@@ -245,18 +290,35 @@
+             zwp_text_input_v3::Request::Disable => {
+                 pending_state.enable = Some(false);
+             }
+-            zwp_text_input_v3::Request::SetSurroundingText { text, cursor, anchor } => {
++            zwp_text_input_v3::Request::SetSurroundingText {
++                text,
++                cursor,
++                anchor,
++            } => {
++                if valid_surrounding(&text, cursor, anchor) {
+                 pending_state.surrounding_text = Some((text, cursor as u32, anchor as u32));
++                } else {
++                    pending_state.surrounding_text = None;
++                }
+             }
+             zwp_text_input_v3::Request::SetTextChangeCause { cause } => {
+-                pending_state.text_change_cause = Some(cause.into_result().unwrap());
++                pending_state.text_change_cause = cause.into_result().ok();
+             }
+             zwp_text_input_v3::Request::SetContentType { hint, purpose } => {
+                 pending_state.content_type =
+-                    Some((hint.into_result().unwrap(), purpose.into_result().unwrap()));
++                    hint.into_result().ok().zip(purpose.into_result().ok());
+             }
+-            zwp_text_input_v3::Request::SetCursorRectangle { x, y, width, height } => {
+-                pending_state.cursor_rectangle = Some(Rectangle::new((x, y).into(), (width, height).into()));
++            zwp_text_input_v3::Request::SetCursorRectangle {
++                x,
++                y,
++                width,
++                height,
++            } => {
++                pending_state.cursor_rectangle = (width >= 0
++                    && height >= 0
++                    && x.checked_add(width).is_some()
++                    && y.checked_add(height).is_some())
++                .then(|| Rectangle::new((x, y).into(), (width, height).into()));
+             }
+             zwp_text_input_v3::Request::Commit => {
+                 let mut new_state = mem::take(pending_state);
+@@ -271,12 +333,15 @@
+                 match new_state.enable {
+                     Some(true) => {
+                         *active_text_input_id = Some(resource.id());
++                        guard.generation = guard.generation.wrapping_add(1);
+                         // Drop the guard before calling to other subsystem.
+                         drop(guard);
+-                        data.input_method_handle.activate_input_method(state, &focus);
++                        data.input_method_handle
++                            .activate_input_method(state, &focus);
+                     }
+                     Some(false) => {
+                         *active_text_input_id = None;
++                        guard.generation = guard.generation.wrapping_add(1);
+                         // Drop the guard before calling to other subsystem.
+                         drop(guard);
+                         data.input_method_handle.deactivate_input_method(state);
+@@ -327,24 +392,27 @@
+         }
+     }
+ 
+-    fn destroyed(state: &mut D, _client: ClientId, text_input: &ZwpTextInputV3, data: &TextInputUserData) {
++    fn destroyed(
++        state: &mut D,
++        _client: ClientId,
++        text_input: &ZwpTextInputV3,
++        data: &TextInputUserData,
++    ) {
+         let destroyed_id = text_input.id();
+         let deactivate_im = {
+             let mut inner = data.handle.inner.lock().unwrap();
+-            inner.instances.retain(|inst| inst.instance.id() != destroyed_id);
+-            let destroyed_focused = inner
+-                .focus
+-                .as_ref()
+-                .map(|focus| focus.id().same_client_as(&destroyed_id))
+-                .unwrap_or(true);
+-
+-            // Deactivate IM when we either lost focus entirely or destroyed text-input for the
+-            // currently focused client.
+-            destroyed_focused
+-                && !inner
++            inner
+                     .instances
+-                    .iter()
+-                    .any(|inst| inst.instance.id().same_client_as(&destroyed_id))
++                .retain(|inst| inst.instance.id() != destroyed_id);
++            // Destroy only the matching active editor. Another object from
++            // the same client must not deactivate an unrelated active editor.
++            if inner.active_text_input_id.as_ref() == Some(&destroyed_id) {
++                inner.active_text_input_id = None;
++                inner.generation = inner.generation.wrapping_add(1);
++                true
++            } else {
++                false
++            }
+         };
+ 
+         if deactivate_im {
+@@ -368,3 +436,21 @@
+     cursor_rectangle: Option<Rectangle<i32, Logical>>,
+     text_change_cause: Option<ChangeCause>,
+ }
++
++// text-input-v3 surrounding_text is limited to 4000 bytes, with byte indices
++// on UTF-8 codepoint boundaries.
++fn valid_surrounding(text: &str, cursor: i32, anchor: i32) -> bool {
++    text.len() <= 4000
++        && [cursor, anchor]
++            .into_iter()
++            .all(|offset| offset >= 0 && text.is_char_boundary(offset as usize))
++}
++
++#[test]
++fn surrounding_offsets_are_bounded_utf8_byte_indices() {
++    assert!(valid_surrounding("aé", 3, 1));
++    assert!(!valid_surrounding("aé", 2, 1));
++    assert!(!valid_surrounding("aé", -1, 1));
++    assert!(!valid_surrounding("aé", 4, 1));
++    assert!(!valid_surrounding(&"x".repeat(4001), 0, 0));
++}
