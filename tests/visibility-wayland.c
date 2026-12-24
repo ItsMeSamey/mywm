@@ -33,8 +33,57 @@ struct window {
     struct wl_callback *frame;
     int suspended, activated, configs, changes, frames, releases, attaches, unmapping, w,h,cw,ch;
     uint32_t color;
+#ifdef MYWM_TEST_ACTIVATION
+    unsigned key_enter,key_leave,key_events,pointer_enter,pointer_leave,motions,buttons,axes;
+#endif
 };
 static struct window windows[2];
+#ifdef MYWM_TEST_ACTIVATION
+static struct wl_keyboard *keyboard;
+static struct wl_pointer *pointer;
+static struct window *keyboard_window, *pointer_window;
+static struct window *lookup(struct wl_surface *surface){
+    for(int i=0;i<2;i++)if(windows[i].surface==surface)return &windows[i];
+    return NULL;
+}
+static void keymap(void *data, struct wl_keyboard*k,uint32_t format,int fd,uint32_t size){close(fd);}
+static void key_enter(void*data,struct wl_keyboard*k,uint32_t serial,struct wl_surface*s,struct wl_array*keys){
+    keyboard_window=lookup(s);if(keyboard_window)keyboard_window->key_enter++;
+}
+static void key_leave(void*data,struct wl_keyboard*k,uint32_t serial,struct wl_surface*s){
+    struct window*w=lookup(s);if(w)w->key_leave++;keyboard_window=NULL;
+}
+static void key_event(void*data,struct wl_keyboard*k,uint32_t serial,uint32_t time,uint32_t key,uint32_t state){
+    if(keyboard_window)keyboard_window->key_events++;
+}
+static void key_mod(void*data,struct wl_keyboard*k,uint32_t serial,uint32_t dep,uint32_t lat,uint32_t lock,uint32_t group){}
+static const struct wl_keyboard_listener keyboard_l={
+    .keymap=keymap,.enter=key_enter,.leave=key_leave,.key=key_event,.modifiers=key_mod
+};
+static void pointer_enter(void*data,struct wl_pointer*p,uint32_t serial,struct wl_surface*s,wl_fixed_t x,wl_fixed_t y){
+    pointer_window=lookup(s);if(pointer_window)pointer_window->pointer_enter++;
+}
+static void pointer_leave(void*data,struct wl_pointer*p,uint32_t serial,struct wl_surface*s){
+    struct window*w=lookup(s);if(w)w->pointer_leave++;pointer_window=NULL;
+}
+static void pointer_motion(void*data,struct wl_pointer*p,uint32_t time,wl_fixed_t x,wl_fixed_t y){
+    if(pointer_window)pointer_window->motions++;
+}
+static void pointer_button(void*data,struct wl_pointer*p,uint32_t serial,uint32_t time,uint32_t button,uint32_t state){
+    if(pointer_window)pointer_window->buttons++;
+}
+static void pointer_axis(void*data,struct wl_pointer*p,uint32_t time,uint32_t axis,wl_fixed_t value){
+    if(pointer_window)pointer_window->axes++;
+}
+static const struct wl_pointer_listener pointer_l={
+    .enter=pointer_enter,.leave=pointer_leave,.motion=pointer_motion,.button=pointer_button,.axis=pointer_axis
+};
+static void seat_caps(void*data,struct wl_seat*s,uint32_t caps){
+    if((caps&WL_SEAT_CAPABILITY_KEYBOARD)&&!keyboard){keyboard=wl_seat_get_keyboard(s);wl_keyboard_add_listener(keyboard,&keyboard_l,NULL);}
+    if((caps&WL_SEAT_CAPABILITY_POINTER)&&!pointer){pointer=wl_seat_get_pointer(s);wl_pointer_add_listener(pointer,&pointer_l,NULL);}
+}
+static const struct wl_seat_listener seat_l={.capabilities=seat_caps};
+#endif
 static void ping(void *p,struct xdg_wm_base *x,uint32_t serial){xdg_wm_base_pong(x,serial);}
 static const struct xdg_wm_base_listener wm_l={.ping=ping};
 static void global(void *p,struct wl_registry *r,uint32_t name,const char *iface,uint32_t version){
@@ -42,6 +91,10 @@ static void global(void *p,struct wl_registry *r,uint32_t name,const char *iface
     else if(!strcmp(iface,"wl_shm"))shm=wl_registry_bind(r,name,&wl_shm_interface,1);
 #ifdef MYWM_TEST_ACTIVATION
     else if(!strcmp(iface,"xdg_activation_v1"))activation=wl_registry_bind(r,name,&xdg_activation_v1_interface,1);
+    else if(!strcmp(iface,"wl_seat")){
+        struct wl_seat*s=wl_registry_bind(r,name,&wl_seat_interface,1);
+        wl_seat_add_listener(s,&seat_l,NULL);
+    }
 #endif
     else if(!strcmp(iface,"xdg_wm_base")){
         wm=wl_registry_bind(r,name,&xdg_wm_base_interface,version<requested_version?version:requested_version);
@@ -123,6 +176,8 @@ static void request_tokens(struct window *v,unsigned count){
     sync_roundtrips();if(token_done_count!=before+count){fprintf(stderr,"token done mismatch %u %u\n",before,token_done_count);abort();}
 }
 static void destroy_window(struct window *v){
+    if(keyboard_window==v)keyboard_window=NULL;
+    if(pointer_window==v)pointer_window=NULL;
     if(v->frame)wl_callback_destroy(v->frame);
     if(v->buffer)wl_buffer_destroy(v->buffer);
     xdg_toplevel_destroy(v->top);xdg_surface_destroy(v->xdg);wl_surface_destroy(v->surface);
@@ -131,7 +186,12 @@ static void destroy_window(struct window *v){
 #endif
 static void report(char*action,int i){
     struct window*v=&windows[i];
-    printf("DONE %s %d %d %d %d %d %d %d %d %d %d\n",action,i,v->suspended,v->activated,v->configs,v->changes,v->frames,v->releases,v->attaches,v->w,v->h);
+    printf("DONE %s %d %d %d %d %d %d %d %d %d %d",action,i,v->suspended,v->activated,v->configs,v->changes,v->frames,v->releases,v->attaches,v->w,v->h);
+#ifdef MYWM_TEST_ACTIVATION
+    printf(" %u %u %u %u %u %u %u %u",v->key_enter,v->key_leave,v->key_events,
+           v->pointer_enter,v->pointer_leave,v->motions,v->buttons,v->axes);
+#endif
+    putchar('\n');
     fflush(stdout);
 }
 int main(int argc,char**argv){

@@ -116,7 +116,7 @@ impl SessionLockHandler for MyWm {
         self.selection_drag = None;
         self.capture_region = None;
         self.osd = None;
-        self.clear_lock_client_focus();
+        self.clear_client_input_focus();
     }
     fn is_lock_owner(&self, lock:&ExtSessionLockV1)->bool {
         self.locked && !self.internal_lock && self.external_lock_owner.matches(lock)
@@ -137,7 +137,7 @@ impl SessionLockHandler for MyWm {
         for byte in &mut self.lock_password{unsafe{std::ptr::write_volatile(byte,0);}}
         self.lock_password.clear();
         self.clear_activation_tokens();
-        self.clear_lock_client_focus();
+        self.clear_client_input_focus();
     }
     fn lock_surface_destroyed(&mut self,surface:LockSurface){
         self.lock_surface_retired(surface.wl_surface());
@@ -198,7 +198,34 @@ impl MyWm {
         surface.with_pending_state(|s|s.size=Some(size.into()));
         surface.send_configure();
     }
-    fn clear_lock_client_focus(&mut self){
+    /// End real seat input before hiding the outgoing workspace. In
+    /// particular an implicit click/DnD grab could otherwise keep delivering
+    /// motion, scroll and button events to a now invisible client.
+    /// Remembering logical workspace focus is the caller's responsibility.
+    pub(crate) fn prepare_universe_switch(&mut self) {
+        self.clear_activation_tokens();
+        self.type_pending = false;
+        self.cancel_text_repeat();
+        self.drag = None;
+        self.panel_drag = None;
+        self.dismiss_tracked_popup_grab(None);
+        // A cancelled resize must never leave its root waiting for a final
+        // geometry commit after it is hidden. The grab's unset hook clears
+        // the actual xdg resizing state.
+        let resizing = self.seat.get_pointer().and_then(|pointer| {
+            pointer.with_grab(|_, grab| {
+                grab.downcast_ref::<crate::grabs::ResizeSurfaceGrab>()
+                    .map(|g| g.window().clone())
+            }).flatten()
+        });
+        if let Some(window) = resizing {
+            self.cancel_window_grabs(&window);
+        }
+        self.clear_client_input_focus();
+        self.dnd = None;
+    }
+
+    fn clear_client_input_focus(&mut self){
         let serial=SERIAL_COUNTER.next_serial();
         if let Some(pointer)=self.seat.get_pointer(){
             let time=self.start_time.elapsed().as_millis()as u32;
@@ -225,7 +252,7 @@ impl MyWm {
         if self.lock_surface.as_ref().is_some_and(|s|s.wl_surface()==surface){
             self.lock_surface=None;
             self.lock_surface_output=None;
-            if self.locked{self.clear_lock_client_focus();}
+            if self.locked{self.clear_client_input_focus();}
         }
     }
     pub fn request_lock(&mut self) {
@@ -271,7 +298,7 @@ impl MyWm {
         self.selection_drag = None;
         self.capture_region = None;
         self.osd = None;
-        self.clear_lock_client_focus();
+        self.clear_client_input_focus();
         self.last_activity = std::time::Instant::now();
     }
     pub fn check_idle(&mut self) {

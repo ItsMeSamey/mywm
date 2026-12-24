@@ -50,6 +50,9 @@ pub struct ResizeSurfaceGrab {
 }
 
 impl ResizeSurfaceGrab {
+    pub(crate) fn window(&self) -> &Window {
+        &self.window
+    }
     pub(crate) fn owns_window(&self, w: &Window) -> bool {
         &self.window == w
     }
@@ -165,22 +168,6 @@ impl PointerGrab<MyWm> for ResizeSurfaceGrab {
             // No more buttons are pressed, release the grab.
             handle.unset_grab(self, data, event.serial, event.time, true);
 
-            for member in data.group_members(&self.window) {
-                if let Some(t) = member.toplevel() {
-                    t.with_pending_state(|s| {
-                        s.states.unset(xdg_toplevel::State::Resizing);
-                        s.size = Some(self.last_window_size);
-                    });
-                    t.send_pending_configure();
-                }
-            }
-            let xdg = self.window.toplevel().unwrap();
-            ResizeSurfaceState::with(xdg.wl_surface(), |state| {
-                *state = ResizeSurfaceState::WaitingForLastCommit {
-                    edges: self.edges,
-                    initial_rect: self.initial_rect,
-                };
-            });
         }
     }
 
@@ -273,7 +260,30 @@ impl PointerGrab<MyWm> for ResizeSurfaceGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut MyWm) {}
+    fn unset(&mut self, data: &mut MyWm) {
+        // Both a normal button release and compositor cancellation (e.g.
+        // workspace switch) go through here. Do not strand clients in the
+        // "resizing" xdg state when a grab is removed without a release.
+        let Some(root) = self.window.toplevel().filter(|t| t.alive()) else { return; };
+        ResizeSurfaceState::with(root.wl_surface(), |state| {
+            // An explicit cancel_window_grabs already set Idle.
+            if matches!(*state, ResizeSurfaceState::Resizing { .. }) {
+                *state = ResizeSurfaceState::WaitingForLastCommit {
+                    edges: self.edges,
+                    initial_rect: self.initial_rect,
+                };
+            }
+        });
+        for member in data.group_members(&self.window) {
+            if let Some(t) = member.toplevel().filter(|t| t.alive()) {
+                t.with_pending_state(|s| {
+                    s.states.unset(xdg_toplevel::State::Resizing);
+                    s.size = Some(self.last_window_size);
+                });
+                t.send_pending_configure();
+            }
+        }
+    }
 }
 
 /// State of the resize operation.

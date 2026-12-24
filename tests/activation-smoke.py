@@ -65,11 +65,51 @@ try:
     def focus(w):
         ipc("focus",id=w);wait(lambda:windows()[w]["focused"])
     def command(action,index=0):
-        p.stdin.write(f"{action} {index}\n");p.stdin.flush();get(q,"DONE "+action,10)
+        p.stdin.write(f"{action} {index}\n");p.stdin.flush();return get(q,"DONE "+action,10)
     def make(index):
         previous=set(windows());command("make",index);new=wait(lambda:set(windows())-previous);assert len(new)==1;return new.pop()
     p=launch([root/"client"],clientenv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=open(root/"client.err","w"),text=True,bufsize=1)
     q=lines(p);get(q,"READY");a=make(0);b=make(1)
+    if os.environ.get("MYWM_TEST_UNIVERSE_ONLY")=="1":
+        def counts(i):
+            return dict(zip(("keye","keyl","keys","ptre","ptrl","motions","buttons","axes"),
+                            map(int,command("status",i)[-8:])))
+        def point(w):
+            x,y,width,height=windows()[w]["rect"]
+            return dict(x=x+width//2,y=y+height//2)
+        ipc("move_workspace",id=b,workspace=5)
+        focus(a)
+        command("token",0)
+        assert stats()["activation_tokens"]==1
+        command("activate",1)
+        assert windows()[a]["focused"] and windows()[b]["rect"] is None
+        assert stats()["activation_tokens"]==0
+        # Actual implicit client button grab, not compositor Super-drag.
+        ipc("pointer",**point(a))
+        ipc("input_sequence",events=[{"action":"button","code":272,"pressed":True}])
+        before=counts(0)
+        assert before["keye"] and before["ptre"] and before["buttons"],before
+        command("token",0);assert stats()["activation_tokens"]==1
+        ipc("workspace",workspace=5)
+        assert stats()["activation_tokens"]==0
+        after=counts(0)
+        assert after["keyl"]>before["keyl"] and after["ptrl"]>before["ptrl"],(before,after)
+        assert windows()[b]["focused"] and not windows()[a]["focused"]
+        ipc("pointer",**point(b))
+        ipc("input_sequence",events=[{"action":"button","code":272,"pressed":False},
+            {"action":"key","code":30,"pressed":True},{"action":"key","code":30,"pressed":False},
+            {"action":"button","code":272,"pressed":True},{"action":"button","code":272,"pressed":False}])
+        hidden=counts(0);incoming=counts(1)
+        for field in ("keys","motions","buttons","axes"):
+            assert hidden[field]==after[field],(field,after,hidden)
+        assert incoming["keye"] and incoming["keys"]>=2 and incoming["buttons"]>=2,incoming
+        # Returning with a stationary pointer restores logical keyboard
+        # focus, not a cross-bank client activation.
+        ipc("workspace",workspace=0)
+        wait(lambda:windows()[a]["focused"] and not windows()[b]["focused"])
+        print("UNIVERSE_FOCUS_LEAVE_NO_HIDDEN_INPUT_AND_ACTIVATION_REVOKED",flush=True)
+        p.stdin.write("quit\n");p.stdin.flush();p.wait(timeout=3);assert p.returncode==0
+        raise SystemExit(0)
     focus(a);assert stats()["activation_tokens"]==0
     command("token",0);s=stats();assert s["activation_tokens"]==1 and s["activation_expiry_armed"],s
     command("activate",1);wait(lambda:windows()[b]["focused"]);s=stats();assert s["activation_tokens"]==0 and not s["activation_expiry_armed"],s

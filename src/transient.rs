@@ -129,7 +129,7 @@ impl MyWm {
     pub(crate) fn is_transient(&self, w: &Window) -> bool {
         self.parent_window(w).is_some()
     }
-    fn window_workspace(&self, w: &Window) -> Option<usize> {
+    pub(crate) fn window_workspace(&self, w: &Window) -> Option<usize> {
         if self.space.element_location(w).is_some() {
             Some(self.active_workspace)
         } else if let Some((_, ws, _)) = self.minimized.iter().find(|(v, _, _)| v == w) {
@@ -651,7 +651,7 @@ impl MyWm {
     }
     pub(crate) fn focus_client(&mut self, w: &Window, serial: Serial, raise: bool) {
         let w = self.modal_focus(w);
-        if !client_mapped(&w) {
+        if self.locked || self.space.element_location(&w).is_none() || !client_mapped(&w) {
             return;
         }
         let Some(t) = w.toplevel().filter(|t| t.alive()) else {

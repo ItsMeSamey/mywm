@@ -466,6 +466,13 @@ impl MyWm {
         self.space.elements().any(|w| w.toplevel().is_some_and(|t| t.alive() && t.wl_surface() == root))
     }
 
+    /// Restore the pointer to the newly visible surface, without replacing
+    /// the workspace's remembered keyboard focus with an unrelated window
+    /// merely because the stationary pointer happens to be over it.
+    pub(crate) fn refresh_workspace_pointer(&mut self) {
+        self.refresh_popup_pointer(true, smithay::utils::SERIAL_COUNTER.next_serial());
+    }
+
     fn refresh_popup_pointer(&mut self, allow_client: bool, serial: Serial) {
         let Some(pointer) = self.seat.get_pointer() else {return;};
         let pos = pointer.current_location();
@@ -892,6 +899,16 @@ impl XdgActivationHandler for MyWm {
         else {
             return;
         };
+        // Ordinary client activation tokens cannot bring a window from the
+        // other bank into view. A token created from a real notification
+        // click is external (no client id) and represents user intent.
+        if data.client_id.is_some() &&
+            self.window_workspace(&w).is_none_or(|ws| {
+                mywm::policy::WorkspaceBank::of(ws)
+                    != mywm::policy::WorkspaceBank::of(self.active_workspace)
+            }) {
+            return;
+        }
         self.activate_window(&w, smithay::utils::SERIAL_COUNTER.next_serial());
     }
 }
