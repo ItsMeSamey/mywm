@@ -65,6 +65,12 @@ The native session publishes its Wayland socket to D-Bus and systemd before reco
 
 Screen sharing uses PipeWire and the desktop portal. Each sharing session is pinned to the Normal or Special bank visible when admitted. The other bank never becomes its capture source; switching away pauses producer frames so the receiver can hold the last frame, and returning resumes the original bank. Display sharing also pauses during unscoped compositor overlays such as global notifications, clipboard history and the drawer. Moving a shared window into the other bank freezes that window stream. This is capture routing, not process isolation: an app can still share content it owns directly, and trusted desktop clients can request a separate new capture. The compositor accepts unambiguous portal requests automatically; only run trusted clients in the session.
 
+## Protocol support
+
+Release 40 was verified with private Wayland clients for scoped WLR/ext data-control (regular and primary clipboard), foreground terminal jobs, revocation on pane/focus/bank/lock changes, ordinary selection, relative pointer and constraints, and single-pixel buffers and content-type metadata. Gesture globals were bound, but physical gestures and native DRM presentation timing were not tested. The idle-inhibit policy has not yet completed its focused test harness.
+
+The next IME implementation is experimental. Ordinary text-input-v3 does not require an IME provider. A trusted provider is opt-in at compositor startup through `MYWM_IME_EXEC`, an absolute path to a root-owned, non-setuid executable with no writable untrusted ancestor. The process runs as the session user on a private Wayland socket, must remain in the foreground, and is not automatically restarted. Unconfigured sessions expose no input-method or virtual-keyboard authority to ordinary clients. Fcitx/IBus compatibility is not yet verified; see [IME acceptance](patches/IME-acceptance.md) before enabling a provider.
+
 ## Diagnostics
 
 Run `mywm --diagnostics` inside the session for a JSON snapshot. The read-only socket is private to the account. The snapshot includes group membership and geometry while unlocked. Window titles, input and clipboard contents are excluded.
