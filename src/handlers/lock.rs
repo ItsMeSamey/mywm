@@ -236,13 +236,9 @@ impl MyWm {
         if let Some(pointer)=self.seat.get_pointer(){
             let time=self.start_time.elapsed().as_millis()as u32;
             let event=smithay::input::pointer::MotionEvent{location:pointer.current_location(),serial,time};
-            use smithay::wayland::selection::data_device::{DnDGrab,ServerDnDGrab};
             // A DnD grab's unset hook finalizes the drop. Clear its target
             // first so a lock transition cancels rather than commits a drag.
-            let dnd=pointer.with_grab(|_,grab|
-                grab.downcast_ref::<DnDGrab<MyWm>>().is_some() ||
-                grab.downcast_ref::<ServerDnDGrab<MyWm>>().is_some()).unwrap_or(false);
-            if dnd{pointer.motion(self,None,&event);}
+            if crate::drag::pointer_grab_active(&pointer){pointer.motion(self,None,&event);}
             if pointer.is_grabbed(){pointer.unset_grab(self,serial,time);}
             pointer.motion(self,None,&event);
             pointer.frame(self);

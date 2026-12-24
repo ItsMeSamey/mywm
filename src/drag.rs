@@ -45,6 +45,28 @@ impl Icon {
         });
     }
 }
+/// The pointer grab, not the optional icon, is the authoritative lifetime.
+pub(crate) fn pointer_grab_active(pointer: &smithay::input::pointer::PointerHandle<MyWm>) -> bool {
+    use smithay::wayland::selection::data_device::{DnDGrab, ServerDnDGrab};
+    pointer.with_grab(|_, grab|
+        grab.downcast_ref::<DnDGrab<MyWm>>().is_some() ||
+        grab.downcast_ref::<ServerDnDGrab<MyWm>>().is_some()
+    ).unwrap_or(false)
+}
+
+/// Real desktop drop target. Modal compositor UI never receives a client's
+/// offer, and a release in that state must cancel (not drop on an old target).
+pub(crate) fn pointer_target(
+    state: &MyWm,
+    pos: Point<f64, Logical>,
+) -> Option<(WlSurface, Point<f64, Logical>)> {
+    if state.locked || state.selecting || state.share.prompt().is_some()
+        || crate::render::drawer_open(state) || state.drag.is_some() || state.panel_drag.is_some() {
+        None
+    } else {
+        state.surface_under(pos)
+    }
+}
 smithay::backend::renderer::element::render_elements! {
  pub Overlay<=GlesRenderer>;
  Memory=MemoryRenderBufferRenderElement<GlesRenderer>,

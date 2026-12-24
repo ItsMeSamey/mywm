@@ -520,7 +520,11 @@ impl MyWm {
     fn refresh_popup_pointer(&mut self, allow_client: bool, serial: Serial) {
         let Some(pointer) = self.seat.get_pointer() else {return;};
         let pos = pointer.current_location();
-        let focus = if allow_client && !self.locked && !self.selecting
+        let focus = if allow_client && crate::drag::pointer_grab_active(&pointer) {
+            // A geometry/workspace refresh must not issue a spurious leave
+            // on an otherwise unchanged, accepted DnD target.
+            crate::drag::pointer_target(self,pos)
+        } else if allow_client && !self.locked && !self.selecting
             && !crate::render::drawer_open(self) && self.share.prompt().is_none()
             && self.drag.is_none() && self.dnd.is_none() {self.surface_under(pos)} else {None};
         let time = self.start_time.elapsed().as_millis() as u32;

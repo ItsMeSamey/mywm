@@ -31,8 +31,10 @@ impl CompositorHandler for MyWm {
         self.stats.destroyed += 1;
         self.forget_protocol_surface(surface);
         self.lock_surface_retired(surface);
-        if self.dnd.as_ref().and_then(|d| d.surface.as_ref()) == Some(surface) {
-            self.dnd = None;
+        if let Some(icon) = self.dnd.as_mut().filter(|d| d.surface.as_ref() == Some(surface)) {
+            // The drag icon may disappear independently of the data-device
+            // grab; preserve the drag and its fallback outline until drop.
+            icon.surface = None;
         }
         if self.active_popup_grab.is_some() {
             self.dismiss_tracked_popup_grab(Some(surface));

@@ -748,7 +748,9 @@ impl MyWm {
                     self.drag_panel_at(pos);
                 }
                 self.move_drag(pos);
-                let under = if self.share.prompt().is_some()
+                let under = if crate::drag::pointer_grab_active(&pointer) {
+                    crate::drag::pointer_target(self,pos)
+                } else if self.share.prompt().is_some()
                     || self.submenu_open()
                     || self.drag.is_some()
                     || self.menu.is_some()
@@ -795,7 +797,9 @@ impl MyWm {
                     self.drag_panel_at(pos);
                 }
                 self.move_drag(pos);
-                let under = if self.share.prompt().is_some()
+                let under = if crate::drag::pointer_grab_active(&pointer) {
+                    crate::drag::pointer_target(self,pos)
+                } else if self.share.prompt().is_some()
                     || self.submenu_open()
                     || self.drag.is_some()
                     || self.menu.is_some()
@@ -831,6 +835,20 @@ impl MyWm {
                 let button = event.button_code();
 
                 let button_state = event.state();
+                if crate::drag::pointer_grab_active(&pointer) {
+                    // The implicit data-device grab owns its button stream,
+                    // even if a compositor prompt appeared after start_drag.
+                    // Revalidate the current target before release, cancel if
+                    // UI took over or the target vanished, then deliver the
+                    // release so Smithay can terminate the grab exactly once.
+                    let pos=pointer.current_location();
+                    let target=crate::drag::pointer_target(self,pos);
+                    let time=event.time_msec();
+                    pointer.motion(self,target,&MotionEvent{location:pos,serial,time});
+                    pointer.button(self,&ButtonEvent{button,state:button_state,serial,time});
+                    pointer.frame(self);
+                    return;
+                }
                 if self.selecting {
                     if button == 273 && button_state == ButtonState::Pressed {
                         self.selecting = false;
