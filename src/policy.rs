@@ -5,7 +5,94 @@ use std::time::Duration;
 
 pub const HISTORY_COUNT: usize = 10_000;
 pub const HISTORY_BYTES: usize = 100_000_000;
-pub const WORKSPACES: usize = 10;
+pub const WORKSPACES_PER_BANK: usize = 5;
+pub const WORKSPACES: usize = 2 * WORKSPACES_PER_BANK;
+
+/// Absolute workspace IDs stay flat for IPC, layouts, minimized windows,
+/// transients and groups. A bank is only the selection policy over those
+/// existing workspace slots, never a second copy of the windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceBank {
+    Normal,
+    Special,
+}
+
+impl WorkspaceBank {
+    const fn ordinal(self) -> usize {
+        match self { Self::Normal => 0, Self::Special => 1 }
+    }
+
+    pub const fn of(index: usize) -> Option<Self> {
+        if index < WORKSPACES_PER_BANK { Some(Self::Normal) }
+        else if index < WORKSPACES { Some(Self::Special) }
+        else { None }
+    }
+
+    pub const fn index(self, slot: usize) -> Option<usize> {
+        if slot < WORKSPACES_PER_BANK {
+            Some(self.ordinal() * WORKSPACES_PER_BANK + slot)
+        } else { None }
+    }
+
+    pub const fn slot_of(index: usize) -> Option<usize> {
+        if index < WORKSPACES { Some(index % WORKSPACES_PER_BANK) } else { None }
+    }
+
+    pub const fn other(self) -> Self {
+        match self { Self::Normal => Self::Special, Self::Special => Self::Normal }
+    }
+}
+
+/// Each bank remembers its active and prior slot independently. The actual
+/// mapped workspace remains the compositor's single absolute active ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceSelection {
+    selected: [usize; 2],
+    previous: [usize; 2],
+}
+
+impl Default for WorkspaceSelection {
+    fn default() -> Self {
+        Self { selected: [0, WORKSPACES_PER_BANK], previous: [0, WORKSPACES_PER_BANK] }
+    }
+}
+
+impl WorkspaceSelection {
+    pub fn selected(&self, bank: WorkspaceBank) -> usize { self.selected[bank.ordinal()] }
+    pub fn previous(&self, bank: WorkspaceBank) -> usize { self.previous[bank.ordinal()] }
+
+    /// Record a valid absolute transition, leaving the other bank untouched.
+    pub fn select(&mut self, index: usize) -> bool {
+        let Some(bank) = WorkspaceBank::of(index) else { return false; };
+        let i = bank.ordinal();
+        if self.selected[i] != index {
+            self.previous[i] = self.selected[i];
+            self.selected[i] = index;
+        }
+        true
+    }
+
+    pub fn other_target(&self, active: usize) -> Option<usize> {
+        Some(self.selected(WorkspaceBank::of(active)?.other()))
+    }
+
+    /// Existing repeated-number behavior now toggles the prior slot of the
+    /// active bank, never the previously visited bank.
+    pub fn relative_target(&self, active: usize, slot: usize) -> Option<usize> {
+        let bank = WorkspaceBank::of(active)?;
+        let target = bank.index(slot)?;
+        Some(if target == active { self.previous(bank) } else { target })
+    }
+
+    /// Swipe / directional workspace selection wraps within the active bank.
+    pub fn cycle_target(&self, active: usize, delta: i32) -> Option<usize> {
+        let bank = WorkspaceBank::of(active)?;
+        let slot = WorkspaceBank::slot_of(active)? as i32;
+        let offset = delta.rem_euclid(WORKSPACES_PER_BANK as i32);
+        bank.index((slot + offset).rem_euclid(WORKSPACES_PER_BANK as i32) as usize)
+    }
+}
+
 pub const IDLE_LOCK: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,4 +494,56 @@ fn history_search() {
     c.copy_typed(b"Alpha".to_vec(), false);
     c.copy_typed(b"Beta".to_vec(), false);
     assert_eq!(c.matching("ALPHA"), vec![1]);
+}
+
+
+#[cfg(test)]
+mod workspace_bank_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_ids_are_bounded_and_bijective() {
+        for bank in [WorkspaceBank::Normal, WorkspaceBank::Special] {
+            for slot in 0..WORKSPACES_PER_BANK {
+                let absolute = bank.index(slot).unwrap();
+                assert_eq!(WorkspaceBank::of(absolute), Some(bank));
+                assert_eq!(WorkspaceBank::slot_of(absolute), Some(slot));
+            }
+            assert_eq!(bank.index(WORKSPACES_PER_BANK), None);
+        }
+        assert_eq!(WorkspaceBank::of(WORKSPACES), None);
+        assert_eq!(WorkspaceBank::slot_of(usize::MAX), None);
+    }
+
+    #[test]
+    fn independent_bank_memory_and_same_number_toggle() {
+        let mut selection=WorkspaceSelection::default();
+        assert_eq!(selection.other_target(0), Some(5));
+        assert!(selection.select(3));
+        assert_eq!(selection.other_target(3), Some(5));
+        assert!(selection.select(5));
+        assert!(selection.select(7));
+        assert_eq!(selection.other_target(7), Some(3));
+        assert_eq!(selection.relative_target(7, 2), Some(5));
+        assert!(selection.select(3));
+        assert_eq!(selection.relative_target(3, 3), Some(0));
+        assert_eq!(selection.other_target(3), Some(7));
+        assert_eq!(selection.previous(WorkspaceBank::Special), 5);
+        let snapshot=selection;
+        assert!(!selection.select(WORKSPACES));
+        assert_eq!(selection, snapshot);
+    }
+
+    #[test]
+    fn relative_cycle_never_crosses_bank_and_handles_large_delta() {
+        let selection=WorkspaceSelection::default();
+        assert_eq!(selection.cycle_target(0, -1), Some(4));
+        assert_eq!(selection.cycle_target(4, 1), Some(0));
+        assert_eq!(selection.cycle_target(5, -1), Some(9));
+        assert_eq!(selection.cycle_target(9, 1), Some(5));
+        assert_eq!(selection.cycle_target(6, i32::MAX), Some(8));
+        assert_eq!(selection.cycle_target(0, i32::MIN), Some(2));
+        assert_eq!(selection.relative_target(5, 5), None);
+        assert_eq!(selection.other_target(10), None);
+    }
 }

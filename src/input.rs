@@ -195,7 +195,7 @@ impl MyWm {
                                 || state.notice_history
                                 || state.clipboard_menu.is_some()
                                 || (modifiers.logo
-                                    && ((0x30..=0x39).contains(&sym)
+                                    && ((0x31..=0x35).contains(&sym)
                                         || sym == 0x67
                                         || sym == 0x63
                                         || sym == 0x61
@@ -220,12 +220,12 @@ impl MyWm {
                                 FilterResult::Intercept(if modifiers.logo && sym == 0x61 {
                                     0x20000005
                                 } else if modifiers.logo
-                                    && (0x30..=0x39).contains(&sym)
+                                    && (0x31..=0x35).contains(&sym)
                                     && modifiers.shift
                                 {
                                     sym + 0x30000000
                                 } else if modifiers.logo
-                                    && (0x30..=0x39).contains(&sym)
+                                    && (0x31..=0x35).contains(&sym)
                                     && modifiers.ctrl
                                 {
                                     sym + 0x40000000
@@ -575,17 +575,15 @@ impl MyWm {
                     }
                     match shortcut {
                         Some(0x74) => self.type_pending = true,
-                        Some(0x20000004) => self.move_workspace(10, true),
-                        Some(0x73) => {
-                            if self.active_workspace != 10 && self.workspaces[10].is_empty() {
-                                return;
+                        Some(0x20000004) => {
+                            if let Some(index) = self.workspace_selection.other_target(self.active_workspace) {
+                                self.move_workspace(index, false);
                             }
-                            let index = if self.active_workspace == 10 {
-                                self.special_return_workspace
-                            } else {
-                                10
-                            };
-                            self.switch_workspace(index);
+                        }
+                        Some(0x73) => {
+                            if let Some(index) = self.workspace_selection.other_target(self.active_workspace) {
+                                self.switch_workspace(index);
+                            }
                         }
 
                         Some(0x6c) => self.request_lock(),
@@ -616,11 +614,11 @@ impl MyWm {
                         Some(n @ 0x3000ff51..=0x3000ff54) => {
                             self.directional_window(n - 0x30000000, true)
                         }
-                        Some(n @ 0x30000030..=0x30000039) => {
-                            self.move_workspace(((n - 0x30000030 + 9) % 10) as usize, true)
+                        Some(n @ 0x30000031..=0x30000035) => {
+                            self.move_workspace_slot((n - 0x30000031) as usize, true)
                         }
-                        Some(n @ 0x40000030..=0x40000039) => {
-                            self.move_workspace(((n - 0x40000030 + 9) % 10) as usize, false)
+                        Some(n @ 0x40000031..=0x40000035) => {
+                            self.move_workspace_slot((n - 0x40000031) as usize, false)
                         }
                         Some(0x61) => {
                             self.menu.get_or_insert((String::new(), 0));
@@ -628,8 +626,7 @@ impl MyWm {
                             let _ = self.refresh_apps.try_send(());
                             self.refresh_panel_controls();
                         }
-                        Some(0x30) => self.select_workspace(9),
-                        Some(n @ 0x31..=0x39) => self.select_workspace((n - 0x31) as usize),
+                        Some(n @ 0x31..=0x35) => self.select_workspace((n - 0x31) as usize),
                         Some(0x63) => {
                             if let Some(w) = self.focused_window() {
                                 if let Some(t) = w.toplevel() {
@@ -657,13 +654,16 @@ impl MyWm {
                     && !self.notice_history
                 {
                     match action {
-                        Some(Action::Workspace(d)) => self.switch_workspace(
-                            (self.active_workspace as i32 + d).rem_euclid(10) as usize,
-                        ),
-                        Some(Action::Move(d)) => self.move_workspace(
-                            (self.active_workspace as i32 + d).rem_euclid(10) as usize,
-                            true,
-                        ),
+                        Some(Action::Workspace(d)) => {
+                            if let Some(index) = self.workspace_selection.cycle_target(self.active_workspace, d) {
+                                self.switch_workspace(index);
+                            }
+                        }
+                        Some(Action::Move(d)) => {
+                            if let Some(index) = self.workspace_selection.cycle_target(self.active_workspace, d) {
+                                self.move_workspace(index, true);
+                            }
+                        }
                         Some(Action::Resize(dy)) => self.resize_swipe(dy),
                         Some(Action::Fullscreen) => self.toggle_fullscreen(),
                         Some(Action::Float) => self.toggle_float(),
@@ -1821,13 +1821,17 @@ impl MyWm {
             }
         }
     }
-    fn select_workspace(&mut self, index: usize) {
-        let target = if index == self.active_workspace {
-            self.previous_workspace
-        } else {
-            index
-        };
-        self.switch_workspace(target);
+    fn select_workspace(&mut self, slot: usize) {
+        if let Some(target) = self.workspace_selection.relative_target(self.active_workspace, slot) {
+            self.switch_workspace(target);
+        }
+    }
+
+    fn move_workspace_slot(&mut self, slot: usize, follow: bool) {
+        if let Some(index) = mywm::policy::WorkspaceBank::of(self.active_workspace)
+            .and_then(|bank| bank.index(slot)) {
+            self.move_workspace(index, follow);
+        }
     }
 
     pub(crate) fn refresh_hover_focus(&mut self) {
@@ -1870,21 +1874,16 @@ impl MyWm {
     }
 
     fn move_workspace(&mut self, index: usize, follow: bool) {
-        if index == self.active_workspace {
+        if self.locked || index == self.active_workspace || index >= self.workspaces.len()
+            || mywm::policy::WorkspaceBank::of(index).is_none() {
             return;
         }
         if let Some(w) = self.focused_window() {
-            self.ipc_move_workspace(&w,index);
-            self.seat
-                .get_keyboard()
-                .unwrap()
-                .set_focus(self, None, SERIAL_COUNTER.next_serial());
+            // IPC shares the family/group transfer and focus repair. Do
+            // not change banks as a side effect of moving the last window.
+            self.ipc_move_workspace(&w, index);
             if follow {
                 self.switch_workspace(index);
-            } else if self.active_workspace == 10 && self.space.elements().next().is_none() {
-                self.switch_workspace(self.special_return_workspace);
-            } else {
-                self.cycle_window();
             }
         }
     }

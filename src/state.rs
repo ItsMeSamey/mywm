@@ -39,8 +39,7 @@ pub struct MyWm {
     pub share: crate::cast::Share,
     pub forwarded_keys: std::collections::HashSet<u32>,
     pub type_pending: bool,
-    pub previous_workspace: usize,
-    pub special_return_workspace: usize,
+    pub workspace_selection: mywm::policy::WorkspaceSelection,
     pub mode_list: Option<usize>,
     pub power_action: usize,
     pub boots: Vec<(String, String)>,
@@ -758,8 +757,7 @@ impl MyWm {
             forwarded_keys: Default::default(),
             type_pending: false,
             share,
-            previous_workspace: 0,
-            special_return_workspace: 0,
+            workspace_selection: Default::default(),
             config_writer,
             input_config: input_config.clone(),
             mode_list: None,
@@ -817,10 +815,10 @@ impl MyWm {
             display_handle: dh,
 
             space,
-            workspaces: vec![Vec::new(); mywm::policy::WORKSPACES + 1],
+            workspaces: vec![Vec::new(); mywm::policy::WORKSPACES],
             native_wakeup: None,
             swipe: Default::default(),
-            splits: vec![Default::default(); mywm::policy::WORKSPACES + 1],
+            splits: vec![Default::default(); mywm::policy::WORKSPACES],
             active_workspace: 0,
             children: vec![],
             groups: vec![],
@@ -970,16 +968,19 @@ impl MyWm {
     }
 
     pub fn switch_workspace(&mut self, index: usize) {
-        if index == self.active_workspace || index >= self.workspaces.len() {
+        if self.locked || index == self.active_workspace || index >= self.workspaces.len()
+            || mywm::policy::WorkspaceBank::of(index).is_none() {
             return;
         }
         self.drag = None;
         let focus = self.popup_keyboard_root().or_else(|| self.seat.get_keyboard().unwrap().current_focus());
-        let mut windows: Vec<_> = self
-            .space
-            .elements()
-            .filter_map(|w| self.space.element_location(w).map(|p| (w.clone(), p)))
-            .collect();
+        // Active lists are empty while displayed. Reuse their previous
+        // allocation across switches instead of allocating a fresh vector
+        // and discarding the destination's capacity on every keystroke.
+        let mut windows = std::mem::take(&mut self.workspaces[self.active_workspace]);
+        windows.clear();
+        windows.extend(self.space.elements()
+            .filter_map(|w| self.space.element_location(w).map(|p| (w.clone(), p))));
         // Keep the focused tile last so returning to a workspace restores it.
         if let Some(i) = windows.iter().position(|(w, _)| {
             w.toplevel()
@@ -995,21 +996,15 @@ impl MyWm {
             self.space.unmap_elem(window);
         }
         self.workspaces[self.active_workspace] = windows;
-        if self.active_workspace < 10 {
-            if index == 10 {
-                self.special_return_workspace = self.active_workspace;
-            } else {
-                self.previous_workspace = self.active_workspace;
-            }
-        } else if index < 10 && index != self.special_return_workspace {
-            self.previous_workspace = self.special_return_workspace;
-        }
+        self.workspace_selection.select(index);
         self.active_workspace = index;
-        for (window, location) in std::mem::take(&mut self.workspaces[index]) {
+        let mut incoming = std::mem::take(&mut self.workspaces[index]);
+        for (window, location) in incoming.drain(..) {
             if window.toplevel().is_some_and(|t| t.alive()) {
                 self.space.map_element(window, location, false);
             }
         }
+        self.workspaces[index] = incoming;
         self.retile();
         let focus = self.space.elements().last().cloned();
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
