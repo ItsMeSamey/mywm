@@ -72,7 +72,10 @@ try:
         q=lines(p);get(q,"READY")
         diff=wait(lambda: set(windows())-old);assert len(diff)==1,diff
         wid=diff.pop()
-        wait(lambda: windows().get(wid,{}).get("rect"))
+        def mapped():
+            rect=windows().get(wid,{}).get("rect")
+            return rect and rect[2]>50 and rect[3]>50
+        wait(mapped)
         return p,q,wid
     def center(w):
         x,y,width,height=windows()[w]["rect"]
@@ -113,7 +116,12 @@ try:
             ipc("key",code=code,pressed=pressed)
     begin_drag();drawer();button(False)
     expect(source[1],"RESULT",0)
-    assert target[1].empty(),"unexpected drop behind modal"
+    try:
+        unexpected=target[1].get(timeout=.25)
+    except queue.Empty:
+        pass
+    else:
+        raise AssertionError(("unexpected drop behind modal",unexpected))
     drawer()
     begin_drag();button(False)
     expect(target[1],"DROP",1);expect(source[1],"RESULT",1)
