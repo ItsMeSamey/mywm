@@ -775,30 +775,32 @@ impl Native {
         }
         result
     }
-    fn drain_display_cleanup(&mut self, state: &mut MyWm) -> Result<(), Box<dyn std::error::Error>> {
+    fn cleanup_retired_cache(renderer: &mut GlesRenderer) -> Result<(), smithay::backend::renderer::gles::GlesError> {
         use smithay::backend::renderer::Renderer;
+        renderer.cleanup_texture_cache()?;
+        renderer.with_context(|gl| unsafe { gl.Flush() })
+    }
+    fn drain_display_cleanup(&mut self, state: &mut MyWm) -> Result<(), Box<dyn std::error::Error>> {
+        if self.display_cleanup.waiting(std::time::Instant::now()) { return Ok(()); }
         let renderer = &mut self.renderer;
-        let result = self.display_cleanup.drain(|| -> Result<(), Box<dyn std::error::Error>> {
-            renderer.cleanup_texture_cache()?;
-            renderer.with_context(|gl| unsafe { gl.Flush() })?;
-            Ok(())
-        });
+        let result = self.display_cleanup.drain(|| Self::cleanup_retired_cache(renderer));
         match result {
             Ok(true) => {
                 state.stats.display_cleanup_runs += 1;
-                // The existing backoff deadline was already observed. An
-                // off display has no frame to complete the recovery, so
-                // leave no stale retry wake after this cleanup succeeds.
-                self.allocation_recovery.retry_after = None;
+                // Cleanup is independent of an allocation/scanout incident.
+                // Success clears only its own deadline, without forcing a flip.
                 Ok(())
             }
             Ok(false) => Ok(()),
             Err(err) => {
-                state.stats.display_cleanup_failures += 1;
-                self.allocation_recovery.failure(std::time::Instant::now(), false);
-                Err(err)
+                self.defer_display_cleanup(state);
+                Err(err.into())
             }
         }
+    }
+    fn defer_display_cleanup(&mut self, state: &mut MyWm) {
+        state.stats.display_cleanup_failures += 1;
+        self.display_cleanup.failed(std::time::Instant::now());
     }
     fn draw_inner(&mut self, data: &mut CalloopData) -> Result<(), Box<dyn std::error::Error>> {
         crate::cursor::clear_deadline();
@@ -937,19 +939,23 @@ impl Native {
             }
         }
         if self.screen_off {
-            if let Err(e) = self.hidden_imports.reclaim(state, &mut self.renderer, true) {
-                // Imports may already have been detached when GL cleanup
-                // failed. Preserve the no-frame cleanup obligation.
-                self.display_cleanup.request();
-                // A first cleanup failure must itself arm a retry. The
-                // generic draw-error defer is a no-op before recovery starts.
-                self.allocation_recovery.failure(std::time::Instant::now(), false);
-                return Err(e.into());
+            if !self.display_cleanup.pending() {
+                if let Err(e) = self.hidden_imports.reclaim(state, &mut self.renderer, true) {
+                    // Imports may already have been detached when GL cleanup
+                    // failed. Preserve the no-frame cleanup obligation.
+                    self.defer_display_cleanup(state);
+                    return Err(e.into());
+                }
             }
             return Ok(());
         }
         let cast_size = self.output.current_mode().unwrap().size;
-        self.hidden_imports.reclaim(state, &mut self.renderer, false)?;
+        if !self.display_cleanup.pending() {
+            if let Err(e) = self.hidden_imports.reclaim(state, &mut self.renderer, false) {
+                self.defer_display_cleanup(state);
+                return Err(e.into());
+            }
+        }
         let scale = self.output.current_scale().fractional_scale();
         let drawer = crate::render::drawer_open(state) && !state.locked && state.frozen.is_none();
         if drawer || state.internal_lock {
@@ -1209,8 +1215,12 @@ impl Native {
         state.stats.frost = self.frost.len();
         let retired = std::mem::take(&mut state.retired_buffers);
         if retired || (ui_empty && !self.ui_scene.is_empty()) {
-            use smithay::backend::renderer::Renderer;
-            self.renderer.cleanup_texture_cache()?;
+            if !self.display_cleanup.pending() {
+                if let Err(e) = Self::cleanup_retired_cache(&mut self.renderer) {
+                    self.defer_display_cleanup(state);
+                    return Err(e.into());
+                }
+            }
             // Do not trim heap on every short-lived menu/OSD close. Spare
             // allocations will be reclaimed once the desktop is quiet.
         }
@@ -1255,7 +1265,8 @@ impl Native {
             // Retain an essential front/back pair: reclaiming the back
             // buffer here can make the next input event depend on a new GPU
             // allocation, which can fail under unrelated client pressure.
-            if self.ui_scene.is_empty()
+            if !self.display_cleanup.pending()
+                && self.ui_scene.is_empty()
                 && self.frost.is_empty()
                 && self
                     .last_render
@@ -1264,10 +1275,11 @@ impl Native {
                 state.stats.trims += 1;
                 self.last_render = None;
                 self.surface.trim_spare_buffers();
-                use smithay::backend::renderer::Renderer;
-                self.renderer.cleanup_texture_cache()?;
-                // Submit pending deletions even if there is no next draw.
-                self.renderer.with_context(|gl| unsafe { gl.Flush() })?;
+                let cleanup = Self::cleanup_retired_cache(&mut self.renderer);
+                if let Err(e) = cleanup {
+                    self.defer_display_cleanup(state);
+                    return Err(e.into());
+                }
                 crate::trim_heap();
                 self.last_trim = Some(std::time::Instant::now());
             }
@@ -1326,9 +1338,10 @@ impl Native {
                     if !state.locked {
                         self.lock_image = None;
                     }
-                    use smithay::backend::renderer::Renderer;
-                    let _ = self.renderer.cleanup_texture_cache();
-                    let _ = self.renderer.with_context(|gl| unsafe { gl.Flush() });
+                    if !self.display_cleanup.pending() {
+                        let cleanup = Self::cleanup_retired_cache(&mut self.renderer);
+                        if cleanup.is_err() { self.defer_display_cleanup(state); }
+                    }
                     crate::trim_heap();
                 }
                 // A user-initiated mode experiment that cannot allocate
@@ -1886,6 +1899,7 @@ impl Native{
         if let Some(at)=self.allocation_recovery.retry_after.filter(|at|*at>now){
             plan.required(at);return plan.next;
         }
+        if let Some(at)=self.display_cleanup.deadline(){plan.required(at);}
         if let Some((_,_,at))=state.display_rollback{plan.required(at);}
         // Wall-clock alarms retain the old half-second recheck only while
         // actually scheduled, including clock jumps and failed persistence.
@@ -1897,7 +1911,7 @@ impl Native{
             plan.required(state.last_activity+Duration::from_secs(state.input_config.idle_screen_off_seconds));
         }
         plan.import_deadline(self.renderer.validation_deadline());
-        if let Some(at)=self.hidden_imports.deadline(){plan.required(at);}
+        if !self.display_cleanup.pending(){if let Some(at)=self.hidden_imports.deadline(){plan.required(at);}}
         if self.screen_off{return plan.next;}
         if state.input_config.cursor_hide_seconds!=0{
             if let Some(at)=state.cursor_activity{plan.boundary(at+Duration::from_secs(state.input_config.cursor_hide_seconds));}
@@ -1922,7 +1936,7 @@ impl Native{
             if let Some(at)=state.media_checked.filter(|at|*at+Duration::from_secs(10)>now){plan.boundary(at+Duration::from_secs(10));}
             else{plan.after(Duration::from_millis(500));}
         }
-        if self.last_desktop_valid&&self.ui_scene.is_empty()&&self.frost.is_empty()&&!state.locked&&!crate::render::drawer_open(state)&&!state.selecting&&!state.share.live_active()&&state.dnd.is_none()&&state.drag.is_none()&&self.composite_clients{
+        if !self.display_cleanup.pending()&&self.last_desktop_valid&&self.ui_scene.is_empty()&&self.frost.is_empty()&&!state.locked&&!crate::render::drawer_open(state)&&!state.selecting&&!state.share.live_active()&&state.dnd.is_none()&&state.drag.is_none()&&self.composite_clients{
             if let Some(at)=self.last_render{plan.required(at+self.trim_delay);}
         }
         plan.next

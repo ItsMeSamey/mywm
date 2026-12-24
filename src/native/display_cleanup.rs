@@ -1,16 +1,28 @@
-//! A successful DPMS clear retires render targets, but GL/EGL deletion still
-//! needs a current context. Keep one coalesced obligation until it succeeds.
+//! Retired render targets still need GL/EGL deletion with a current context.
+//! Keep one coalesced cleanup obligation, independent of scanout recovery.
+use std::time::{Duration, Instant};
 #[derive(Default)]
-pub(super) struct DisplayCleanup { pending: bool }
+pub(super) struct DisplayCleanup { pending: bool, failures: u32, retry_after: Option<Instant> }
 impl DisplayCleanup {
     pub(super) fn request(&mut self) { self.pending = true; }
+    pub(super) fn pending(&self) -> bool { self.pending }
+    pub(super) fn deadline(&self) -> Option<Instant> { self.retry_after }
+    pub(super) fn waiting(&self, now: Instant) -> bool {
+        self.retry_after.is_some_and(|until| now < until)
+    }
+    pub(super) fn failed(&mut self, now: Instant) {
+        self.request();
+        self.failures = self.failures.saturating_add(1);
+        let delay = (100u64 << self.failures.saturating_sub(1).min(4)).min(1000);
+        self.retry_after = Some(now + Duration::from_millis(delay));
+    }
     pub(super) fn observe_retired(&mut self, retired:&mut bool) {
         if std::mem::take(retired) { self.request(); }
     }
     pub(super) fn drain<E>(&mut self, cleanup: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
         if !self.pending { return Ok(false); }
         cleanup()?;
-        self.pending = false;
+        *self = Self::default();
         Ok(true)
     }
 }
@@ -27,6 +39,28 @@ mod tests {
         assert!(cleanup.drain(||{calls+=1;Ok::<_,&str>(())}).unwrap());assert_eq!(calls,2);
         for _ in 0..10 {assert!(!cleanup.drain(||->Result<(),&str>{panic!("unnecessary idle cleanup")}).unwrap());}
         cleanup.request();assert!(cleanup.drain(||{calls+=1;Ok::<_,&str>(())}).unwrap());assert_eq!(calls,3);
+    }
+
+    #[test]
+    fn visible_retirement_failure_has_independent_bounded_retry() {
+        let now = Instant::now();
+        let mut cleanup = DisplayCleanup::default();
+        assert_eq!(cleanup.deadline(), None);
+        cleanup.failed(now);
+        assert!(cleanup.pending());
+        assert!(cleanup.waiting(now));
+        assert_eq!(cleanup.deadline(), Some(now + Duration::from_millis(100)));
+        cleanup.request(); // another retirement coalesces; no postponed retry
+        assert_eq!(cleanup.deadline(), Some(now + Duration::from_millis(100)));
+        for i in 0..20 {
+            let at = now + Duration::from_secs(i + 1);
+            cleanup.failed(at);
+            assert!(cleanup.waiting(at));
+            assert!(!cleanup.waiting(at + Duration::from_secs(1)));
+        }
+        assert!(cleanup.drain(|| Ok::<_, ()>(())).unwrap());
+        assert!(!cleanup.pending());
+        assert_eq!(cleanup.deadline(), None);
     }
 
     /// Real private GBM/EGL render targets; never opens a KMS card or changes
