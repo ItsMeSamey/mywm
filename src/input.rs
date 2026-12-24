@@ -1054,12 +1054,14 @@ impl MyWm {
                         if px < 400. * drawer.fit {
                             let idx = (px / (130. * drawer.fit)) as usize;
                             if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
-                                eprintln!("Window selection {idx} at {px:.0},{py:.0}");
+                                eprintln!("Background item {idx} at {px:.0},{py:.0}");
                             }
-                            if let Some((w, _)) = self.running_windows().get(idx).cloned() {
-                                self.menu = None;
-                                self.quick_panel = None;
-                                self.activate_window(&w, serial);
+                            if let (Some(item),Some(actions))=(self.background_page().get(idx),&self.background_actions){
+                                if actions.try_send(item.activation(p.x.round() as i32,p.y.round() as i32)).is_ok(){
+                                    self.notice_buttons|=1;
+                                    self.menu=None;self.quick_panel=None;
+                                    self.refresh_workspace_pointer();
+                                }
                             }
                             return;
                         }
@@ -2360,29 +2362,10 @@ impl MyWm {
 }
 
 impl MyWm {
-    fn running_count(&self) -> usize {
-        self.space.elements().count()
-            + self
-                .minimized
-                .iter()
-                .filter(|(_, ws, _)| *ws == self.active_workspace)
-                .count()
-    }
-    // Borrow title and app-id under their existing surface-state lock. The
-    // render cache can compare the visible header without constructing Strings.
-    pub(crate) fn visit_running_windows(&self,mut visit:impl FnMut(&smithay::desktop::Window,&str,&str)){
-        use smithay::wayland::{compositor::with_states,shell::xdg::XdgToplevelSurfaceData};
-        for w in self.minimized.iter().rev().filter(|(_,ws,_)|*ws==self.active_workspace).map(|(w,_,_)|w).chain(self.space.elements().rev()).skip(self.running_offset.min(self.running_count().saturating_sub(3))).take(3){
-            let Some(t)=w.toplevel()else{continue;};let prefix=if self.space.element_location(w).is_none(){"Min · "}else{""};
-            with_states(t.wl_surface(),|s|{
-                if let Some(attr)=s.data_map.get::<XdgToplevelSurfaceData>().and_then(|a|a.lock().ok()){
-                    let name=attr.title.as_deref().filter(|s|!s.is_empty()).or(attr.app_id.as_deref()).unwrap_or("Window");let end=name.char_indices().nth(96).map_or(name.len(),|(i,_)|i);visit(w,prefix,&name[..end]);
-                }else{visit(w,prefix,"Window");}
-            });
-        }
-    }
-    pub fn running_windows(&self) -> Vec<(smithay::desktop::Window, String)> {
-        let mut out=Vec::with_capacity(3);self.visit_running_windows(|w,prefix,name|out.push((w.clone(),format!("{prefix}{name}"))));out
+    fn running_count(&self) -> usize {self.background_items.len()}
+    pub(crate) fn background_page(&self)->&[crate::background::Item]{
+        let first=self.running_offset.min(self.running_count().saturating_sub(3));
+        &self.background_items[first..(first+3).min(self.running_count())]
     }
     fn history_scroll_to(&mut self, y: f64, h: u32) {
         let total = self.history_layout(self.history_expanded).total;

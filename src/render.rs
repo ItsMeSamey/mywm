@@ -150,7 +150,6 @@ pub(crate) mod cache_tests {
         let hit=count_allocations(||{for _ in 0..100{
             assert!(name_set_matches(&names,|visit|{visit("Player");visit("Browser");visit("Player");}));
             assert!(!name_set_matches(&names,|visit|visit("Browser")));
-            assert!(running_label_matches("Min · Browser","Min · ","Browser"));
             let r=cached_region(1,1,key,|old,new|matches!(old,CachedRegionKey::Clock(k) if k==new),|_|panic!("clock cache missed"));drop(r);
             let slots=[Some(warm.clone()),None,Some(warm.clone()),None,None];for b in slots.into_iter().flatten(){drop(b);}
             let mut regions=smallvec::SmallVec::<[i32;8]>::new();regions.push(1);regions.push(2);drop(black_box(regions));
@@ -1911,12 +1910,18 @@ fn clock_region(time:crate::panel::TimeText,raster:u32,font:&fontdue::Font,works
         let pix=mywm::ui::workspace_header(font,raster,&key.time.display(),key.workspace,key.page);(CachedRegionKey::Clock(key),pix)
     })
 }
-fn running_label_matches(old:&str,prefix:&str,name:&str)->bool{old.strip_prefix(prefix)==Some(name)}
 fn running_region(state:&MyWm,raster:u32,font:&fontdue::Font)->MemoryRenderBuffer{
-    cached_region(2,raster,state,|old,state|{
-        let CachedRegionKey::Running(key)=old else{return false;};if key.raster!=raster{return false;}let mut i=0;let mut same=true;
-        state.visit_running_windows(|_,prefix,name|{same&=key.names.get(i).is_some_and(|old|running_label_matches(old,prefix,name));i+=1;});same&&i==key.names.len()
-    },|state|{let mut names=Vec::with_capacity(3);state.visit_running_windows(|_,prefix,name|names.push(format!("{prefix}{name}")));let pix=mywm::ui::header(font,raster,&names,false);(CachedRegionKey::Running(RunningRegionKey{names,raster}),pix)})
+    let page=state.background_page();
+    cached_region(2,raster,page,|old,page|{
+        let CachedRegionKey::Running(key)=old else{return false;};
+        key.raster==raster&&if page.is_empty(){key.names.is_empty()}else{
+            key.names.len()==page.len()&&key.names.iter().zip(page.iter()).all(|(name,item)|name==&item.title)
+        }
+    },|page|{
+        let names=page.iter().map(|item|item.title.clone()).collect::<Vec<_>>();
+        let pix=if names.is_empty(){mywm::ui::background_empty_header(font,raster)}else{mywm::ui::header(font,raster,&names,false)};
+        (CachedRegionKey::Running(RunningRegionKey{names,raster}),pix)
+    })
 }
 fn clipboard_region(key:ClipboardRegionKey,draw:impl FnOnce()->tiny_skia::Pixmap)->MemoryRenderBuffer {
     cached_region(4,key.raster,key,|old,new|matches!(old,CachedRegionKey::Clipboard(prev) if *prev==*new),

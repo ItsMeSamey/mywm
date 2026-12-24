@@ -1,6 +1,7 @@
 #![allow(irrefutable_let_patterns)]
 
 mod auth;
+mod background;
 mod blur_compute;
 mod cast;
 mod config;
@@ -46,6 +47,10 @@ pub struct CalloopData {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref()==Some("--status-notifier-test-host"){
+        return background::fixture_host();
+    }
+
     #[cfg(target_env = "gnu")]
     if std::env::var_os("MALLOC_ARENA_MAX").is_none()
         && std::env::var_os("GLIBC_TUNABLES").is_none()
@@ -223,6 +228,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None
         };
     if std::env::args().any(|a| a == "--native") {
+        // Only the real session may own the tray watcher. Nested test
+        // compositors never modify the live session bus. One coalescing
+        // mailbox bounds pending renderer updates even during signal bursts.
+        use std::sync::{Arc,Mutex};
+        use smithay::reexports::calloop::channel;
+        let latest=Arc::new(Mutex::new(None));
+        let (wake,receiver)=channel::sync_channel(1);
+        let publish=latest.clone();
+        event_loop.handle().insert_source(receiver,move |event,_,data|{
+            if let channel::Event::Msg(())=event{
+                if let Some(items)=latest.lock().unwrap_or_else(|e|e.into_inner()).take(){
+                    data.state.background_items=items;
+                    data.state.running_offset=data.state.running_offset.min(data.state.background_items.len().saturating_sub(3));
+                }
+            }
+        })?;
+        data.state.background_actions=Some(background::start(move |items|{
+            *publish.lock().unwrap_or_else(|e|e.into_inner())=Some(items);
+            let _=wake.try_send(());
+        }));
         // init submits the first DRM frame. Lock before giving it the seat.
         data.state.request_lock();
         native::init(&mut event_loop, &mut data)?;

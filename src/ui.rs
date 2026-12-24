@@ -2008,6 +2008,14 @@ pub fn header(font: &fontdue::Font, scale: u32, items: &[String], clock: bool) -
     p
 }
 
+// Empty is informational, not an underlined/clickable launcher entry.
+pub fn background_empty_header(font:&fontdue::Font,scale:u32)->Pixmap{
+    let mut p=Pixmap::new(400*scale,64*scale).unwrap();
+    let c=Palette::new(crate::theme::system_theme());
+    text(&mut p,font,"No background items",12,37,15.,c.muted);
+    p
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceHeaderHit {
     Bank,
