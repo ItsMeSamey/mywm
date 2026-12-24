@@ -1,0 +1,329 @@
+--- a/src/wayland/selection/data_device/dnd_grab.rs
++++ b/src/wayland/selection/data_device/dnd_grab.rs
+@@ -142,7 +142,18 @@
+                     // disable the offers
+                     self.pending_offers.clear();
+                     if let Some(offer_data) = self.offer_data.take() {
+-                        offer_data.lock().unwrap().active = false;
++                        let mut offer_data = offer_data.lock().unwrap();
++                        offer_data.active = false;
++                        if let Some(source) = self.data_source.as_ref().filter(|s|s.alive()) {
++                            // A previous destination must not keep the
++                            // source cursor/action accepted after leave.
++                            if offer_data.accepted_mime.take().is_some() {
++                                source.target(None);
++                            }
++                            if !offer_data.chosen_action.is_empty() && source.version() >= 3 {
++                                source.action(DndAction::empty());
++                            }
++                        }
+                     }
+                 }
+             }
+@@ -160,17 +171,24 @@
+             if self.current_focus.is_none() {
+                 // We entered a new surface, send the data offer if appropriate
+                 if let Some(ref source) = self.data_source {
++                    if !source.alive() { return; }
+                     let offer_data = Arc::new(Mutex::new(OfferData {
+                         active: true,
+                         dropped: false,
+-                        accepted: true,
++                        accepted_mime: None,
++                        target_reported: false,
++                        legacy_target: false,
++                        live_offers: 0,
++                        dropped_ask: false,
+                         finished: false,
+                         chosen_action: DndAction::empty(),
+                     }));
++                    let mut modern_target = false;
+                     for device in seat_data
+                         .known_data_devices()
+                         .filter(|d| d.id().same_client_as(&surface.id()))
+                     {
++                        modern_target |= device.version() >= 3;
+                         let handle = self.dh.backend_handle();
+ 
+                         // create a data offer
+@@ -182,6 +200,7 @@
+                                 Arc::new(DndDataOffer {
+                                     offer_data: offer_data.clone(),
+                                     source: source.clone(),
++                                    enter_serial: serial.into(),
+                                 }),
+                             )
+                             .unwrap();
+@@ -193,13 +212,30 @@
+                             for mime_type in meta.mime_types.iter().cloned() {
+                                 offer.offer(mime_type);
+                             }
+-                            offer.source_actions(meta.dnd_action);
++                            if offer.version() >= 3 {
++                                offer.source_actions(if source.version() < 3 { DndAction::Copy } else { meta.dnd_action });
++                            }
+                         })
+                         .unwrap();
+                         device.enter(serial.into(), &surface, x, y, Some(&offer));
+                         self.pending_offers.push(offer);
+                     }
+-                    self.offer_data = Some(offer_data);
++                    if !self.pending_offers.is_empty() {
++                        offer_data.lock().unwrap().live_offers = self.pending_offers.len();
++                        // Version <=2 destinations do not have set_actions.
++                        // Their accept request is feedback only, not the
++                        // success criterion. Copy is the implicit legacy
++                        // action, never manufacture a move for these peers.
++                        if !modern_target {
++                            let mut data = offer_data.lock().unwrap();
++                            data.legacy_target = true;
++                            if source_actions(source).contains(DndAction::Copy) {
++                                data.chosen_action = DndAction::Copy;
++                                if source.version() >= 3 { source.action(DndAction::Copy); }
++                            }
++                        }
++                        self.offer_data = Some(offer_data);
++                    }
+                 } else {
+                     // only send if we are on a surface of the same client
+                     if self.origin.id().same_client_as(&surface.id()) {
+@@ -234,7 +270,7 @@
+             .borrow_mut();
+         let validated = if let Some(ref data) = self.offer_data {
+             let data = data.lock().unwrap();
+-            data.accepted && (!data.chosen_action.is_empty())
++            data.accepted() && self.data_source.as_ref().is_some_and(|s| s.alive())
+         } else {
+             false
+         };
+@@ -251,11 +287,12 @@
+             let mut data = offer_data.lock().unwrap();
+             if validated {
+                 data.dropped = true;
++                data.dropped_ask = data.chosen_action == DndAction::Ask;
+             } else {
+                 data.active = false;
+             }
+         }
+-        if let Some(ref source) = self.data_source {
++        if let Some(source) = self.data_source.as_ref().filter(|s| s.alive()) {
+             if !validated {
+                 source.cancelled();
+             } else if source.version() >= wl_data_source::EVT_DND_DROP_PERFORMED_SINCE {
+@@ -500,15 +537,73 @@
+ struct OfferData {
+     active: bool,
+     dropped: bool,
+-    accepted: bool,
++    accepted_mime: Option<String>,
++    target_reported: bool,
++    legacy_target: bool,
++    live_offers: usize,
++    dropped_ask: bool,
+     finished: bool,
+     chosen_action: DndAction,
+ }
+ 
++impl OfferData {
++    fn can_update(&self) -> bool {
++        self.active && !self.finished && (!self.dropped || self.dropped_ask)
++    }
++    fn accepted(&self) -> bool {
++        self.active && (self.legacy_target || self.accepted_mime.is_some())
++            && !self.chosen_action.is_empty()
++    }
++    fn update_target(&mut self, accepted: Option<String>) -> Option<Option<String>> {
++        if !self.can_update() || (self.target_reported && self.accepted_mime == accepted) {
++            return None;
++        }
++        self.target_reported = true;
++        self.accepted_mime = accepted.clone();
++        Some(accepted)
++    }
++}
++
++#[cfg(test)]
++mod target_feedback_tests {
++    use super::*;
++    fn offer(legacy_target: bool) -> OfferData {
++        OfferData { active: true, dropped: false, accepted_mime: None, target_reported: false,
++            legacy_target, live_offers: 1, dropped_ask: false, finished: false,
++            chosen_action: DndAction::Copy }
++    }
++    #[test]
++    fn target_feedback_changes_and_inactive_offer_cannot_reaccept() {
++        let mut modern=offer(false);
++        assert!(!modern.accepted());
++        assert_eq!(modern.update_target(None),Some(None));
++        assert_eq!(modern.update_target(None),None);
++        let mime=Some("text/uri-list".to_owned());
++        assert_eq!(modern.update_target(mime.clone()),Some(mime.clone()));
++        assert!(modern.accepted());
++        assert_eq!(modern.update_target(mime.clone()),None);
++        modern.active=false;
++        assert!(!modern.accepted());
++        assert_eq!(modern.update_target(None),None);
++        assert!(offer(true).accepted()); // version <=2 feedback optional
++    }
++    #[test]
++    fn only_ask_can_negotiate_after_drop() {
++        let mut modern=offer(false);
++        modern.dropped=true;
++        assert_eq!(modern.update_target(Some("text/uri-list".into())),None);
++        modern.dropped_ask=true;
++        assert!(modern.update_target(Some("text/uri-list".into())).is_some());
++        modern.finished=true;
++        assert_eq!(modern.update_target(None),None);
++    }
++}
++
+ #[derive(Debug)]
+ struct DndDataOffer {
+     offer_data: Arc<Mutex<OfferData>>,
+     source: WlDataSource,
++    enter_serial: u32,
+ }
+ 
+ impl<D> ObjectData<D> for DndDataOffer
+@@ -538,9 +633,35 @@
+         _client_id: ClientId,
+         _object_id: ObjectId,
+     ) {
++        let mut data = self.offer_data.lock().unwrap();
++        data.live_offers = data.live_offers.saturating_sub(1);
++        if data.live_offers != 0 || !data.active || data.finished {
++            return;
++        }
++        data.active = false;
++        let source = &self.source;
++        if !source.alive() { return; }
++        if data.dropped {
++            if source.version() >= 3 {
++                // Legacy destinations have no finish request. They can
++                // only receive the implicit Copy action.
++                if data.legacy_target { source.dnd_finished(); }
++                else { source.cancelled(); }
++            }
++        } else {
++            if data.accepted_mime.take().is_some() { source.target(None); }
++            if !data.chosen_action.is_empty() && source.version() >= 3 {
++                source.action(DndAction::empty());
++            }
++        }
+     }
+ }
+ 
++fn source_actions(source: &WlDataSource) -> DndAction {
++    if source.version() < 3 { DndAction::Copy }
++    else { with_source_metadata(source, |meta| meta.dnd_action).unwrap_or_else(|_| DndAction::empty()) }
++}
++
+ fn handle_dnd<D>(handler: &mut D, offer: &WlDataOffer, request: wl_data_offer::Request, data: &DndDataOffer)
+ where
+     D: DataDeviceHandler,
+@@ -548,17 +669,18 @@
+ {
+     use self::wl_data_offer::Request;
+     let source = &data.source;
++    let enter_serial = data.enter_serial;
+     let mut data = data.offer_data.lock().unwrap();
+     match request {
+-        Request::Accept { mime_type, .. } => {
+-            if let Some(mtype) = mime_type {
+-                if let Err(crate::utils::UnmanagedResource) = with_source_metadata(source, |meta| {
+-                    data.accepted = meta.mime_types.contains(&mtype);
+-                }) {
+-                    data.accepted = false;
+-                }
+-            } else {
+-                data.accepted = false;
++        Request::Accept { serial, mime_type } => {
++            if !data.can_update() || serial != enter_serial || !source.alive() {
++                return;
++            }
++            let accepted = mime_type.filter(|mtype| with_source_metadata(source, |meta| meta.mime_types.contains(mtype)).unwrap_or(false));
++            if let Some(feedback) = data.update_target(accepted) {
++                // Qt (and other clients) require target feedback as well
++                // as action feedback to recognize a successful drag.
++                source.target(feedback);
+             }
+         }
+         Request::Receive { mime_type, fd } => {
+@@ -572,9 +694,8 @@
+             }
+         }
+         Request::Destroy => {
+-            if source.version() >= 3 && data.dropped && !data.finished {
+-                source.cancelled();
+-            }
++            // The ObjectData destructor handles explicit destruction and
++            // disconnected clients identically, and only once.
+         }
+         Request::Finish => {
+             if !data.active {
+@@ -584,7 +705,7 @@
+                 );
+                 return;
+             }
+-            if !data.accepted {
++            if data.accepted_mime.is_none() {
+                 offer.post_error(
+                     wl_data_offer::Error::InvalidFinish,
+                     "Cannot finish a data offer that has not been accepted.",
+@@ -598,14 +719,17 @@
+                 );
+                 return;
+             }
+-            if data.chosen_action.is_empty() {
++            if data.chosen_action.is_empty() || data.chosen_action == DndAction::Ask {
+                 offer.post_error(
+                     wl_data_offer::Error::InvalidFinish,
+                     "Cannot finish a data offer with no valid action.",
+                 );
+                 return;
+             }
+-            source.dnd_finished();
++            if source.version() >= 3 && source.alive() {
++                if data.dropped_ask { source.action(data.chosen_action); }
++                source.dnd_finished();
++            }
+             data.active = false;
+             data.finished = true;
+         }
+@@ -613,6 +737,9 @@
+             dnd_actions,
+             preferred_action,
+         } => {
++            if !data.can_update() || !source.alive() {
++                return;
++            }
+             let dnd_actions = dnd_actions.into_result().unwrap_or(DndAction::None);
+             let preferred_action = preferred_action.into_result().unwrap_or(DndAction::None);
+ 
+@@ -624,9 +751,7 @@
+                 return;
+             }
+ 
+-            let source_actions =
+-                with_source_metadata(source, |meta| meta.dnd_action).unwrap_or_else(|_| DndAction::empty());
+-            let possible_actions = source_actions & dnd_actions;
++            let possible_actions = source_actions(source) & dnd_actions;
+             let chosen_action = handler.action_choice(possible_actions, preferred_action);
+             // check that the user provided callback respects that one precise action should be chosen
+             debug_assert!(
+@@ -635,8 +760,13 @@
+             );
+             if chosen_action != data.chosen_action {
+                 data.chosen_action = chosen_action;
+-                offer.action(chosen_action);
+-                source.action(chosen_action);
++                // After a physical ASK drop the source gets the final
++                // action immediately before dnd_finished; the destination
++                // already knows its own chosen final action.
++                if !data.dropped {
++                    offer.action(chosen_action);
++                    if source.version() >= 3 { source.action(chosen_action); }
++                }
+             }
+         }
+         _ => unreachable!(),
