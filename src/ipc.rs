@@ -549,7 +549,7 @@ impl MyWm {
             owns
         }));
         let clear_focus = keyboard_departing || pointer_departing;
-        if clear_focus { self.prepare_universe_switch(); }
+        if clear_focus { self.prepare_universe_switch(false); }
         let mut focused_popup = false;
         let mut moved = false;
         for member in members {
