@@ -141,6 +141,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (key, value) in SESSION_THEME {
             if std::env::var_os(key).is_none(){std::env::set_var(key, value);}
         }
+        // The generic Qt theme does not consume org.freedesktop.appearance
+        // on a standalone compositor. The Qt portal adapter supplies the
+        // system preference without choosing GTK, a fixed style or colors.
+        // Preserve an explicit caller-selected QPA theme, including empty.
+        let selected = session_qt_theme(
+            std::env::var_os("QT_QPA_PLATFORMTHEME").as_deref(),
+            qt_portal_plugin_available(),
+        );
+        if let Some(theme) = selected {
+            std::env::set_var("QT_QPA_PLATFORMTHEME", theme);
+            std::env::set_var("MYWM_QT_THEME_DEFAULT", theme);
+        } else {
+            // Clear a previous session marker in both launch and activation
+            // environments. It is not a user setting.
+            std::env::set_var("MYWM_QT_THEME_DEFAULT", "");
+        }
         if std::env::var_os("XCURSOR_THEME").is_none(){
             std::env::set_var("XCURSOR_THEME","breeze_cursors");
         }
@@ -314,6 +330,38 @@ const SESSION_THEME: &[(&str, &str)] = &[
     ("KDE_SESSION_VERSION", "6"),
     ("GDK_BACKEND", "wayland"),
 ];
+
+fn session_qt_theme(existing: Option<&std::ffi::OsStr>, portal_available: bool) -> Option<&'static str> {
+    (existing.is_none() && portal_available).then_some("xdgdesktopportal")
+}
+
+fn qt_portal_plugin_available() -> bool {
+    use std::path::Path;
+    let installed = |root: &Path| root.join("platformthemes/libqxdgdesktopportal.so").is_file();
+    // Qt's own plugin search root, plus normal Linux Qt5/Qt6 package roots.
+    std::env::var_os("QT_PLUGIN_PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|p| installed(&p)))
+        || [
+            "/usr/lib/qt6/plugins",
+            "/usr/lib64/qt6/plugins",
+            "/usr/lib/x86_64-linux-gnu/qt6/plugins",
+            "/usr/lib/aarch64-linux-gnu/qt6/plugins",
+            "/usr/lib/qt5/plugins",
+            "/usr/lib64/qt5/plugins",
+            "/usr/lib/x86_64-linux-gnu/qt5/plugins",
+            "/usr/lib/aarch64-linux-gnu/qt5/plugins",
+        ].into_iter().any(|root| installed(Path::new(root)))
+}
+
+#[test]
+fn session_portal_theme_is_only_an_available_default() {
+    use std::ffi::OsStr;
+    assert_eq!(session_qt_theme(None, true), Some("xdgdesktopportal"));
+    assert_eq!(session_qt_theme(None, false), None);
+    for requested in ["", "gtk3", "kde", "qt6ct", "xdgdesktopportal"] {
+        assert_eq!(session_qt_theme(Some(OsStr::new(requested)), true), None);
+    }
+}
 
 // Large transient icon and UI allocations can leave free pages in glibc arenas.
 fn trim_heap() {

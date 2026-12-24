@@ -110,7 +110,7 @@ pub fn activate() {
     let result = update
         .args(["WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"])
         .args(crate::SESSION_THEME.iter().map(|(key, _)| key))
-        .args(["QT_QPA_PLATFORMTHEME","QT_STYLE_OVERRIDE","GTK_THEME"].into_iter().filter(|key|env::var_os(key).is_some()))
+        .args(["QT_QPA_PLATFORMTHEME","QT_STYLE_OVERRIDE","GTK_THEME","MYWM_QT_THEME_DEFAULT"].into_iter().filter(|key|env::var_os(key).is_some()))
         .status();
     if !matches!(result,Ok(s) if s.success()) {
         eprintln!("portal environment update failed: {result:?}");
