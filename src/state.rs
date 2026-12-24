@@ -96,6 +96,7 @@ pub struct MyWm {
     pub workspaces: Vec<Vec<(Window, Point<i32, Logical>)>>,
     pub native_wakeup: Option<Box<dyn FnMut(&mut crate::CalloopData)>>,
     pub swipe: crate::gesture::Swipe,
+    pub(crate) client_gesture: Option<crate::pointer_protocol::ClientGesture>,
     pub splits: Vec<crate::layout::Splits>,
     pub active_workspace: usize,
     // True means a pidfd source owns exit notification; only unsupported
@@ -272,6 +273,9 @@ impl MyWm {
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let mut seat_state = SeatState::new();
+        smithay::wayland::relative_pointer::RelativePointerManagerState::new::<Self>(&dh);
+        smithay::wayland::pointer_constraints::PointerConstraintsState::new::<Self>(&dh);
+        smithay::wayland::pointer_gestures::PointerGesturesState::new::<Self>(&dh);
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         // Standard focused selection, independent from clipboard history.
         let primary_selection_state = smithay::wayland::selection::primary_selection::PrimarySelectionState::new::<Self>(&dh);
@@ -856,6 +860,7 @@ impl MyWm {
             workspaces: vec![Vec::new(); mywm::policy::workspace_count()],
             native_wakeup: None,
             swipe: Default::default(),
+            client_gesture: None,
             splits: vec![Default::default(); mywm::policy::workspace_count()],
             active_workspace: 0,
             children: vec![],

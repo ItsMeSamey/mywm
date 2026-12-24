@@ -524,6 +524,7 @@ impl MyWm {
         let time = self.start_time.elapsed().as_millis() as u32;
         pointer.motion(self, focus, &smithay::input::pointer::MotionEvent {location:pos,serial,time});
         pointer.frame(self);
+        self.refresh_pointer_protocol();
     }
 
     fn release_popup_grab(&mut self, grab: &smithay::desktop::PopupGrab<MyWm>, restore: bool) -> Option<WlSurface> {

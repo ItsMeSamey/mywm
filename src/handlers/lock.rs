@@ -231,6 +231,7 @@ impl MyWm {
     }
 
     fn clear_client_input_focus(&mut self){
+        self.cancel_client_gesture();
         let serial=SERIAL_COUNTER.next_serial();
         if let Some(pointer)=self.seat.get_pointer(){
             let time=self.start_time.elapsed().as_millis()as u32;

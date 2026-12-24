@@ -181,6 +181,9 @@ impl CompositorHandler for MyWm {
 
         xdg_shell::handle_commit(&mut self.popups, surface);
         resize_grab::handle_commit(self, surface);
+        // Region/input changes are double buffered; refresh only if the
+        // actual pointer-focus surface committed, not every video frame.
+        if self.seat.get_pointer().and_then(|p|p.current_focus()).as_ref()==Some(surface) {self.refresh_pointer_protocol();}
     }
 }
 

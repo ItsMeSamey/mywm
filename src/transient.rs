@@ -673,6 +673,7 @@ impl MyWm {
             self.raise_transient_family(&w);
         }
         keyboard.set_focus(self, Some(focus), serial);
+        self.refresh_pointer_protocol();
         for v in self.space.elements() {
             if let Some(t) = v.toplevel() {
                 if t.is_initial_configure_sent() {

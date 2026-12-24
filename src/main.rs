@@ -21,6 +21,7 @@ mod wireless;
 mod control_queue;
 mod grabs;
 mod input;
+mod pointer_protocol;
 mod ipc;
 mod ipc_input;
 mod layout;

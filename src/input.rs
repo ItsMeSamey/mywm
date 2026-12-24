@@ -2,21 +2,26 @@ use crate::state::PanelDrag;
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device, Event, GestureBeginEvent,
-        GestureEndEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent, KeyboardKeyEvent,
+        GestureEndEvent, GestureSwipeUpdateEvent, GesturePinchUpdateEvent, InputBackend, InputEvent, KeyboardKeyEvent,
         PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
     input::{
         keyboard::FilterResult,
-        pointer::{AxisFrame, ButtonEvent, MotionEvent},
+        pointer::{self as pt, AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::SERIAL_COUNTER,
 };
 
 use crate::state::MyWm;
+use crate::pointer_protocol::ClientGesture;
 
 impl MyWm {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        self.process_input_event_inner(event);
+        self.refresh_pointer_protocol();
+    }
+    fn process_input_event_inner<I: InputBackend>(&mut self, event: InputEvent<I>) {
         self.last_activity = std::time::Instant::now();
         if self.menu.is_none()&&self.quick_panel.is_none(){self.workspace_page=None;}
         match &event {
@@ -645,12 +650,28 @@ impl MyWm {
                 }
             }
             InputEvent::GestureSwipeBegin { event, .. } => {
+                self.cancel_client_gesture();
                 self.swipe = crate::gesture::Swipe::begin(event.fingers());
+                if !matches!(event.fingers(),3|4) {
+                    if let Some(pointer)=self.seat.get_pointer() {
+                        if self.protocol_focus(&pointer).is_some() {
+                            self.client_gesture=Some(ClientGesture::Swipe);
+                            pointer.gesture_swipe_begin(self,&pt::GestureSwipeBeginEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),fingers:event.fingers()});
+                        }
+                    }
+                }
             }
             InputEvent::GestureSwipeUpdate { event, .. } => {
-                self.swipe.update(event.delta_x(), event.delta_y());
+                if matches!(self.swipe.fingers,3|4) {self.swipe.update(event.delta_x(), event.delta_y());}
+                else if self.client_gesture==Some(ClientGesture::Swipe) {
+                    if let Some(pointer)=self.seat.get_pointer() {if self.protocol_focus(&pointer).is_some(){pointer.gesture_swipe_update(self,&pt::GestureSwipeUpdateEvent{time:event.time_msec(),delta:(event.delta_x(),event.delta_y()).into()});}}
+                }
             }
             InputEvent::GestureSwipeEnd { event, .. } => {
+                if self.client_gesture==Some(ClientGesture::Swipe) {
+                    self.client_gesture=None;
+                    if let Some(pointer)=self.seat.get_pointer() {let cancelled=event.cancelled()||self.protocol_focus(&pointer).is_none();pointer.gesture_swipe_end(self,&pt::GestureSwipeEndEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),cancelled});}
+                }
                 use crate::gesture::Action;
                 let action = std::mem::take(&mut self.swipe)
                     .finish(event.cancelled(), self.input_config.swipe_threshold as f64);
@@ -676,6 +697,23 @@ impl MyWm {
                         None => {}
                     }
                 }
+            }
+            InputEvent::GesturePinchBegin { event, .. } => {
+                self.cancel_client_gesture();
+                if let Some(pointer)=self.seat.get_pointer() {if self.protocol_focus(&pointer).is_some(){self.client_gesture=Some(ClientGesture::Pinch);pointer.gesture_pinch_begin(self,&pt::GesturePinchBeginEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),fingers:event.fingers()});}}
+            }
+            InputEvent::GesturePinchUpdate { event, .. } => {
+                if self.client_gesture==Some(ClientGesture::Pinch) {if let Some(pointer)=self.seat.get_pointer() {if self.protocol_focus(&pointer).is_some(){pointer.gesture_pinch_update(self,&pt::GesturePinchUpdateEvent{time:event.time_msec(),delta:event.delta(),scale:event.scale(),rotation:event.rotation()});}}}
+            }
+            InputEvent::GesturePinchEnd { event, .. } => {
+                if self.client_gesture==Some(ClientGesture::Pinch) {self.client_gesture=None;if let Some(pointer)=self.seat.get_pointer(){let cancelled=event.cancelled()||self.protocol_focus(&pointer).is_none();pointer.gesture_pinch_end(self,&pt::GesturePinchEndEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),cancelled});}}
+            }
+            InputEvent::GestureHoldBegin { event, .. } => {
+                self.cancel_client_gesture();
+                if let Some(pointer)=self.seat.get_pointer() {if self.protocol_focus(&pointer).is_some(){self.client_gesture=Some(ClientGesture::Hold);pointer.gesture_hold_begin(self,&pt::GestureHoldBeginEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),fingers:event.fingers()});}}
+            }
+            InputEvent::GestureHoldEnd { event, .. } => {
+                if self.client_gesture==Some(ClientGesture::Hold) {self.client_gesture=None;if let Some(pointer)=self.seat.get_pointer(){let cancelled=event.cancelled()||self.protocol_focus(&pointer).is_none();pointer.gesture_hold_end(self,&pt::GestureHoldEndEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),cancelled});}}
             }
             InputEvent::PointerMotion { event, .. } => {
                 let Some(geo) = self
@@ -704,6 +742,14 @@ impl MyWm {
                     self.update_capture_pointer(pos);
                     return;
                 }
+                let (constrained,locked)=self.constrain_pointer(&pointer,pos);
+                pos=constrained;
+                // Relative events target the previously entered surface;
+                // Smithay keeps wl_pointer focus until the motion below.
+                if let Some(focus)=self.protocol_focus(&pointer) {
+                    pointer.relative_motion(self,Some(focus),&RelativeMotionEvent{delta:event.delta(),delta_unaccel:event.delta_unaccel(),utime:event.time()});
+                }
+                if locked {pointer.frame(self);return;}
                 if self.panel_drag.is_some() {
                     self.drag_panel_at(pos);
                 }
@@ -716,7 +762,7 @@ impl MyWm {
                     || self.quick_panel.is_some()
                     || self.wireless_menu.is_some()
                     || self.timer_menu.is_some()
-                    || self.logout_confirm
+                    || self.logout_confirm || self.clipboard_menu.is_some() || self.notice_history
                 {
                     None
                 } else {
@@ -749,6 +795,8 @@ impl MyWm {
                     self.update_capture_pointer(pos);
                     return;
                 }
+                let (pos,locked)=self.constrain_pointer(&pointer,pos);
+                if locked {return;}
                 if self.panel_drag.is_some() {
                     self.drag_panel_at(pos);
                 }
@@ -761,7 +809,7 @@ impl MyWm {
                     || self.quick_panel.is_some()
                     || self.wireless_menu.is_some()
                     || self.timer_menu.is_some()
-                    || self.logout_confirm
+                    || self.logout_confirm || self.clipboard_menu.is_some() || self.notice_history
                 {
                     None
                 } else {
@@ -1863,6 +1911,7 @@ impl MyWm {
     }
 
     pub(crate) fn refresh_hover_focus(&mut self) {
+        self.refresh_pointer_protocol();
         if let Some(pointer) = self.seat.get_pointer() {
             self.focus_hovered_window(pointer.current_location());
         }
