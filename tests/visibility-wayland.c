@@ -12,6 +12,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include "xdg-shell.h"
+#ifdef MYWM_TEST_PIXEL_METADATA
+#include "single-pixel-buffer.h"
+#include "viewporter.h"
+#include "content-type.h"
+#endif
 #ifdef MYWM_TEST_ACTIVATION
 #include "xdg-activation.h"
 static struct xdg_activation_v1 *activation;
@@ -27,6 +32,11 @@ static struct wl_display *display;
 static struct wl_compositor *compositor;
 static struct wl_shm *shm;
 static struct xdg_wm_base *wm;
+#ifdef MYWM_TEST_PIXEL_METADATA
+static struct wp_single_pixel_buffer_manager_v1 *single_pixel;
+static struct wp_viewporter *viewporter;
+static struct wp_content_type_manager_v1 *content_type;
+#endif
 static unsigned requested_version = 6;
 struct window {
     struct wl_surface *surface;
@@ -36,6 +46,11 @@ struct window {
     struct wl_callback *frame;
     int suspended, activated, configs, changes, frames, releases, attaches, unmapping, w,h,cw,ch;
     uint32_t color;
+#ifdef MYWM_TEST_PIXEL_METADATA
+    struct wp_viewport *viewport;
+    struct wp_content_type_v1 *content;
+    int pixel;
+#endif
 #ifdef MYWM_TEST_ACTIVATION
     unsigned key_enter,key_leave,key_events,pointer_enter,pointer_leave,motions,buttons,axes;
 #endif
@@ -116,6 +131,11 @@ static const struct xdg_wm_base_listener wm_l={.ping=ping};
 static void global(void *p,struct wl_registry *r,uint32_t name,const char *iface,uint32_t version){
     if(!strcmp(iface,"wl_compositor"))compositor=wl_registry_bind(r,name,&wl_compositor_interface,4);
     else if(!strcmp(iface,"wl_shm"))shm=wl_registry_bind(r,name,&wl_shm_interface,1);
+#ifdef MYWM_TEST_PIXEL_METADATA
+    else if(!strcmp(iface,"wp_single_pixel_buffer_manager_v1"))single_pixel=wl_registry_bind(r,name,&wp_single_pixel_buffer_manager_v1_interface,1);
+    else if(!strcmp(iface,"wp_viewporter"))viewporter=wl_registry_bind(r,name,&wp_viewporter_interface,1);
+    else if(!strcmp(iface,"wp_content_type_manager_v1"))content_type=wl_registry_bind(r,name,&wp_content_type_manager_v1_interface,1);
+#endif
 #ifdef MYWM_TEST_BANK_KEYS
     else if(!strcmp(iface,"wl_seat")){seat=wl_registry_bind(r,name,&wl_seat_interface,version<5?version:5);wl_seat_add_listener(seat,&seat_l,NULL);}
 #endif
@@ -137,6 +157,18 @@ static void released(void*p,struct wl_buffer*b){((struct window*)p)->releases++;
 static const struct wl_buffer_listener buffer_l={.release=released};
 static struct wl_buffer *make_buffer(struct window *v,int w,int h){
     if(w<=0||h<=0||w>4096||h>4096)abort();
+#ifdef MYWM_TEST_PIXEL_METADATA
+    if(v->pixel){
+        // Protocol uses premultiplied 32-bit components; opaque fixture
+        // colors have exact values in all channels. No SHM/GPU allocation.
+        struct wl_buffer*b=wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(single_pixel,
+            ((v->color>>16)&255)*UINT32_C(0x01010101),
+            ((v->color>>8)&255)*UINT32_C(0x01010101),
+            (v->color&255)*UINT32_C(0x01010101),UINT32_MAX);
+        wl_buffer_add_listener(b,&buffer_l,v);
+        return b;
+    }
+#endif
     size_t n=(size_t)w*h*4;
     int fd=memfd_create("mywm-visibility-fixture",MFD_CLOEXEC);
     if(fd<0||ftruncate(fd,n))abort();
@@ -157,11 +189,34 @@ static void top_close(void*p,struct xdg_toplevel*t){}
 static void top_bounds(void*p,struct xdg_toplevel*t,int32_t w,int32_t h){}
 static void top_caps(void*p,struct xdg_toplevel*t,struct wl_array*a){}
 static const struct xdg_toplevel_listener top_l={.configure=top_config,.close=top_close,.configure_bounds=top_bounds,.wm_capabilities=top_caps};
+#ifdef MYWM_TEST_PIXEL_METADATA
+static void set_pixel_view(struct window*v,int w,int h){
+    if(v->pixel){
+        wp_viewport_set_source(v->viewport,wl_fixed_from_int(0),wl_fixed_from_int(0),wl_fixed_from_int(1),wl_fixed_from_int(1));
+        wl_surface_set_buffer_transform(v->surface,WL_OUTPUT_TRANSFORM_90);
+    }else{
+        wl_fixed_t unset=wl_fixed_from_int(-1);
+        wp_viewport_set_source(v->viewport,unset,unset,unset,unset);
+        wl_surface_set_buffer_transform(v->surface,WL_OUTPUT_TRANSFORM_NORMAL);
+    }
+    wp_viewport_set_destination(v->viewport,w,h);
+}
+static void replace_pixel_buffer(struct window*v,int pixel,uint32_t color){
+    v->pixel=pixel;v->color=color;set_pixel_view(v,v->w,v->h);
+    struct wl_buffer*b=make_buffer(v,v->w,v->h);
+    wl_surface_attach(v->surface,b,0,0);wl_surface_damage(v->surface,0,0,v->w,v->h);
+    if(v->buffer)wl_buffer_destroy(v->buffer);
+    v->buffer=b;v->attaches++;wl_surface_commit(v->surface);
+}
+#endif
 static void configure(void*p,struct xdg_surface*s,uint32_t serial){
     struct window*v=p;if(v->unmapping){fprintf(stderr,"premature configure on null-unmap\n");exit(9);}v->configs++;xdg_surface_ack_configure(s,serial);
     int w=v->cw?v->cw:v->w,h=v->ch?v->ch:v->h;
     if(w<=0)w=320;if(h<=0)h=220;
     if(!v->buffer||w!=v->w||h!=v->h){
+#ifdef MYWM_TEST_PIXEL_METADATA
+        set_pixel_view(v,w,h);
+#endif
         struct wl_buffer*b=make_buffer(v,w,h);
         wl_surface_attach(v->surface,b,0,0);wl_surface_damage(v->surface,0,0,w,h);
         if(v->buffer)wl_buffer_destroy(v->buffer);
@@ -181,6 +236,12 @@ static void sync_roundtrips(void){
 static void create(int i){
     struct window*v=&windows[i];*v=(struct window){.color=i?0xff22dd22:0xffdd2222};
     v->surface=wl_compositor_create_surface(compositor);
+#ifdef MYWM_TEST_PIXEL_METADATA
+    v->pixel=1;
+    v->viewport=wp_viewporter_get_viewport(viewporter,v->surface);
+    v->content=wp_content_type_manager_v1_get_surface_content_type(content_type,v->surface);
+    wp_content_type_v1_set_content_type(v->content,WP_CONTENT_TYPE_V1_TYPE_VIDEO);
+#endif
     v->xdg=xdg_wm_base_get_xdg_surface(wm,v->surface);
     xdg_surface_add_listener(v->xdg,&surf_l,v);
     v->top=xdg_surface_get_toplevel(v->xdg);xdg_toplevel_add_listener(v->top,&top_l,v);
@@ -232,6 +293,9 @@ int main(int argc,char**argv){
     display=wl_display_connect(NULL);if(!display)return 1;
     struct wl_registry*r=wl_display_get_registry(display);wl_registry_add_listener(r,&reg_l,NULL);sync_roundtrips();
     if(!wm||!shm||!compositor)return 2;
+#ifdef MYWM_TEST_PIXEL_METADATA
+    if(!single_pixel||!viewporter||!content_type)return 10;
+#endif
 #ifdef MYWM_TEST_BANK_KEYS
     if(!keyboard)return 8;
 #endif
@@ -259,6 +323,18 @@ int main(int argc,char**argv){
             else if(!strcmp(action,"burst"))request_tokens(v,128);
             else if(!strcmp(action,"activate")){if(!saved_token||!v->surface)abort();xdg_activation_v1_activate(activation,saved_token,v->surface);}
             else if(!strcmp(action,"destroy"))destroy_window(v);
+#endif
+#ifdef MYWM_TEST_PIXEL_METADATA
+            else if(!strcmp(action,"metadata")){
+                wp_content_type_v1_set_content_type(v->content,WP_CONTENT_TYPE_V1_TYPE_NONE);
+                wl_surface_commit(v->surface);
+                wp_content_type_v1_destroy(v->content);
+                v->content=wp_content_type_manager_v1_get_surface_content_type(content_type,v->surface);
+                wp_content_type_v1_set_content_type(v->content,WP_CONTENT_TYPE_V1_TYPE_GAME);
+                wl_surface_commit(v->surface);
+            }
+            else if(!strcmp(action,"shm"))replace_pixel_buffer(v,0,0xff2222dd);
+            else if(!strcmp(action,"pixel"))replace_pixel_buffer(v,1,0xff22dd22);
 #endif
             else if(!strcmp(action,"status")){}
             else if(!strcmp(action,"unmap")){

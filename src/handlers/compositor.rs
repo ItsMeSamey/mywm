@@ -228,6 +228,8 @@ impl smithay::wayland::fractional_scale::FractionalScaleHandler for MyWm {
 }
 smithay::delegate_fractional_scale!(MyWm);
 smithay::delegate_viewporter!(MyWm);
+smithay::delegate_content_type!(MyWm);
+smithay::delegate_single_pixel_buffer!(MyWm);
 
 impl smithay::wayland::dmabuf::DmabufHandler for MyWm {
     fn dmabuf_state(&mut self) -> &mut smithay::wayland::dmabuf::DmabufState {

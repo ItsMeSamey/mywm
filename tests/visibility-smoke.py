@@ -112,6 +112,23 @@ try:
         path=pathlib.Path(wait(lambda:ipc("screenshot_result",capture_id=cap).get("path"))).resolve()
         assert path.is_relative_to(root.resolve()),path
         return png_rgb(path,x+w//2,y+h//2)
+    if os.environ.get("MYWM_TEST_PIXEL_METADATA") == "1":
+        p,q=client();a,initial=make(p,q,0)
+        rgb=shot(a);assert rgb[0]>rgb[1]+100 and rgb[0]>rgb[2]+100,rgb
+        cmd(p,q,"metadata",0)  # committed change, destroy, and rebind advisory type
+        cmd(p,q,"shm",0)
+        rgb=shot(a);assert rgb[2]>rgb[0]+100 and rgb[2]>rgb[1]+100,rgb
+        cmd(p,q,"pixel",0)
+        rgb=shot(a);assert rgb[1]>rgb[0]+100 and rgb[1]>rgb[2]+100,rgb
+        ipc("move_workspace",id=a,workspace=1)
+        hidden=wait(lambda:(v if (v:=cmd(p,q,"status",0))["suspended"] else None))
+        ipc("workspace",workspace=1)
+        resumed=wait(lambda:(v if not (v:=cmd(p,q,"status",0))["suspended"] else None))
+        assert resumed["attaches"]==hidden["attaches"],(hidden,resumed)
+        rgb=shot(a);assert rgb[1]>rgb[0]+100 and rgb[1]>rgb[2]+100,rgb
+        stop(p)
+        print("SINGLE_PIXEL_CONTENT_TYPE PASS scaled/rotated solid-color buffer, SHM transition, hidden restore and committed advisory metadata",flush=True)
+        raise SystemExit(0)
     p,q=client();a,initial=make(p,q,0);b,_=make(p,q,1)
     ipc("focus",id=b)
     a0=cmd(p,q,"status",0);b0=cmd(p,q,"status",1)

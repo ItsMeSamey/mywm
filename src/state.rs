@@ -244,6 +244,12 @@ impl MyWm {
         smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<Self>(&dh);
         smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh);
         smithay::wayland::idle_inhibit::IdleInhibitManagerState::new::<Self>(&dh);
+        // Advisory committed surface metadata. Accept the hint without
+        // inventing display-mode, refresh-rate or idle-inhibit policies.
+        smithay::wayland::content_type::ContentTypeState::new::<Self>(&dh);
+        // Smithay's GLES surface renderer maps this resource directly to a
+        // SolidColor element; native and nested paths share that renderer.
+        smithay::wayland::single_pixel_buffer::SinglePixelBufferState::new::<Self>(&dh);
         let lock_manager =
             smithay::wayland::session_lock::SessionLockManagerState::new::<Self, _>(&dh, |_| true);
 
