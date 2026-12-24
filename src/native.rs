@@ -890,16 +890,7 @@ impl Native {
             // replacement while off can be the last owner release. Coalesce
             // them into the same successful-clear GL cleanup obligation.
             self.display_cleanup.observe_retired(&mut state.retired_buffers);
-            self.drain_display_cleanup(state)?;
-            if let Err(e) = self.hidden_imports.reclaim(state, &mut self.renderer, true) {
-                // Imports may already have been detached when GL cleanup
-                // failed. Preserve the no-frame cleanup obligation.
-                self.display_cleanup.request();
-                return Err(e.into());
-            }
-            return Ok(());
-        }
-        if self.screen_off {
+        } else if self.screen_off {
             self.screen_off = false;
             state.visibility.output_active(true);
             self.surface.reset_buffer_ages();
@@ -910,11 +901,16 @@ impl Native {
         // A wake/resume may arrive before a failed off-screen cleanup retry.
         // Only touch GL after the active, flip and backoff guards above.
         self.drain_display_cleanup(state)?;
-        let cast_size = self.output.current_mode().unwrap().size;
-        if state.locked || self.font.is_none() || state.selecting && !state.share.active() {
+        if !self.screen_off
+            && (state.locked || self.font.is_none() || state.selecting && !state.share.active())
+        {
             state.share.stop();
         }
 
+        // Protocol import requests still need their terminal result while
+        // the output sleeps. Validate only after a successful KMS clear,
+        // under the same guards as on-screen imports. Unused warm imports
+        // get the renderer's existing one-shot validation expiry deadline.
         for (buffer, notifier) in state.dmabuf_imports.drain(..) {
             if self.renderer.validate_dmabuf(&buffer).is_ok() {
                 let _ = notifier.successful::<MyWm>();
@@ -922,6 +918,16 @@ impl Native {
                 notifier.failed();
             }
         }
+        if self.screen_off {
+            if let Err(e) = self.hidden_imports.reclaim(state, &mut self.renderer, true) {
+                // Imports may already have been detached when GL cleanup
+                // failed. Preserve the no-frame cleanup obligation.
+                self.display_cleanup.request();
+                return Err(e.into());
+            }
+            return Ok(());
+        }
+        let cast_size = self.output.current_mode().unwrap().size;
         self.hidden_imports.reclaim(state, &mut self.renderer, false)?;
         let scale = self.output.current_scale().fractional_scale();
         let drawer = crate::render::drawer_open(state) && !state.locked && state.frozen.is_none();
@@ -1869,6 +1875,23 @@ fn idle_wake_plan_ignores_serviced_boundaries_and_backs_off_stale_obligations(){
     p.boundary(now+Duration::from_secs(2));assert_eq!(p.next,now+Duration::from_secs(2));
     p.required(now-Duration::from_secs(1));assert_eq!(p.next,now+Duration::from_millis(100));
     p.after(Duration::from_millis(16));assert_eq!(p.next,now+Duration::from_millis(16));
+}
+
+#[test]
+fn offscreen_validation_deadline_is_one_shot() {
+    let now = std::time::Instant::now();
+    let expiry = now + Duration::from_secs(15);
+    let mut pending = WakePlan::new(now);
+    pending.import_deadline(Some(expiry));
+    assert_eq!(pending.next, expiry);
+    // After servicing the lease, no import-specific wake remains.
+    let mut serviced = WakePlan::new(expiry);
+    serviced.import_deadline(None);
+    assert_eq!(serviced.next, expiry + Duration::from_secs(30));
+    // If context activation failed, normal bounded retry remains available.
+    let mut failed = WakePlan::new(expiry);
+    failed.import_deadline(Some(expiry));
+    assert_eq!(failed.next, expiry + Duration::from_millis(100));
 }
 
 fn maintain_native(data:&mut CalloopData,housekeeping:&mut std::time::Instant){
