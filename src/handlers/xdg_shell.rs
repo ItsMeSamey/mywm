@@ -280,11 +280,13 @@ impl XdgShellHandler for MyWm {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+        self.idle_inhibition_hierarchy_changed();
         self.unconstrain_popup(&surface);
         let _ = self.popups.track_popup(PopupKind::Xdg(surface));
     }
 
     fn popup_destroyed(&mut self, surface: PopupSurface) {
+        self.idle_inhibition_hierarchy_changed();
         // xdg_popup destruction is independent of wl_surface destruction.
         // Smithay has marked the role dead before delivering this callback.
         self.popup_resources_changed(Some(surface.wl_surface()));

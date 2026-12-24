@@ -26,26 +26,62 @@ use std::{
 };
 
 #[derive(Default)]
+struct Inhibitor {
+    references:usize,
+    // Some only for an exact known live toplevel root. Popup/subsurface
+    // or not-yet-mapped unknown roles stay on the conservative path.
+    direct_attachment:Option<bool>,
+}
+#[derive(Default)]
 pub(crate) struct IdleInhibition {
-    surfaces: HashMap<WlSurface, usize>,
+    surfaces: HashMap<WlSurface, Inhibitor>,
     dirty: bool,
     active: bool,
+    complex:bool,
 }
-fn adjust_count<T: Eq + std::hash::Hash>(counts: &mut HashMap<T, usize>, item: T, inhibit: bool) {
-    if inhibit {
-        let count = counts.entry(item).or_default();
-        *count = count.saturating_add(1);
-    } else if let Some(count) = counts.get_mut(&item) {
-        *count = count.saturating_sub(1);
-        if *count == 0 {
-            counts.remove(&item);
-        }
+fn adjust_count<T: Eq + std::hash::Hash>(counts:&mut HashMap<T,Inhibitor>,item:T,inhibit:bool)->bool{
+    if inhibit{
+        let entry=counts.entry(item).or_default();
+        let added=entry.references==0;
+        entry.references=entry.references.saturating_add(1);
+        added
+    }else if let Some(entry)=counts.get_mut(&item){
+        entry.references=entry.references.saturating_sub(1);
+        if entry.references==0{counts.remove(&item);return true;}
+        false
+    }else{false}
+}
+fn attachment_changed(entry:&mut Inhibitor,attached:bool)->bool{
+    if let Some(previous)=entry.direct_attachment{
+        entry.direct_attachment=Some(attached);
+        return previous!=attached;
     }
+    false
+}
+fn observe_commit<T:Eq+std::hash::Hash>(surfaces:&HashMap<T,Inhibitor>,complex:bool,dirty:&mut bool,surface:&T)->bool{
+    if surfaces.is_empty(){return false;}
+    if complex{
+        // Hierarchy/mapping of non-toplevel roles can change on their
+        // parent commits. Do not optimize away the conservative scan.
+        *dirty=true;
+        return false;
+    }
+    !*dirty&&surfaces.get(surface).is_some_and(|entry|entry.direct_attachment.is_some())
 }
 impl IdleInhibition {
     fn forget(&mut self, surface: &WlSurface) {
-        if self.surfaces.remove(surface).is_some() {
+        if self.surfaces.remove(surface).is_some()||self.complex {
+            // An ancestor of a complex inhibitor may be destroyed before
+            // the inhibitor object itself is released.
             self.dirty = true;
+        }
+    }
+    fn observe_commit(&mut self,surface:&WlSurface)->bool{
+        observe_commit(&self.surfaces,self.complex,&mut self.dirty,surface)
+    }
+    fn observe_attachment(&mut self,surface:&WlSurface,attached:bool){
+        if self.surfaces.get_mut(surface).is_some_and(|entry|attachment_changed(entry,attached)){
+            self.dirty=true;
         }
     }
 }
@@ -62,12 +98,16 @@ fn restart_idle_after_inhibition(
 }
 impl IdleInhibitHandler for MyWm {
     fn inhibit(&mut self, surface: WlSurface) {
-        adjust_count(&mut self.idle_inhibition.surfaces, surface, true);
-        self.idle_inhibition.dirty = true;
+        if adjust_count(&mut self.idle_inhibition.surfaces,surface,true){
+            // Unknown until the next visibility sync classifies this role.
+            self.idle_inhibition.complex=true;
+            self.idle_inhibition.dirty=true;
+        }
     }
     fn uninhibit(&mut self, surface: WlSurface) {
-        adjust_count(&mut self.idle_inhibition.surfaces, surface, false);
-        self.idle_inhibition.dirty = true;
+        if adjust_count(&mut self.idle_inhibition.surfaces,surface,false){
+            self.idle_inhibition.dirty=true;
+        }
     }
 }
 smithay::delegate_idle_inhibit!(MyWm);
@@ -76,10 +116,22 @@ impl MyWm {
     pub(crate) fn idle_inhibited(&self) -> bool {
         !self.locked && self.visibility.is_output_active() && self.idle_inhibition.active
     }
-    pub(crate) fn idle_inhibition_changed(&mut self) {
-        if !self.idle_inhibition.surfaces.is_empty() {
-            self.idle_inhibition.dirty = true;
+    pub(crate) fn begin_idle_inhibition_commit(&mut self,surface:&WlSurface)->bool{
+        self.idle_inhibition.observe_commit(surface)
+    }
+    pub(crate) fn observe_idle_attachment(&mut self,surface:&WlSurface,attached:bool){
+        self.idle_inhibition.observe_attachment(surface,attached);
+    }
+    pub(crate) fn idle_inhibition_direct(&self,surface:&WlSurface)->bool{
+        self.idle_inhibition.surfaces.get(surface).is_some_and(|entry|entry.direct_attachment.is_some())
+    }
+    pub(crate) fn idle_inhibition_geometry(&mut self,root:&WlSurface,was_empty:bool,is_empty:bool){
+        if was_empty!=is_empty&&self.idle_inhibition.surfaces.contains_key(root){
+            self.idle_inhibition.dirty=true;
         }
+    }
+    pub(crate) fn idle_inhibition_hierarchy_changed(&mut self){
+        if self.idle_inhibition.complex{self.idle_inhibition.dirty=true;}
     }
     pub(crate) fn forget_protocol_surface(&mut self, surface: &WlSurface) {
         self.idle_inhibition.forget(surface);
@@ -95,30 +147,35 @@ impl MyWm {
         }
         self.idle_inhibition.dirty = false;
         self.idle_inhibition.surfaces.retain(|s, _| s.is_alive());
-        let active = self.idle_inhibition.surfaces.keys().any(|surface| {
-            let attached =
-                with_renderer_surface_state(surface, |s| s.buffer().is_some()).unwrap_or(false);
-            let mut root = surface.clone();
-            while let Some(parent) = get_parent(&root) {
-                root = parent;
-            }
-            let top = self
-                .popups
-                .find_popup(&root)
-                .and_then(|popup| smithay::desktop::find_popup_root_surface(&popup).ok())
-                .unwrap_or(root);
-            let mapped = self.space.elements().any(|w| {
-                w.toplevel().is_some_and(|t| t.wl_surface() == &top)
-                    && self.space.element_location(w).is_some()
-                    && !w.geometry().size.is_empty()
-            });
-            admitted_inhibitor(
-                self.visibility.is_output_active(),
-                self.locked,
-                mapped,
-                attached,
-            )
-        });
+        let mut active=false;
+        let mut complex=false;
+        let output_active=self.visibility.is_output_active();
+        let locked=self.locked;
+        for (surface,entry) in &mut self.idle_inhibition.surfaces{
+            let attached=with_renderer_surface_state(surface,|s|s.buffer().is_some()).unwrap_or(false);
+            // A real xdg-toplevel root has no mutable parent relation.
+            // Membership/geometry changes already invalidate visibility.
+            let direct=if get_parent(surface).is_none(){
+                self.window_order.iter().find(|w|w.toplevel().is_some_and(|t|t.alive()&&t.wl_surface()==surface))
+            }else{None};
+            let mapped=if let Some(window)=direct{
+                entry.direct_attachment=Some(attached);
+                self.space.element_location(window).is_some()&&!window.geometry().size.is_empty()
+            }else{
+                entry.direct_attachment=None;
+                complex=true;
+                // Preserve the old conservative ancestry logic for roles
+                // whose actual attachment can change in a parent commit.
+                let mut root=surface.clone();
+                while let Some(parent)=get_parent(&root){root=parent;}
+                let top=self.popups.find_popup(&root)
+                    .and_then(|popup|smithay::desktop::find_popup_root_surface(&popup).ok()).unwrap_or(root);
+                self.space.elements().any(|w|w.toplevel().is_some_and(|t|t.wl_surface()==&top)
+                    && self.space.element_location(w).is_some()&&!w.geometry().size.is_empty())
+            };
+            active|=admitted_inhibitor(output_active,locked,mapped,attached);
+        }
+        self.idle_inhibition.complex=complex;
         if restart_idle_after_inhibition(
             self.idle_inhibition.active,
             active,
@@ -298,7 +355,7 @@ mod tests {
         adjust_count(&mut counts, 7, true);
         adjust_count(&mut counts, 7, true);
         adjust_count(&mut counts, 7, false);
-        assert_eq!(counts.get(&7), Some(&1));
+        assert_eq!(counts.get(&7).map(|entry|entry.references),Some(1));
         adjust_count(&mut counts, 7, false);
         assert!(!counts.contains_key(&7));
         assert!(admitted_inhibitor(true, false, true, true));
@@ -310,6 +367,34 @@ mod tests {
         ] {
             assert!(!admitted_inhibitor(a, b, c, d));
         }
+    }
+    #[test]
+    fn direct_frame_attachment_cache_changes_only_on_real_transition(){
+        let mut direct=Inhibitor{references:1,direct_attachment:Some(true)};
+        for _ in 0..1000{assert!(!attachment_changed(&mut direct,true));}
+        assert!(attachment_changed(&mut direct,false));
+        assert!(!attachment_changed(&mut direct,false));
+        assert!(attachment_changed(&mut direct,true));
+        let mut unknown=Inhibitor{references:1,direct_attachment:None};
+        assert!(!attachment_changed(&mut unknown,true));
+        assert!(unknown.direct_attachment.is_none()); // conservative only
+        let mut counts=HashMap::new();
+        assert!(adjust_count(&mut counts,1,true));
+        counts.get_mut(&1).unwrap().direct_attachment=Some(true);
+        assert!(!adjust_count(&mut counts,1,true));
+        assert!(!adjust_count(&mut counts,1,false));
+        assert_eq!(counts.get(&1).unwrap().direct_attachment,Some(true));
+        let mut dirty=false;
+        for _ in 0..1000{
+            assert!(!observe_commit(&counts,false,&mut dirty,&99)); // unrelated frame
+            assert!(observe_commit(&counts,false,&mut dirty,&1)); // direct root
+            assert!(!dirty);
+        }
+        assert!(!observe_commit(&counts,true,&mut dirty,&99)); // complex fallback
+        assert!(dirty);
+        assert!(!observe_commit(&counts,false,&mut dirty,&1)); // already dirty, no extra check
+        assert!(adjust_count(&mut counts,1,false));
+        assert!(counts.is_empty());
     }
     #[test]
     fn losing_visible_inhibition_rearms_idle_but_lock_and_offscreen_do_not_wake() {

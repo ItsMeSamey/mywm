@@ -1,6 +1,6 @@
 use crate::{grabs::resize_grab, state::ClientState, MyWm};
 use smithay::{
-    backend::renderer::utils::on_commit_buffer_handler_with,
+    backend::renderer::utils::{on_commit_buffer_handler_with,with_renderer_surface_state},
     delegate_compositor, delegate_shm,
     reexports::wayland_server::{
         protocol::{wl_buffer, wl_surface::WlSurface},
@@ -48,19 +48,32 @@ impl CompositorHandler for MyWm {
         smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(surface, wait_for_buffer);
     }
 
+    fn new_subsurface(&mut self,_surface:&WlSurface,_parent:&WlSurface){
+        self.idle_inhibition_hierarchy_changed();
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         self.stats.commits += 1;
         self.presentation_feedback.committed(surface);
-        self.idle_inhibition_changed();
+        let observe_idle_attachment=self.begin_idle_inhibition_commit(surface);
         self.update_surface_scale(surface);
         // Smithay already traverses the committed subtree. Capture DMA
         // identities there; no extra tree walk for ordinary visible frames.
         let mut attached = smallvec::SmallVec::<[_; 4]>::new();
-        let texture_retired = on_commit_buffer_handler_with::<Self>(surface, |_, buffer| {
+        let mut direct_attachment_seen=false;
+        let texture_retired = on_commit_buffer_handler_with::<Self>(surface, |committed, buffer| {
+            if observe_idle_attachment&&committed==surface{direct_attachment_seen=true;}
             if let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(buffer) {
                 attached.push(dmabuf.weak());
             }
         });
+        if observe_idle_attachment{
+            // New valid video buffers are already observed inside Smithay's
+            // subtree walk. Only damage/null/invalid-buffer commits need a
+            // single post-commit state check, never another ancestry walk.
+            let attached=direct_attachment_seen||with_renderer_surface_state(surface,|s|s.buffer().is_some()).unwrap_or(false);
+            self.observe_idle_attachment(surface,attached);
+        }
         // Visible rendering already observes cache ownership during its
         // renderer cleanup. A sleeping output has no next frame: preserve
         // this exact release event until the safe off-screen GL drain.
@@ -139,6 +152,7 @@ impl CompositorHandler for MyWm {
                             return;
                         }
                         self.center_transient_commit(&owner);
+                        if self.idle_inhibition_direct(&root){self.idle_inhibition_geometry(&root,previous.size.is_empty(),owner.geometry().size.is_empty());}
                     }
                 }
                 // A successfully cleared output has no visible mapped
@@ -165,14 +179,16 @@ impl CompositorHandler for MyWm {
                 if surface == &root {
                     self.center_transient_commit(&window);
                 }
+                let committed_geometry=window.geometry();
+                self.idle_inhibition_geometry(&root,empty,committed_geometry.size.is_empty());
                 if empty
-                    && !window.geometry().size.is_empty()
+                    && !committed_geometry.size.is_empty()
                     && !self.locked
                     && self.drag.is_none()
                 {
                     self.focus_client(&window, smithay::utils::SERIAL_COUNTER.next_serial(), true);
                 }
-                if window.geometry() != previous_geometry && !(empty && self.is_transient(&window))
+                if committed_geometry != previous_geometry && !(empty && self.is_transient(&window))
                 {
                     self.refresh_hover_focus();
                 }
