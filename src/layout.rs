@@ -498,6 +498,38 @@ impl crate::MyWm {
         resizing: bool,
     ) {
         let members = self.group_members(w);
+        self.apply_float_members(members,size,resizing);
+    }
+
+    /// Only explicit resize requests consult committed min/max hints. A
+    /// valid group receives one common size; incompatible member limits
+    /// leave the group untouched rather than inventing mismatched sizes.
+    pub(crate) fn constrained_group_size(&self,members:&[Window],requested:smithay::utils::Size<i32,Logical>)->Option<smithay::utils::Size<i32,Logical>>{
+        use crate::resize_limits::SizeLimits;
+        use smithay::wayland::{compositor::with_states,shell::xdg::SurfaceCachedState};
+        let mut limits=SizeLimits::UNBOUNDED;
+        let mut live=false;
+        for member in members {
+            let Some(t)=member.toplevel().filter(|t|t.alive()) else {continue;};
+            let member_limits=with_states(t.wl_surface(),|states|{
+                let mut guard=states.cached_state.get::<SurfaceCachedState>();
+                let state=guard.current();
+                SizeLimits::from_client([state.min_size.w,state.min_size.h],[state.max_size.w,state.max_size.h])
+            })?;
+            limits=limits.intersect(member_limits)?;
+            live=true;
+        }
+        if !live{return None;}
+        let [w,h]=limits.clamp([requested.w,requested.h]);
+        Some((w,h).into())
+    }
+    pub(crate) fn resize_floating_group(&mut self,w:&Window,requested:smithay::utils::Size<i32,Logical>,resizing:bool)->Option<smithay::utils::Size<i32,Logical>>{
+        let members=self.group_members(w);
+        let size=self.constrained_group_size(&members,requested)?;
+        self.apply_float_members(members,Some(size),resizing);
+        Some(size)
+    }
+    fn apply_float_members(&mut self,members:Vec<Window>,size:Option<smithay::utils::Size<i32,Logical>>,resizing:bool){
         self.floating.retain(|v| !members.contains(v));
         for member in members {
             if let Some(t) = member.toplevel().filter(|t| t.alive()) {
@@ -780,9 +812,8 @@ impl crate::MyWm {
                     }
                 }
             }
-            let size = ((size.w + delta.x).max(96), (size.h + delta.y).max(64)).into();
-            self.float_group(&w, Some(size), true);
-            if first {
+            let size = (size.w.saturating_add(delta.x).max(96), size.h.saturating_add(delta.y).max(64)).into();
+            if self.resize_floating_group(&w,size,true).is_some() && first {
                 self.retile();
             }
         } else {
@@ -798,10 +829,24 @@ impl crate::MyWm {
     pub fn finish_drag(&mut self, pos: Point<f64, Logical>) {
         let Some(d) = self.drag.take() else { return };
         if d.resize && d.moved {
-            for member in self.group_members(&d.window) {
+            let members=self.group_members(&d.window);
+            // A rejected (incompatible) group resize never set Resizing.
+            // Do not fabricate a final geometry hint for that gesture.
+            if !members.iter().filter_map(Window::toplevel).any(|t|t.alive()&&t.with_pending_state(|s|s.states.contains(State::Resizing))){
+                return;
+            }
+            // The client's committed hints may have changed while an
+            // explicit floating resize was in flight. Ordinary tiled split
+            // drags still finish without applying floating constraints.
+            let final_size=self.floating.contains(&d.window).then(||{
+                let requested=d.window.toplevel().and_then(|t|t.with_pending_state(|s|s.size)).unwrap_or(d.window.geometry().size);
+                self.constrained_group_size(&members,requested)
+            });
+            for member in members {
                 if let Some(t) = member.toplevel().filter(|t| t.alive()) {
                     t.with_pending_state(|s| {
                         s.states.unset(State::Resizing);
+                        if let Some(size)=final_size {s.size=size;}
                     });
                     t.send_pending_configure();
                 }

@@ -392,8 +392,7 @@ impl XdgShellHandler for MyWm {
                 return;
             }
             let initial_window_size = window.geometry().size;
-
-            self.float_group(&window, None, true);
+            if self.resize_floating_group(&window,initial_window_size,true).is_none(){return;}
 
             let grab = ResizeSurfaceGrab::start(
                 start_data,

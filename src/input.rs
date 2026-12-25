@@ -2063,8 +2063,8 @@ impl MyWm {
             return;
         };
         if self.floating.contains(&w) {
-            let height = (rect.size.h + dy).clamp(64, area.size.h.max(64));
-            self.float_group(&w, Some((rect.size.w, height).into()), false);
+            let height = rect.size.h.saturating_add(dy).clamp(64, area.size.h.max(64));
+            let _=self.resize_floating_group(&w,(rect.size.w,height).into(),false);
         } else if rect.size.w < area.size.w {
             let start = self.seat.get_pointer().unwrap().current_location();
             let delta = if rect.size.h < area.size.h {

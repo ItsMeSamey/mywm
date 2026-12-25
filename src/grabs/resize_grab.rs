@@ -12,7 +12,7 @@ use smithay::{
         wayland_server::protocol::wl_surface::WlSurface,
     },
     utils::{Logical, Point, Rectangle, Size},
-    wayland::{compositor, shell::xdg::SurfaceCachedState},
+    wayland::compositor,
 };
 use std::cell::RefCell;
 
@@ -113,33 +113,9 @@ impl PointerGrab<MyWm> for ResizeSurfaceGrab {
             new_window_height = (self.initial_rect.size.h as f64 + delta.y) as i32;
         }
 
-        let (min_size, max_size) =
-            compositor::with_states(self.window.toplevel().unwrap().wl_surface(), |states| {
-                let mut guard = states.cached_state.get::<SurfaceCachedState>();
-                let data = guard.current();
-                (data.min_size, data.max_size)
-            });
-
-        let min_width = min_size.w.max(1);
-        let min_height = min_size.h.max(1);
-
-        let max_width = if max_size.w == 0 {
-            i32::MAX
-        } else {
-            max_size.w
-        };
-        let max_height = if max_size.h == 0 {
-            i32::MAX
-        } else {
-            max_size.h
-        };
-
-        self.last_window_size = Size::from((
-            new_window_width.max(min_width).min(max_width),
-            new_window_height.max(min_height).min(max_height),
-        ));
-
-        data.float_group(&self.window, Some(self.last_window_size), true);
+        if let Some(size)=data.resize_floating_group(&self.window,(new_window_width,new_window_height).into(),true){
+            self.last_window_size=size;
+        }
     }
 
     fn relative_motion(
@@ -274,11 +250,16 @@ impl PointerGrab<MyWm> for ResizeSurfaceGrab {
                 };
             }
         });
-        for member in data.group_members(&self.window) {
+        let members=data.group_members(&self.window);
+        // Hints can be committed during the grab. Revalidate before the
+        // final configure; if they conflict, release resizing with no
+        // forced size rather than send contradictory member hints.
+        let size=data.constrained_group_size(&members,self.last_window_size);
+        for member in members {
             if let Some(t) = member.toplevel().filter(|t| t.alive()) {
                 t.with_pending_state(|s| {
                     s.states.unset(xdg_toplevel::State::Resizing);
-                    s.size = Some(self.last_window_size);
+                    s.size = size;
                 });
                 t.send_pending_configure();
             }

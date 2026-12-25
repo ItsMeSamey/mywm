@@ -26,6 +26,7 @@ mod ime_connection;
 mod ipc;
 mod ipc_input;
 mod layout;
+mod resize_limits;
 mod logind;
 mod native;
 mod render;
