@@ -1889,6 +1889,7 @@ impl WakePlan{
     fn new(now:std::time::Instant)->Self{Self{now,next:now+Duration::from_secs(30)}}
     fn after(&mut self,delay:Duration){self.next=self.next.min(self.now+delay.max(Duration::from_millis(1)));}
     fn required(&mut self,at:std::time::Instant){self.after(at.checked_duration_since(self.now).filter(|d|!d.is_zero()).unwrap_or(Duration::from_millis(100)));}
+    fn drawer(&mut self,visible:bool){if visible{self.after(Duration::from_millis(100));}}
     fn import_deadline(&mut self,at:Option<std::time::Instant>){if let Some(at)=at{self.required(at);}}
     fn boundary(&mut self,at:std::time::Instant){if at>self.now{self.next=self.next.min(at);}}
 }
@@ -1901,7 +1902,7 @@ impl Native{
         if let Some((_,_,_,at))=state.held_control{
             plan.after(at.saturating_duration_since(now).clamp(Duration::from_millis(1),Duration::from_millis(25)));
         }
-        if crate::render::drawer_open(state){plan.after(Duration::from_millis(100));}
+        plan.drawer(visible_drawer(state));
         if !self.active{return plan.next;}
         if let Some(at)=state.share.parked_deadline(){plan.required(at);}
         if self.frames.pending(){
@@ -1992,13 +1993,45 @@ fn offscreen_validation_deadline_is_one_shot() {
     assert_eq!(cleanup.deadline(), None);
 }
 
+// Drawer state survives VT pause and DPMS. It is not visible just because
+// its menu model is still open. The output-active receipt is set only on
+// actual native pause/clear/resume transitions; never infer it from focus.
+fn drawer_visible(open:bool,output_active:bool,locked:bool,frozen:bool)->bool{
+    open&&output_active&&!locked&&!frozen
+}
+fn visible_drawer(state:&MyWm)->bool{
+    drawer_visible(crate::render::drawer_open(state),state.visibility.is_output_active(),state.locked,state.frozen.is_some())
+}
+
+#[test]
+fn hidden_drawer_has_no_drawer_wake_deadline_until_visible_again(){
+    let now=std::time::Instant::now();
+    // Open drawer retained across VT/DPMS, lock, frozen overlay and resume.
+    for (open,active,locked,frozen,expected) in [
+        (true,true,false,false,true),
+        (true,false,false,false,false),
+        (true,true,true,false,false),
+        (true,true,false,true,false),
+        (false,true,false,false,false),
+        (true,true,false,false,true),
+    ]{
+        let visible=drawer_visible(open,active,locked,frozen);
+        assert_eq!(visible,expected);
+        let mut plan=WakePlan::new(now);
+        // Independent future maintenance must remain armed.
+        plan.required(now+Duration::from_secs(2));
+        plan.drawer(visible);
+        assert_eq!(plan.next,now+if expected{Duration::from_millis(100)}else{Duration::from_secs(2)});
+    }
+}
+
 fn maintain_native(data:&mut CalloopData,housekeeping:&mut std::time::Instant){
     if housekeeping.elapsed()>=Duration::from_millis(500){
         data.state.reap();*housekeeping=std::time::Instant::now();
     }
     crate::diagnostics::tick(&mut data.state);
     data.state.repeat_control();
-    if crate::render::drawer_open(&data.state)&&data.state.radio_checked.elapsed()>=Duration::from_secs(4){
+    if visible_drawer(&data.state)&&data.state.radio_checked.elapsed()>=Duration::from_secs(4){
         data.state.radio_checked=std::time::Instant::now();let _=data.state.radio_refresh.try_send(());
     }
 }
@@ -2007,7 +2040,7 @@ fn legacy_native_delay(state:&MyWm)->Duration{
         deadline.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_millis(1),Duration::from_millis(25))
     }else if state.share.live_active()||state.capture_flash.is_some(){Duration::from_millis(16)}
     else if state.share.has_parked(){Duration::from_secs(1)}
-    else if crate::render::drawer_open(state)||state.osd.is_some()||state.notices.as_ref().is_some_and(|n|n.active_count()>0){Duration::from_millis(100)}
+    else if visible_drawer(state)||state.osd.is_some()||state.notices.as_ref().is_some_and(|n|n.active_count()>0){Duration::from_millis(100)}
     else {Duration::from_millis(500)}
 }
 
