@@ -89,7 +89,10 @@ try:
         "--bind",str(doc),str(doc),"--dev","/dev","--tmpfs","/dev/shm","--tmpfs","/tmp",
         "--tmpfs","/run/user","--proc","/proc","--unshare-pid","--unshare-ipc","--unshare-net","--die-with-parent",
         "/bin/sh","-c",'[ ! -e /dev/dri ] && [ ! -e /dev/nvidiactl ] && [ ! -e /dev/snd ] && [ ! -e /dev/fuse ] && exec python3 tests/dnd-qt-smoke.py "$1" "$2"',"sh",str(binary),str(root)]
-    child=subprocess.Popen(command,env=env);processes.append(child)
+    # Forward only the explicit synthetic test mode, never ambient host env.
+    childenv=dict(env,MYWM_DND_TEST_MINIMIZE_TARGET_ONLY=
+        "1" if os.environ.get("MYWM_DND_TEST_MINIMIZE_TARGET_ONLY")=="1" else "0")
+    child=subprocess.Popen(command,env=childenv);processes.append(child)
     result=child.wait(timeout=90)
     if result: raise SystemExit(result)
 finally:
