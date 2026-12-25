@@ -95,10 +95,10 @@ try:
     payload=root/"payload.txt";payload.write_text("private dnd fixture\n")
     qt_env=dict(clientenv,QT_QPA_PLATFORM="wayland",QT_QPA_PLATFORMTHEME="",QT_STYLE_OVERRIDE="",WAYLAND_DEBUG="client")
     qt_env.pop("MYWM_QT_THEME_DEFAULT",None)
-    def client(kind,action):
+    def client(kind,action,label=None):
         old=set(windows())
         p=launch([root/"client",kind,payload,action],qt_env,stdout=subprocess.PIPE,
-                 stderr=open(root/f"{kind}-{action}.err","w"),text=True,bufsize=1)
+                 stderr=open(root/f"{label or kind+'-'+action}.err","w"),text=True,bufsize=1)
         q=lines(p);get(q,"READY")
         diff=wait(lambda: set(windows())-old);assert len(diff)==1,diff
         wid=diff.pop()
@@ -117,6 +117,43 @@ try:
         if value is not None: assert int(line[1])==value,line
     def stop_client(p):
         p.terminate();p.wait(timeout=5)
+    if os.environ.get("MYWM_DND_TEST_MINIMIZE_TARGET_ONLY")=="1":
+        source=client("source","copy","minimize-source")
+        target=client("target","copy","minimize-target")
+        peer=client("target","copy","minimize-peer")
+        sid,tid,pid=source[2],target[2],peer[2]
+        sx,sy=center(sid);tx,ty=center(tid)
+        assert len({center(w) for w in (sid,tid,pid)})==3,windows()
+        before=stats()["drags"]
+        move(sx,sy);button(True);expect(source[1],"PRESS")
+        move(sx+18,sy);expect(source[1],"START");wait_drag(before)
+        move(tx,ty);expect(target[1],"ENTER",1)
+        trace=root/"minimize-target.err"
+        def events(name):
+            return len(re.findall(r"wl_data_device#\d+\."+name+r"\(",trace.read_text(errors="replace")))
+        wait(lambda:events("enter")>0)
+        # Give the real client's accept/set_actions a dispatch opportunity,
+        # then require an actual wire leave before another input event.
+        time.sleep(.15)
+        left=events("leave")
+        ipc("minimize",id=tid)
+        wait(lambda:events("leave")>left)
+        assert windows()[tid]["rect"] is None and stats()["drag_active"]
+        print("MINIMIZE_DND_TARGET_LEAVES_WITHOUT_INPUT",flush=True)
+        # The original source stays active and can deliver the exact same
+        # offered URL/bytes to the newly retiled independent peer.
+        move(*center(pid));expect(peer[1],"ENTER",1);time.sleep(.15)
+        button(False);expect(peer[1],"DROP",1);expect(source[1],"RESULT",1)
+        assert not stats()["drag_active"]
+        try:
+            unexpected=target[1].get(timeout=.25)
+        except queue.Empty:
+            pass
+        else:
+            raise AssertionError(("unexpected hidden target event",unexpected))
+        print("MINIMIZE_DND_SOURCE_RETARGETS_VISIBLE_PEER",flush=True)
+        print("MINIMIZE_DND_TARGET_WAYLAND_PASS",flush=True)
+        sys.exit(0)
     # Test copy and explicit move negotiation. The target validates actual URL and bytes.
     for action,value in (("copy",1),("move",2)):
         source=client("source",action);target=client("target",action)

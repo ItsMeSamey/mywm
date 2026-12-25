@@ -240,9 +240,9 @@ impl XdgShellHandler for MyWm {
         }
         let keyboard = self.seat.get_keyboard().unwrap();
         let members = self.workspace_members(&w);
-        // Both grab origin and current focus matter: a DnD target can be
-        // departing while its originating client remains visible. A plain
-        // stationary pointer also needs a leave even without a grab.
+        // Both grab origin and ordinary current focus matter. A plain
+        // stationary pointer needs a leave even without a grab. Smithay
+        // keeps a DnD target separately from ordinary pointer focus.
         let pointer = self.seat.get_pointer();
         let owns_surface = |surface: &WlSurface| {
             members.iter().any(|member| {
@@ -319,7 +319,11 @@ impl XdgShellHandler for MyWm {
                 keyboard.set_focus(self, None, serial);
             }
         }
-        if refresh_pointer {
+        // A surviving DnD source can hold an accepted offer for a target
+        // that was just hidden, even though ordinary current_focus is None.
+        // Re-hit-test after unmapping/retiling; do not cancel the unrelated
+        // source. Smithay sends leave/enter only for changed DnD targets.
+        if refresh_pointer || pointer.as_ref().is_some_and(crate::drag::pointer_grab_active) {
             self.refresh_workspace_pointer();
         }
     }
