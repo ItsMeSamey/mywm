@@ -41,6 +41,7 @@ pub struct Stats {
     pub buffers_destroyed: u64,
     pub trims: u64,
     pub validation_import_evictions: u64,
+    pub dmabuf_import_rejected: u64,
     pub validation_pending_imports: usize,
     pub idle_import_pending: usize,
     pub idle_import_evictions: u64,
@@ -118,6 +119,9 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
     out["display_cleanup_failures"] = json!(a.display_cleanup_failures);
     out["presented"] = json!(a.presented);
     out["validation_import_evictions"] = json!(a.validation_import_evictions);
+    out["dmabuf_import_rejected"] = json!(a.dmabuf_import_rejected);
+    out["dmabuf_pending_requests"] = json!(s.dmabuf_imports.len());
+    out["dmabuf_pending_charged_bytes"] = json!(s.dmabuf_imports.bytes());
     out["validation_pending_imports"] = json!(a.validation_pending_imports);
     out["idle_import_pending"] = json!(a.idle_import_pending);
     out["idle_import_evictions"] = json!(a.idle_import_evictions);

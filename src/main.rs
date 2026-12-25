@@ -33,6 +33,7 @@ mod scheduler;
 mod foreground_qos;
 mod shm;
 mod hidden_imports;
+mod pending_imports;
 mod state;
 mod typing;
 mod transient;

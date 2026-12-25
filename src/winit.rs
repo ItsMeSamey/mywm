@@ -122,7 +122,7 @@ pub fn init_winit(
                     state.retile();
                     state.check_idle();
                     state.visibility.output_active(!state.screen_off_due());
-                    for (buffer, notifier) in state.dmabuf_imports.drain(..) {
+                    for (buffer, notifier) in state.dmabuf_imports.drain() {
                         if backend.renderer().validate_dmabuf(&buffer).is_ok() {
                             let _ = notifier.successful::<MyWm>();
                         } else {

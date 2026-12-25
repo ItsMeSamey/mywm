@@ -941,7 +941,7 @@ impl Native {
         // the output sleeps. Validate only after a successful KMS clear,
         // under the same guards as on-screen imports. Unused warm imports
         // get the renderer's existing one-shot validation expiry deadline.
-        for (buffer, notifier) in state.dmabuf_imports.drain(..) {
+        for (buffer, notifier) in state.dmabuf_imports.drain() {
             if self.renderer.validate_dmabuf(&buffer).is_ok() {
                 let _ = notifier.successful::<MyWm>();
             } else {

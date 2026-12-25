@@ -271,7 +271,9 @@ impl smithay::wayland::dmabuf::DmabufHandler for MyWm {
         buffer: smithay::backend::allocator::dmabuf::Dmabuf,
         notifier: smithay::wayland::dmabuf::ImportNotifier,
     ) {
-        self.dmabuf_imports.push((buffer, notifier));
+        if !self.dmabuf_imports.admit(buffer,notifier) {
+            self.stats.dmabuf_import_rejected=self.stats.dmabuf_import_rejected.saturating_add(1);
+        }
     }
 }
 smithay::delegate_dmabuf!(MyWm);
