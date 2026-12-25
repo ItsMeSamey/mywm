@@ -13,6 +13,7 @@ struct State {
     // observer read. Record that admission until the exact receipt retires.
     in_flight_audio_explicit:[bool;2],
     turn: usize,
+    passive_audio_turn: usize,
     revisions: [u64; 4],
     audio_epochs:[u64;2],
     audio_refresh:[Option<Instant>;2],
@@ -21,7 +22,7 @@ struct State {
 impl Default for State{
     fn default()->Self{
         Self{pending:Default::default(),audio:VecDeque::with_capacity(AUDIO_QUEUE_LIMIT),
-            audio_overflow_reported:false,in_flight:Default::default(),in_flight_audio_explicit:[false;2],turn:0,
+            audio_overflow_reported:false,in_flight:Default::default(),in_flight_audio_explicit:[false;2],turn:0,passive_audio_turn:0,
             revisions:Default::default(),audio_epochs:[0;2],audio_refresh:[None;2],audio_topology_notice:[false;2]}
     }
 }
@@ -181,10 +182,16 @@ impl Queue {
                 // per endpoint. Passive reads never obsolete prior writes.
                 let now=Instant::now();
                 let mut next=None;
-                for j in 0..2{
+                // A busy sink can re-arm while its slow default-node read
+                // runs. Alternate due passive endpoints so that repeated
+                // speaker events cannot starve the microphone (or vice
+                // versa). Explicit ordered requests still win above.
+                let first=state.passive_audio_turn;
+                for j in [first,1-first]{
                     if let Some(due)=state.audio_refresh[j]{
                         if due<=now{
                             state.audio_refresh[j]=None;
+                            state.passive_audio_turn=1-j;
                             let i=j+2;let revision=state.revisions[i];
                             state.in_flight[i]=Some(revision);
                             state.in_flight_audio_explicit[j]=false;
@@ -361,6 +368,43 @@ mod tests {
         q.complete(sink.kind,sink.revision);
         let mic=q.recv(true);assert_eq!((mic.kind,mic.audio_epoch),(Control::Microphone,mic_epoch));
         assert!(mic.read_only);q.complete(mic.kind,mic.revision);
+        assert!(q.0.0.lock().unwrap().audio_refresh.iter().all(Option::is_none));
+    }
+    #[test]
+    fn due_passive_audio_endpoints_cannot_starve_each_other(){
+        let q=Queue::new();
+        let due=|kind|{
+            q.external_audio_change(kind,true);
+            q.0.0.lock().unwrap().audio_refresh[index(kind)-2]=Some(Instant::now());
+        };
+        due(Control::Volume);due(Control::Microphone);
+        let sink=q.recv(true);
+        assert!(sink.read_only&&sink.kind==Control::Volume);
+        // A slow sink observation's next topology arrives while it is
+        // running; the original microphone refresh is still overdue.
+        due(Control::Volume);
+        assert!(!q.receipt_current(sink.kind,sink.revision,sink.audio_epoch));
+        assert!(!q.complete(sink.kind,sink.revision));
+        // Accepted explicit control requests remain ahead of observation.
+        assert!(q.submit(Control::Volume,0,String::new(),false));
+        let toggle=q.recv(true);
+        assert!(toggle.is_mute()&&toggle.kind==Control::Volume);
+        assert!(q.complete(toggle.kind,toggle.revision));
+        let mic=q.recv(true);
+        assert!(mic.read_only&&mic.kind==Control::Microphone);
+        assert!(q.receipt_current(mic.kind,mic.revision,mic.audio_epoch));
+        // The mirror case must service a due sink before repeated mic.
+        due(Control::Microphone);
+        assert!(!q.receipt_current(mic.kind,mic.revision,mic.audio_epoch));
+        assert!(!q.complete(mic.kind,mic.revision));
+        let sink=q.recv(true);
+        assert!(sink.read_only&&sink.kind==Control::Volume);
+        assert!(q.receipt_current(sink.kind,sink.revision,sink.audio_epoch));
+        assert!(!q.complete(sink.kind,sink.revision));
+        let mic=q.recv(true);
+        assert!(mic.read_only&&mic.kind==Control::Microphone);
+        assert!(q.receipt_current(mic.kind,mic.revision,mic.audio_epoch));
+        assert!(!q.complete(mic.kind,mic.revision));
         assert!(q.0.0.lock().unwrap().audio_refresh.iter().all(Option::is_none));
     }
     #[test]
