@@ -1235,8 +1235,12 @@ impl MyWm {
         // Retile can remap a window while updating its geometry, which may
         // change Space's stacking order. Read the remembered focus before
         // draining the saved order, not from the post-retile stack.
+        // An acknowledged initial configure can append an alive hidden
+        // toplevel before its first buffer is attached, especially when
+        // xdg_toplevel.suspended delays the client's first frame. It cannot
+        // receive keyboard focus yet and must not displace a buffered peer.
         let remembered_focus = incoming.iter().rev()
-            .find(|(w, _)| w.toplevel().is_some_and(|t| t.alive()))
+            .find(|(w, _)| crate::transient::client_mapped(w))
             .map(|(w, _)| w.clone());
         for (window, location) in incoming.drain(..) {
             if window.toplevel().is_some_and(|t| t.alive()) {
@@ -1246,8 +1250,8 @@ impl MyWm {
         self.workspaces[index] = incoming;
         self.refresh_capture_bank();
         self.retile_with_hover_focus(false);
-        let focus = remembered_focus.filter(|w| self.space.element_location(w).is_some())
-            .or_else(|| self.space.elements().last().cloned());
+        let focus = remembered_focus.filter(|w| self.space.element_location(w).is_some() && crate::transient::client_mapped(w))
+            .or_else(|| self.space.elements().rev().find(|w| crate::transient::client_mapped(w)).cloned());
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         if let Some(w)=focus { self.focus_client(&w,serial,true); }
         else { self.seat.get_keyboard().unwrap().set_focus(self,None,serial); }

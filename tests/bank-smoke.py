@@ -94,6 +94,23 @@ try:
         if not visible or focused:assert w['focused']==focused,w
     def key_focus(c,want):return wait(lambda:(v if bool((v:=cmd(c,'status'))['keyboard_focus'])==want else None))
     def press_a():key(30)
+    # Opt-in regression only; use the same real client, keyboard, IPC and
+    # native role path. A hidden existing client may create another xdg
+    # toplevel in its original bank before attaching its first buffer.
+    if os.environ.get('MYWM_TEST_BANK_PENDING_FOCUS')=='1':
+        status('normal',1); a,aid=make();key_focus(a,True)
+        bank();status('special',1);key_focus(a,False)
+        before=set(windows());pending=cmd(a,'make-deferred',1)
+        assert pending['configs']>0 and pending['attaches']==0 and not pending['keyboard_focus'],pending
+        new=wait(lambda:set(windows())-before);assert len(new)==1,new
+        pid=new.pop();metadata(pid,'normal',1,False)
+        bank();status('normal',1);key_focus(a,True)
+        assert cmd(a,'status',1)['attaches']==0 and not cmd(a,'status',1)['keyboard_focus']
+        before=cmd(a,'status')['test_keys'];press_a()
+        wait(lambda:cmd(a,'status')['test_keys']==before+1)
+        assert cmd(a,'status',1)['test_keys']==0
+        print('BANK_PENDING_BUFFER_FOCUS_PASS original buffered window receives keyboard after bank return; pending toplevel stays unfocused',flush=True)
+        sys.exit(0)
     status('normal',1); a,aid=make();key_focus(a,True)
     slot(3);status('normal',3);metadata(aid,'normal',1,False);key_focus(a,False)
     b,bid=make();key_focus(b,True)

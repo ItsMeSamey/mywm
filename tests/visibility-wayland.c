@@ -44,7 +44,7 @@ struct window {
     struct xdg_toplevel *top;
     struct wl_buffer *buffer;
     struct wl_callback *frame;
-    int suspended, activated, configs, changes, frames, releases, attaches, unmapping, w,h,cw,ch;
+    int suspended, activated, configs, changes, frames, releases, attaches, unmapping, defer_first_buffer, w,h,cw,ch;
     uint32_t color;
 #ifdef MYWM_TEST_PIXEL_METADATA
     struct wp_viewport *viewport;
@@ -211,6 +211,7 @@ static void replace_pixel_buffer(struct window*v,int pixel,uint32_t color){
 #endif
 static void configure(void*p,struct xdg_surface*s,uint32_t serial){
     struct window*v=p;if(v->unmapping){fprintf(stderr,"premature configure on null-unmap\n");exit(9);}v->configs++;xdg_surface_ack_configure(s,serial);
+    if(v->defer_first_buffer&&!v->buffer)return;
     int w=v->cw?v->cw:v->w,h=v->ch?v->ch:v->h;
     if(w<=0)w=320;if(h<=0)h=220;
     if(!v->buffer||w!=v->w||h!=v->h){
@@ -233,8 +234,8 @@ static const struct wl_callback_listener frame_l={.done=frame_done};
 static void sync_roundtrips(void){
     if(wl_display_roundtrip(display)<0||wl_display_roundtrip(display)<0)exit(4);
 }
-static void create(int i){
-    struct window*v=&windows[i];*v=(struct window){.color=i?0xff22dd22:0xffdd2222};
+static void create(int i,int defer){
+    struct window*v=&windows[i];*v=(struct window){.defer_first_buffer=defer,.color=i?0xff22dd22:0xffdd2222};
     v->surface=wl_compositor_create_surface(compositor);
 #ifdef MYWM_TEST_PIXEL_METADATA
     v->pixel=1;
@@ -247,7 +248,7 @@ static void create(int i){
     v->top=xdg_surface_get_toplevel(v->xdg);xdg_toplevel_add_listener(v->top,&top_l,v);
     xdg_toplevel_set_title(v->top,i?"visibility-green":"visibility-red");
     wl_surface_commit(v->surface);sync_roundtrips();
-    if(!v->configs||!v->buffer)abort();
+    if(!v->configs||(!defer&&!v->buffer)||(defer&&v->buffer))abort();
 }
 #ifdef MYWM_TEST_ACTIVATION
 static void request_tokens(struct window *v,unsigned count){
@@ -314,7 +315,10 @@ int main(int argc,char**argv){
             if(!strncmp(line,"quit",4))break;
             if(sscanf(line,"%39s %d",action,&i)!=2||i<0||i>1)return 5;
             struct window*v=&windows[i];
-            if(!strcmp(action,"make"))create(i);
+            if(!strcmp(action,"make"))create(i,0);
+#ifdef MYWM_TEST_BANK_KEYS
+            else if(!strcmp(action,"make-deferred"))create(i,1);
+#endif
             else if(!strcmp(action,"frame")){
                 if(!v->frame){v->frame=wl_surface_frame(v->surface);wl_callback_add_listener(v->frame,&frame_l,v);wl_surface_commit(v->surface);}
             }
