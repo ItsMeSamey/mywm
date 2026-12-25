@@ -369,15 +369,38 @@ fn settings_page_fits() {
         assert!(d.settings_x + 960. * d.settings_fit <= d.right);
     }
 }
+pub fn audio_mute_hit(x:f64,y:f64)->Option<mywm::ui::Control>{
+    use mywm::ui::{Control,SPEAKER_BUTTON_X,MIC_BUTTON_X,AUDIO_BUTTON_WIDTH};
+    let row=mywm::ui::control_row(2) as f64;
+    if !(row+4. ..row+34.).contains(&y){return None;}
+    [(SPEAKER_BUTTON_X,Control::Volume),(MIC_BUTTON_X,Control::Microphone)].into_iter()
+        .find_map(|(left,kind)|((left as f64..(left+AUDIO_BUTTON_WIDTH) as f64).contains(&x)).then_some(kind))
+}
+pub fn slider_hit(i:usize,x:f64)->bool{
+    if i==2{(mywm::ui::VOLUME_SLIDER_X as f64-4. ..=232.).contains(&x)}
+    else{(46. ..=232.).contains(&x)}
+}
 pub fn slider_target(i: usize, x: f64) -> u8 {
-    (((x - 52.) / 174.).clamp(0., 1.) * if i == 2 { 200. } else { 100. }).round() as u8
+    let (start,width)=if i==2{(mywm::ui::VOLUME_SLIDER_X as f64,mywm::ui::VOLUME_SLIDER_WIDTH as f64)}else{(52.,174.)};
+    (((x - start) / width).clamp(0., 1.) * if i == 2 { 200. } else { 100. }).round() as u8
+}
+#[test]
+fn independent_audio_mute_buttons_do_not_overlap_slider(){
+    use mywm::ui::Control;
+    let y=mywm::ui::control_row(2) as f64+19.;
+    assert_eq!(audio_mute_hit(29.,y),Some(Control::Volume));
+    assert_eq!(audio_mute_hit(65.,y),Some(Control::Microphone));
+    assert_eq!(audio_mute_hit(90.,y),None);
+    assert_eq!(audio_mute_hit(65.,y-40.),None);
+    assert!(!slider_hit(2,65.));assert!(slider_hit(2,90.));assert!(slider_hit(1,65.));
 }
 #[test]
 fn continuous_slider_range() {
     for i in 0..3 {
         let limit = if i == 2 { 200 } else { 100 };
         for n in 0..=limit {
-            assert_eq!(slider_target(i, 52. + 174. * n as f64 / limit as f64), n);
+            let (start,width)=if i==2{(mywm::ui::VOLUME_SLIDER_X as f64,mywm::ui::VOLUME_SLIDER_WIDTH as f64)}else{(52.,174.)};
+            assert_eq!(slider_target(i, start + width * n as f64 / limit as f64), n);
         }
         assert_eq!(slider_target(i, -100.), 0);
         assert_eq!(slider_target(i, 800.), limit);

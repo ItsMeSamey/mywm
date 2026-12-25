@@ -322,7 +322,9 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
                 return Err("invalid control value".into());
             }
             let output = s.space.outputs().next().ok_or("no output")?.name();
-            s.control_jobs.set(kind, output, value as u8);
+            if !s.control_jobs.set(kind, output, value as u8){
+                return Err("audio control queue full; retry".into());
+            }
         }
         "outputs" => {
             return Ok(json!(s.space.outputs().map(|o| {

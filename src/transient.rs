@@ -48,12 +48,26 @@ fn modal(t: &ToplevelSurface) -> bool {
             .is_some_and(|data| data.lock().unwrap().modal)
     })
 }
-fn client_mapped(w: &Window) -> bool {
+pub(crate) fn client_mapped(w: &Window) -> bool {
     w.toplevel().is_some_and(|t| {
         t.alive()
             && with_renderer_surface_state(t.wl_surface(), |s| s.buffer().is_some())
                 .unwrap_or(false)
     })
+}
+
+// Decide before changing either visual activation or physical keyboard
+// focus. A same-root popup is still the actual target; never replace its
+// focus with the parent merely to raise that parent.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum FocusAdmission { Ordinary, PreservePopup, RetirePopup, Refuse }
+fn focus_admission<T: PartialEq>(grabbed: bool, owned_popup_root: Option<&T>, target: &T) -> FocusAdmission {
+    if !grabbed { return FocusAdmission::Ordinary; }
+    match owned_popup_root {
+        Some(root) if root == target => FocusAdmission::PreservePopup,
+        Some(_) => FocusAdmission::RetirePopup,
+        None => FocusAdmission::Refuse,
+    }
 }
 fn preferred_geometry(
     output: Rectangle<i32, Logical>,
@@ -652,15 +666,41 @@ impl MyWm {
             }
         }
     }
-    pub(crate) fn focus_client(&mut self, w: &Window, serial: Serial, raise: bool) {
+    pub(crate) fn focus_client(&mut self, w: &Window, serial: Serial, raise: bool) -> bool {
         let w = self.modal_focus(w);
         if self.locked || self.space.element_location(&w).is_none() || !client_mapped(&w) {
-            return;
+            return false;
         }
         let Some(t) = w.toplevel().filter(|t| t.alive()) else {
-            return;
+            return false;
         };
         let focus = t.wl_surface().clone();
+        let Some(keyboard) = self.seat.get_keyboard() else { return false; };
+        let admission = focus_admission(keyboard.is_grabbed(),
+            self.current_popup_keyboard_root().as_ref(), &focus);
+        let mut serial = serial;
+        match admission {
+            FocusAdmission::Refuse => return false,
+            FocusAdmission::RetirePopup => {
+                // Only the exact, currently owned popup stack is eligible.
+                // Smithay otherwise ignores a new focus while the old
+                // grab is active, leaving visual activation and input split.
+                self.dismiss_tracked_popup_grab(None);
+                if keyboard.is_grabbed() { return false; }
+                // Popup teardown itself emits newer seat serials.
+                serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            }
+            FocusAdmission::PreservePopup | FocusAdmission::Ordinary => {}
+        }
+        if self.locked || self.space.element_location(&w).is_none() || !client_mapped(&w) {
+            return false;
+        }
+        if admission == FocusAdmission::PreservePopup {
+            if self.current_popup_keyboard_root().as_ref() != Some(&focus) { return false; }
+        } else {
+            keyboard.set_focus(self, Some(focus.clone()), serial);
+            if keyboard.current_focus().as_ref() != Some(&focus) { return false; }
+        }
         if raise {
             self.space.raise_element(&w, true);
         } else {
@@ -668,12 +708,18 @@ impl MyWm {
                 v.set_activated(v == &w);
             }
         }
-        let keyboard = self.seat.get_keyboard().unwrap();
-        if keyboard.current_focus().as_ref() == Some(&focus) {
+        if admission != FocusAdmission::PreservePopup {
             self.raise_transient_family(&w);
         }
-        keyboard.set_focus(self, Some(focus), serial);
-        self.refresh_pointer_protocol();
+        // Popup retirement explicitly cleared pointer focus. With no
+        // unrelated pointer grab, re-enter the real surface under the
+        // stationary pointer without changing remembered keyboard focus.
+        if admission == FocusAdmission::RetirePopup
+            && self.seat.get_pointer().is_some_and(|p| !p.is_grabbed()) {
+            self.refresh_workspace_pointer();
+        } else {
+            self.refresh_pointer_protocol();
+        }
         for v in self.space.elements() {
             if let Some(t) = v.toplevel() {
                 if t.is_initial_configure_sent() {
@@ -681,12 +727,28 @@ impl MyWm {
                 }
             }
         }
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_focus_keeps_same_popup_and_refuses_unowned_grabs() {
+        use FocusAdmission::*;
+        // Shared production decision after cycle/directional/IPC/
+        // activation has resolved the *final* modal root.
+        let old_root=1; let next_root=2; let modal_descendant=3;
+        assert_eq!(focus_admission(true, Some(&old_root), &old_root), PreservePopup);
+        assert_eq!(focus_admission(true, Some(&old_root), &next_root), RetirePopup);
+        assert_eq!(focus_admission(true, Some(&old_root), &modal_descendant), RetirePopup);
+        // Unknown, destroyed, replaced or stale tracking produces no
+        // verified root. No different visual active target is admitted.
+        assert_eq!(focus_admission(true, None, &next_root), Refuse);
+        assert_eq!(focus_admission(false, None, &next_root), Ordinary);
+        assert_eq!(focus_admission(false, Some(&old_root), &next_root), Ordinary);
+    }
     #[test]
     fn natural_dialog_center_is_parent_relative_and_output_safe() {
         let output = Rectangle::new((100, 200).into(), (800, 600).into());

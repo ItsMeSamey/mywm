@@ -16,6 +16,51 @@ use smithay::{
 use crate::state::MyWm;
 use crate::pointer_protocol::ClientGesture;
 
+// Bare F6 is the user's independent microphone shortcut; modified F6
+// remains available to clients. The physical mic media key has the same
+// semantic action. Never route either into media seek or speaker mute.
+fn mic_shortcut(sym:u32,modified:bool)->bool{sym==0x1008ffb2||(sym==0xffc3&&!modified)}
+fn media_seek_delta(sym:u32)->Option<i64>{(sym==0xffc4).then_some(10_000_000)}
+fn volume_boundary_target(previous:Option<u8>,delta:i32)->Option<u8>{
+    match previous{Some(0) if delta<0=>Some(0),Some(200) if delta>0=>Some(200),_=>None}
+}
+#[test]
+fn volume_boundary_reissues_exact_absolute_target_even_when_cached(){
+    assert_eq!(volume_boundary_target(Some(0),-5),Some(0));
+    assert_eq!(volume_boundary_target(Some(200),5),Some(200));
+    assert_eq!(volume_boundary_target(Some(198),5),None);
+    assert_eq!(volume_boundary_target(Some(50),5),None);
+    assert_eq!(volume_boundary_target(None,-5),None);
+}
+#[test]
+fn microphone_shortcut_has_priority_over_media_panel(){
+    assert!(mic_shortcut(0xffc3,false));assert!(!mic_shortcut(0xffc3,true));
+    assert!(mic_shortcut(0x1008ffb2,false));assert!(!mic_shortcut(0x1008ff12,false));
+    assert_eq!(media_seek_delta(0xffc3),None);
+    assert_eq!(media_seek_delta(0x1008ffb2),None);
+    assert_eq!(media_seek_delta(0xffc4),Some(10_000_000));
+}
+
+// A pointer click cannot bypass the shared focus/modal admission.
+fn click_drag_admitted(focus_accepted: bool, keyboard_grabbed: bool, exact_clicked_target: bool) -> bool {
+    focus_accepted && !keyboard_grabbed && exact_clicked_target
+}
+fn blank_deactivation_admitted(grabbed: bool, no_focus: bool) -> bool {
+    !grabbed && no_focus
+}
+#[test]
+fn click_activation_cannot_bypass_refused_keyboard_or_modal_focus() {
+    assert!(click_drag_admitted(true,false,true));
+    assert!(!click_drag_admitted(false,false,true));
+    assert!(!click_drag_admitted(true,false,false));
+    assert!(!click_drag_admitted(false,false,false));
+    assert!(!click_drag_admitted(true,true,true));
+    assert!(blank_deactivation_admitted(false,true));
+    assert!(!blank_deactivation_admitted(true,true));
+    assert!(!blank_deactivation_admitted(false,false));
+    assert!(!blank_deactivation_admitted(true,false));
+}
+
 impl MyWm {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         let ime_before=self.sync_ime_input_owner();
@@ -59,9 +104,10 @@ impl MyWm {
         // or new keyboard owner appears before its physical release.
         if let InputEvent::Keyboard { event, .. } = &event {
             let mapped = mywm::remap::keycode(event.device().usb_id(), event.key_code().raw());
-            if self.consumed_dnd_keys.contains(&mapped) {
+            if self.consumed_dnd_keys.contains(&mapped)||self.consumed_mic_keys.contains(&mapped) {
                 if event.state() == smithay::backend::input::KeyState::Released {
                     self.consumed_dnd_keys.remove(&mapped);
+                    self.consumed_mic_keys.remove(&mapped);
                 }
                 if let Some(keyboard) = self.seat.get_keyboard() {
                     keyboard.input::<(), _>(
@@ -210,6 +256,11 @@ impl MyWm {
                             } else {
                                 key.modified_sym().raw()
                             };
+                            if mic_shortcut(sym,modifiers.logo||modifiers.ctrl||modifiers.alt||modifiers.shift){
+                                // Exact press ownership is recorded below; repeated
+                                // presses and the matching release stay consumed.
+                                return FilterResult::Intercept(0x20000008);
+                            }
                             if sym == 0xff1b && state.seat.get_pointer().is_some_and(|pointer|
                                 crate::drag::pointer_grab_active(&pointer) || crate::drag::cancel_drain_active(&pointer)) {
                                 return FilterResult::Intercept(0x20000007);
@@ -330,6 +381,14 @@ impl MyWm {
                     return;
                 }
                 if event.state() == smithay::backend::input::KeyState::Pressed {
+                    if shortcut==Some(0x20000008){
+                        // A press already forwarded with modifiers cannot be
+                        // converted to a toggle by a subsequent held repeat.
+                        if !self.forwarded_keys.contains(&mapped)&&self.consumed_mic_keys.insert(mapped){
+                            self.adjust_control(mywm::ui::Control::Microphone,0,String::new());
+                        }
+                        return;
+                    }
                     if shortcut == Some(0x20000007) {
                         // Retain ownership across lock and modal transitions.
                         // An already-forwarded press must still get its release.
@@ -545,9 +604,8 @@ impl MyWm {
                                 })
                             }
                             Some(0xff51) => self.panel_action(i, -1),
-                            Some(0xffc3) | Some(0xffc4) if i == 11 => {
-                                if let Some(m) = &self.media {
-                                    let delta = if shortcut == Some(0xffc3) { -10_000_000 } else { 10_000_000 };
+                            Some(sym) if i==11&&media_seek_delta(sym).is_some() => {
+                                if let (Some(m),Some(delta))=(&self.media,media_seek_delta(sym)){
                                     let timeline = mywm::media_time::Timeline::new(m.position,m.duration);
                                     if let Some(delta) = timeline.seek_by(delta) {
                                         let _ = self.media_jobs.try_send((m.bus.clone(), format!("Seek:{delta}")));
@@ -877,7 +935,7 @@ impl MyWm {
                 let pointer = self.seat.get_pointer().unwrap();
                 let keyboard = self.seat.get_keyboard().unwrap();
 
-                let serial = SERIAL_COUNTER.next_serial();
+                let mut serial = SERIAL_COUNTER.next_serial();
 
                 let button = event.button_code();
 
@@ -1272,33 +1330,47 @@ impl MyWm {
                         .element_under(pointer.current_location())
                         .map(|(w, l)| (w.clone(), l))
                     {
-                        self.space.raise_element(&window, true);
-                        let mods = keyboard.modifier_state();
-                        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
-                        let fullscreen = window.toplevel().unwrap().with_pending_state(|s| {
-                            s.states.contains(State::Fullscreen)
-                                || s.states.contains(State::Maximized)
-                        });
-                        if mods.logo && matches!(button, 272 | 273) && !fullscreen {
-                            self.drag = Some(crate::layout::Drag {
-                                client_drag: false,
-                                members: self.drag_members(&window),
-                                window: window.clone(),
-                                rect: self.space.element_geometry(&window).unwrap(),
-                                button,
-                                resize: button == 273 || mods.shift,
-                                initial_splits: self.splits[self.active_workspace].clone(),
-                                start: pointer.current_location(),
-                                moved: false,
+                        // Resolve modal policy and admit the *actual*
+                        // keyboard transfer before activating or beginning
+                        // a compositor drag. A refused keyboard-only grab
+                        // still receives ordinary pointer button routing.
+                        let had_grab = keyboard.is_grabbed();
+                        let accepted = self.focus_client(&window,serial,true);
+                        if had_grab {
+                            // Transfer may emit a newer focus/enter serial.
+                            serial = SERIAL_COUNTER.next_serial();
+                        }
+                        if click_drag_admitted(accepted, keyboard.is_grabbed(), self.modal_focus(&window) == window) {
+                            let mods = keyboard.modifier_state();
+                            use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+                            let fullscreen = window.toplevel().is_none_or(|t| t.with_pending_state(|s| {
+                                s.states.contains(State::Fullscreen)
+                                    || s.states.contains(State::Maximized)
+                            }));
+                            if mods.logo && matches!(button, 272 | 273) && !fullscreen {
+                                if let Some(rect) = self.space.element_geometry(&window) {
+                                    self.drag = Some(crate::layout::Drag {
+                                        client_drag: false,
+                                        members: self.drag_members(&window),
+                                        window: window.clone(),
+                                        rect,
+                                        button,
+                                        resize: button == 273 || mods.shift,
+                                        initial_splits: self.splits[self.active_workspace].clone(),
+                                        start: pointer.current_location(),
+                                        moved: false,
+                                    });
+                                }
+                            }
+                        }
+                    } else if !keyboard.is_grabbed() {
+                        keyboard.set_focus(self, Option::<WlSurface>::None, serial);
+                        if blank_deactivation_admitted(keyboard.is_grabbed(), keyboard.current_focus().is_none()) {
+                            self.space.elements().for_each(|window| {
+                                window.set_activated(false);
+                                window.toplevel().unwrap().send_pending_configure();
                             });
                         }
-                        self.focus_client(&window,serial,true);
-                    } else {
-                        self.space.elements().for_each(|window| {
-                            window.set_activated(false);
-                            window.toplevel().unwrap().send_pending_configure();
-                        });
-                        keyboard.set_focus(self, Option::<WlSurface>::None, serial);
                     }
                 };
 
@@ -2194,13 +2266,24 @@ impl MyWm {
     }
     fn adjust_control(&mut self, kind: mywm::ui::Control, delta: i32, output: String) {
         use mywm::ui::Control;
+        if kind==Control::Microphone{
+            if delta==0{self.control_jobs.submit(kind,0,output,false);}
+            return; // only confirmed microphone receipt updates its OSD
+        }
         let i = match kind {
             Control::Brightness => 0,
             Control::Contrast => 1,
             Control::Volume => 2,
+            Control::Microphone=>unreachable!(),
         };
         {
-            let previous = self.panel_values[i];
+            let cached=self.panel_values[i];
+            let previous=if kind==Control::Volume&&self.audio_receipt_epochs[0]!=self.control_jobs.audio_epoch(kind){
+                // Never derive an ordinary absolute target from an old
+                // default device. Explicit cached boundary commands remain
+                // exact (the user asked to reassert 0/200 even on desync).
+                if (cached==Some(0)&&delta<0)||(cached==Some(200)&&delta>0){cached}else{None}
+            }else{cached};
             let value = previous
                 .filter(|v| *v != 255)
                 .map(|v| {
@@ -2208,13 +2291,16 @@ impl MyWm {
                         .clamp(0, if i == 2 { 200 } else { 100 }) as u8
                 })
                 .unwrap_or(255);
-            if value != 255 && delta != 0 {
-                if previous != Some(value) {
-                    self.control_jobs.set(kind, output, value);
-                }
-            } else {
-                self.control_jobs.submit(kind, delta, output, false);
-            }
+            if kind==Control::Volume{
+                // Ordinary steps are relative to the actual default sink,
+                // never a stale externally changed cached percentage.
+                // At an already-cached boundary explicitly reassert it.
+                let accepted=if let Some(target)=volume_boundary_target(previous,delta){self.control_jobs.set(kind,output,target)}
+                    else{self.control_jobs.submit(kind,delta,output,false)};
+                if !accepted{return;}
+            }else if value != 255 && delta != 0 {
+                if previous!=Some(value)&&!self.control_jobs.set(kind,output,value){return;}
+            }else if !self.control_jobs.submit(kind,delta,output,false){return;}
             if value != 255 {
                 self.panel_values[i] = Some(value);
             }
@@ -2242,8 +2328,9 @@ impl MyWm {
             mywm::ui::Control::Brightness,
             mywm::ui::Control::Contrast,
             mywm::ui::Control::Volume,
+            mywm::ui::Control::Microphone,
         ] {
-            if output == "winit" && !matches!(kind, mywm::ui::Control::Volume) {
+            if output == "winit" && !matches!(kind, mywm::ui::Control::Volume|mywm::ui::Control::Microphone) {
                 continue;
             }
             self.control_jobs.submit(kind, 0, output.clone(), true);
@@ -2286,8 +2373,6 @@ impl MyWm {
         if self.panel_values[i] == Some(target) {
             return;
         }
-        self.panel_values[i] = Some(target);
-        self.osd = None;
         let kind = [
             mywm::ui::Control::Brightness,
             mywm::ui::Control::Contrast,
@@ -2299,7 +2384,9 @@ impl MyWm {
             .next()
             .map(|o| o.name())
             .unwrap_or_default();
-        self.control_jobs.set(kind, output, target);
+        if !self.control_jobs.set(kind, output, target){return;}
+        self.panel_values[i] = Some(target);
+        crate::render::cancel_osd(self);
         if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
             eprintln!("slider {kind:?} {target}");
         }
@@ -2325,6 +2412,10 @@ impl MyWm {
             .unwrap_or(0)
     }
     fn panel_click(&mut self, x: f64, y: f64) {
+        if let Some(kind)=crate::panel::audio_mute_hit(x,y){
+            self.adjust_control(kind,0,String::new());
+            return;
+        }
         if (272.0..304.).contains(&y) && x >= 263. && self.media_players.len() > 1 {
             if x < 300. {
                 self.select_player(-1);
@@ -2361,7 +2452,7 @@ impl MyWm {
                 return;
             }
             self.quick_panel = Some(i);
-            if i < 3 && (46. ..=232.).contains(&x) {
+            if i < 3 && crate::panel::slider_hit(i,x) {
                 self.panel_drag = Some(PanelDrag::Control(i));
                 self.slider_at(i, x);
             } else if i >= 3 || d != 0 {

@@ -19,6 +19,7 @@ mod protocol_feedback;
 mod wireless;
 
 mod control_queue;
+mod audio_watch;
 mod grabs;
 mod input;
 mod pointer_protocol;

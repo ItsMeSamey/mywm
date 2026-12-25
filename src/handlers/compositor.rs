@@ -18,6 +18,29 @@ use smithay::{
 
 use super::xdg_shell;
 
+// Suppress only confirmed hidden toplevel roots. Unknown roots, popup
+// owners, visible roots and capture/special scenes keep conservative admission.
+// A genuine remap/retile or display resume independently sets shm_dirty.
+fn root_shm_preparation_needed(
+    direct_owner: bool, mapped: bool, known_placement: bool, special_scene: bool,
+) -> bool {
+    !direct_owner || mapped || !known_placement || special_scene
+}
+
+#[test]
+fn hidden_root_shm_preparation_preserves_ambiguous_and_capture_routes() {
+    assert!(!root_shm_preparation_needed(true, false, true, false));
+    for (direct, mapped, placed, special) in [
+        (false, false, true, false), // popup, unknown/non-toplevel root
+        (true, true, true, false),   // visible
+        (true, false, false, false), // placement not proven
+        (true, false, true, true),   // live/parked share or special scene
+        (false, false, false, false),
+    ] {
+        assert!(root_shm_preparation_needed(direct, mapped, placed, special));
+    }
+}
+
 impl CompositorHandler for MyWm {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor_state
@@ -100,23 +123,20 @@ impl CompositorHandler for MyWm {
             while let Some(parent) = get_parent(&root) {
                 root = parent;
             }
+            let mut root_shm = false;
             if surface == &root {
                 use smithay::{
                     backend::renderer::utils::with_renderer_surface_state,
                     reexports::wayland_server::Resource, wayland::shm::ShmBufferUserData,
                 };
-                if with_renderer_surface_state(surface, |state| {
+                root_shm = with_renderer_surface_state(surface, |state| {
                     state
                         .buffer()
                         .is_some_and(|b| b.data::<ShmBufferUserData>().is_some())
                 })
-                .unwrap_or(false)
-                {
-                    self.shm_dirty = true;
-                } else {
-                    if crate::shm::release(surface) && self.screen_off_due() {
-                        self.retired_buffers = true;
-                    }
+                .unwrap_or(false);
+                if !root_shm && crate::shm::release(surface) && self.screen_off_due() {
+                    self.retired_buffers = true;
                 }
             }
             if surface == &root {
@@ -147,6 +167,28 @@ impl CompositorHandler for MyWm {
                         .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &top))
                         .cloned()
                 });
+            if root_shm {
+                // Ownership is resolved after initial toplevel placement.
+                // A hidden client's root commit does not require preparing
+                // unrelated visible windows. Retile marks the next reveal.
+                // Keep the old flag for ambiguous placement and all capture
+                // or special scene demand, including a parked stream.
+                let direct_owner = owner.as_ref().filter(|w| {
+                    w.toplevel().is_some_and(|t| t.wl_surface() == &root)
+                });
+                let known_placement = mapped.is_some() || direct_owner
+                    .is_some_and(|w| self.window_workspace(w).is_some());
+                let special_scene = self.share.any_active() || self.locked
+                    || self.selecting || self.screenshot || self.frozen.is_some()
+                    || self.full_shots != 0 || self.ipc_capture.is_some()
+                    || self.ipc_capture_inflight || self.pending_frame.is_some()
+                    || self.drag.is_some() || self.dnd.is_some();
+                if root_shm_preparation_needed(
+                    direct_owner.is_some(), mapped.is_some(), known_placement, special_scene,
+                ) {
+                    self.shm_dirty = true;
+                }
+            }
             if let Some(owner) = owner {
                 let hidden = self.space.element_location(&owner).is_none();
                 if hidden {
@@ -193,6 +235,9 @@ impl CompositorHandler for MyWm {
                     && !committed_geometry.size.is_empty()
                     && !self.locked
                     && self.drag.is_none()
+                    // A background first-map is not an explicit request to
+                    // dismiss the user's current menu or another grab.
+                    && !self.seat.get_keyboard().is_some_and(|k| k.is_grabbed())
                 {
                     self.focus_client(&window, smithay::utils::SERIAL_COUNTER.next_serial(), true);
                 }

@@ -14,7 +14,9 @@ use smithay::{
 #[derive(PartialEq)]
 struct PanelKey {
     sharing: bool,
-    muted: bool,
+    muted: Option<bool>,
+    mic_muted:Option<bool>,
+    audio_hover:Option<mywm::ui::Control>,
     radios: [(bool, String); 2],
     raster: u32,
     selected: usize,
@@ -27,7 +29,9 @@ struct PanelKey {
 #[derive(Clone, Copy, PartialEq)]
 struct PanelKeyRef<'a> {
     sharing: bool,
-    muted: bool,
+    muted: Option<bool>,
+    mic_muted:Option<bool>,
+    audio_hover:Option<mywm::ui::Control>,
     radios: [(bool, &'a str); 2],
     raster: u32,
     selected: usize,
@@ -41,6 +45,8 @@ impl PanelKey {
         PanelKeyRef {
             sharing: self.sharing,
             muted: self.muted,
+            mic_muted:self.mic_muted,
+            audio_hover:self.audio_hover,
             radios: self.radios.each_ref().map(|(on, label)| (*on, label.as_str())),
             raster: self.raster,
             selected: self.selected,
@@ -58,6 +64,8 @@ impl PanelKeyRef<'_> {
         PanelKey {
             sharing: self.sharing,
             muted: self.muted,
+            mic_muted:self.mic_muted,
+            audio_hover:self.audio_hover,
             radios: self.radios.map(|(on, label)| (on, label.to_owned())),
             raster: self.raster,
             selected: self.selected,
@@ -171,7 +179,8 @@ pub(crate) mod cache_tests {
     fn panel_cache_hit_never_allocates_and_preserves_equality() {
         let incoming = PanelKeyRef {
             sharing: true,
-            muted: false,
+            muted: Some(false),
+            mic_muted:Some(false),audio_hover:None,
             radios: [(true, "Network"), (false, "Updating…")],
             raster: 2,
             selected: 3,
@@ -183,7 +192,11 @@ pub(crate) mod cache_tests {
         let key = incoming.owned();
         let misses = [
             PanelKeyRef { sharing: false, ..incoming },
-            PanelKeyRef { muted: true, ..incoming },
+            PanelKeyRef { muted: Some(true), ..incoming },
+            PanelKeyRef { muted:None, ..incoming },
+            PanelKeyRef { mic_muted:Some(true), ..incoming },
+            PanelKeyRef { mic_muted:None, ..incoming },
+            PanelKeyRef { audio_hover:Some(mywm::ui::Control::Microphone), ..incoming },
             PanelKeyRef { radios: [(false, "Network"), (false, "Updating…")], ..incoming },
             PanelKeyRef { radios: [(true, "Other"), (false, "Updating…")], ..incoming },
             PanelKeyRef { radios: [(true, "Network"), (true, "Updating…")], ..incoming },
@@ -322,16 +335,29 @@ thread_local! {
 /// Palette-dependent raster textures are invalidated once per actual
 /// appearance change; decoded client thumbnails/cursors remain intact.
 pub(crate) fn invalidate_theme(){
-    OSD_CACHE.with(|c|c.borrow_mut().take());
-    LAUNCHER_CACHE.with(|c|c.borrow_mut().take());
-    LOCK_CACHE.with(|c|c.borrow_mut().take());
-    SETTINGS_CACHE.with(|c|c.borrow_mut().take());
-    PANEL_CACHE.with(|c|c.borrow_mut().take());
-    SUBMENU.with(|c|c.borrow_mut().take());
-    ACTIVE_NOTICES.with(|c|c.borrow_mut().take());
-    NOTICE.with(|c|c.borrow_mut().take());
-    REGIONS.with(|c|*c.borrow_mut()=Default::default());
-    THEME_SOLIDS.with(|c|*c.borrow_mut()=Default::default());
+    retire_ui_rasters();
+}
+
+// These are exclusively compositor-owned raster buffers. Keep cursor and
+// decoded/client caches outside this boundary. A hidden UI is rebuilt on
+// demand; report ownership retirement so the existing GL cleanup path runs.
+pub(crate) fn retire_ui_rasters()->bool{
+    let mut retired=retire_osd_raster();
+    retired|=LAUNCHER_CACHE.with(|c|c.borrow_mut().take().is_some());
+    retired|=LOCK_CACHE.with(|c|c.borrow_mut().take().is_some());
+    retired|=SETTINGS_CACHE.with(|c|c.borrow_mut().take().is_some());
+    retired|=PANEL_CACHE.with(|c|c.borrow_mut().take().is_some());
+    retired|=SUBMENU.with(|c|c.borrow_mut().take().is_some());
+    retired|=ACTIVE_NOTICES.with(|c|c.borrow_mut().take().is_some());
+    retired|=NOTICE.with(|c|c.borrow_mut().take().is_some());
+    REGIONS.with(|c|for slot in c.borrow_mut().iter_mut(){retired|=slot.take().is_some();});
+    THEME_SOLIDS.with(|c|for slot in c.borrow_mut().iter_mut(){retired|=slot.take().is_some();});
+    retired
+}
+fn retire_osd_raster()->bool{OSD_CACHE.with(|c|c.borrow_mut().take().is_some())}
+pub(crate) fn cancel_osd(state:&mut MyWm){
+    state.osd=None;
+    state.retired_buffers|=retire_osd_raster();
 }
 fn with_theme_solid(index:usize,color:[u8;4],f:impl FnOnce(&MemoryRenderBuffer)){
     THEME_SOLIDS.with(|cache|{
@@ -346,6 +372,52 @@ fn with_theme_solid(index:usize,color:[u8;4],f:impl FnOnce(&MemoryRenderBuffer))
         f(&slot.as_ref().unwrap().1);
     })
 }
+#[test]
+fn hidden_ui_rasters_retire_once_and_rebuild_on_show(){
+    retire_ui_rasters();
+    let buffer=||pixels(tiny_skia::Pixmap::new(2,2).unwrap(),1);
+    let key=ClockRegionKey{time:crate::panel::clock_text(),raster:1,workspace:0,page:0};
+    let mut built=0;
+    let mut show=||drop(cached_region(1,1,key,|old,new|matches!(old,CachedRegionKey::Clock(k) if k==new),|k|{
+        built+=1;(CachedRegionKey::Clock(k),tiny_skia::Pixmap::new(2,2).unwrap())
+    }));
+    show();show();drop(show);assert_eq!(built,1);
+    OSD_CACHE.with(|c|*c.borrow_mut()=Some(((mywm::ui::Control::Volume,50,1,false),buffer())));
+    SETTINGS_CACHE.with(|c|*c.borrow_mut()=Some(((vec![],0,1,20),buffer())));
+    SUBMENU.with(|c|*c.borrow_mut()=Some(((String::new(),vec![],0,1,0,0),buffer())));
+    NOTICE.with(|c|*c.borrow_mut()=Some((String::new(),1,buffer())));
+    LOCK_CACHE.with(|c|*c.borrow_mut()=Some((LockKey{time:key.time,count:0,pending:false,failed:false,raster:1,senders:vec![],players:vec![]},buffer())));
+    LAUNCHER_CACHE.with(|c|*c.borrow_mut()=Some(((String::new(),0,1,1,1,0),vec![buffer()].into())));
+    PANEL_CACHE.with(|c|*c.borrow_mut()=Some((PanelKeyRef{
+        sharing:false,muted:None,mic_muted:None,audio_hover:None,radios:[(false,""),(false,"")],raster:1,selected:0,status:"",
+        values:[None;3],players:(0,0),media:None
+    }.owned(),buffer())));
+    ACTIVE_NOTICES.with(|c|*c.borrow_mut()=Some(ActiveNotices{key:(0,1,1,mywm::policy::Theme::Dark),
+        cards:vec![NoticeCard{title:String::new(),body:String::new(),image:None,ready:true,buffer:buffer()}]}));
+    with_theme_solid(0,[1,2,3,255],|_|{});
+    // Cancelling the OSD leaves the unrelated drawer cache warm.
+    assert!(retire_osd_raster());assert!(!retire_osd_raster());
+    REGIONS.with(|c|assert!(c.borrow()[1].is_some()));
+    // Lock and successful screen-off share this exact retirement helper.
+    assert!(retire_ui_rasters());assert!(!retire_ui_rasters());
+    OSD_CACHE.with(|c|assert!(c.borrow().is_none()));
+    SETTINGS_CACHE.with(|c|assert!(c.borrow().is_none()));
+    SUBMENU.with(|c|assert!(c.borrow().is_none()));
+    NOTICE.with(|c|assert!(c.borrow().is_none()));
+    LOCK_CACHE.with(|c|assert!(c.borrow().is_none()));
+    LAUNCHER_CACHE.with(|c|assert!(c.borrow().is_none()));
+    PANEL_CACHE.with(|c|assert!(c.borrow().is_none()));
+    ACTIVE_NOTICES.with(|c|assert!(c.borrow().is_none()));
+    REGIONS.with(|c|assert!(c.borrow().iter().all(Option::is_none)));
+    THEME_SOLIDS.with(|c|assert!(c.borrow().iter().all(Option::is_none)));
+    assert!(cache_tests::count_allocations(||{assert!(!retire_ui_rasters());})==[0,0,0]);
+    let mut rebuilt=false;
+    drop(cached_region(1,1,key,|old,new|matches!(old,CachedRegionKey::Clock(k) if k==new),|k|{
+        rebuilt=true;(CachedRegionKey::Clock(k),tiny_skia::Pixmap::new(2,2).unwrap())
+    }));
+    assert!(rebuilt);assert!(retire_ui_rasters());
+}
+
 #[test]
 fn themed_solid_cache_hits_are_allocation_free_and_invalidate_once(){
     invalidate_theme();
@@ -702,7 +774,14 @@ pub fn overlays(
             let i = state.quick_panel.unwrap_or(99);
             let status = state.battery.as_str();
             let sharing = state.share.active();
-            let muted = mywm::controls::muted();
+            let muted = mywm::controls::speaker_muted();
+            let mic_muted=mywm::controls::mic_muted();
+            let audio_hover=if state.quick_panel.is_some()&&fit>0.{
+                state.seat.get_pointer().and_then(|pointer|{
+                    let pos=pointer.current_location()-geometry.loc.to_f64();
+                    crate::panel::audio_mute_hit((pos.x-drawer.right)/fit,(pos.y-drawer.top)/fit)
+                })
+            }else{None};
             let radios: [(bool, &str); 2] = std::array::from_fn(|j| (
                 state.radios[j].on == Some(true),
                 if state.radio_pending[j] { "Updating…" } else { state.radios[j].label.as_str() },
@@ -713,7 +792,7 @@ pub fn overlays(
                 m.bus.as_str(),m.title.as_str(),m.artist.as_str(),m.playing,m.position,m.duration,m.artwork_key,
             ));
             let incoming = PanelKeyRef {
-                sharing, muted, radios, raster, selected: i, status, values, players, media,
+                sharing, muted, mic_muted, audio_hover, radios, raster, selected: i, status, values, players, media,
             };
             let buffer = PANEL_CACHE.with(|cache| {
                 let mut cache = cache.borrow_mut();
@@ -730,6 +809,7 @@ pub fn overlays(
                     key.sharing,
                     key.players,
                     state.panel_values,
+                    muted,mic_muted,audio_hover,
                     i,
                     font,
                     raster,
@@ -1010,7 +1090,7 @@ pub fn overlays(
                     state.app_revision,
                 );
                 let items: Vec<_> = mywm::launcher::matching(state.app_refresh.items(&state.apps), query)
-                    .map(|a| (a.name.as_str(), state.app_icons.get(&a.icon)))
+                    .map(|a| (a.name.as_str(), state.app_icons.get(&a.icon).map(|icon|icon.as_ref())))
                     .collect();
                 let buffer = |pix: tiny_skia::Pixmap| {
                     MemoryRenderBuffer::from_slice(
@@ -1190,7 +1270,7 @@ pub fn overlays(
                 let raster = scale.ceil() as u32;
                 let buffer = OSD_CACHE.with(|cache| {
                     let mut cache = cache.borrow_mut();
-                    let key = (kind, value, raster, mywm::controls::muted());
+                    let key = (kind, value, raster, kind==mywm::ui::Control::Volume&&mywm::controls::muted());
                     if let Some((k, b)) = cache.as_ref() {
                         if *k == key {
                             return b.clone();
@@ -1223,8 +1303,7 @@ pub fn overlays(
                     overlays.insert(0, element);
                 }
             } else {
-                state.osd = None;
-                OSD_CACHE.with(|c| *c.borrow_mut() = None);
+                cancel_osd(state);
             }
         }
     }

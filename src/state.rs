@@ -50,6 +50,29 @@ fn lock_clipboard_generations(generation:&mut u64,lock_epoch:&mut u64){
     *lock_epoch=lock_epoch.wrapping_add(1);
 }
 
+fn reconcile_audio_osd(
+    osd:&mut Option<(mywm::ui::Control,u8,std::time::Instant)>,
+    kind:mywm::ui::Control,value:Option<u8>){
+    if let Some((shown,level,_))=osd{if *shown==kind{*level=value.unwrap_or(255);}}
+}
+#[test]
+fn passive_audio_receipt_reconciles_only_matching_osd_without_extending_it(){
+    use mywm::ui::Control;
+    let until=std::time::Instant::now();
+    let mut osd=Some((Control::Volume,42,until));
+    reconcile_audio_osd(&mut osd,Control::Microphone,Some(1));
+    assert_eq!(osd,Some((Control::Volume,42,until)));
+    reconcile_audio_osd(&mut osd,Control::Volume,None);
+    assert_eq!(osd,Some((Control::Volume,255,until)));
+    reconcile_audio_osd(&mut osd,Control::Volume,Some(73));
+    assert_eq!(osd,Some((Control::Volume,73,until)));
+    osd=Some((Control::Microphone,0,until));
+    reconcile_audio_osd(&mut osd,Control::Microphone,None);
+    assert_eq!(osd,Some((Control::Microphone,255,until)));
+    reconcile_audio_osd(&mut osd,Control::Microphone,Some(1));
+    assert_eq!(osd,Some((Control::Microphone,1,until)));
+    let mut hidden=None;reconcile_audio_osd(&mut hidden,Control::Volume,Some(20));assert!(hidden.is_none());
+}
 pub struct MyWm {
     pub(crate) visibility: crate::visibility::Visibility,
     pub(crate) idle_inhibition: crate::protocol_feedback::IdleInhibition,
@@ -59,6 +82,7 @@ pub struct MyWm {
     pub share: crate::cast::Share,
     pub forwarded_keys: std::collections::HashSet<u32>,
     pub(crate) consumed_dnd_keys: std::collections::HashSet<u32>,
+    pub(crate) consumed_mic_keys: std::collections::HashSet<u32>,
     pub type_pending: bool,
     pub workspace_selection: mywm::policy::WorkspaceSelection,
     pub workspace_page: Option<usize>,
@@ -100,6 +124,7 @@ pub struct MyWm {
     pub media_jobs: std::sync::mpsc::SyncSender<(String, String)>,
     pub media_refresh: std::sync::mpsc::SyncSender<()>,
     pub panel_values: [Option<u8>; 3],
+    pub(crate) audio_receipt_epochs:[u64;2],
     pub panel_drag: Option<PanelDrag>,
     pub display_request: Option<smithay::output::Mode>,
     pub display_scale_request: Option<f64>,
@@ -199,7 +224,7 @@ pub struct MyWm {
 
     pub menu: Option<(String, usize)>,
     pub osd: Option<(mywm::ui::Control, u8, std::time::Instant)>,
-    pub app_icons: Arc<std::collections::HashMap<String, tiny_skia::Pixmap>>,
+    pub app_icons: mywm::launcher::LauncherIcons,
     refresh_apps: std::sync::mpsc::SyncSender<()>,
     pub app_refresh: mywm::launcher::RefreshFence,
     pub app_revision: usize,
@@ -663,92 +688,112 @@ impl MyWm {
             })
             .unwrap();
         let control_jobs = crate::control_queue::Queue::new();
-
+        use mywm::ui::Control;
+        enum ControlNotice{
+            Receipt{kind:Control,result:std::io::Result<(u8,Option<bool>)>,read_only:bool,revision:u64,epoch:u64,explicit_audio:bool},
+            Topology{kind:Control},
+        }
         let revisions = control_jobs.clone();
-        let (control_tx, control_rx) = smithay::reexports::calloop::channel::channel();
+        let (control_tx, control_rx) = smithay::reexports::calloop::channel::channel::<ControlNotice>();
+        let watch_jobs=control_jobs.clone();let watch_tx=control_tx.clone();
+        let (audio_watch_rearm,audio_watch_supervisor)=crate::audio_watch::lifecycle();
+        mywm::worker::spawn(move||audio_watch_supervisor.run(|kind,topology|{
+            let (_,notify)=watch_jobs.external_audio_change(kind,topology);
+            if notify{let _=watch_tx.send(ControlNotice::Topology{kind});}
+        }));
         for audio in [false, true] {
             let jobs = control_jobs.clone();
             let control_tx = control_tx.clone();
             mywm::worker::spawn(move || loop {
                 let job = jobs.recv(audio);
                 let (kind, output, read_only) = (job.kind, job.output.clone(), job.read_only);
-                use mywm::ui::Control;
-                let mut remaining = job.delta;
-                let result = loop {
-                    if job.target.is_some() && !jobs.current(kind, job.revision) {
-                        break Err(std::io::Error::other("superseded control request"));
-                    }
-                    let delta = remaining.clamp(-127, 127) as i8;
-                    let result = match kind {
-                        Control::Brightness | Control::Contrast if output == "winit" => {
-                            Err(std::io::Error::other(
-                                "hardware display control disabled in nested session",
-                            ))
+                let result=if matches!(kind,Control::Volume|Control::Microphone){
+                    use mywm::controls::AudioAction;
+                    let action=if read_only{AudioAction::Read}else if let Some(target)=job.target{AudioAction::Set(target)}
+                        else if job.delta==0{AudioAction::Toggle}else{AudioAction::Relative(job.delta)};
+                    // One symbolic-default operation with exact observed receipt fences. No optimistic
+                    // mute publication, no retries of an unconfirmed write.
+                    mywm::controls::audio_request(kind,action).map(|r|(r.value,Some(r.muted)))
+                }else{
+                    let mut remaining = job.delta;
+                    loop {
+                        // Only independently coalesced display writes may
+                        // skip stale superseded targets before dispatch.
+                        if job.target.is_some() && !jobs.current(kind, job.revision) {
+                            break Err(std::io::Error::other("superseded control request"));
                         }
-                        Control::Brightness
-                            if output.starts_with("HDMI") || output.starts_with("DP") =>
-                        {
-                            crate::ddc::device(&output)
-                                .and_then(|p| crate::ddc::adjust(&p, 0x10, delta, job.target))
-                        }
-                        Control::Contrast => crate::ddc::device(&output)
-                            .and_then(|p| crate::ddc::adjust(&p, 0x12, delta, job.target)),
-                        _ if job.target.is_some() => {
-                            mywm::controls::set_value(kind, job.target.unwrap())
-                        }
-                        Control::Volume if read_only => mywm::controls::current_volume(),
-                        Control::Volume if delta == 0 => mywm::controls::mute(),
-                        _ => mywm::controls::adjust(kind, delta),
-                    };
-                    remaining -= delta as i32;
-                    if remaining == 0 || result.is_err() || delta == 0 {
-                        break result;
+                        let delta=remaining.clamp(-127,127) as i8;
+                        let result=match kind{
+                            Control::Brightness|Control::Contrast if output=="winit"=>
+                                Err(std::io::Error::other("hardware display control disabled in nested session")),
+                            Control::Brightness if output.starts_with("HDMI")||output.starts_with("DP")=>
+                                crate::ddc::device(&output).and_then(|p|crate::ddc::adjust(&p,0x10,delta,job.target)),
+                            Control::Contrast=>crate::ddc::device(&output).and_then(|p|crate::ddc::adjust(&p,0x12,delta,job.target)),
+                            _ if job.target.is_some()=>mywm::controls::set_value(kind,job.target.unwrap()),
+                            _=>mywm::controls::adjust(kind,delta),
+                        };
+                        remaining-=delta as i32;
+                        if remaining==0||result.is_err()||delta==0{break result.map(|value|(value,None));}
                     }
                 };
-                jobs.complete(kind, job.revision);
-                let _ = control_tx.send((kind, result, read_only, job.revision));
+                let explicit_audio=jobs.complete(kind,job.revision);
+                let _=control_tx.send(ControlNotice::Receipt{kind,result,read_only,revision:job.revision,epoch:job.audio_epoch,explicit_audio});
             });
         }
-        event_loop
-            .handle()
-            .insert_source(control_rx, move |event, _, data| {
-                if let smithay::reexports::calloop::channel::Event::Msg((
-                    kind,
-                    result,
-                    read_only,
-                    revision,
-                )) = event
-                {
-                    if !revisions.current(kind, revision) {
-                        return;
-                    }
-                    match result {
-                        Ok(value) if !data.state.locked => {
-                            data.state.panel_values[match kind {
-                                mywm::ui::Control::Brightness => 0,
-                                mywm::ui::Control::Contrast => 1,
-                                mywm::ui::Control::Volume => 2,
-                            }] = Some(value);
-                            if !read_only {
-                                if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
-                                    eprintln!(
-                                        "OSD hardware confirmed {:?}",
-                                        std::time::SystemTime::now()
-                                    );
-                                }
-                                if let Some((shown, level, _)) = &mut data.state.osd {
-                                    if *shown == kind {
-                                        *level = value;
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => eprintln!("control: {e}"),
-                        _ => {}
+        event_loop.handle().insert_source(control_rx,move|event,_,data|{
+            let smithay::reexports::calloop::channel::Event::Msg(notice)=event else{return;};
+            let state=&mut data.state;
+            match notice{
+                ControlNotice::Topology{kind}=>{
+                    let Some(epoch)=revisions.take_audio_topology(kind)else{return;};
+                    let j=if kind==Control::Volume{0}else{1};
+                    // A new receipt may already have overtaken the topology
+                    // notice on a different sender; never clear that receipt.
+                    if revisions.audio_epoch(kind)==epoch&&state.audio_receipt_epochs[j]!=epoch{
+                        mywm::controls::publish_audio_mute(kind,None);
+                        if kind==Control::Volume{state.panel_values[2]=None;}
+                        reconcile_audio_osd(&mut state.osd,kind,None);
                     }
                 }
-            })
-            .unwrap();
+                ControlNotice::Receipt{kind,result,read_only,revision,epoch,explicit_audio}=>{
+                    if !revisions.receipt_current(kind,revision,epoch){return;}
+                    if matches!(kind,Control::Volume|Control::Microphone){
+                        if explicit_audio&&result.is_ok(){audio_watch_rearm.successful_explicit_receipt();}
+                        let j=if kind==Control::Volume{0}else{1};
+                        state.audio_receipt_epochs[j]=epoch;
+                        mywm::controls::publish_audio_mute(kind,result.as_ref().ok().and_then(|(_,mute)|*mute));
+                        let actual=result.as_ref().ok().map(|(value,_)|*value);
+                        if kind==Control::Volume{state.panel_values[2]=actual;}
+                        reconcile_audio_osd(&mut state.osd,kind,actual);
+                        if kind==Control::Microphone{
+                            if !read_only&&!state.locked{
+                                state.osd=Some((kind,result.as_ref().ok().map_or(255,|(value,_)|*value),
+                                    std::time::Instant::now()+std::time::Duration::from_secs(state.input_config.osd_seconds)));
+                            }
+                            if let Err(e)=result{if !read_only{eprintln!("control: {e}");}}
+                            return; // independent input receipt, never a speaker level
+                        }
+                    }
+                    match result{
+                        Ok((value,_)) if !state.locked=>{
+                            let i=match kind{Control::Brightness=>0,Control::Contrast=>1,Control::Volume=>2,Control::Microphone=>unreachable!()};
+                            state.panel_values[i]=Some(value);
+                            if !read_only{
+                                if std::env::var_os("MY_WM_TRACE_LATENCY").is_some(){eprintln!("OSD hardware confirmed {:?}",std::time::SystemTime::now());}
+                                if let Some((shown,level,_))=&mut state.osd{if *shown==kind{*level=value;}}
+                            }
+                        }
+                        Err(e) if !read_only=>{
+                            if kind==Control::Volume{
+                                if let Some((shown,level,_))=&mut state.osd{if *shown==kind{*level=255;}}
+                            }
+                            eprintln!("control: {e}");
+                        },
+                        _=>{}
+                    }
+                }
+            }
+        }).unwrap();
         let (auth_tx, auth_rx) = smithay::reexports::calloop::channel::channel::<bool>();
         event_loop
             .handle()
@@ -803,7 +848,7 @@ impl MyWm {
         let (refresh_apps, requests) = std::sync::mpsc::sync_channel(1);
         enum CatalogUpdate {
             List(u64, Vec<mywm::launcher::App>),
-            Icons(u64, Arc<std::collections::HashMap<String, tiny_skia::Pixmap>>),
+            Icons(u64, mywm::launcher::LauncherIcons),
         }
         let (tx, rx) = smithay::reexports::calloop::channel::channel();
         event_loop
@@ -837,8 +882,7 @@ impl MyWm {
         mywm::worker::spawn(move || {
             use std::sync::atomic::Ordering;
             let mut last_scan = None;
-            let mut last_icons = None;
-            let mut cached_icons = Arc::new(std::collections::HashMap::new());
+            let mut icons = mywm::launcher::LauncherIconCache::default();
             while requests.recv().is_ok() {
                 let generation = requested.load(Ordering::Acquire);
                 if last_scan == Some(generation) { continue; }
@@ -850,28 +894,9 @@ impl MyWm {
                     break;
                 }
                 if requested.load(Ordering::Acquire) != generation { continue; }
-                if last_icons.as_ref() != Some(&apps) {
-                    let mut batch = std::collections::HashMap::new();
-                    for app in &apps {
-                        // Stop obsolete work between icons; a queued wake
-                        // for the latest generation will take over promptly.
-                        if requested.load(Ordering::Acquire) != generation { break; }
-                        let name = &app.icon;
-                        if !name.is_empty() && !batch.contains_key(name) {
-                            if let Some(icon) = mywm::launcher::load_icon(name, 112) {
-                                batch.insert(name.clone(), icon);
-                            }
-                        }
-                        if batch.len() >= 256 {
-                            break;
-                        }
-                    }
-                    if requested.load(Ordering::Acquire) != generation { continue; }
-                    cached_icons = Arc::new(batch);
-                    last_icons = Some(apps);
-                    crate::trim_heap();
-                }
-                if tx.send(CatalogUpdate::Icons(generation, cached_icons.clone())).is_err() {
+                let Some(cached_icons) = icons.refresh(&apps,
+                    || requested.load(Ordering::Acquire) == generation) else { continue; };
+                if tx.send(CatalogUpdate::Icons(generation, cached_icons)).is_err() {
                     break;
                 }
             }
@@ -886,6 +911,7 @@ impl MyWm {
             stats: Default::default(),
             forwarded_keys: Default::default(),
             consumed_dnd_keys: Default::default(),
+            consumed_mic_keys: Default::default(),
             type_pending: false,
             share,
             workspace_selection: Default::default(),
@@ -930,6 +956,7 @@ impl MyWm {
             media_jobs,
             media_refresh,
             panel_values: [None; 3],
+            audio_receipt_epochs:[0;2],
             panel_drag: None,
             display_request: None,
             display_scale_request: None,

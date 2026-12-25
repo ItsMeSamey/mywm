@@ -895,6 +895,11 @@ impl Native {
                 self.frost.clear();
                 self.lock_image = None;
                 self.lock_attempted = false;
+                // No compositor chrome is visible after the proven clear.
+                // Its thread-local raster owners otherwise outlive screen-off,
+                // since the normal overlay traversal is skipped while idle.
+                crate::render::retire_ui_rasters();
+                if let Some(blur)=self.blur.as_mut(){blur.scratch=BlurScratch::default();}
                 // The KMS clear succeeded and old owned buffers were dropped.
                 // Their EGLImages/FBOs still need explicit renderer cleanup
                 // even when no further frame is ever presented.

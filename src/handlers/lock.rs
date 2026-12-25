@@ -119,6 +119,9 @@ impl SessionLockHandler for MyWm {
         self.selection_drag = None;
         self.capture_region = None;
         self.osd = None;
+        // Lock hides all previously visible compositor chrome. Release its
+        // raster owners at the transition, not on every lock redraw.
+        self.retired_buffers |= crate::render::retire_ui_rasters();
         self.clear_client_input_focus();
     }
     fn is_lock_owner(&self, lock:&ExtSessionLockV1)->bool {
@@ -307,6 +310,9 @@ impl MyWm {
         self.selection_drag = None;
         self.capture_region = None;
         self.osd = None;
+        // Lock hides all previously visible compositor chrome. Release its
+        // raster owners at the transition, not on every lock redraw.
+        self.retired_buffers |= crate::render::retire_ui_rasters();
         self.clear_client_input_focus();
         self.last_activity = std::time::Instant::now();
     }

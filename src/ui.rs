@@ -8,6 +8,7 @@ pub enum Control {
     Volume,
     Brightness,
     Contrast,
+    Microphone,
 }
 impl Control {
     pub fn label(self) -> &'static str {
@@ -15,6 +16,7 @@ impl Control {
             Self::Volume => "Volume",
             Self::Brightness => "Brightness",
             Self::Contrast => "Contrast",
+            Self::Microphone => "Microphone",
         }
     }
 }
@@ -128,6 +130,12 @@ fn icon(p: &mut Pixmap, kind: Control, c: [u8; 4], x: f32, y: f32) {
             b.quad_to(47., 44., 40., 50.);
             b.move_to(44., 34.);
             b.quad_to(55., 44., 44., 54.);
+        }
+        Control::Microphone => {
+            b.move_to(32.,35.);b.quad_to(32.,29.,38.,29.);b.quad_to(44.,29.,44.,35.);
+            b.line_to(44.,43.);b.quad_to(44.,49.,38.,49.);b.quad_to(32.,49.,32.,43.);b.close();
+            b.move_to(28.,42.);b.quad_to(28.,53.,38.,53.);b.quad_to(48.,53.,48.,42.);
+            b.move_to(38.,53.);b.line_to(38.,59.);b.move_to(33.,59.);b.line_to(43.,59.);
         }
         Control::Brightness => {
             b.push_circle(38., 44., 6.);
@@ -274,6 +282,12 @@ pub fn slider(
     let max = if kind == Control::Volume { 200 } else { 100 };
     round(&mut p, 0., 0., 240., 36., 8., role(|theme|theme.tinted(theme.button,65)));
     round(&mut p, 1., 1., 238., 34., 7., c.panel);
+    if kind==Control::Microphone{
+        let color=if value==1{role(|theme|theme.negative)}else{c.text};
+        icon(&mut p,kind,color,23.,18.);
+        if let Some(f)=font{text(&mut p,f,match value{0=>"Microphone on",1=>"Microphone muted",_=>"Microphone unavailable"},50,23,12.,color);}
+        return p;
+    }
     icon(&mut p, kind, c.text, 23., 18.);
     widgets::slider(
         &mut p,
@@ -1174,6 +1188,12 @@ pub fn tile_x(i: usize) -> usize {
     12 + 191 * ((i - 3) % 2)
 }
 pub const PANEL_HEIGHT: u32 = 390;
+// Exact shared raster/hit geometry for the independent audio buttons.
+pub const SPEAKER_BUTTON_X:f32=12.;
+pub const MIC_BUTTON_X:f32=48.;
+pub const AUDIO_BUTTON_WIDTH:f32=34.;
+pub const VOLUME_SLIDER_X:f32=90.;
+pub const VOLUME_SLIDER_WIDTH:f32=136.;
 pub fn quick_panel(
     rows: &[&str],
     battery: &str,
@@ -1181,6 +1201,9 @@ pub fn quick_panel(
     sharing: bool,
     players: (usize, usize),
     values: [Option<u8>; 3],
+    speaker_muted:Option<bool>,
+    mic_muted:Option<bool>,
+    audio_hover:Option<Control>,
     selected: usize,
     font: &fontdue::Font,
     scale: u32,
@@ -1233,12 +1256,24 @@ pub fn quick_panel(
         let y = control_row(i) as f32;
         if i < 3 {
             let kind = [Control::Brightness, Control::Contrast, Control::Volume][i];
-            icon(&mut p, kind, c.text, 30., y + 19.);
+            if i==2{
+                for (x,kind,muted) in [(SPEAKER_BUTTON_X,Control::Volume,speaker_muted),
+                    (MIC_BUTTON_X,Control::Microphone,mic_muted)]{
+                    let color=match muted{Some(true)=>role(|theme|theme.negative),Some(false)=>c.text,None=>c.muted};
+                    round(&mut p,x,y+4.,AUDIO_BUTTON_WIDTH,30.,15.,role(|theme|theme.button));
+                    icon(&mut p,kind,color,x+AUDIO_BUTTON_WIDTH/2.,y+19.);
+                    if muted==Some(true){
+                        let mut b=PathBuilder::new();b.move_to(x+9.,y+10.);b.line_to(x+25.,y+28.);
+                        let r=raster_scale(&p);p.stroke_path(&b.finish().unwrap(),&paint(color),&Stroke{width:1.8,..Default::default()},
+                            Transform::from_scale(r,r),None);
+                    }
+                }
+            }else{icon(&mut p,kind,c.text,30.,y+19.);}
             let v = values[i];
             let frac = v.unwrap_or(0) as f32 / if i == 2 { 200. } else { 100. };
             widgets::slider(
                 &mut p,
-                [52., y + 19., 174.],
+                [if i==2{VOLUME_SLIDER_X}else{52.}, y + 19., if i==2{VOLUME_SLIDER_WIDTH}else{174.}],
                 v.map(|_| frac),
                 volume_color(kind, c.accent),
             );
@@ -1444,6 +1479,15 @@ pub fn quick_panel(
     } else {
         media_time_text(&mut p,font,"Unknown",286,374,true,c.muted);
     }
+    if let Some(kind)=audio_hover{
+        let (x,label)=if kind==Control::Microphone{(MIC_BUTTON_X,
+            match mic_muted{Some(true)=>"Unmute microphone",Some(false)=>"Mute microphone",None=>"Toggle microphone mute"})}
+            else{(SPEAKER_BUTTON_X,match speaker_muted{Some(true)=>"Unmute speakers",Some(false)=>"Mute speakers",None=>"Toggle speaker mute"})};
+        let y=control_row(2) as f32-24.;
+        round(&mut p,x,y,156.,23.,4.,role(|theme|theme.window));
+        text(&mut p,font,label,(x+6.) as i32,(y+16.) as i32,11.,c.text);
+    }
+
     p
 }
 
@@ -1505,15 +1549,53 @@ pub fn cached_thumbnail(bytes: &[u8], size: u32) -> Option<Pixmap> {
     })
 }
 pub fn thumbnail(bytes: &[u8], size: u32) -> Option<Pixmap> {
+    thumbnail_impl(bytes,size,false)
+}
+pub(crate) const ICON_INPUT_LIMIT:usize=8*1024*1024;
+fn icon_dimensions_valid(width:u32,height:u32)->bool{
+    width>0&&height>0&&width<=4096&&height<=4096&&u64::from(width)*u64::from(height)<=2048*2048
+}
+const ICON_DECODE_LIMIT:usize=16*1024*1024;
+// The decoder's own Limits are best-effort. Make the compositor's explicit
+// decoded/RGBA/output allocations fallible as well; no allocator-abort on
+// failure of these known buffers.
+fn icon_zeroed(len:usize)->Option<Vec<u8>>{
+    if len>ICON_DECODE_LIMIT{return None;}
+    let mut data=Vec::new();
+    data.try_reserve_exact(len).ok()?;
+    data.resize(len,0);
+    Some(data)
+}
+fn icon_pixmap(width:u32,height:u32)->Option<Pixmap>{
+    if !icon_dimensions_valid(width,height){return None;}
+    let len=usize::try_from(width).ok()?.checked_mul(usize::try_from(height).ok()?)?.checked_mul(4)?;
+    let size=tiny_skia::IntSize::from_wh(width,height)?;
+    Pixmap::from_vec(icon_zeroed(len)?,size)
+}
+pub(crate) fn launcher_thumbnail(bytes:&[u8],size:u32)->Option<Pixmap>{
+    if bytes.len()>ICON_INPUT_LIMIT||size==0||size>512{return None;}
+    thumbnail_impl(bytes,size,true)
+}
+fn thumbnail_impl(bytes:&[u8],size:u32,icon:bool)->Option<Pixmap>{
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    if icon {
+        // Refuse excessive image geometry before metadata/decompression or
+        // conversion to RGBA. A tiny grayscale PNG can otherwise allocate
+        // four times the previously checked decoded byte count.
+        decoder.set_limits(png::Limits{bytes:ICON_DECODE_LIMIT});
+        let header=decoder.read_header_info().ok()?;
+        if !icon_dimensions_valid(header.width,header.height){return None;}
+    }
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut r = decoder.read_info().ok()?;
     let len = r.output_buffer_size()?;
-    if len > 64 * 1024 * 1024 {
+    let max_decoded=if icon {ICON_DECODE_LIMIT} else {64*1024*1024};
+    if len > max_decoded {
         return None;
     }
-    let mut data = vec![0; len];
+    let mut data=if icon {icon_zeroed(len)?} else {vec![0;len]};
     let info = r.next_frame(&mut data).ok()?;
+    if icon&&!icon_dimensions_valid(info.width,info.height){return None;}
     let channels = match info.color_type {
         png::ColorType::Rgba => 4,
         png::ColorType::Rgb => 3,
@@ -1521,7 +1603,13 @@ pub fn thumbnail(bytes: &[u8], size: u32) -> Option<Pixmap> {
         png::ColorType::GrayscaleAlpha => 2,
         _ => return None,
     };
-    let mut p = Pixmap::new(info.width, info.height)?;
+    let mut p=if icon {
+        // Verify the returned row geometry before slicing/conversion.
+        let expected=usize::try_from(info.width).ok()?
+            .checked_mul(usize::try_from(info.height).ok()?)?.checked_mul(channels)?;
+        if expected!=info.buffer_size()||expected>data.len(){return None;}
+        icon_pixmap(info.width,info.height)?
+    }else{Pixmap::new(info.width,info.height)?};
     for (src, dst) in data[..info.buffer_size()]
         .chunks_exact(channels)
         .zip(p.data_mut().chunks_exact_mut(4))
@@ -1537,7 +1625,7 @@ pub fn thumbnail(bytes: &[u8], size: u32) -> Option<Pixmap> {
         }
         dst[3] = a;
     }
-    let mut out = Pixmap::new(size, size)?;
+    let mut out=if icon {icon_pixmap(size,size)?}else{Pixmap::new(size,size)?};
     let scale = (size as f32 / p.width() as f32).min(size as f32 / p.height() as f32);
     out.draw_pixmap(
         0,
@@ -1555,6 +1643,38 @@ pub fn thumbnail(bytes: &[u8], size: u32) -> Option<Pixmap> {
     );
     Some(out)
 }
+#[test]
+fn launcher_thumbnail_bounds_before_rgba_conversion(){
+    assert!(icon_dimensions_valid(512,512));
+    assert!(icon_dimensions_valid(4096,1024));
+    assert!(!icon_dimensions_valid(4097,1));
+    assert!(!icon_dimensions_valid(2049,2049));
+    assert!(!icon_dimensions_valid(0,1));
+    assert!(icon_zeroed(usize::MAX).is_none());
+    assert!(icon_pixmap(u32::MAX,u32::MAX).is_none());
+    assert!(icon_pixmap(2049,2049).is_none());
+    assert_eq!(icon_pixmap(16,16).unwrap().data(),&[0;16*16*4]);
+    fn png(width:u32,height:u32)->Vec<u8>{
+        let mut bytes=Vec::new();
+        {
+            let mut encoder=png::Encoder::new(&mut bytes,width,height);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer=encoder.write_header().unwrap();
+            writer.write_image_data(&vec![127;(width*height) as usize]).unwrap();
+        }
+        bytes
+    }
+    let allowed=png(512,512);
+    assert!(launcher_thumbnail(&allowed,112).is_some());
+    assert!(launcher_thumbnail(&allowed,513).is_none());
+    assert!(launcher_thumbnail(&png(4097,1),112).is_none());
+    assert!(launcher_thumbnail(&png(2049,2049),112).is_none());
+    // Generic media/notification thumbnail API retains its original
+    // geometry policy; only the launcher budget rejects these dimensions.
+    assert!(thumbnail(&png(4097,1),112).is_some());
+}
+
 pub fn menu_icons(p: &mut Pixmap, icons: &[Option<&Pixmap>], scale: u32) {
     for (i, icon) in icons.iter().take(10).enumerate() {
         if let Some(icon) = icon {

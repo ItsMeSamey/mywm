@@ -14,7 +14,7 @@ use smithay::{
             Resource,
         },
     },
-    utils::{Rectangle, Serial},
+    utils::{IsAlive, Rectangle, Serial},
     wayland::shell::xdg::{
         PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
     },
@@ -588,6 +588,18 @@ impl MyWm {
         (grab.owns_keyboard_grab(&keyboard) && self.popup_root_is_mapped(root)).then(|| root.clone())
     }
 
+    /// A focus-changing action may retire only the exact live popup
+    /// currently holding real keyboard focus. Stale tracking, a dead root,
+    /// ended stack or unrelated grab is not authority to interrupt it.
+    pub(crate) fn current_popup_keyboard_root(&self) -> Option<WlSurface> {
+        let grab = self.active_popup_grab.as_ref()?;
+        if grab.has_ended() { return None; }
+        let root = self.popup_keyboard_root()?;
+        let keyboard = self.seat.get_keyboard()?;
+        let current = grab.current_grab()?;
+        (current.alive() && keyboard.current_focus().as_ref() == Some(&current)).then_some(root)
+    }
+
     /// Dismiss only a popup grab owned by this window. Return whether it
     /// held keyboard focus, before teardown clears that focus.
     pub(crate) fn dismiss_window_popup_grab(&mut self, window: &Window) -> bool {
@@ -967,7 +979,8 @@ impl MyWm {
         let Some(k) = self.seat.get_keyboard() else {
             return;
         };
-        if self.locked || k.is_grabbed() {
+        if self.locked || !crate::transient::client_mapped(w)
+            || (k.is_grabbed() && self.current_popup_keyboard_root().is_none()) {
             return;
         }
         if let Some(i) = self.minimized.iter().position(|(v, _, _)| v == w) {
