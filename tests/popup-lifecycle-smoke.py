@@ -3,6 +3,7 @@ import json, os, pathlib, queue, re, shutil, socket, struct, subprocess, sys, th
 binary, root = map(pathlib.Path, sys.argv[1:3])
 single = os.environ.get("MYWM_POPUP_TEST_SINGLE") == "1"
 baseline_negative = os.environ.get("MYWM_POPUP_TEST_BASELINE_NEGATIVE") == "1"
+minimize_held_only = os.environ.get("MYWM_POPUP_TEST_MINIMIZE_HELD_ONLY") == "1"
 runtime = root/"runtime"; home=root/"home"
 for p in (runtime,home,root/"config",root/"data",root/"cache"):
     p.mkdir(mode=0o700,exist_ok=True)
@@ -72,6 +73,60 @@ try:
         ipc("pointer",x=x+max(1,a//3),y=y+max(1,b//3));ipc("button",code=272,pressed=pressed)
     def release():ipc("button",code=272,pressed=False)
     a=client();b=client();aid=a[2];bid=b[2]
+    if minimize_held_only:
+        # First isolate an ordinary implicit click grab (not a popup grab).
+        ipc("focus",id=aid)
+        before=command(a,"status")
+        click(aid,True)
+        held=command(a,"status")
+        assert held[0]==held[1]==0 and held[2]==before[2]+1,held
+        ipc("minimize",id=aid)
+        hidden=command(a,"status")
+        assert windows()[aid]["rect"] is None and hidden[0]==hidden[1]==-1,hidden
+        assert command(b,"status")[0]==0
+        # A held release must belong to neither the hidden old owner nor the
+        # replacement target (which never saw its press).
+        peer=command(b,"status")
+        x,y,width,height=windows()[bid]["rect"]
+        ipc("pointer",x=x+max(1,width//3),y=y+max(1,height//3))
+        release()
+        drained=command(a,"status")
+        peer_after=command(b,"status")
+        assert drained[6:8]==hidden[6:8],(hidden,drained)
+        assert peer_after[2]==peer[2] and peer_after[7]==peer[7],(peer,peer_after)
+        click(bid,True);release()
+        recovered=command(b,"status")
+        assert recovered[0]==recovered[1]==0
+        assert recovered[2]==peer_after[2]+1 and recovered[7]==peer_after[7]+1,recovered
+        print("MINIMIZE_IMPLICIT_GRAB_DRAINS_HELD_RELEASE_AND_RECOVERS",flush=True)
+
+        # Minimizing an unrelated visible window must not cancel the
+        # currently held click that belongs to the independent peer.
+        ipc("focus",id=aid);wait(lambda:windows()[aid]["rect"])
+        ipc("focus",id=bid)
+        before=command(b,"status")
+        click(bid,True)
+        held=command(b,"status")
+        assert held[0]==held[1]==0 and held[2]==before[2]+1,held
+        ipc("minimize",id=aid)
+        retained=command(b,"status")
+        assert retained[0]==retained[1]==0 and retained[7]==held[7],retained
+        release()
+        done=command(b,"status")
+        assert done[7]==held[7]+1 and done[2]==held[2],done
+        print("MINIMIZE_UNRELATED_WINDOW_PRESERVES_HELD_GRAB",flush=True)
+
+        # No physical pointer movement is necessary to retire ordinary
+        # stationary focus when the hovered window disappears.
+        ipc("focus",id=aid);wait(lambda:windows()[aid]["rect"])
+        x,y,width,height=windows()[aid]["rect"]
+        ipc("pointer",x=x+max(1,width//3),y=y+max(1,height//3))
+        assert command(a,"status")[1]==0
+        ipc("minimize",id=aid)
+        assert command(a,"status")[1]==-1
+        print("MINIMIZE_STATIONARY_POINTER_LEAVES_HIDDEN_OWNER",flush=True)
+        print("MINIMIZE_HELD_GRAB_WAYLAND_PASS",flush=True)
+        sys.exit(0)
     ipc("focus",id=aid);click(aid,True)
     initial=wait(lambda:(v if (v:=command(a,"status"))[0]==0 and v[4] else None))
     outer=command(a,"popup 1 0");assert outer[0]==1,outer;release()

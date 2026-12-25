@@ -59,7 +59,7 @@ pub(crate) fn pointer_grab_active(pointer: &smithay::input::pointer::PointerHand
 /// stream. Restoring ordinary pointer focus immediately could send a release
 /// (without its press) to another client or let a modal consume the release
 /// before Smithay updates its physical pressed-button set.
-struct CancelledDndDrain {
+struct CancelledPointerDrain {
     start: pt::GrabStartData<MyWm>,
 }
 
@@ -70,7 +70,7 @@ macro_rules! drain_gestures {
     };
 }
 
-impl pt::PointerGrab<MyWm> for CancelledDndDrain {
+impl pt::PointerGrab<MyWm> for CancelledPointerDrain {
     fn motion(&mut self, state: &mut MyWm, handle: &mut pt::PointerInnerHandle<'_, MyWm>,
               _: Option<(WlSurface, Point<f64, Logical>)>, event: &pt::MotionEvent) {
         handle.motion(state, None, event);
@@ -106,7 +106,7 @@ impl pt::PointerGrab<MyWm> for CancelledDndDrain {
 }
 
 pub(crate) fn cancel_drain_active(pointer: &pt::PointerHandle<MyWm>) -> bool {
-    pointer.with_grab(|_, grab| grab.downcast_ref::<CancelledDndDrain>().is_some())
+    pointer.with_grab(|_, grab| grab.downcast_ref::<CancelledPointerDrain>().is_some())
         .unwrap_or(false)
 }
 
@@ -122,7 +122,7 @@ pub(crate) fn cancel_pointer_dnd(state: &mut MyWm, pointer: &pt::PointerHandle<M
     // Do not associate the discard grab with the former source surface:
     // destroying that surface must not bypass release draining.
     start.focus = None;
-    pointer.set_grab(state, CancelledDndDrain { start }, serial, pt::Focus::Clear);
+    pointer.set_grab(state, CancelledPointerDrain { start }, serial, pt::Focus::Clear);
     state.dnd = None;
     state.retired_buffers = true;
     // A compositor-controlled drag may already have no held buttons. In
@@ -130,6 +130,27 @@ pub(crate) fn cancel_pointer_dnd(state: &mut MyWm, pointer: &pt::PointerHandle<M
     pointer.motion(state, None, &event);
     pointer.frame(state);
     true
+}
+
+/// Retire a grabbed pointer whose exact owning window is being hidden.
+/// The caller may already have dismissed its popup grab, so use the
+/// captured start data rather than assuming a grab still exists. DnD must
+/// take its authoritative cancellation path before any generic replacement.
+pub(crate) fn cancel_hidden_pointer_grab(
+    state: &mut MyWm, pointer: &pt::PointerHandle<MyWm>,
+    mut start: pt::GrabStartData<MyWm>, serial: Serial, time: u32,
+) {
+    if cancel_drain_active(pointer) || cancel_pointer_dnd(state, pointer, serial, time) {
+        return;
+    }
+    // Do not keep the hidden/destroyed surface alive or forward a release
+    // without its corresponding press to whichever client is revealed.
+    start.focus = None;
+    pointer.set_grab(state, CancelledPointerDrain { start }, serial, pt::Focus::Clear);
+    let event = pt::MotionEvent { location: pointer.current_location(), serial, time };
+    pointer.motion(state, None, &event);
+    pointer.frame(state);
+    state.retired_buffers = true;
 }
 
 /// Real desktop drop target. Modal compositor UI never receives a client's

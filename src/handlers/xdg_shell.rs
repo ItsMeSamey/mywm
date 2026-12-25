@@ -240,6 +240,33 @@ impl XdgShellHandler for MyWm {
         }
         let keyboard = self.seat.get_keyboard().unwrap();
         let members = self.workspace_members(&w);
+        // Both grab origin and current focus matter: a DnD target can be
+        // departing while its originating client remains visible. A plain
+        // stationary pointer also needs a leave even without a grab.
+        let pointer = self.seat.get_pointer();
+        let owns_surface = |surface: &WlSurface| {
+            members.iter().any(|member| {
+                if self.space.element_location(member).is_none() { return false; }
+                let mut owned = member.toplevel().is_some_and(|top| top.wl_surface() == surface);
+                member.with_surfaces(|s, _| owned |= s == surface);
+                owned
+            })
+        };
+        let pointer_departing = pointer.as_ref().and_then(|p| p.current_focus())
+            .as_ref().is_some_and(|surface| owns_surface(surface));
+        let departing_grab = pointer.as_ref().filter(|p| p.is_grabbed()
+            && !crate::drag::cancel_drain_active(p)).and_then(|p| {
+            let start = p.grab_start_data()?;
+            let explicit_owner = p.with_grab(|_, grab| members.iter().any(|member|
+                grab.downcast_ref::<MoveSurfaceGrab>().is_some_and(|g| &g.window == member)
+                || grab.downcast_ref::<ResizeSurfaceGrab>().is_some_and(|g| g.owns_window(member))
+            )).unwrap_or(false);
+            (pointer_departing || explicit_owner || start.focus.as_ref()
+                .is_some_and(|(surface, _)| owns_surface(surface))).then_some(start)
+        });
+        if pointer_departing || departing_grab.is_some() {
+            self.cancel_client_gesture();
+        }
         // A popup keyboard grab ignores other focus requests until ended.
         // Retire only grabs whose owning window is about to become hidden.
         let focused_popup = members.iter().any(|member| self.dismiss_window_popup_grab(member));
@@ -248,10 +275,24 @@ impl XdgShellHandler for MyWm {
                 .iter()
                 .any(|m| m.toplevel().is_some_and(|t| t.wl_surface() == &f))
         });
+        let refresh_pointer = pointer_departing || departing_grab.is_some();
+        if let (Some(pointer), Some(start)) = (pointer.as_ref(), departing_grab) {
+            // A resize unset must not leave an invisible client waiting for
+            // a final geometry commit. Preserve its ordinary unset configure.
+            for member in &members {
+                if let Some(top) = member.toplevel() {
+                    crate::grabs::resize_grab::cancel(top.wl_surface());
+                }
+            }
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            let time = self.start_time.elapsed().as_millis() as u32;
+            crate::drag::cancel_hidden_pointer_grab(self, pointer, start, serial, time);
+        }
         if self
             .drag
             .as_ref()
-            .is_some_and(|d| members.contains(&d.window))
+            .is_some_and(|d| members.contains(&d.window)
+                || d.members.iter().any(|(member, _)| members.contains(member)))
         {
             self.drag = None;
         }
@@ -259,6 +300,7 @@ impl XdgShellHandler for MyWm {
             let Some(member_loc) = self.space.element_location(&member) else {
                 continue;
             };
+            self.cancel_window_grabs(&member);
             member.set_activated(false);
             self.space.unmap_elem(&member);
             if let Some(t) = member.toplevel() {
@@ -276,6 +318,9 @@ impl XdgShellHandler for MyWm {
             } else {
                 keyboard.set_focus(self, None, serial);
             }
+        }
+        if refresh_pointer {
+            self.refresh_workspace_pointer();
         }
     }
 
