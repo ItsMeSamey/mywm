@@ -1,5 +1,6 @@
 //! Monitor and single-window portal. Only the desktop portal can request a source.
-//! Automatically start unambiguous requests. Multiple sources need a selection.
+//! Normal unambiguous requests may start automatically; new Special-bank
+//! requests always need an explicit compositor picker selection.
 use mywm::policy::WorkspaceBank;
 use smithay::utils::{Physical, Size};
 use std::{
@@ -42,6 +43,20 @@ fn capture_admitted(
     closed: bool,
 ) -> bool {
     !blocked && !waiting && !closed && current == Some(source) && pixel_bank == Some(source)
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum StartIntent { Automatic, Picker }
+/// The portal authenticates the broker, not a particular caller window's
+/// workspace. Never treat its optional parent string or app ID as bank
+/// provenance. A new Special request needs a locally selected source even
+/// if only one monitor or window is available.
+fn start_waiting(bank:Option<WorkspaceBank>, intent:StartIntent, choices:usize)->Option<bool>{
+    if choices==0{return None;}
+    match (bank?,intent){
+        (WorkspaceBank::Special,StartIntent::Automatic)=>None,
+        (WorkspaceBank::Special,StartIntent::Picker)=>Some(false),
+        (WorkspaceBank::Normal,_)=>Some(choices>1),
+    }
 }
 fn switch_slots<T>(
     active: &mut Option<T>,
@@ -584,7 +599,7 @@ impl Share {
     }
     pub fn auto_start(&mut self, size: Size<i32, Physical>, scale: f64) {
         if !self.choices.is_empty() && !self.active() {
-            self.approve(size, scale);
+            self.approve(size, scale,StartIntent::Automatic);
         }
     }
     pub fn cycle(&mut self, next: bool) {
@@ -623,7 +638,7 @@ impl Share {
         let index = self.index / 5 * 5 + row;
         if row < 5 && index < self.choices.len() {
             self.index = index;
-            self.approve(size, scale);
+            self.approve(size, scale,StartIntent::Picker);
         }
     }
     pub fn window(&self) -> Option<&Window> {
@@ -723,8 +738,12 @@ impl Share {
             });
         }
     }
-    pub fn approve(&mut self, size: Size<i32, Physical>, scale: f64) {
+    fn approve(&mut self, size: Size<i32, Physical>, scale: f64,intent:StartIntent) {
+        // Automatic render-loop admission can never consume the Special
+        // picker or select an existing waiting stream. A bank switch
+        // retains established sessions and is not a new approval.
         if let Some(a) = &mut self.active {
+            if intent!=StartIntent::Picker{return;}
             if matches!(a.source, Source::Waiting)
                 && self.request == Some(a.prompt.since)
                 && a.prompt.since.elapsed() >= Duration::from_millis(350)
@@ -737,6 +756,7 @@ impl Share {
             }
             return;
         }
+        let Some(waiting)=start_waiting(self.bank,intent,self.choices.len()) else{return;};
         let prompt = {
             let mut q = self.portal.0.lock().unwrap();
             if !q.as_ref().is_some_and(|p| Some(p.bank) == self.bank) {
@@ -753,9 +773,9 @@ impl Share {
             prompt.cancel();
             return;
         };
-        // PipeWire negotiates a fixed size before the user chooses. Window
-        // capture already fits the surface into this canvas with letterboxing.
-        let waiting = self.choices.len() > 1;
+        // Normal multi-source auto-start keeps its existing blank preview
+        // negotiation. On Special, explicit choice precedes stream creation
+        // and determines the actual window/monitor canvas immediately.
         let size = window
             .as_ref()
             .filter(|_| !waiting)
@@ -962,6 +982,25 @@ pub fn origin(size: Size<i32, smithay::utils::Logical>) -> (f64, f64) {
 mod tests {
     use super::*;
     #[test]
+    fn new_special_monitor_or_window_needs_picker_before_first_frame() {
+        use WorkspaceBank::{Normal,Special};
+        use StartIntent::{Automatic,Picker};
+        assert_eq!(start_waiting(Some(Normal),Automatic,1),Some(false));
+        assert_eq!(start_waiting(Some(Normal),Automatic,3),Some(true));
+        for choices in [1,2,20]{
+            // Even a single monitor-only request may not have originated
+            // from a window in this bank. No stream may be created yet.
+            assert_eq!(start_waiting(Some(Special),Automatic,choices),None);
+            assert_eq!(start_waiting(Some(Special),Picker,choices),Some(false));
+        }
+        assert_eq!(start_waiting(None,Picker,1),None);
+        assert_eq!(start_waiting(Some(Special),Picker,0),None);
+        // A parked, previously established Normal stream stays bound to
+        // its bank independently of any fresh Special picker approval.
+        assert!(!capture_admitted(Some(Special),Some(Special),Normal,false,false,false));
+        assert!(capture_admitted(Some(Normal),Some(Normal),Normal,false,false,false));
+    }
+    #[test]
     fn two_banks_keep_independent_sessions_and_fail_closed() {
         use WorkspaceBank::{Normal, Special};
         let mut active = Some((Normal, 11));
@@ -1107,7 +1146,7 @@ mod tests {
     #[test]
     fn no_prompt_means_no_stream() {
         let mut share = Share::default();
-        share.approve((3840, 2160).into(), 2.);
+        share.approve((3840, 2160).into(), 2.,StartIntent::Picker);
         assert!(!share.active());
         assert!(!share.tick((3840, 2160).into(), true));
         share.stop();
