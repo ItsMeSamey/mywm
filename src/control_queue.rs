@@ -252,6 +252,13 @@ impl Queue {
     pub fn audio_epoch(&self,kind:Control)->u64{
         self.0.0.lock().unwrap().audio_epochs[index(kind)-2]
     }
+    // Rendering may run before the queued topology notice reaches calloop.
+    // Never display the previous source's mute receipt after the observer
+    // has advanced its epoch. Rendering must not wait on the audio worker.
+    pub(crate) fn confirmed_mic_value<T>(&self,receipt_epoch:u64,value:Option<T>)->Option<T>{
+        let state=self.0.0.try_lock().ok()?;
+        if state.audio_epochs[index(Control::Microphone)-2]==receipt_epoch{value}else{None}
+    }
     pub fn receipt_current(&self,kind:Control,revision:u64,audio_epoch:u64)->bool{
         let state=self.0.0.lock().unwrap();let i=index(kind);
         state.revisions[i]==revision&&(i<2||state.audio_epochs[i-2]==audio_epoch)
@@ -369,6 +376,27 @@ mod tests {
         let mic=q.recv(true);assert_eq!((mic.kind,mic.audio_epoch),(Control::Microphone,mic_epoch));
         assert!(mic.read_only);q.complete(mic.kind,mic.revision);
         assert!(q.0.0.lock().unwrap().audio_refresh.iter().all(Option::is_none));
+    }
+    #[test]
+    fn default_microphone_switch_hides_old_mute_before_topology_notice(){
+        let q=Queue::new();
+        let a=q.audio_epoch(Control::Microphone);
+        // A confirmed muted microphone is displayed until a new route is
+        // observed. B is live, but its receipt has not arrived yet.
+        assert_eq!(q.confirmed_mic_value(a,Some(true)),Some(true));
+        let (b,notify)=q.external_audio_change(Control::Microphone,true);
+        assert!(notify&&a!=b);
+        // No event-loop topology consumption yet: both panel and OSD
+        // queries must resolve to unknown, not stale A-muted.
+        assert_eq!(q.confirmed_mic_value(a,Some(true)),None);
+        assert_eq!(q.confirmed_mic_value(a,Some(1u8)),None);
+        assert_eq!(q.take_audio_topology(Control::Microphone),Some(b));
+        assert_eq!(q.confirmed_mic_value(b,Some(false)),Some(false));
+        assert_eq!(q.confirmed_mic_value(b,Some(0u8)),Some(0));
+        assert_eq!(q.confirmed_mic_value(b,None::<bool>),None);
+        // A renderer never blocks on an unrelated queue owner.
+        let _guard=q.0.0.lock().unwrap();
+        assert_eq!(q.confirmed_mic_value(b,Some(false)),None);
     }
     #[test]
     fn due_passive_audio_endpoints_cannot_starve_each_other(){

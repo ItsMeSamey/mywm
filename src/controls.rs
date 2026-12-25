@@ -255,6 +255,22 @@ mod tests {
         }
     }
     #[test]
+    fn default_microphone_read_rejects_a_to_b_then_accepts_live_b(){
+        let mut reads=0;
+        let changed=audio_with(Control::Microphone,AudioAction::Read,|args|match args{
+            ["inspect","@DEFAULT_AUDIO_SOURCE@"]=>{reads+=1;Ok(if reads==1{node(11,101)}else{node(12,202)})},
+            ["get-volume","@DEFAULT_AUDIO_SOURCE@"]=>Ok("Volume: 0.5 [MUTED]".into()),
+            _=>panic!("unexpected mic operation {args:?}"),
+        });
+        assert!(changed.is_err());assert_eq!(reads,2);
+        let live=audio_with(Control::Microphone,AudioAction::Read,|args|match args{
+            ["inspect","@DEFAULT_AUDIO_SOURCE@"]=>Ok(node(12,202)),
+            ["get-volume","@DEFAULT_AUDIO_SOURCE@"]=>Ok("Volume: 0.5".into()),
+            _=>panic!("unexpected mic operation {args:?}"),
+        }).unwrap();
+        assert_eq!(live,AudioReceipt{value:0,muted:false});
+    }
+    #[test]
     fn audio_endpoint_replacement_rejects_old_receipt_without_replay(){
         let mut inspections=0;let mut writes=0;
         let result=audio_with(Control::Volume,AudioAction::Set(0),|args|match args{

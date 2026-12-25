@@ -775,7 +775,7 @@ pub fn overlays(
             let status = state.battery.as_str();
             let sharing = state.share.active();
             let muted = mywm::controls::speaker_muted();
-            let mic_muted=mywm::controls::mic_muted();
+            let mic_muted=state.control_jobs.confirmed_mic_value(state.audio_receipt_epochs[1],mywm::controls::mic_muted());
             let audio_hover=if state.quick_panel.is_some()&&fit>0.{
                 state.seat.get_pointer().and_then(|pointer|{
                     let pos=pointer.current_location()-geometry.loc.to_f64();
@@ -1267,6 +1267,9 @@ pub fn overlays(
         }
         if let Some((kind, value, until)) = state.osd {
             if std::time::Instant::now() < until {
+                let value=if kind==mywm::ui::Control::Microphone{
+                    state.control_jobs.confirmed_mic_value(state.audio_receipt_epochs[1],Some(value)).unwrap_or(255)
+                }else{value};
                 let raster = scale.ceil() as u32;
                 let buffer = OSD_CACHE.with(|cache| {
                     let mut cache = cache.borrow_mut();

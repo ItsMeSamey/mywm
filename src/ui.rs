@@ -16,7 +16,7 @@ impl Control {
             Self::Volume => "Volume",
             Self::Brightness => "Brightness",
             Self::Contrast => "Contrast",
-            Self::Microphone => "Microphone",
+            Self::Microphone => "Default microphone",
         }
     }
 }
@@ -285,7 +285,7 @@ pub fn slider(
     if kind==Control::Microphone{
         let color=if value==1{role(|theme|theme.negative)}else{c.text};
         icon(&mut p,kind,color,23.,18.);
-        if let Some(f)=font{text(&mut p,f,match value{0=>"Microphone on",1=>"Microphone muted",_=>"Microphone unavailable"},50,23,12.,color);}
+        if let Some(f)=font{text(&mut p,f,match value{0=>"Default microphone on",1=>"Default microphone muted",_=>"Default microphone unknown"},50,23,11.,color);}
         return p;
     }
     icon(&mut p, kind, c.text, 23., 18.);
@@ -1481,10 +1481,13 @@ pub fn quick_panel(
     }
     if let Some(kind)=audio_hover{
         let (x,label)=if kind==Control::Microphone{(MIC_BUTTON_X,
-            match mic_muted{Some(true)=>"Unmute microphone",Some(false)=>"Mute microphone",None=>"Toggle microphone mute"})}
+            match mic_muted{Some(true)=>"Unmute default microphone",Some(false)=>"Mute default microphone",None=>"Toggle default microphone mute"})}
             else{(SPEAKER_BUTTON_X,match speaker_muted{Some(true)=>"Unmute speakers",Some(false)=>"Mute speakers",None=>"Toggle speaker mute"})};
         let y=control_row(2) as f32-24.;
-        round(&mut p,x,y,156.,23.,4.,role(|theme|theme.window));
+        let width=if kind==Control::Microphone{
+            (label.chars().map(|ch|font.metrics(ch,11.).advance_width).sum::<f32>().ceil()+14.).max(156.).min(400.-x)
+        }else{156.};
+        round(&mut p,x,y,width,23.,4.,role(|theme|theme.window));
         text(&mut p,font,label,(x+6.) as i32,(y+16.) as i32,11.,c.text);
     }
 
