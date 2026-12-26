@@ -291,7 +291,7 @@ fn protocol_layout_acceptance() {
         data.state.menu = Some((String::new(), 0));
         data.state.selecting = true;
         data.state.frozen = Some((
-            vec![0; 4],
+            vec![0; 4].into(),
             1,
             1,
             smithay::backend::renderer::element::memory::MemoryRenderBuffer::from_slice(
