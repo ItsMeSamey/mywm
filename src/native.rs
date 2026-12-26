@@ -1885,7 +1885,7 @@ pub fn init(
                         n.last_desktop.clear();
                         n.surface.reset_buffers();
                         n.active = true;
-                        n.display_cleanup.resumed();
+                        n.display_cleanup.buffers_reset_on_resume();
                         data.state.visibility.output_active(true);
                         n.screen_off = false;
                         if let Err(e) = n.draw(data) {

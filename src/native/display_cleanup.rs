@@ -28,6 +28,12 @@ impl DisplayCleanup {
     pub(super) fn resumed(&mut self) {
         if self.pending { self.retry_after = None; self.failures = 0; }
     }
+    // VT resume resets scanout slots, which may retire renderer cache
+    // entries even when no previous cleanup incident was pending.
+    pub(super) fn buffers_reset_on_resume(&mut self) {
+        self.request();
+        self.resumed();
+    }
     pub(super) fn observe_retired(&mut self, retired:&mut bool) {
         if std::mem::take(retired) { self.request(); }
     }
@@ -86,6 +92,29 @@ mod tests {
         assert_eq!(cleanup.deadline(), None);
         assert_eq!(cleanup.maintenance_deadline(None, None), None);
         assert_eq!(cleanup.maintenance_deadline(Some(now+Duration::from_secs(4)), Some(now)), Some(now));
+    }
+
+    #[test]
+    fn vt_buffer_reset_requests_one_cleanup_without_pending_incident() {
+        let now = Instant::now();
+        let mut cleanup = DisplayCleanup::default();
+        let mut calls = 0;
+        assert!(!cleanup.pending());
+        cleanup.buffers_reset_on_resume();
+        assert!(cleanup.pending());
+        assert!(!cleanup.waiting(now));
+        assert!(cleanup.drain(|| { calls += 1; Ok::<_, ()>(()) }).unwrap());
+        assert_eq!(calls, 1);
+        assert_eq!(cleanup.maintenance_deadline(None, None), None);
+        assert!(!cleanup.drain(|| -> Result<(), ()> { panic!("idle cleanup") }).unwrap());
+        cleanup.failed(now);
+        assert!(cleanup.waiting(now));
+        cleanup.buffers_reset_on_resume();
+        assert!(cleanup.pending());
+        assert!(!cleanup.waiting(now));
+        assert!(cleanup.drain(|| { calls += 1; Ok::<_, ()>(()) }).unwrap());
+        assert_eq!(calls, 2);
+        assert_eq!(cleanup.maintenance_deadline(None, None), None);
     }
 
     /// Real private GBM/EGL render targets; never opens a KMS card or changes
