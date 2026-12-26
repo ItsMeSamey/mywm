@@ -55,6 +55,36 @@ pub(crate) fn pointer_grab_active(pointer: &smithay::input::pointer::PointerHand
     ).unwrap_or(false)
 }
 
+/// Only a real client pointer DnD with its original live press surface
+/// can be carried by an explicit user workspace shortcut.
+pub(crate) fn live_client_pointer_dnd(pointer: &pt::PointerHandle<MyWm>) -> bool {
+    use smithay::wayland::selection::data_device::DnDGrab;
+    pointer.with_grab(|_, grab| grab.downcast_ref::<DnDGrab<MyWm>>().is_some())
+        .unwrap_or(false)
+        && pointer.grab_start_data().is_some_and(|start|
+            start.focus.as_ref().is_some_and(|(surface, _)| surface.is_alive()))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WorkspaceTransfer { None, File, Window }
+pub(crate) fn workspace_transfer(explicit: bool, live_file: bool, explicit_move: bool) -> WorkspaceTransfer {
+    match (explicit, live_file, explicit_move) {
+        (true, true, false) => WorkspaceTransfer::File,
+        (true, false, true) => WorkspaceTransfer::Window,
+        _ => WorkspaceTransfer::None,
+    }
+}
+#[test]
+fn only_explicit_workspace_shortcut_can_carry_one_live_drag_owner() {
+    use WorkspaceTransfer::*;
+    for (explicit, file, window, expected) in [
+        (false,true,false,None), (false,false,true,None), (true,false,false,None),
+        (true,true,true,None), (true,true,false,File), (true,false,true,Window),
+    ] {
+        assert_eq!(workspace_transfer(explicit,file,window),expected);
+    }
+}
+
 /// After compositor cancellation, absorb the remaining physical button
 /// stream. Restoring ordinary pointer focus immediately could send a release
 /// (without its press) to another client or let a modal consume the release

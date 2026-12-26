@@ -1261,10 +1261,42 @@ impl MyWm {
         self.share.update_window_bank(bank);
     }
     pub fn switch_workspace(&mut self, index: usize) {
+        self.switch_workspace_inner(index, false);
+    }
+    pub(crate) fn switch_workspace_by_shortcut(&mut self, index: usize) {
+        self.switch_workspace_inner(index, true);
+    }
+    fn switch_workspace_inner(&mut self, index: usize, explicit: bool) {
         if self.locked || index == self.active_workspace || index >= self.workspaces.len()
             || mywm::policy::WorkspaceBank::of(index).is_none() {
             return;
         }
+        // Select a single genuine user drag before changing workspace
+        // membership. No ordinary click, server grab, resize, capture or
+        // non-shortcut workspace change earns this exception.
+        use crate::drag::WorkspaceTransfer;
+        let carry_allowed = explicit && !self.selecting && !self.screenshot
+            && self.frozen.is_none() && self.full_shots == 0 && self.ipc_capture.is_none()
+            && !self.ipc_capture_inflight && self.pending_frame.is_none()
+            && self.share.prompt().is_none() && !crate::render::drawer_open(self)
+            && !self.submenu_open() && self.panel_drag.is_none();
+        let live_file = self.drag.is_none() && self.dnd.is_some() && self.seat.get_pointer()
+            .is_some_and(|p| crate::drag::live_client_pointer_dnd(&p));
+        let window_move = self.drag.as_ref().filter(|d|
+            !d.client_drag && !d.resize && d.button == 272 && self.dnd.is_none()
+            && self.seat.get_pointer().is_some_and(|p| !p.is_grabbed())
+            && self.space.element_location(&d.window).is_some()
+            && d.window.toplevel().is_some_and(|t| t.alive()));
+        let carried_owner = window_move.map(|d| d.window.clone());
+        let mut members = carried_owner.as_ref().map(|w| self.workspace_members(w)).unwrap_or_default();
+        // Preserve only the exact existing group/transient family in its
+        // source workspace, not any unrelated or elsewhere-hidden window.
+        let carry_members = carried_owner.is_some() && !members.is_empty()
+            && members.iter().all(|w| self.window_workspace(w)==Some(self.active_workspace));
+        let transfer = crate::drag::workspace_transfer(carry_allowed, live_file, carry_members);
+        let carry_file = transfer == WorkspaceTransfer::File;
+        let mut carry_window = transfer == WorkspaceTransfer::Window;
+        if !carry_window { members.clear(); }
         self.clipboard_focus(None);
         let focus = self.popup_keyboard_root().or_else(|| self.seat.get_keyboard().unwrap().current_focus());
         // Active lists are empty while displayed. Reuse their previous
@@ -1282,15 +1314,32 @@ impl MyWm {
             let item = windows.remove(i);
             windows.push(item);
         }
-        // The physical seat must leave the outgoing workspace, while
-        // its logical last focus remains preserved in the ordered list.
-        // The same rule applies to within-bank switches: a hidden pointer
-        // grab must never receive events after the transition.
+        // The seat leaves the outgoing focus/target even for a genuine
+        // user-carried drag. Its ordinary last focus remains remembered.
         let bank_changed = mywm::policy::WorkspaceBank::of(self.active_workspace)
             != mywm::policy::WorkspaceBank::of(index);
-        self.prepare_universe_switch(bank_changed);
-        for (window, _) in &windows {
+        self.prepare_workspace_switch(bank_changed, carry_file, carry_window);
+        // The old focus/popup/grab cleanup must not have invalidated this
+        // exact compositor drag. Otherwise make an ordinary switch.
+        if carry_window && !self.drag.as_ref().is_some_and(|d| {
+            carried_owner.as_ref()==Some(&d.window) && !d.client_drag && !d.resize
+                && d.button==272 && self.space.element_location(&d.window).is_some()
+                && d.window.toplevel().is_some_and(|t| t.alive())
+        }) {
+            carry_window=false;
+            members.clear();
+        }
+        // Remove carried visible members from the outgoing saved list.
+        // Their real placement remains under the pointer as the new bank
+        // maps; the actual existing dragging offsets are not fabricated.
+        let carried: Vec<_> = windows.extract_if(.., |(w, _)| members.contains(w)).collect();
+        for (window, _) in windows.iter().chain(carried.iter()) {
             self.space.unmap_elem(window);
+        }
+        if carry_window {
+            for (window, ws, _) in &mut self.minimized {
+                if *ws == self.active_workspace && members.contains(window) { *ws = index; }
+            }
         }
         self.workspaces[self.active_workspace] = windows;
         let destination_bank = mywm::policy::WorkspaceBank::of(index);
@@ -1318,9 +1367,23 @@ impl MyWm {
             }
         }
         self.workspaces[index] = incoming;
+        for (window, location) in carried {
+            if window.toplevel().is_some_and(|t| t.alive()) {
+                self.space.map_element(window, location, false);
+            }
+        }
+        if carry_window {
+            if let Some(d) = self.drag.as_mut() {
+                // Retile leaves the moving tile under its held pointer;
+                // real release finishes placement in the destination.
+                d.moved = true;
+                d.workspace_transferred = true;
+            }
+        }
         self.refresh_capture_bank();
         self.retile_with_hover_focus(false);
-        let focus = self.replacement_focus(remembered_focus);
+        let preferred = if carry_window { carried_owner } else { remembered_focus };
+        let focus = self.replacement_focus(preferred);
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         if let Some(w)=focus { self.focus_client(&w,serial,true); }
         else { self.seat.get_keyboard().unwrap().set_focus(self,None,serial); }

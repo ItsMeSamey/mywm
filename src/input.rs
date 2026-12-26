@@ -434,7 +434,7 @@ impl MyWm {
                     // ordinary modal's unmodified s remains consumed.
                     if shortcut == Some(0x20000006) {
                         if let Some(index) = self.workspace_selection.other_target(self.active_workspace) {
-                            self.switch_workspace(index);
+                            self.switch_workspace_by_shortcut(index);
                         }
                         return;
                     }
@@ -1401,6 +1401,7 @@ impl MyWm {
                                         initial_splits: self.splits[self.active_workspace].clone(),
                                         start: pointer.current_location(),
                                         moved: false,
+                                        workspace_transferred: false,
                                     });
                                 }
                             }
@@ -2072,7 +2073,7 @@ impl MyWm {
     }
     fn select_workspace(&mut self, slot: usize) {
         if let Some(target) = self.workspace_selection.relative_target(self.active_workspace, slot) {
-            self.switch_workspace(target);
+            self.switch_workspace_by_shortcut(target);
         }
     }
 

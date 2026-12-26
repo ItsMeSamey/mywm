@@ -474,6 +474,7 @@ pub struct Drag {
     pub start: Point<f64, Logical>,
     pub rect: Rectangle<i32, Logical>,
     pub moved: bool,
+    pub workspace_transferred: bool,
     pub initial_splits: Splits,
 }
 
@@ -854,6 +855,15 @@ impl crate::MyWm {
             return;
         }
         if !d.moved || self.space.element_location(&d.window).is_none() {
+            return;
+        }
+        // A workspace shortcut already transferred placement. Do not join
+        // or swap unrelated tiles just because the destination maps there.
+        if d.workspace_transferred {
+            self.retile_with_hover_focus(false);
+            self.space.raise_element(&d.window, true);
+            self.raise_transient_family(&d.window);
+            self.refresh_hover_focus();
             return;
         }
         // A floating Super-drag is a MOVE, never an implicit mode or group

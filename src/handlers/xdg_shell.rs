@@ -390,6 +390,7 @@ impl XdgShellHandler for MyWm {
                     start: start_data.location,
                     rect: self.space.element_geometry(&window).unwrap(),
                     moved: false,
+                    workspace_transferred: false,
                     initial_splits: self.splits[self.active_workspace].clone(),
                 });
                 return;

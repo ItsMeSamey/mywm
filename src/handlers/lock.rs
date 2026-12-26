@@ -209,13 +209,17 @@ impl MyWm {
     /// motion, scroll and button events to a now invisible client.
     /// Remembering logical workspace focus is the caller's responsibility.
     pub(crate) fn prepare_universe_switch(&mut self, bank_changed: bool) {
+        self.prepare_workspace_switch(bank_changed, false, false);
+    }
+    pub(crate) fn prepare_workspace_switch(&mut self, bank_changed: bool,
+        carry_file: bool, carry_window: bool) {
         // A bank boundary revokes all outstanding activation capabilities.
-        // Ordinary numbered workspaces preserve valid same-bank tokens;
-        // real keyboard/pointer grabs must still be retired on any switch.
+        // Only an explicitly carried live file/window drag is exceptional;
+        // all ordinary held clicks and non-user transfers retire as before.
         if bank_changed { self.clear_activation_tokens(); }
         self.type_pending = false;
         self.cancel_text_repeat();
-        self.drag = None;
+        if !carry_window { self.drag = None; }
         self.cancel_panel_drag();
         self.dismiss_tracked_popup_grab(None);
         // A cancelled resize must never leave its root waiting for a final
@@ -245,11 +249,16 @@ impl MyWm {
                 }
             }
         }
-        self.clear_client_input_focus();
-        self.dnd = None;
+        self.clear_client_input_focus_preserving_drag(carry_file);
+        if !carry_file || !self.seat.get_pointer().is_some_and(|p| crate::drag::live_client_pointer_dnd(&p)) {
+            self.dnd = None;
+        }
     }
 
     fn clear_client_input_focus(&mut self){
+        self.clear_client_input_focus_preserving_drag(false);
+    }
+    fn clear_client_input_focus_preserving_drag(&mut self, carry_file:bool){
         self.cancel_client_gesture();
         let serial=SERIAL_COUNTER.next_serial();
         if let Some(pointer)=self.seat.get_pointer(){
@@ -258,10 +267,13 @@ impl MyWm {
             // Cancel DnD without committing its target, and preserve an
             // existing release drain across lock/workspace transitions.
             // It has no client focus, but Smithay still needs the release.
-            if !crate::drag::cancel_pointer_dnd(self,&pointer,serial,time)
+            let keep = carry_file && crate::drag::live_client_pointer_dnd(&pointer);
+            if !keep && !crate::drag::cancel_pointer_dnd(self,&pointer,serial,time)
                 && pointer.is_grabbed() && !crate::drag::cancel_drain_active(&pointer) {
                 pointer.unset_grab(self,serial,time);
             }
+            // The carried DnD leaves its actual old target before the new
+            // workspace maps. No drop or acceptance is manufactured.
             pointer.motion(self,None,&event);
             pointer.frame(self);
         }
