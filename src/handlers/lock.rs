@@ -100,7 +100,7 @@ impl SessionLockHandler for MyWm {
         self.quick_panel = None;
         self.history_expanded = false;
         self.drag = None;
-        self.panel_drag = None;
+        self.cancel_panel_drag();
         self.wireless_menu = None;
         self.logout_confirm = false;
         self.timer_menu = None;
@@ -216,7 +216,7 @@ impl MyWm {
         self.type_pending = false;
         self.cancel_text_repeat();
         self.drag = None;
-        self.panel_drag = None;
+        self.cancel_panel_drag();
         self.dismiss_tracked_popup_grab(None);
         // A cancelled resize must never leave its root waiting for a final
         // geometry commit after it is hidden. The grab's unset hook clears
@@ -291,7 +291,7 @@ impl MyWm {
         self.quick_panel = None;
         self.history_expanded = false;
         self.drag = None;
-        self.panel_drag = None;
+        self.cancel_panel_drag();
         self.wireless_menu = None;
         self.logout_confirm = false;
         self.timer_menu = None;

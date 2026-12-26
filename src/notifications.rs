@@ -1,17 +1,54 @@
 use crate::{policy::Notifications, storage};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc, atomic::{AtomicU64, Ordering}},
     time::{Duration, SystemTime},
 };
 use zbus::{blocking::Connection, fdo, zvariant::OwnedValue};
+
+// In-memory retention limits are not serialized. Track content generations
+// separately from the UI revision so a limit-only change does not rewrite
+// history, but a failed content save remains eligible for a later retry.
+struct HistoryWriter {
+    writer: storage::SnapshotWriter<(u64, Notifications)>,
+    content: AtomicU64,
+    saved: Arc<AtomicU64>,
+}
+impl HistoryWriter {
+    fn start(pruned: bool, mut write: impl FnMut(&Notifications) -> std::io::Result<()> + Send + 'static) -> Self {
+        let saved = Arc::new(AtomicU64::new(0));
+        let durable = saved.clone();
+        let writer = storage::SnapshotWriter::start(move || move |(generation, state): &(u64, Notifications)| {
+            // The single worker may already have saved this generation
+            // before a queued retry reaches it.
+            if durable.load(Ordering::Acquire) != *generation {
+                write(state)?;
+                durable.store(*generation, Ordering::Release);
+            }
+            Ok(())
+        });
+        Self { writer, content: AtomicU64::new(u64::from(pruned)), saved }
+    }
+    // Every caller holds the state lock, so submitted generations and
+    // their snapshots are strictly ordered, including expiry and DBus.
+    fn submit(&self, state: &Notifications, changed: bool) {
+        let generation = if changed {
+            self.content.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.content.load(Ordering::Relaxed)
+        };
+        if generation != self.saved.load(Ordering::Acquire) {
+            self.writer.submit_owned((generation, state.clone()));
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct NotificationService {
     bus: Arc<std::sync::OnceLock<std::sync::Weak<Connection>>>,
     state: Arc<Mutex<Notifications>>,
     revision: Arc<std::sync::atomic::AtomicU64>,
-    writer: Arc<storage::SnapshotWriter<Notifications>>,
+    writer: Arc<HistoryWriter>,
     expiry_wake: Arc<OnceLock<mpsc::SyncSender<()>>>,
     compositor_wake: Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>,
 }
@@ -30,14 +67,12 @@ impl NotificationService {
         let count = state.active.len() + state.history.len();
         state.prune();
         let pruned = state.active.len() + state.history.len() != count;
-        let writer = Arc::new(storage::SnapshotWriter::start(move || {
-            move |n: &Notifications| storage::save(&path, n)
-        }));
+        let writer = Arc::new(HistoryWriter::start(pruned, move |n| storage::save(&path, n)));
         // Startup only needs to persist rows actually removed by the
         // configured limit or byte budget, not the in-memory limit itself.
         // Preserve the standalone constructor's existing lazy save behavior.
         if limit.is_some() && pruned {
-            writer.submit(&state);
+            writer.submit(&state, false);
         }
         Ok(Self {
             bus: Default::default(),
@@ -67,10 +102,12 @@ impl NotificationService {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.limit == Some(limit) { return; }
         state.limit = Some(limit);
+        let count = state.active.len() + state.history.len();
         state.prune();
+        let pruned = state.active.len() + state.history.len() != count;
         self.revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.writer.submit(&state);
+        self.writer.submit(&state, pruned);
         drop(state);
         self.changed(true);
     }
@@ -81,7 +118,7 @@ impl NotificationService {
         if state.history.len()==old_len { return; }
         self.revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.writer.submit(&state);
+        self.writer.submit(&state, true);
         drop(state);
         self.changed(true);
     }
@@ -138,7 +175,7 @@ impl NotificationService {
         next.push(title.into(), body.into());
         self.revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.writer.submit(&next);
+        self.writer.submit(&next, true);
         *state = next;
         drop(state);
         self.changed(true);
@@ -222,7 +259,7 @@ impl NotificationService {
         let action = activate && notice.default_action && owner.is_some();
         if !state.dismiss(id) { return Ok(false) }
         self.revision.fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.writer.submit(&state);
+        self.writer.submit(&state, true);
         drop(state);
         self.changed(true);
         let token = if action { activation() } else { None };
@@ -241,7 +278,7 @@ impl NotificationService {
                 self.signal(id, owner, false, None, 1);
             }
             self.revision.fetch_add(1, std::sync::atomic::Ordering::Release);
-            self.writer.submit(&state);
+            self.writer.submit(&state, true);
             drop(state);
             self.changed(false);
         }
@@ -362,7 +399,7 @@ impl NotificationService {
         next.prune();
         self.revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.writer.submit(&next);
+        self.writer.submit(&next, true);
         *state = next;
         drop(state);
         self.changed(true);
@@ -442,6 +479,50 @@ fn notification_startup_only_persists_actual_pruning() {
     assert_ne!(std::fs::metadata(&path).unwrap().ino(), old_inode);
     // Keep the original open through the inode comparison to avoid reuse.
     drop(original);
+}
+
+#[test]
+fn notification_limit_only_change_skips_clean_history_but_retries_failed_generation() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notices");
+    let mut original = Notifications::default();
+    original.push("T".into(), "B".into());
+    storage::save(&path, &original).unwrap();
+    let before = std::fs::File::open(&path).unwrap();
+    let old_inode = before.metadata().unwrap().ino();
+    let bytes = std::fs::read(&path).unwrap();
+    let service = NotificationService::with_limit(path.clone(), 10).unwrap();
+    service.set_limit(20);
+    service.set_limit(5);
+    assert_eq!(service.snapshot().limit, Some(5));
+    drop(service);
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), old_inode);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    drop(before);
+
+    // A failed write is not considered durable. A subsequent limit-only
+    // change retries it, while queued duplicate generations become no-ops.
+    let (attempt, observed) = mpsc::channel();
+    let (allow, gate) = mpsc::channel();
+    let mut tries = 0;
+    let writer = HistoryWriter::start(false, move |state| {
+        tries += 1;
+        attempt.send((tries, state.active.len())).unwrap();
+        gate.recv_timeout(Duration::from_secs(2)).unwrap();
+        if tries == 1 { Err(std::io::Error::other("fixture write failure")) } else { Ok(()) }
+    });
+    writer.submit(&original, false);
+    assert!(observed.try_recv().is_err());
+    writer.submit(&original, true);
+    assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(), (1, 1));
+    allow.send(()).unwrap();
+    writer.submit(&original, false);
+    assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(), (2, 1));
+    writer.submit(&original, false);
+    allow.send(()).unwrap();
+    drop(writer);
+    assert!(observed.try_recv().is_err(), "duplicate generation must not write after success");
 }
 
 #[test]

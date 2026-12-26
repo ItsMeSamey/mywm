@@ -419,7 +419,7 @@ impl MyWm {
                         return;
                     }
                     if shortcut == Some(0x20000005) {
-                        self.panel_drag = None;
+                        self.cancel_panel_drag();
                         if self.settings_menu.is_some() {
                             self.revert_display();
                         }
@@ -620,7 +620,7 @@ impl MyWm {
                         return;
                     }
                     if shortcut == Some(0xff09) && self.quick_panel.is_some() {
-                        self.panel_drag = None;
+                        self.cancel_panel_drag();
                         if self.settings_menu.is_some() {
                             self.revert_display();
                             self.mode_list = None;
@@ -640,7 +640,7 @@ impl MyWm {
                         match shortcut {
                             Some(0xff1b) => {
                                 self.revert_display();
-                                self.panel_drag = None;
+                                self.cancel_panel_drag();
                                 self.menu.get_or_insert((String::new(), 0));
                                 self.mode_list = None;
                                 self.settings_menu = None;
@@ -670,7 +670,7 @@ impl MyWm {
                     if let Some((query, selected)) = self.menu.as_mut() {
                         match shortcut {
                             Some(0xff1b) => {
-                                self.panel_drag = None;
+                                self.cancel_panel_drag();
                                 self.menu = None;
                                 self.quick_panel = None;
                             }
@@ -1115,9 +1115,11 @@ impl MyWm {
                 }
                 if button == 272 && button_state == ButtonState::Released {
                     if let Some(drag) = self.panel_drag.take() {
-                        if let PanelDrag::Setting(i @ (16 | 17)) = drag {
+                        let setting = matches!(&drag, PanelDrag::Setting(..));
+                        if let Some(i) = drag.commit_history_preview(&mut self.input_config) {
                             self.adjust_setting(i, 0);
                         }
+                        if setting { self.config_writer.flush(&self.input_config); }
                         return;
                     }
                 }
@@ -1305,7 +1307,7 @@ impl MyWm {
                                 21 if d != 0 => self.adjust_setting(i, d),
                                 4..=6 => self.adjust_setting(i, 1),
                                 0..=3 | 7..=18 | 20 if x >= 615. => {
-                                    self.panel_drag = Some(PanelDrag::Setting(i));
+                                    self.panel_drag = Some(PanelDrag::Setting(i, None));
                                     self.setting_at(i, x);
                                 }
                                 _ => {}
@@ -2184,8 +2186,21 @@ impl MyWm {
 }
 
 impl MyWm {
+    pub(crate) fn cancel_panel_drag(&mut self) {
+        if let Some(PanelDrag::Setting(..)) = self.panel_drag.take() {
+            // Already-applied normal settings are retained on any cancel;
+            // an uncommitted destructive history preview simply disappears.
+            self.config_writer.flush(&self.input_config);
+        }
+    }
     fn setting_at(&mut self, i: usize, x: f64) {
         let target = mywm::ui::slider_value(i, x);
+        if i == 16 || i == 17 {
+            if let Some(PanelDrag::Setting(index, preview)) = self.panel_drag.as_mut() {
+                if *index == i { *preview = Some(target as usize); }
+            }
+            return;
+        }
         let Some(current) = self
             .settings_rows()
             .get(i)
@@ -2195,13 +2210,7 @@ impl MyWm {
             return;
         };
         let delta = ((target - current) / mywm::ui::slider_range(i).2).round() as i32;
-        if i == 16 || i == 17 {
-            if i == 16 {
-                self.input_config.clipboard_history_limit = target as usize;
-            } else {
-                self.input_config.notification_history_limit = target as usize;
-            }
-        } else if delta != 0 {
+        if delta != 0 {
             self.adjust_setting(i, delta);
         }
     }
@@ -2233,7 +2242,8 @@ impl MyWm {
                 self.input_config.repeat_delay,
             );
         }
-        let _ = self.config_writer.send(self.input_config.clone());
+        let defer = matches!(self.panel_drag.as_ref(), Some(PanelDrag::Setting(index, _)) if *index == i);
+        self.config_writer.submit(self.input_config.clone(), defer);
     }
 }
 
@@ -2349,7 +2359,7 @@ impl MyWm {
             return;
         };
         if self.quick_panel.is_none() && !matches!(drag, PanelDrag::History) {
-            self.panel_drag = None;
+            self.cancel_panel_drag();
             return;
         }
         let drawer = crate::panel::Drawer::new(g.size.w, g.size.h);
@@ -2357,7 +2367,7 @@ impl MyWm {
             PanelDrag::Control(i) => {
                 self.slider_at(i, (pos.x - g.loc.x as f64 - drawer.right) / drawer.fit)
             }
-            PanelDrag::Setting(i) => self.setting_at(
+            PanelDrag::Setting(i, _) => self.setting_at(
                 i,
                 (pos.x - g.loc.x as f64 - drawer.settings_x) / drawer.settings_fit,
             ),
@@ -2585,7 +2595,7 @@ impl MyWm {
         self.history_expanded = false;
         self.history_motion = None;
         self.history_offset = 0;
-        self.panel_drag = None;
+        self.cancel_panel_drag();
         self.menu = Some((String::new(), 0));
         self.quick_panel = Some(0);
     }
@@ -2655,7 +2665,7 @@ impl MyWm {
                     // A notification click is explicit activation intent. Close the drawer
                     // before the recipient can submit this one-use capability.
                     if self.settings_menu.is_some() { self.revert_display(); }
-                    self.panel_drag = None;
+                    self.cancel_panel_drag();
                     self.menu = None;
                     self.quick_panel = None;
                     self.mode_list = None;

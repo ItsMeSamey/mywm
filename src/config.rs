@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf};
+use std::{io, path::PathBuf, sync::{Arc, Condvar, Mutex}, thread::JoinHandle, time::{Duration, Instant}};
 #[derive(Debug, Clone, PartialEq)]
 pub struct InputConfig {
     pub clipboard_history_limit: usize,
@@ -284,20 +284,232 @@ impl InputConfig {
         }
     }
     pub fn save(&self) -> io::Result<()> {
+        self.save_to(&Self::path()?)
+    }
+    fn save_to(&self, p: &std::path::Path) -> io::Result<()> {
         use std::io::Write;
-        let p = Self::path()?;
         let dir = p.parent().unwrap();
         std::fs::create_dir_all(dir)?;
         let mut f = tempfile::NamedTempFile::new_in(dir)?;
         writeln!(f, "{}", self.rows().join("\n"))?;
         f.as_file().sync_all()?;
         f.persist(p).map_err(|e| e.error)?;
-        Ok(())
+        // A successful receipt must cover the directory rename as well as
+        // the file, so deduplication never trusts an uncertain disk state.
+        std::fs::File::open(dir)?.sync_all()
+    }
+}
+
+struct PendingConfig {
+    value: InputConfig,
+    first: Instant,
+    ready: Instant,
+    urgent: bool,
+}
+impl PendingConfig {
+    fn latest(old: Option<&Self>, value: InputConfig, now: Instant, defer: bool,
+              quiet: Duration, maximum: Duration) -> Self {
+        let first = old.map_or(now, |p| p.first);
+        let urgent = !defer || old.is_some_and(|p| p.urgent);
+        let ready = if urgent { now } else { (now + quiet).min(first + maximum) };
+        Self { value, first, ready, urgent }
+    }
+}
+#[derive(Default)]
+struct ConfigSlot {
+    pending: Option<PendingConfig>,
+    closing: bool,
+}
+/// At most one pending config plus the worker-owned write. Never delay
+/// immediate input behavior; only coalesce persistence during a slider drag.
+pub struct InputConfigWriter {
+    shared: Arc<(Mutex<ConfigSlot>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+    quiet: Duration,
+    maximum: Duration,
+}
+impl InputConfigWriter {
+    pub fn start(initial: &InputConfig) -> Self {
+        Self::start_with(initial, Duration::from_millis(150), Duration::from_millis(400), InputConfig::save)
+    }
+    fn start_with(initial: &InputConfig, quiet: Duration, maximum: Duration,
+                  mut write: impl FnMut(&InputConfig) -> io::Result<()> + Send + 'static) -> Self {
+        let shared = Arc::new((Mutex::new(ConfigSlot::default()), Condvar::new()));
+        let work = shared.clone();
+        let initial = initial.clone();
+        let worker = mywm::worker::spawn(move || {
+            // No config is rewritten at startup or when a clamped adjustment
+            // leaves it identical. Only a successful save updates this key.
+            let mut durable = Some(initial);
+            let mut failed = None;
+            loop {
+                let (lock, cv) = &*work;
+                let mut slot = lock.lock().unwrap();
+                let value = loop {
+                    if let Some(pending) = slot.pending.as_ref() {
+                        let wait = pending.ready.saturating_duration_since(Instant::now());
+                        if slot.closing || wait.is_zero() {
+                            break slot.pending.take().map(|p| p.value);
+                        }
+                        slot = cv.wait_timeout(slot, wait).unwrap().0;
+                    } else if slot.closing {
+                        // A failed latest write gets one final attempt on
+                        // orderly exit; do not wake repeatedly on disk errors.
+                        break None;
+                    } else {
+                        slot = cv.wait(slot).unwrap();
+                    }
+                };
+                drop(slot);
+                let Some(value) = value else {
+                    if let Some(value) = failed.take() {
+                        if let Err(e) = write(&value) { eprintln!("save input settings on exit: {e}"); }
+                    }
+                    break;
+                };
+                failed = None;
+                if durable.as_ref() == Some(&value) { continue; }
+                match write(&value) {
+                    Ok(()) => durable = Some(value),
+                    Err(e) => {
+                        eprintln!("save input settings: {e}");
+                        // The rename may have succeeded before a directory
+                        // sync error, so even the old key is now uncertain.
+                        durable = None;
+                        failed = Some(value);
+                    }
+                }
+            }
+        });
+        Self { shared, worker: Some(worker), quiet, maximum }
+    }
+    pub fn submit(&self, value: InputConfig, defer: bool) {
+        let now = Instant::now();
+        let (lock, cv) = &*self.shared;
+        let mut slot = lock.lock().unwrap();
+        slot.pending = Some(PendingConfig::latest(slot.pending.as_ref(), value, now, defer, self.quiet, self.maximum));
+        cv.notify_one();
+    }
+    pub fn flush(&self, current: &InputConfig) {
+        // Include the latest value even if the worker has already taken it.
+        // A successful in-flight save deduplicates this receipt; a failed
+        // save can be retried instead of losing the last drag position.
+        self.submit(current.clone(), false);
+    }
+}
+impl Drop for InputConfigWriter {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        lock.lock().unwrap().closing = true;
+        cv.notify_one();
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn config_writer_continuous_drag_has_fixed_deadline_and_urgent_flush() {
+        let cfg = InputConfig::default();
+        let t = Instant::now();
+        let quiet = Duration::from_millis(150);
+        let cap = Duration::from_millis(400);
+        let mut slot = PendingConfig::latest(None, cfg.clone(), t, true, quiet, cap);
+        assert_eq!(slot.ready, t + quiet);
+        for ms in [100, 200, 300, 390] {
+            slot = PendingConfig::latest(Some(&slot), cfg.clone(), t + Duration::from_millis(ms), true, quiet, cap);
+            assert_eq!(slot.first, t);
+            assert!(slot.ready <= t + cap);
+        }
+        assert_eq!(slot.ready, t + cap);
+        slot = PendingConfig::latest(Some(&slot), cfg.clone(), t + cap, false, quiet, cap);
+        assert!(slot.urgent);
+        assert_eq!(slot.ready, t + cap);
+        let next = PendingConfig::latest(Some(&slot), cfg, t + cap, true, quiet, cap);
+        assert!(next.urgent);
+        assert_eq!(next.ready, t + cap);
+    }
+    #[test]
+    fn config_writer_coalesces_slider_and_flushes_latest_on_close() {
+        use std::sync::mpsc;
+        let initial = InputConfig::default();
+        let (tx, rx) = mpsc::channel();
+        let (allow, gate) = mpsc::channel();
+        let writer = InputConfigWriter::start_with(&initial, Duration::from_secs(30), Duration::from_secs(30), move |cfg| {
+            tx.send(cfg.volume_step).unwrap();
+            gate.recv_timeout(Duration::from_secs(2)).unwrap();
+            Ok(())
+        });
+        writer.submit(initial.clone(), true);
+        for i in 1..=50 {
+            let mut next = initial.clone(); next.volume_step = i;
+            writer.submit(next, true);
+        }
+        // All deferred changes wait for a final flush; the following fresh
+        // drag also supersedes its pending slot while the worker is writing.
+        let mut at_release = initial.clone(); at_release.volume_step = 50;
+        writer.flush(&at_release);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 50);
+        for i in 51..=99 {
+            let mut next = initial.clone(); next.volume_step = i;
+            writer.submit(next, true);
+        }
+        allow.send(()).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());
+        at_release.volume_step = 99;
+        writer.flush(&at_release);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 99);
+        allow.send(()).unwrap();
+        let mut final_value = initial.clone(); final_value.volume_step = 100;
+        writer.submit(final_value, true);
+        allow.send(()).unwrap();
+        drop(writer);
+        assert_eq!(rx.try_recv().unwrap(), 100);
+        assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn config_writer_unchanged_does_not_replace_file_but_final_edit_is_durable() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.conf");
+        let initial = InputConfig::default();
+        initial.save_to(&path).unwrap();
+        let held = std::fs::File::open(&path).unwrap();
+        let old = held.metadata().unwrap().ino();
+        let bytes = std::fs::read(&path).unwrap();
+        let target = path.clone();
+        let writer = InputConfigWriter::start_with(&initial, Duration::from_secs(30), Duration::from_secs(30), move |cfg| cfg.save_to(&target));
+        writer.flush(&initial);
+        drop(writer);
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), old);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let target = path.clone();
+        let writer = InputConfigWriter::start_with(&initial, Duration::from_secs(30), Duration::from_secs(30), move |cfg| cfg.save_to(&target));
+        let mut changed = initial.clone(); changed.volume_step = 8;
+        writer.submit(changed.clone(), true);
+        drop(writer);
+        assert_ne!(std::fs::metadata(&path).unwrap().ino(), old);
+        assert_eq!(InputConfig::parse(&std::fs::read_to_string(&path).unwrap()).unwrap(), changed);
+    }
+    #[test]
+    fn config_writer_only_deduplicates_successful_saves() {
+        use std::sync::mpsc;
+        let initial = InputConfig::default();
+        let mut changed = initial.clone(); changed.volume_step = 3;
+        let (tx, rx) = mpsc::channel();
+        let mut attempts = 0;
+        let writer = InputConfigWriter::start_with(&initial, Duration::from_secs(30), Duration::from_secs(30), move |cfg| {
+            attempts += 1; tx.send((attempts, cfg.volume_step)).unwrap();
+            if attempts == 1 { Err(io::Error::other("fixture save failure")) } else { Ok(()) }
+        });
+        writer.submit(changed.clone(), false);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), (1, 3));
+        writer.submit(changed.clone(), false);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), (2, 3));
+        writer.submit(changed, false);
+        drop(writer);
+        assert!(rx.try_recv().is_err());
+    }
     #[test]
     fn legacy_steps() {
         let c=InputConfig::parse("mouse_scroll_multiplier = 2.5000000000000013\ntouchpad_scroll_multiplier = 0.9999999999999997\nmouse_sensitivity = 0.1234").unwrap();

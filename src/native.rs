@@ -1801,7 +1801,7 @@ pub fn init(
                     data.state.held_control = None;
                     data.state.cancel_text_repeat();
                     data.state.drag = None;
-                    data.state.panel_drag = None;
+                    data.state.cancel_panel_drag();
                     n.backdrop = None;
                     n.lock_image = None;
                     n.active = false;

@@ -26,8 +26,38 @@ use crate::CalloopData;
 
 pub enum PanelDrag {
     Control(usize),
-    Setting(usize),
+    Setting(usize, Option<usize>),
     History,
+}
+impl PanelDrag {
+    pub(crate) fn history_preview(&self) -> Option<(usize, usize)> {
+        match *self {
+            Self::Setting(i @ (16 | 17), Some(value)) => Some((i, value)),
+            _ => None,
+        }
+    }
+    pub(crate) fn commit_history_preview(self, config: &mut crate::config::InputConfig) -> Option<usize> {
+        let (i, value) = self.history_preview()?;
+        if i == 16 { config.clipboard_history_limit = value; }
+        else { config.notification_history_limit = value; }
+        Some(i)
+    }
+}
+#[test]
+fn history_limit_preview_is_cancelable_without_mutating_durable_settings() {
+    let mut config = crate::config::InputConfig::default();
+    let original = config.clone();
+    let mut drag = Some(PanelDrag::Setting(16, Some(100)));
+    assert_eq!(drag.as_ref().and_then(PanelDrag::history_preview), Some((16, 100)));
+    assert_eq!(config, original);
+    drop(drag.take()); // Same path used by lock, workspace and cancel.
+    assert_eq!(config, original);
+    assert_eq!(PanelDrag::Setting(17, Some(200)).commit_history_preview(&mut config), Some(17));
+    assert_eq!(config.clipboard_history_limit, original.clipboard_history_limit);
+    assert_eq!(config.notification_history_limit, 200);
+    let committed = config.clone();
+    assert_eq!(PanelDrag::Setting(3, None).commit_history_preview(&mut config), None);
+    assert_eq!(config, committed);
 }
 pub enum ClipboardInput {
     External(Option<(Vec<u8>,bool)>,u64),
@@ -129,7 +159,7 @@ pub struct MyWm {
     pub display_request: Option<smithay::output::Mode>,
     pub display_scale_request: Option<f64>,
     pub display_rollback: Option<(smithay::output::Mode, f64, std::time::Instant)>,
-    pub config_writer: std::sync::mpsc::Sender<crate::config::InputConfig>,
+    pub config_writer: crate::config::InputConfigWriter,
     pub input_config: crate::config::InputConfig,
     pub start_time: std::time::Instant,
     pub socket_name: OsString,
@@ -364,17 +394,6 @@ impl MyWm {
 
         // Notify clients that we have a keyboard, for the sake of the example we assume that keyboard is always present.
         // You may want to track keyboard hot-plug in real compositor.
-        let (config_writer, pending) = std::sync::mpsc::channel::<crate::config::InputConfig>();
-        mywm::worker::spawn(move || {
-            while let Ok(mut cfg) = pending.recv() {
-                for newer in pending.try_iter() {
-                    cfg = newer;
-                }
-                if let Err(e) = cfg.save() {
-                    eprintln!("save input settings: {e}");
-                }
-            }
-        });
         let count=crate::config::load_workspace_count().unwrap_or_else(|e|{
             eprintln!("workspace config: {e}; using default");
             mywm::policy::DEFAULT_WORKSPACES_PER_BANK
@@ -384,6 +403,7 @@ impl MyWm {
             eprintln!("input config: {e}");
             Default::default()
         });
+        let config_writer = crate::config::InputConfigWriter::start(&input_config);
         seat.add_keyboard(
             Default::default(),
             input_config.repeat_delay,
@@ -1469,6 +1489,12 @@ impl MyWm {
     }
     pub fn settings_rows(&self) -> Vec<String> {
         let mut rows = self.input_config.rows();
+        // History retention sliders preview without changing actual settings
+        // or pruning data until the ordinary release commits the selection.
+        if let Some((i, value)) = self.panel_drag.as_ref().and_then(PanelDrag::history_preview) {
+            let key = if i == 16 { "clipboard_history_limit" } else { "notification_history_limit" };
+            rows[i] = format!("{key} = {value}");
+        }
         if let Some(o) = self.space.outputs().next() {
             if let Some(m) = o.current_mode() {
                 rows.push(format!(
