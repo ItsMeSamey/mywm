@@ -166,13 +166,42 @@ try:
         def left_after(label,receipt):
             tail=raw(label)[receipt[2]:]
             return re.search(r'wl_data_device[#@]\d+\.leave\(\)',tail) is not None
-        def wire_finish(source_label,target_label,receipt):
+        def source_start(label):
+            body=raw(label)
+            starts=list(re.finditer(r'wl_data_device[#@]\d+\.start_drag\(wl_data_source([#@]\d+),',body))
+            if len(starts)!=1:return None
+            start=starts[0];source=re.escape("wl_data_source"+start.group(1))
+            actions=list(re.finditer(source+r'\.set_actions\(3\)',body[:start.start()]))
+            if not actions:return None
+            if re.search(source+r'\.destroy\(',body[actions[-1].end():start.start()]):return None
+            return start.group(1),start.start()
+        def wire_finish(source_label,target_label,receipt,source_receipt):
             source_wire,target_wire=raw(source_label),raw(target_label)
+            source=re.escape("wl_data_source"+source_receipt[0])
+            if source_start(source_label)!=source_receipt:return False
+            source_tail=source_wire[source_receipt[1]:]
+            done=list(re.finditer(source+r'\.dnd_finished\(\)',source_tail))
+            if len(done)!=1 or re.search(source+r'\.destroy\(',source_tail[:done[0].start()]):return False
             tail=target_wire[receipt[2]:]
             offer=re.escape("wl_data_offer"+receipt[1])
-            return (re.search(r'wl_data_source[#@]\d+\.dnd_finished\(\)',source_wire) is not None and
-                re.search(r'wl_data_device[#@]\d+\.drop\(\)',tail) is not None and
-                re.search(offer+r'\.finish\(\)',tail) is not None)
+            enter=re.match(r'wl_data_device[#@]\d+\.enter\('+re.escape(receipt[0])+r',[^\n]*?'+offer+r'\)',tail)
+            if enter is None:return False
+            # The captured offer must remain the live target throughout
+            # actual Drop and Finish. Do not credit a numeric-ID reuse or
+            # a replacement enter after physical release.
+            after_enter=tail[enter.end():]
+            drops=list(re.finditer(r'wl_data_device[#@]\d+\.drop\(\)',after_enter))
+            finishes=list(re.finditer(offer+r'\.finish\(\)',after_enter))
+            if len(drops)!=1 or len(finishes)!=1 or drops[0].end()>finishes[0].start():return False
+            before_drop=after_enter[:drops[0].start()]
+            until_finish=after_enter[:finishes[0].start()]
+            if re.search(r'wl_data_device[#@]\d+\.(?:enter|leave)\(',before_drop):return False
+            # A compositor may send a final leave after Drop while the
+            # accepted offer is still being read; it is not a replacement.
+            if re.search(r'wl_data_device[#@]\d+\.enter\(',until_finish):return False
+            if re.search(offer+r'\.destroy\(',until_finish):return False
+            if re.search(r'wl_data_device[#@]\d+\.data_offer\([^\n]*?'+offer+r'\)',until_finish):return False
+            return True
         def absent_output(path):
             return not path.exists() and not path.is_symlink()
         def one_file_case(label,sbank,sslot,dbank,dslot,terminal="drop"):
@@ -199,6 +228,7 @@ try:
                 move(sx+18,sy);expect(source[1],"START");wait_drag(before)
                 move(ox,oy);expect(old_target[1],"ENTER",1)
                 old_offer=wait(lambda:live_offer(label+"-old"))
+                source_receipt=wait(lambda:source_start(label+"-source"))
                 assert absent_output(old_path) and absent_output(new_path)
                 shortcut(31 if sbank!=dbank else dslot+1)
                 wait(lambda:active(dbank,dslot))
@@ -211,6 +241,10 @@ try:
                 new_offer=wait(lambda:live_offer(label+"-target"))
                 assert stats()["drag_active"] and stats()["drags"]==before+1 and absent_output(new_path) and src.read_bytes()==body
                 if terminal=="drop":
+                    # Capture the *latest* confirmed live generation at
+                    # the release boundary, not an earlier reused ID.
+                    new_offer=live_offer(label+"-target")
+                    assert new_offer and source_start(label+"-source")==source_receipt
                     button(False);held=False
                     # Qt may reenter once during workspace geometry change;
                     # terminal queue must still contain exactly one DROP
@@ -222,7 +256,7 @@ try:
                         if event=="ENTER 1":continue
                         assert event=="DROP 1",event;break
                     expect(source[1],"RESULT",1)
-                    wait(lambda:wire_finish(label+"-source",label+"-target",new_offer))
+                    wait(lambda:wire_finish(label+"-source",label+"-target",new_offer,source_receipt))
                     assert new_path.read_bytes()==body
                 elif terminal=="cancel":
                     key(1,True);key(1,False);button(False);held=False
@@ -234,9 +268,7 @@ try:
                 wait(lambda:not stats()["drag_active"])
                 assert stats()["drags"]==before+1 and src.read_bytes()==body and absent_output(old_path)
                 assert not re.search(r'wl_data_device[#@]\d+\.drop\(\)',raw(label+"-old"))
-                source_wire=raw(label+"-source")
-                assert len(re.findall(r'wl_data_device[#@]\d+\.start_drag\(',source_wire))==1
-                assert re.search(r'wl_data_source[#@]\d+\.set_actions\(3\)',source_wire)
+                assert source_start(label+"-source")==source_receipt
                 if terminal!="drop":
                     # Allow terminal client dispatch before crediting the
                     # negative. Do not kill the target to manufacture no drop.
