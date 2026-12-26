@@ -1,6 +1,20 @@
 use std::collections::HashMap;
 use zbus::blocking::{Connection, Proxy};
-use zbus::zvariant::OwnedValue;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+const NO_TRACK: &str = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Command(&'static str),
+    Seek(i64),
+    SetPosition { track_id: OwnedObjectPath, position: i64 },
+}
+fn track_id(meta: &HashMap<String, OwnedValue>) -> Option<OwnedObjectPath> {
+    // MPRIS requires the actual object-path type, not a title or a string
+    // coerced into a path. NoTrack is explicitly not a seek target.
+    meta.get("mpris:trackid")?.try_clone().ok()
+        .and_then(|v| OwnedObjectPath::try_from(v).ok())
+        .filter(|id| id.as_str() != NO_TRACK)
+}
 #[derive(Clone, Debug, Default)]
 pub struct Media {
     pub bus: String,
@@ -11,6 +25,15 @@ pub struct Media {
     pub duration: i64,
     pub artwork: Option<std::sync::Arc<tiny_skia::Pixmap>>,
     pub artwork_key: u64,
+    track_id: Option<OwnedObjectPath>,
+    can_seek: bool,
+}
+impl Media {
+    pub fn seek_at(&self, x: f64) -> Option<Action> {
+        if !self.can_seek { return None; }
+        let position = mywm::media_time::Timeline::new(self.position, self.duration).position_at(x)?;
+        Some(Action::SetPosition { track_id: self.track_id.clone()?, position })
+    }
 }
 pub fn players() -> Vec<Media> {
     let Ok(c) = Connection::session() else {
@@ -71,6 +94,8 @@ pub fn players() -> Vec<Media> {
                 .and_then(|v| i64::try_from(v).ok())
                 .unwrap_or(0),
             artwork_key: 0,
+            track_id: track_id(&meta),
+            can_seek: false,
             artwork: meta
                 .get("mpris:artUrl")
                 .and_then(|v| <&str>::try_from(v).ok())
@@ -79,6 +104,9 @@ pub fn players() -> Vec<Media> {
         let timeline = mywm::media_time::Timeline::new(m.position, m.duration);
         m.position = timeline.position;
         m.duration = timeline.duration.unwrap_or(0);
+        if timeline.duration.is_some() && m.track_id.is_some() {
+            m.can_seek = p.get_property::<bool>("CanSeek").unwrap_or(false);
+        }
         if let Some(a) = &m.artwork {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -90,20 +118,22 @@ pub fn players() -> Vec<Media> {
     players.sort_by(|a, b| b.playing.cmp(&a.playing).then(a.bus.cmp(&b.bus)));
     players
 }
-pub fn send_action(c: &Connection, bus: &str, method: &str) -> zbus::Result<()> {
+pub fn send_action(c: &Connection, bus: &str, action: &Action) -> zbus::Result<()> {
     let p = zbus::blocking::proxy::Builder::<Proxy>::new(c)
         .destination(bus)?
         .path("/org/mpris/MediaPlayer2")?
         .interface("org.mpris.MediaPlayer2.Player")?
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build()?;
-    if let Some(n) = method
-        .strip_prefix("Seek:")
-        .and_then(|s| s.parse::<i64>().ok())
-    {
-        p.call_noreply("Seek", &(n,))
-    } else {
-        p.call_noreply(method, &())
+    match action {
+        Action::Command(method) => p.call_noreply(*method, &()),
+        Action::Seek(offset) => p.call_noreply("Seek", &(*offset,)),
+        // A relative Seek from a cached position is wrong as playback moves.
+        // SetPosition atomically fences track rollover at the player, without
+        // a synchronous Properties roundtrip or a relative fallback to Next.
+        Action::SetPosition { track_id, position } => {
+            p.call_noreply("SetPosition", &(track_id.clone(), *position))
+        }
     }
 }
 #[cfg(test)]
@@ -240,6 +270,86 @@ mod tests {
         }
     }
     #[test]
+    fn absolute_click_is_independent_of_cached_position_and_requires_seekable_track() {
+        let id = OwnedObjectPath::try_from("/synthetic/track/A").unwrap();
+        let mut media = Media { position: 30_000_000, duration: 120_000_000,
+            track_id: Some(id.clone()), can_seek: true, ..Default::default() };
+        let expected = Some(Action::SetPosition { track_id: id.clone(), position: 60_000_000 });
+        assert_eq!(media.seek_at(200.), expected);
+        media.position = 95_000_000;
+        assert_eq!(media.seek_at(200.), expected);
+        assert!(media.seek_at(f64::NAN).is_none());
+        media.can_seek = false; assert!(media.seek_at(200.).is_none());
+        media.can_seek = true; media.track_id = None; assert!(media.seek_at(200.).is_none());
+        media.track_id = Some(id); media.duration = i64::MAX; assert!(media.seek_at(200.).is_none());
+        let mut metadata = HashMap::new();
+        metadata.insert("mpris:trackid".into(), OwnedValue::from(zbus::zvariant::Str::from("/synthetic/track/A")));
+        assert!(track_id(&metadata).is_none(), "a string is not the MPRIS object path");
+        metadata.insert("mpris:trackid".into(), OwnedValue::from(zbus::zvariant::ObjectPath::try_from(NO_TRACK).unwrap()));
+        assert!(track_id(&metadata).is_none());
+    }
+    #[test]
+    fn absolute_mpris_seek_uses_displayed_track_and_player_rejects_rollover() {
+        if std::env::var_os("MY_WM_TEST_MPRIS").is_none() { return; }
+        use std::sync::{Arc, Mutex};
+        use zbus::zvariant::ObjectPath;
+        struct SeekState { track: &'static str, position: i64, seekable: bool,
+            received: Vec<(&'static str,String,i64)> }
+        struct SeekPlayer(Arc<Mutex<SeekState>>);
+        #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
+        impl SeekPlayer {
+            #[zbus(property)] fn playback_status(&self)->&str { "Playing" }
+            #[zbus(property)] fn position(&self)->i64 { self.0.lock().unwrap().position }
+            #[zbus(property)] fn can_seek(&self)->bool { self.0.lock().unwrap().seekable }
+            #[zbus(property)] fn metadata(&self)->HashMap<String,OwnedValue> {
+                let s=self.0.lock().unwrap(); let mut m=HashMap::new();
+                m.insert("mpris:trackid".into(), OwnedValue::from(ObjectPath::try_from(s.track).unwrap()));
+                m.insert("mpris:length".into(), OwnedValue::from(120_000_000i64));m
+            }
+            fn seek(&self, offset:i64) {
+                let mut s=self.0.lock().unwrap();s.received.push(("Seek",String::new(),offset));
+            }
+            fn set_position(&self, track_id:OwnedObjectPath, position:i64) {
+                let mut s=self.0.lock().unwrap();
+                s.received.push(("SetPosition",track_id.as_str().to_owned(),position));
+                if s.seekable && track_id.as_str()==s.track && (0..=120_000_000).contains(&position) {s.position=position;}
+            }
+        }
+        fn wait_count(state:&Arc<Mutex<SeekState>>,count:usize) {
+            for _ in 0..200 { if state.lock().unwrap().received.len()>=count{return;}
+                std::thread::sleep(std::time::Duration::from_millis(5)); }
+            panic!("isolated player action was not delivered");
+        }
+        let state=Arc::new(Mutex::new(SeekState{track:"/synthetic/track/A",position:30_000_000,seekable:true,received:Vec::new()}));
+        let bus="org.mpris.MediaPlayer2.mywm_absolute_test";
+        let _service=zbus::blocking::connection::Builder::session().unwrap().name(bus).unwrap()
+            .serve_at("/org/mpris/MediaPlayer2",SeekPlayer(state.clone())).unwrap().build().unwrap();
+        let c=Connection::session().unwrap();
+        let displayed=players().into_iter().find(|p|p.bus==bus).unwrap();
+        assert_eq!(displayed.position,30_000_000);
+        let exact=displayed.seek_at(200.).unwrap();
+        state.lock().unwrap().position=95_000_000; // actual clock advances after display
+        send_action(&c,bus,&exact).unwrap();wait_count(&state,1);
+        {let s=state.lock().unwrap();assert_eq!(s.position,60_000_000);
+            assert_eq!(s.received[0],("SetPosition",String::from("/synthetic/track/A"),60_000_000));}
+        {let mut s=state.lock().unwrap();s.track="/synthetic/track/B";s.position=4_000_000;}
+        send_action(&c,bus,&exact).unwrap();wait_count(&state,2);
+        {let s=state.lock().unwrap();assert_eq!(s.position,4_000_000);
+            assert_eq!(s.received[1],("SetPosition",String::from("/synthetic/track/A"),60_000_000));}
+        let replacement=players().into_iter().find(|p|p.bus==bus).unwrap();
+        let replacement_click=replacement.seek_at(200.).unwrap();
+        // Capability can also change between the displayed snapshot and
+        // dispatch. The compliant player's SetPosition guard must ignore it.
+        state.lock().unwrap().seekable=false;
+        send_action(&c,bus,&replacement_click).unwrap();wait_count(&state,3);
+        {let s=state.lock().unwrap();assert_eq!(s.position,4_000_000);
+            assert_eq!(s.received[2],("SetPosition",String::from("/synthetic/track/B"),60_000_000));}
+        let disabled=players().into_iter().find(|p|p.bus==bus).unwrap();
+        assert!(disabled.seek_at(200.).is_none());
+        send_action(&c,bus,&Action::Seek(10_000_000)).unwrap();wait_count(&state,4);
+        assert_eq!(state.lock().unwrap().received[3],("Seek",String::new(),10_000_000));
+    }
+    #[test]
     fn fast_action_does_not_wait_for_player() {
         if std::env::var_os("MY_WM_TEST_MPRIS").is_none() {
             return;
@@ -264,7 +374,7 @@ mod tests {
             .unwrap();
         let c = Connection::session().unwrap();
         let start = std::time::Instant::now();
-        send_action(&c, bus, "Pause").unwrap();
+        send_action(&c, bus, &Action::Command("Pause")).unwrap();
         let elapsed = start.elapsed();
         eprintln!("MPRIS dispatch: {:?}", elapsed);
         assert!(elapsed < std::time::Duration::from_millis(200));
@@ -387,7 +497,7 @@ fn host_mpv_playback() {
     let paused = player.as_ref().is_some_and(|p| {
         let c = Connection::session().unwrap();
         let start = std::time::Instant::now();
-        send_action(&c, &p.bus, "Pause").unwrap();
+        send_action(&c, &p.bus, &Action::Command("Pause")).unwrap();
         let paused = (0..100).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(5));
             players().iter().any(|m| m.bus == p.bus && !m.playing)

@@ -195,7 +195,7 @@ pub struct MyWm {
     pub media: Option<crate::media::Media>,
     pub media_players: Vec<crate::media::Media>,
     pub media_selected: Option<String>,
-    pub media_jobs: std::sync::mpsc::SyncSender<(String, String)>,
+    pub media_jobs: std::sync::mpsc::SyncSender<(String, crate::media::Action)>,
     pub media_refresh: std::sync::mpsc::SyncSender<()>,
     pub panel_values: [Option<u8>; 3],
     pub(crate) audio_receipt_epochs:[u64;2],
@@ -610,7 +610,7 @@ impl MyWm {
                 if let Some(writer)=&writer{writer.submit(&state.clipboard);}
             }
         }).unwrap();
-        let (media_jobs, media_rx) = std::sync::mpsc::sync_channel::<(String, String)>(32);
+        let (media_jobs, media_rx) = std::sync::mpsc::sync_channel::<(String, crate::media::Action)>(32);
         let (media_refresh, refresh_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (media_tx, media_results) = smithay::reexports::calloop::channel::channel();
         let refresh = media_refresh.clone();

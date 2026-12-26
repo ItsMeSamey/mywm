@@ -625,7 +625,7 @@ impl MyWm {
                                 if let (Some(m),Some(delta))=(&self.media,media_seek_delta(sym)){
                                     let timeline = mywm::media_time::Timeline::new(m.position,m.duration);
                                     if let Some(delta) = timeline.seek_by(delta) {
-                                        let _ = self.media_jobs.try_send((m.bus.clone(), format!("Seek:{delta}")));
+                                        let _ = self.media_jobs.try_send((m.bus.clone(), crate::media::Action::Seek(delta)));
                                     }
                                 }
                             }
@@ -1269,9 +1269,8 @@ impl MyWm {
                     {
                         if (76.0..=324.0).contains(&x) && (354.0..=383.0).contains(&y) {
                             if let Some(m) = &self.media {
-                                let timeline = mywm::media_time::Timeline::new(m.position,m.duration);
-                                if let Some(delta) = timeline.seek_at(x) {
-                                    let _ = self.media_jobs.try_send((m.bus.clone(), format!("Seek:{delta}")));
+                                if let Some(action) = m.seek_at(x) {
+                                    let _ = self.media_jobs.try_send((m.bus.clone(), action));
                                 }
                             }
                             return;
@@ -2588,7 +2587,7 @@ impl MyWm {
                     };
                     if self
                         .media_jobs
-                        .try_send((m.bus.clone(), method.into()))
+                        .try_send((m.bus.clone(), crate::media::Action::Command(method)))
                         .is_ok()
                         && method == "PlayPause"
                     {

@@ -37,12 +37,12 @@ impl Timeline {
         }
     }
 
-    pub fn seek_at(self, x: f64) -> Option<i64> {
+    pub fn position_at(self, x: f64) -> Option<i64> {
         let end = self.duration?;
         let (left, right) = self.track();
         if !(left..=right).contains(&x) { return None; }
         let target = ((x-left)/(right-left)*end as f64).round() as i64;
-        Some(target.clamp(0, end)-self.position)
+        Some(target.clamp(0, end))
     }
 
     pub fn seek_by(self, delta: i64) -> Option<i64> {
@@ -72,7 +72,7 @@ mod tests {
             let live = Timeline::new(i64::MAX, invalid);
             assert_eq!(live, Timeline {position:0,duration:None});
             assert_eq!(live.progress(), None);
-            assert_eq!(live.seek_at(200.), None);
+            assert_eq!(live.position_at(200.), None);
             assert_eq!(live.seek_by(SECOND), None);
         }
         assert_eq!(Timeline::new(-1,SECOND).position,0);
@@ -89,11 +89,12 @@ mod tests {
         for end in [60*SECOND,4_000*SECOND,DAY,MAX_DURATION] {
             let t=Timeline::new(end/2,end);
             let (l,r)=t.track();
-            assert_eq!(t.seek_at(l),Some(-end/2));
-            assert_eq!(t.seek_at(r),Some(end-end/2));
-            assert_eq!(t.seek_at((l+r)/2.),Some(0));
-            assert_eq!(t.seek_at(l-0.01),None);
-            assert_eq!(t.seek_at(f64::NAN),None);
+            assert_eq!(t.position_at(l),Some(0));
+            assert_eq!(t.position_at(r),Some(end));
+            assert_eq!(t.position_at((l+r)/2.),Some(end/2));
+            assert_eq!(Timeline::new(end/9,end).position_at((l+r)/2.),Some(end/2));
+            assert_eq!(t.position_at(l-0.01),None);
+            assert_eq!(t.position_at(f64::NAN),None);
             assert_eq!(t.seek_by(i64::MAX),Some(end-end/2));
             assert_eq!(t.seek_by(i64::MIN),Some(-end/2));
         }
