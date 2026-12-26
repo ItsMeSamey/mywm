@@ -29,15 +29,36 @@ pub enum PanelDrag {
     Setting(usize, Option<usize>),
     History,
 }
+#[derive(Clone, Copy)]
+pub(crate) struct SettingDragOwner {
+    pub row: Option<usize>,
+    pub drawer_open: bool,
+    pub capture: bool,
+    pub share_prompt: bool,
+    pub competing_owner: bool,
+}
+impl SettingDragOwner {
+    fn allows(self, row: usize) -> bool {
+        self.row == Some(row) && self.drawer_open && !self.capture && !self.share_prompt && !self.competing_owner
+    }
+}
 impl PanelDrag {
+    pub(crate) fn setting_valid(&self, owner: SettingDragOwner) -> bool {
+        match *self {
+            Self::Setting(i, _) => owner.allows(i),
+            _ => true,
+        }
+    }
     pub(crate) fn history_preview(&self) -> Option<(usize, usize)> {
         match *self {
             Self::Setting(i @ (16 | 17), Some(value)) => Some((i, value)),
             _ => None,
         }
     }
-    pub(crate) fn commit_history_preview(self, config: &mut crate::config::InputConfig) -> Option<usize> {
+    pub(crate) fn commit_history_preview(self, config: &mut crate::config::InputConfig, owner: SettingDragOwner) -> Option<usize> {
         let (i, value) = self.history_preview()?;
+        // A release may only commit the active, original settings row.
+        if !owner.allows(i) { return None; }
         if i == 16 { config.clipboard_history_limit = value; }
         else { config.notification_history_limit = value; }
         Some(i)
@@ -52,12 +73,35 @@ fn history_limit_preview_is_cancelable_without_mutating_durable_settings() {
     assert_eq!(config, original);
     drop(drag.take()); // Same path used by lock, workspace and cancel.
     assert_eq!(config, original);
-    assert_eq!(PanelDrag::Setting(17, Some(200)).commit_history_preview(&mut config), Some(17));
+    let active = SettingDragOwner { row: Some(17), drawer_open: true, capture: false, share_prompt: false, competing_owner: false };
+    assert_eq!(PanelDrag::Setting(17, Some(200)).commit_history_preview(&mut config, active), Some(17));
     assert_eq!(config.clipboard_history_limit, original.clipboard_history_limit);
     assert_eq!(config.notification_history_limit, 200);
     let committed = config.clone();
-    assert_eq!(PanelDrag::Setting(3, None).commit_history_preview(&mut config), None);
+    assert_eq!(PanelDrag::Setting(3, None).commit_history_preview(&mut config, active), None);
     assert_eq!(config, committed);
+}
+#[test]
+fn settings_drag_rejects_stale_release_and_motion_after_modal_or_row_change() {
+    let active = SettingDragOwner { row: Some(16), drawer_open: true, capture: false, share_prompt: false, competing_owner: false };
+    let invalid = [
+        SettingDragOwner { row: Some(17), ..active }, // keyboard navigation
+        SettingDragOwner { row: None, ..active },
+        SettingDragOwner { drawer_open: false, ..active },
+        SettingDragOwner { capture: true, ..active }, // Print/screenshot owns pointer
+        SettingDragOwner { share_prompt: true, ..active }, // asynchronous portal picker
+        SettingDragOwner { competing_owner: true, ..active }, // lock/submenu/grab/other button stream
+    ];
+    for owner in invalid {
+        let mut config = crate::config::InputConfig::default();
+        let before = config.clone();
+        let preview = PanelDrag::Setting(16, Some(100));
+        assert!(!preview.setting_valid(owner));
+        assert_eq!(preview.commit_history_preview(&mut config, owner), None);
+        assert_eq!(config, before);
+    }
+    assert!(PanelDrag::Setting(16, Some(100)).setting_valid(active));
+    assert!(PanelDrag::Control(2).setting_valid(active));
 }
 pub enum ClipboardInput {
     External(Option<(Vec<u8>,bool)>,u64),

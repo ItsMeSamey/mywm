@@ -1469,7 +1469,12 @@ pub fn overlays(
         }
     }
     let prompt = state.share.prompt();
-    if prompt.is_some(){private_overlay=true;}
+    if prompt.is_some(){
+        // Portal requests can arrive without seat input. Once the new modal
+        // is visible, the previous settings gesture cannot own a release.
+        state.cancel_settings_drag();
+        private_overlay=true;
+    }
     if let (Some(font), Some(prompt)) = (font.as_ref(), prompt.filter(|_| state.frozen.is_none())) {
         let (x, y) = crate::cast::origin(size);
         let b = NOTICE.with(|cell| {

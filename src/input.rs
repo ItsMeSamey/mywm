@@ -1,4 +1,4 @@
-use crate::state::PanelDrag;
+use crate::state::{PanelDrag, SettingDragOwner};
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device, Event, GestureBeginEvent,
@@ -64,13 +64,28 @@ fn click_activation_cannot_bypass_refused_keyboard_or_modal_focus() {
 impl MyWm {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         let ime_before=self.sync_ime_input_owner();
+        let changes_owner = !matches!(&event, InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. });
         self.process_input_event_inner(event);
+        // A keyboard or pointer action can open another owner before the
+        // next event. Retire the old setting even if that action returned early.
+        if changes_owner { self.reconcile_settings_drag(); }
         self.refresh_pointer_protocol();
         let ime_after=self.sync_ime_input_owner();
         if ime_before||ime_after{let _=self.display_handle.flush_clients();}
     }
     fn process_input_event_inner<I: InputBackend>(&mut self, event: InputEvent<I>) {
         self.last_activity = std::time::Instant::now();
+        // Modal ownership can change asynchronously between physical press
+        // and release. Fence it before *any* event dispatch or early return.
+        self.reconcile_settings_drag();
+        if matches!(&event, InputEvent::DeviceRemoved { .. }) ||
+            matches!(&event, InputEvent::PointerButton { event, .. }
+                if event.button_code() == 272 && event.state() == ButtonState::Pressed)
+        {
+            // A fresh left press or removed device cannot be a continuation
+            // of a previously armed setting gesture.
+            self.cancel_settings_drag();
+        }
         if self.menu.is_none()&&self.quick_panel.is_none(){self.workspace_page=None;}
         match &event {
             InputEvent::Keyboard { event, .. }
@@ -469,6 +484,7 @@ impl MyWm {
                         return;
                     }
                     if matches!(shortcut, Some(0x20000001 | 0x20000002)) {
+                        self.cancel_settings_drag();
                         self.frozen = None;
                         if shortcut == Some(0x20000002) {
                             self.full_shots = self.full_shots.saturating_add(1);
@@ -504,6 +520,7 @@ impl MyWm {
                         if self.screenshot {
                             return;
                         }
+                        self.cancel_settings_drag();
                         self.frozen = None;
                         self.selecting = true;
                         self.selection_start = None;
@@ -634,6 +651,11 @@ impl MyWm {
                         return;
                     }
                     if let Some(i) = self.settings_menu {
+                        if matches!(shortcut, Some(0xff1b | 0xff52 | 0xff54 | 0xff51 | 0xff53 | 0xff0d)) {
+                            // Keyboard navigation and explicit adjustment own
+                            // the row; never leave an old pointer preview armed.
+                            self.cancel_settings_drag();
+                        }
                         if shortcut == Some(0xff1b) && self.mode_list.take().is_some() {
                             return;
                         }
@@ -848,7 +870,7 @@ impl MyWm {
                 if let Some(focus)=self.protocol_focus(&pointer) {
                     pointer.relative_motion(self,Some(focus),&RelativeMotionEvent{delta:event.delta(),delta_unaccel:event.delta_unaccel(),utime:event.time()});
                 }
-                if locked {pointer.frame(self);return;}
+                if locked {self.cancel_settings_drag();pointer.frame(self);return;}
                 if self.panel_drag.is_some() {
                     self.drag_panel_at(pos);
                 }
@@ -897,7 +919,7 @@ impl MyWm {
                     return;
                 }
                 let (pos,locked)=self.constrain_pointer(&pointer,pos);
-                if locked {return;}
+                if locked {self.cancel_settings_drag();return;}
                 if self.panel_drag.is_some() {
                     self.drag_panel_at(pos);
                 }
@@ -955,6 +977,7 @@ impl MyWm {
                     return;
                 }
                 if self.selecting {
+                    self.cancel_settings_drag();
                     if button == 273 && button_state == ButtonState::Pressed {
                         self.selecting = false;
                         self.frozen = None;
@@ -1042,6 +1065,7 @@ impl MyWm {
                     }
                 }
                 let prompt = self.share.prompt().is_some();
+                if prompt { self.cancel_settings_drag(); }
                 if prompt || (self.quick_panel.is_some() && self.share.active()) {
                     let Some(out) = self.space.outputs().next() else {
                         return;
@@ -1115,11 +1139,15 @@ impl MyWm {
                 }
                 if button == 272 && button_state == ButtonState::Released {
                     if let Some(drag) = self.panel_drag.take() {
-                        let setting = matches!(&drag, PanelDrag::Setting(..));
-                        if let Some(i) = drag.commit_history_preview(&mut self.input_config) {
-                            self.adjust_setting(i, 0);
+                        if matches!(&drag, PanelDrag::Setting(..)) {
+                            // Revalidate again at the destructive boundary,
+                            // even if another owner changed during dispatch.
+                            let owner = self.settings_drag_owner();
+                            if let Some(i) = drag.commit_history_preview(&mut self.input_config, owner) {
+                                self.adjust_setting(i, 0);
+                            }
+                            self.config_writer.flush(&self.input_config);
                         }
-                        if setting { self.config_writer.flush(&self.input_config); }
                         return;
                     }
                 }
@@ -2186,6 +2214,28 @@ impl MyWm {
 }
 
 impl MyWm {
+    fn settings_drag_owner(&self) -> SettingDragOwner {
+        SettingDragOwner {
+            row: self.settings_menu,
+            drawer_open: crate::render::drawer_open(self),
+            capture: self.selecting || self.screenshot,
+            share_prompt: self.share.prompt().is_some(),
+            competing_owner: self.locked || self.type_pending || self.submenu_open() || self.history_expanded
+                || self.mode_list.is_some() || self.drag.is_some() || self.dnd.is_some()
+                || self.share.pressed || self.notice_buttons & 1 != 0 || self.space.outputs().next().is_none()
+                || self.seat.get_pointer().is_some_and(|p| crate::drag::pointer_grab_active(&p) || crate::drag::cancel_drain_active(&p)),
+        }
+    }
+    fn reconcile_settings_drag(&mut self) {
+        if self.panel_drag.as_ref().is_some_and(|drag|
+            matches!(drag, PanelDrag::Setting(..)) && !drag.setting_valid(self.settings_drag_owner()))
+        { self.cancel_panel_drag(); }
+    }
+    pub(crate) fn cancel_settings_drag(&mut self) {
+        if matches!(self.panel_drag.as_ref(), Some(PanelDrag::Setting(..))) {
+            self.cancel_panel_drag();
+        }
+    }
     pub(crate) fn cancel_panel_drag(&mut self) {
         if let Some(PanelDrag::Setting(..)) = self.panel_drag.take() {
             // Already-applied normal settings are retained on any cancel;
@@ -2347,6 +2397,7 @@ impl MyWm {
         }
     }
     fn drag_panel_at(&mut self, pos: smithay::utils::Point<f64, smithay::utils::Logical>) {
+        self.reconcile_settings_drag();
         let Some(ref drag) = self.panel_drag else {
             return;
         };
@@ -2358,7 +2409,7 @@ impl MyWm {
         else {
             return;
         };
-        if self.quick_panel.is_none() && !matches!(drag, PanelDrag::History) {
+        if self.quick_panel.is_none() && matches!(drag, PanelDrag::Control(_)) {
             self.cancel_panel_drag();
             return;
         }
