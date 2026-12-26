@@ -275,7 +275,7 @@ pub struct MyWm {
     pub ipc_capture_next: u64,
     pub selecting: bool,
     pub frozen: Option<(
-        Vec<u8>,
+        std::sync::Arc<Vec<u8>>,
         u32,
         u32,
         smithay::backend::renderer::element::memory::MemoryRenderBuffer,
@@ -283,8 +283,8 @@ pub struct MyWm {
     pub selection_pointer: Option<Point<f64, Logical>>,
     pub selection_drag: Option<mywm::capture::Drag>,
     pub capture_flash: Option<std::time::Instant>,
-    pub pending_frame: Option<mywm::capture::Frame>,
-    pub capture_jobs: std::sync::mpsc::SyncSender<mywm::capture::Frame>,
+    pub pending_frame: Option<mywm::capture::SharedFrame>,
+    pub capture_jobs: std::sync::mpsc::SyncSender<mywm::capture::SharedFrame>,
     pub selection_start: Option<Point<f64, Logical>>,
     pub selection_end: Option<Point<f64, Logical>>,
     pub capture_region: Option<(Point<f64, Logical>, Point<f64, Logical>)>,
@@ -528,7 +528,7 @@ impl MyWm {
             });
         let clipboard_writer = writer.clone();
         // Group key presses that land on the same frame. Keep raw 4K frames bounded.
-        let (capture_jobs, jobs) = std::sync::mpsc::sync_channel::<mywm::capture::Frame>(2);
+        let (capture_jobs, jobs) = std::sync::mpsc::sync_channel::<mywm::capture::SharedFrame>(2);
         mywm::worker::spawn(move || {
             while let Ok(frame) = jobs.recv() {
                 let count = frame.copies;

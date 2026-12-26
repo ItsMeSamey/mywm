@@ -24,6 +24,16 @@ pub fn save(
     let rgb = crop_rgb(bytes, width, height, flipped, (x, y, w, h))?;
     save_rgb(&rgb, w, h)
 }
+fn rgba_len(w: u32, h: u32) -> Option<usize> {
+    (w as usize).checked_mul(h as usize)?.checked_mul(4)
+}
+
+fn pixel_buffer(len: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| io::ErrorKind::OutOfMemory)?;
+    Ok(bytes)
+}
+
 pub fn crop_rgb(
     bytes: &[u8],
     width: u32,
@@ -35,11 +45,12 @@ pub fn crop_rgb(
         || h == 0
         || x.checked_add(w).is_none_or(|r| r > width)
         || y.checked_add(h).is_none_or(|b| b > height)
-        || bytes.len() != width as usize * height as usize * 4
+        || rgba_len(width, height) != Some(bytes.len())
     {
         return Err(io::Error::other("invalid screenshot buffer"));
     }
-    let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
+    // The validated RGBA source bounds the smaller RGB crop.
+    let mut rgb = pixel_buffer(w as usize * h as usize * 3)?;
     for row in 0..h {
         let sy = if flipped {
             height - 1 - y - row
@@ -53,18 +64,44 @@ pub fn crop_rgb(
     }
     Ok(rgb)
 }
+// Keep png's whole-image compression and stored-block fallback for byte
+// compatibility. This handles the output allocation, not codec internals.
+#[derive(Default)]
+struct PngOutput(Vec<u8>);
+impl io::Write for PngOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.0.capacity() - self.0.len() {
+            // Leave space for the chunk CRC and IEND after a large IDAT.
+            self.0.try_reserve_exact(bytes.len().saturating_add(16))
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn png_error(error: png::EncodingError) -> io::Error {
+    match error {
+        png::EncodingError::IoError(e) => e,
+        other => io::Error::other(other),
+    }
+}
+
 pub fn encode_rgb(rgb: &[u8], w: u32, h: u32) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut out = PngOutput::default();
     {
         let mut enc = png::Encoder::new(&mut out, w, h);
         enc.set_color(png::ColorType::Rgb);
         enc.set_depth(png::BitDepth::Eight);
         enc.set_compression(png::Compression::Fast);
-        let mut writer = enc.write_header().map_err(io::Error::other)?;
-        writer.write_image_data(rgb).map_err(io::Error::other)?;
-        writer.finish().map_err(io::Error::other)?;
+        let mut writer = enc.write_header().map_err(png_error)?;
+        writer.write_image_data(rgb).map_err(png_error)?;
+        writer.finish().map_err(png_error)?;
     }
-    Ok(out)
+    Ok(out.0)
 }
 pub fn save_rgb(rgb: &[u8], w: u32, h: u32) -> io::Result<PathBuf> {
     let png = encode_rgb(rgb, w, h)?;
@@ -207,19 +244,31 @@ mod png_tests {
 }
 
 pub fn normalize_rgba(bytes: &[u8], w: u32, h: u32, flipped: bool) -> io::Result<Vec<u8>> {
-    let stride = w as usize * 4;
-    if bytes.len() != stride * h as usize {
+    if rgba_len(w, h) != Some(bytes.len()) {
         return Err(io::Error::other("invalid snapshot"));
     }
-    let mut rgba = bytes.to_vec();
+    let mut rgba = pixel_buffer(bytes.len())?;
+    rgba.extend_from_slice(bytes);
     if flipped {
+        flip_rgba(&mut rgba, w, h)?;
+    }
+    Ok(rgba)
+}
+
+/// Reverse readback rows without allocating another full snapshot.
+pub fn flip_rgba(rgba: &mut [u8], w: u32, h: u32) -> io::Result<()> {
+    if rgba_len(w, h) != Some(rgba.len()) {
+        return Err(io::Error::other("invalid snapshot"));
+    }
+    if !rgba.is_empty() {
+        let stride = w as usize * 4;
         for y in 0..h as usize / 2 {
             let opposite = h as usize - 1 - y;
             let (a, b) = rgba.split_at_mut(opposite * stride);
             a[y * stride..(y + 1) * stride].swap_with_slice(&mut b[..stride]);
         }
     }
-    Ok(rgba)
+    Ok(())
 }
 #[cfg(test)]
 mod frozen_tests {
@@ -242,8 +291,8 @@ mod frozen_tests {
     }
 }
 
-pub struct Frame {
-    pub rgba: Vec<u8>,
+pub struct Frame<T = Vec<u8>> {
+    pub rgba: T,
     pub width: u32,
     pub height: u32,
     pub flipped: bool,
@@ -254,10 +303,15 @@ pub struct Frame {
     /// queued or encoding. Remote IPC capture already has its request ID.
     pub clipboard_lock_epoch:u64,
 }
-impl Frame {
+pub type SharedFrame = Frame<std::sync::Arc<Vec<u8>>>;
+
+impl<T: std::ops::Deref> Frame<T>
+where
+    T::Target: AsRef<[u8]>,
+{
     pub fn encode(self) -> io::Result<Vec<u8>> {
         let (_, _, w, h) = self.crop;
-        let rgb = crop_rgb(&self.rgba, self.width, self.height, self.flipped, self.crop)?;
+        let rgb = crop_rgb(self.rgba.deref().as_ref(), self.width, self.height, self.flipped, self.crop)?;
         drop(self.rgba);
         encode_rgb(&rgb, w, h)
     }

@@ -1,0 +1,19 @@
+--- a/src/backend/renderer/element/memory.rs
++++ b/src/backend/renderer/element/memory.rs
+@@ -171,2 +171,16 @@
+         }
++    }
++
++    /// Share an immutable readback with other readers. Writes use the
++    /// existing copy-on-write path in MemoryBuffer.
++    pub fn from_shared_rgba(mem: Arc<Vec<u8>>, size: impl Into<Size<i32, Buffer>>) -> Option<Self> {
++        let size = size.into();
++        if size.w <= 0 || size.h <= 0 {
++            return None;
++        }
++        let stride = size.w.checked_mul(4)?;
++        if mem.len() != (stride as usize).checked_mul(size.h as usize)? {
++            return None;
++        }
++        Some(Self { mem, format: Fourcc::Abgr8888, size, stride })
+     }

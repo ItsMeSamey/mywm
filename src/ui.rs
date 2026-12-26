@@ -1562,18 +1562,20 @@ const ICON_DECODE_LIMIT:usize=16*1024*1024;
 // The decoder's own Limits are best-effort. Make the compositor's explicit
 // decoded/RGBA/output allocations fallible as well; no allocator-abort on
 // failure of these known buffers.
-fn icon_zeroed(len:usize)->Option<Vec<u8>>{
-    if len>ICON_DECODE_LIMIT{return None;}
+fn thumbnail_zeroed(len:usize,limit:usize)->Option<Vec<u8>>{
+    if len>limit{return None;}
     let mut data=Vec::new();
     data.try_reserve_exact(len).ok()?;
     data.resize(len,0);
     Some(data)
 }
-fn icon_pixmap(width:u32,height:u32)->Option<Pixmap>{
-    if !icon_dimensions_valid(width,height){return None;}
+fn thumbnail_pixmap(width:u32,height:u32,icon:bool)->Option<Pixmap>{
+    if icon&&!icon_dimensions_valid(width,height){return None;}
+    // Match tiny-skia's row-byte bound before reserving the backing store.
+    if width>i32::MAX as u32/4{return None;}
     let len=usize::try_from(width).ok()?.checked_mul(usize::try_from(height).ok()?)?.checked_mul(4)?;
     let size=tiny_skia::IntSize::from_wh(width,height)?;
-    Pixmap::from_vec(icon_zeroed(len)?,size)
+    Pixmap::from_vec(thumbnail_zeroed(len,if icon {ICON_DECODE_LIMIT} else {usize::MAX})?,size)
 }
 pub(crate) fn launcher_thumbnail(bytes:&[u8],size:u32)->Option<Pixmap>{
     if bytes.len()>ICON_INPUT_LIMIT||size==0||size>512{return None;}
@@ -1593,10 +1595,7 @@ fn thumbnail_impl(bytes:&[u8],size:u32,icon:bool)->Option<Pixmap>{
     let mut r = decoder.read_info().ok()?;
     let len = r.output_buffer_size()?;
     let max_decoded=if icon {ICON_DECODE_LIMIT} else {64*1024*1024};
-    if len > max_decoded {
-        return None;
-    }
-    let mut data=if icon {icon_zeroed(len)?} else {vec![0;len]};
+    let mut data=thumbnail_zeroed(len,max_decoded)?;
     let info = r.next_frame(&mut data).ok()?;
     if icon&&!icon_dimensions_valid(info.width,info.height){return None;}
     let channels = match info.color_type {
@@ -1606,13 +1605,11 @@ fn thumbnail_impl(bytes:&[u8],size:u32,icon:bool)->Option<Pixmap>{
         png::ColorType::GrayscaleAlpha => 2,
         _ => return None,
     };
-    let mut p=if icon {
-        // Verify the returned row geometry before slicing/conversion.
-        let expected=usize::try_from(info.width).ok()?
-            .checked_mul(usize::try_from(info.height).ok()?)?.checked_mul(channels)?;
-        if expected!=info.buffer_size()||expected>data.len(){return None;}
-        icon_pixmap(info.width,info.height)?
-    }else{Pixmap::new(info.width,info.height)?};
+    // Verify the returned row geometry before slicing/conversion.
+    let expected=usize::try_from(info.width).ok()?
+        .checked_mul(usize::try_from(info.height).ok()?)?.checked_mul(channels)?;
+    if expected!=info.buffer_size()||expected>data.len(){return None;}
+    let mut p=thumbnail_pixmap(info.width,info.height,icon)?;
     for (src, dst) in data[..info.buffer_size()]
         .chunks_exact(channels)
         .zip(p.data_mut().chunks_exact_mut(4))
@@ -1628,7 +1625,8 @@ fn thumbnail_impl(bytes:&[u8],size:u32,icon:bool)->Option<Pixmap>{
         }
         dst[3] = a;
     }
-    let mut out=if icon {icon_pixmap(size,size)?}else{Pixmap::new(size,size)?};
+    drop(data); // Only the RGBA pixmap is needed during resampling.
+    let mut out=thumbnail_pixmap(size,size,icon)?;
     let scale = (size as f32 / p.width() as f32).min(size as f32 / p.height() as f32);
     out.draw_pixmap(
         0,
@@ -1653,10 +1651,10 @@ fn launcher_thumbnail_bounds_before_rgba_conversion(){
     assert!(!icon_dimensions_valid(4097,1));
     assert!(!icon_dimensions_valid(2049,2049));
     assert!(!icon_dimensions_valid(0,1));
-    assert!(icon_zeroed(usize::MAX).is_none());
-    assert!(icon_pixmap(u32::MAX,u32::MAX).is_none());
-    assert!(icon_pixmap(2049,2049).is_none());
-    assert_eq!(icon_pixmap(16,16).unwrap().data(),&[0;16*16*4]);
+    assert!(thumbnail_zeroed(usize::MAX,ICON_DECODE_LIMIT).is_none());
+    assert!(thumbnail_pixmap(u32::MAX,u32::MAX,true).is_none());
+    assert!(thumbnail_pixmap(2049,2049,true).is_none());
+    assert_eq!(thumbnail_pixmap(16,16,true).unwrap().data(),&[0;16*16*4]);
     fn png(width:u32,height:u32)->Vec<u8>{
         let mut bytes=Vec::new();
         {

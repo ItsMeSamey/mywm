@@ -1567,9 +1567,9 @@ pub fn read_pixels(
 // Worker backpressure retains the exact frame; a disconnected worker must
 // return the remote ID that moved into that frame, not look at the next request.
 fn try_capture_job(
-    jobs: &std::sync::mpsc::SyncSender<mywm::capture::Frame>,
-    frame: mywm::capture::Frame,
-) -> Result<Option<mywm::capture::Frame>, Option<u64>> {
+    jobs: &std::sync::mpsc::SyncSender<mywm::capture::SharedFrame>,
+    frame: mywm::capture::SharedFrame,
+) -> Result<Option<mywm::capture::SharedFrame>, Option<u64>> {
     use std::sync::mpsc::TrySendError;
     match jobs.try_send(frame) {
         Ok(()) => Ok(None),
@@ -1604,7 +1604,7 @@ fn capture_error(state: &mut MyWm, remote: Option<u64>, message: &str) {
     eprintln!("Screenshot: {message}");
 }
 
-fn submit_capture(state: &mut MyWm, frame: mywm::capture::Frame) {
+fn submit_capture(state: &mut MyWm, frame: mywm::capture::SharedFrame) {
     match try_capture_job(&state.capture_jobs, frame) {
         Ok(None) => state.capture_flash = Some(std::time::Instant::now()),
         Ok(Some(frame)) => state.pending_frame = Some(frame),
@@ -1655,9 +1655,9 @@ fn capture_failure_only_completes_matching_inflight_request_once() {
 
 #[test]
 fn capture_queue_preserves_request_identity_on_full_and_disconnect() {
-    use mywm::capture::Frame;
+    use mywm::capture::SharedFrame as Frame;
     let make = |remote| Frame {
-        rgba: vec![1, 2, 3, 4], width: 1, height: 1, flipped: false,
+        rgba: vec![1, 2, 3, 4].into(), width: 1, height: 1, flipped: false,
         crop: (0, 0, 1, 1), copies: 1, remote, clipboard_lock_epoch:7,
     };
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -1687,17 +1687,14 @@ pub fn capture(
             let (mut rgba, flipped) =
                 read_pixels(renderer, framebuffer, Rectangle::from_size(size), native)?;
             if flipped {
-                rgba = mywm::capture::normalize_rgba(&rgba, size.w as u32, size.h as u32, true)?;
+                mywm::capture::flip_rgba(&mut rgba, size.w as u32, size.h as u32)?;
             }
             eprintln!("Frozen screenshot: {}x{}", size.w, size.h);
-            let buffer = MemoryRenderBuffer::from_slice(
-                &rgba,
-                smithay::backend::allocator::Fourcc::Abgr8888,
-                (size.w, size.h),
-                1,
-                Transform::Normal,
-                None,
-            );
+            let rgba = std::sync::Arc::new(rgba);
+            let memory = smithay::backend::renderer::element::memory::MemoryBuffer::from_shared_rgba(
+                rgba.clone(), (size.w, size.h),
+            ).ok_or("invalid frozen readback")?;
+            let buffer = MemoryRenderBuffer::from_memory(memory, 1, Transform::Normal, None);
             Ok((rgba, size.w as u32, size.h as u32, buffer))
         })();
         match result {
@@ -1726,7 +1723,7 @@ pub fn capture(
                 return Err("invalid capture region".into());
             };
             let frame = if let Some((rgba, fw, fh, _)) = state.frozen.take() {
-                mywm::capture::Frame {
+                mywm::capture::SharedFrame {
                     rgba,
                     width: fw,
                     height: fh,
@@ -1754,8 +1751,8 @@ pub fn capture(
                     ),
                     native,
                 )?;
-                mywm::capture::Frame {
-                    rgba,
+                mywm::capture::SharedFrame {
+                    rgba: rgba.into(),
                     width: w,
                     height: h,
                     flipped,
