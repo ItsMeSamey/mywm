@@ -25,7 +25,7 @@ type Answer = Option<(u32, i32, i32, u32)>;
 #[derive(Clone, Default)]
 pub struct Portal(
     Arc<Mutex<Option<Prompt>>>,
-    Arc<std::sync::OnceLock<smithay::reexports::calloop::LoopSignal>>,
+    Arc<CloseWake>,
     Arc<AtomicU32>,
 );
 fn bank_slot(bank: WorkspaceBank) -> usize {
@@ -86,6 +86,45 @@ fn switch_slots<T>(
     }
 }
 
+// The close flag belongs to one broker session. Publish its terminal state
+// before waking the event loop, and coalesce repeated Close calls. The
+// compositor-side dirty bit lets ordinary frames avoid the queue mutex.
+#[derive(Default)]
+struct CloseWake {
+    signal: std::sync::OnceLock<smithay::reexports::calloop::LoopSignal>,
+    pending: AtomicBool,
+}
+fn close_once(closed: &AtomicBool, notify: impl FnOnce()) -> bool {
+    if closed.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    notify();
+    true
+}
+impl CloseWake {
+    fn wake(&self) {
+        if let Some(signal) = self.signal.get() {
+            signal.wakeup();
+        }
+    }
+    fn close(&self, closed: &AtomicBool) {
+        close_once(closed, || {
+            self.pending.store(true, Ordering::Release);
+            self.wake();
+        });
+    }
+    fn take_pending(&self) -> bool {
+        self.pending.swap(false, Ordering::AcqRel)
+    }
+}
+fn take_closed<T>(slot: &mut Option<T>, closed: impl FnOnce(&T) -> bool) -> Option<T> {
+    if slot.as_ref().is_some_and(closed) {
+        slot.take()
+    } else {
+        None
+    }
+}
+
 impl Portal {
     fn bank(&self) -> Option<WorkspaceBank> {
         match self.2.load(Ordering::Acquire) {
@@ -101,15 +140,13 @@ impl Portal {
         );
     }
     pub fn set_wakeup(&self, signal: smithay::reexports::calloop::LoopSignal) {
-        let _ = self.1.set(signal);
+        let _ = self.1.signal.set(signal);
     }
     pub fn has_pending(&self) -> bool {
         self.0.try_lock().map_or(true, |p| p.is_some())
     }
     fn wake(&self) {
-        if let Some(signal) = self.1.get() {
-            signal.wakeup();
-        }
+        self.1.wake();
     }
 }
 struct Prompt {
@@ -134,11 +171,13 @@ struct Session {
     owner: String,
     path: Path,
     closed: Arc<AtomicBool>,
+    close_wake: Arc<CloseWake>,
     selected: AtomicU32,
     started: AtomicBool,
 }
 struct Request {
     closed: Arc<AtomicBool>,
+    close_wake: Arc<CloseWake>,
     owner: String,
 }
 
@@ -157,7 +196,7 @@ impl Session {
         #[zbus(object_server)] server: &zbus::ObjectServer,
     ) {
         if owns(&h, &self.owner) {
-            self.closed.store(true, Ordering::Release);
+            self.close_wake.close(&self.closed);
             let _ = server.remove::<Session, _>(self.path.clone()).await;
         }
     }
@@ -170,7 +209,7 @@ impl Request {
     }
     fn close(&self, #[zbus(header)] h: Header<'_>) {
         if owns(&h, &self.owner) {
-            self.closed.store(true, Ordering::Release);
+            self.close_wake.close(&self.closed);
         }
     }
 }
@@ -225,6 +264,7 @@ impl Portal {
             owner: name.to_string(),
             path: session.clone(),
             closed: Default::default(),
+            close_wake: self.1.clone(),
             selected: 0.into(),
             started: false.into(),
         };
@@ -299,6 +339,7 @@ impl Portal {
                 handle.clone(),
                 Request {
                     closed: closed.clone(),
+                    close_wake: self.1.clone(),
                     owner: owner.clone(),
                 },
             )
@@ -313,7 +354,9 @@ impl Portal {
             if q.as_ref().is_some_and(|p| p.closed.load(Ordering::Acquire)) {
                 q.take().unwrap().cancel();
             }
-            if q.is_none() && self.bank() == Some(bank) {
+            // Close may have been serviced before this Start could enqueue.
+            // Never publish a closed request after its terminal wake ran.
+            if q.is_none() && self.bank() == Some(bank) && !closed.load(Ordering::Acquire) {
                 *q = Some(Prompt {
                     bank,
                     types,
@@ -336,6 +379,7 @@ impl Portal {
         // If the portal itself vanishes, it cannot send Session.Close.
         let guard = iface.get().await.closed.clone();
         let connection = bus.clone();
+        let close_wake = self.1.clone();
         mywm::worker::spawn(move || {
             let connection = zbus::blocking::Connection::from(connection);
             while !guard.load(Ordering::Acquire) {
@@ -351,7 +395,7 @@ impl Portal {
                     })
                     .is_some_and(|n| n.as_str() == owner);
                 if !alive {
-                    guard.store(true, Ordering::Release);
+                    close_wake.close(&guard);
                     break;
                 }
             }
@@ -705,6 +749,42 @@ impl Share {
         }
         self.retire();
     }
+    fn clear_request_if_owned(&mut self, since: Instant) {
+        if self.request == Some(since) {
+            self.choices.clear();
+            self.request = None;
+            self.index = 0;
+        }
+    }
+    /// Broker closure is non-render maintenance, even if KMS is stalled.
+    /// Only an exact closed owner is removed; a newer queued Start remains
+    /// intact. Return whether an optional capture texture owner was dropped,
+    /// so ordinary renderer cleanup can retire it after safe scanout gates.
+    pub fn retire_closed(&mut self) -> bool {
+        if !self.portal.1.take_pending() {
+            return false;
+        }
+        let pending = {
+            let mut q = self.portal.0.lock().unwrap();
+            take_closed(&mut *q, |p| p.closed.load(Ordering::Acquire))
+        };
+        if let Some(p) = pending {
+            self.clear_request_if_owned(p.since);
+            p.cancel();
+        }
+        let mut texture_retired = false;
+        if let Some(a) = take_closed(&mut self.active, |a| a.prompt.closed.load(Ordering::Acquire)) {
+            self.clear_request_if_owned(a.prompt.since);
+            texture_retired = self.texture.take().is_some();
+            Self::retire_active(a);
+        }
+        for slot in &mut self.parked {
+            if let Some(a) = take_closed(slot, |a| a.prompt.closed.load(Ordering::Acquire)) {
+                Self::retire_active(a);
+            }
+        }
+        texture_retired
+    }
     pub fn stop_all(&mut self) {
         self.stop();
         if let Some(p) = self.portal.0.lock().unwrap().take() {
@@ -999,6 +1079,54 @@ mod tests {
         // its bank independently of any fresh Special picker approval.
         assert!(!capture_admitted(Some(Special),Some(Special),Normal,false,false,false));
         assert!(capture_admitted(Some(Normal),Some(Normal),Normal,false,false,false));
+    }
+    #[test]
+    fn exact_close_wakeup_once_and_preserve_newer_pending_owner() {
+        use std::cell::Cell;
+        let closed = AtomicBool::new(false);
+        let notifications = Cell::new(0);
+        assert!(close_once(&closed, || {
+            assert!(closed.load(Ordering::Acquire));
+            notifications.set(notifications.get() + 1);
+        }));
+        assert!(!close_once(&closed, || panic!("duplicate terminal wake")));
+        assert_eq!(notifications.get(), 1);
+
+        let wake = CloseWake::default();
+        let active_flag = AtomicBool::new(false);
+        let parked_flag = AtomicBool::new(false);
+        wake.close(&active_flag);
+        assert!(wake.take_pending());
+        wake.close(&active_flag);
+        assert!(!wake.take_pending());
+        wake.close(&parked_flag);
+        assert!(wake.take_pending());
+        assert!(!wake.take_pending());
+
+        let mut active = Some((1, &active_flag));
+        let mut parked = [Some((2, &parked_flag)), None];
+        let fresh = AtomicBool::new(false);
+        let mut pending = Some((3, &fresh));
+        assert_eq!(take_closed(&mut active, |x| x.1.load(Ordering::Acquire)).unwrap().0, 1);
+        assert_eq!(take_closed(&mut parked[0], |x| x.1.load(Ordering::Acquire)).unwrap().0, 2);
+        assert!(take_closed(&mut parked[1], |x| x.1.load(Ordering::Acquire)).is_none());
+        assert!(take_closed(&mut pending, |x| x.1.load(Ordering::Acquire)).is_none());
+        assert_eq!(pending.as_ref().unwrap().0, 3);
+        wake.close(&fresh);
+        assert!(wake.take_pending());
+        assert_eq!(take_closed(&mut pending, |x| x.1.load(Ordering::Acquire)).unwrap().0, 3);
+
+        let mut share = Share::default(); // no stream or broker allocation
+        let old = Instant::now();
+        let newer = old + Duration::from_millis(1);
+        share.request = Some(newer);
+        share.choices.push(("new picker".into(), None));
+        share.clear_request_if_owned(old);
+        assert_eq!(share.request, Some(newer));
+        assert_eq!(share.choices.len(), 1);
+        share.clear_request_if_owned(newer);
+        assert_eq!(share.request, None);
+        assert!(share.choices.is_empty());
     }
     #[test]
     fn two_banks_keep_independent_sessions_and_fail_closed() {

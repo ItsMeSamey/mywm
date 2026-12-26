@@ -335,6 +335,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--native") { scheduler::prioritize_event_loop(); }
     event_loop.run(None, &mut data, move |data| {
         data.state.stats.wakeups += 1;
+        // Broker closure must release its exact producer and optional
+        // texture owner even when the native draw is blocked by KMS.
+        let retired_capture = data.state.share.retire_closed();
+        data.state.retired_buffers |= retired_capture;
         let configured = data.state.sync_visibility();
         if let Some(mut wake) = data.state.native_wakeup.take() {
             wake(data);
