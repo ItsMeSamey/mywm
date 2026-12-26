@@ -148,9 +148,7 @@ impl XdgShellHandler for MyWm {
         self.space.unmap_elem(&w);
         self.retile_with_hover_focus(was_visible);
         if focused && !self.locked {
-            let next = parent
-                .filter(|p| self.space.element_location(p).is_some())
-                .or_else(|| self.space.elements().next_back().cloned());
+            let next = self.replacement_focus(parent);
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
             if let Some(next) = next {
                 self.focus_client(&next, serial, true);
@@ -311,7 +309,7 @@ impl XdgShellHandler for MyWm {
         }
         self.retile();
         if focused {
-            let next = self.space.elements().next_back().cloned();
+            let next = self.replacement_focus(None);
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
             if let Some(next) = next {
                 self.focus_client(&next, serial, true);
@@ -470,28 +468,25 @@ impl XdgShellHandler for MyWm {
         // A protocol-mapped surface can still be hidden on another
         // compositor workspace. Another focused toplevel of that same
         // client must not grant keyboard ownership to the hidden root.
-        if !self.popup_root_is_mapped(&root) {
-            // new_popup has already registered this role with the tree.
-            // Dismiss it there, not merely by sending a done event, so it
-            // cannot later be painted when the root's workspace returns.
-            if PopupManager::dismiss_popup(&root, &popup).is_err() {
-                surface.send_popup_done();
-            }
-            self.popups.cleanup();
-            self.retired_buffers = true;
-            return;
-        }
-        let (Some(k), Some(p)) = (seat.get_keyboard(), seat.get_pointer()) else {
+        let Some((k, p)) = crate::focus_policy::admit_popup(
+            self.popup_root_is_mapped(&root),
+            || {
+                let k = seat.get_keyboard()?;
+                let p = seat.get_pointer()?;
+                let focused = k.current_focus().is_some_and(|f| f.id().same_client_as(&root.id()));
+                (focused || check_grab(&seat, &root, serial).is_some()).then_some((k, p))
+            },
+            || {
+                // Smithay sends popup_done while removing the registered subtree.
+                if PopupManager::dismiss_popup(&root, &popup).is_err() {
+                    surface.send_popup_done();
+                }
+                self.popups.cleanup();
+                self.retired_buffers = true;
+            },
+        ) else {
             return;
         };
-        if !k
-            .current_focus()
-            .is_some_and(|f| f.id().same_client_as(&root.id()))
-            && check_grab(&seat, &root, serial).is_none()
-        {
-            surface.send_popup_done();
-            return;
-        }
         let Ok(mut grab) = self.popups.grab_popup(root, popup, &seat, serial) else {
             return;
         };

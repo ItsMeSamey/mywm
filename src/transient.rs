@@ -122,6 +122,11 @@ fn clear_tile_state(t: &ToplevelSurface, bounds: Option<Size<i32, Logical>>, nat
     });
 }
 impl MyWm {
+    pub(crate) fn replacement_focus(&self, preferred: Option<Window>) -> Option<Window> {
+        let visible = preferred.as_ref().filter(|w| self.space.element_location(w).is_some());
+        crate::focus_policy::replacement(visible, self.space.elements(), client_mapped).cloned()
+    }
+
     fn window_for_surface(&self, surface: &WlSurface) -> Option<Window> {
         self.window_order
             .iter()
@@ -471,9 +476,7 @@ impl MyWm {
         if !self.locked {
             let keyboard = self.seat.get_keyboard().unwrap();
             if focused_popup || keyboard.current_focus().as_ref() == Some(t.wl_surface()) {
-                let next = parent
-                    .filter(|p| self.space.element_location(p).is_some())
-                    .or_else(|| self.space.elements().next_back().cloned());
+                let next = self.replacement_focus(parent);
                 let serial = smithay::utils::SERIAL_COUNTER.next_serial();
                 if let Some(next) = next {
                     self.focus_client(&next, serial, true);

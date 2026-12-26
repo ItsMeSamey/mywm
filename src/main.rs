@@ -11,6 +11,7 @@ mod diagnostics;
 mod drag;
 mod cursor;
 mod gesture;
+mod focus_policy;
 mod handlers;
 mod media;
 mod panel;

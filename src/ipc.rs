@@ -604,8 +604,8 @@ impl MyWm {
         self.refresh_capture_bank();
         self.retile_with_hover_focus(false);
         if (clear_focus || focused_popup) && !self.locked {
-            let next = self.space.elements().find(|w| w.toplevel().is_some_and(|top| Some(top.wl_surface()) == focus.as_ref())).cloned()
-                .or_else(|| self.space.elements().next_back().cloned());
+            let preferred = self.space.elements().find(|w| w.toplevel().is_some_and(|top| Some(top.wl_surface()) == focus.as_ref())).cloned();
+            let next = self.replacement_focus(preferred);
             let serial = SERIAL_COUNTER.next_serial();
             if let Some(next) = next {
                 self.focus_client(&next, serial, true);

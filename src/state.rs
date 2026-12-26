@@ -1314,8 +1314,7 @@ impl MyWm {
         self.workspaces[index] = incoming;
         self.refresh_capture_bank();
         self.retile_with_hover_focus(false);
-        let focus = remembered_focus.filter(|w| self.space.element_location(w).is_some() && crate::transient::client_mapped(w))
-            .or_else(|| self.space.elements().rev().find(|w| crate::transient::client_mapped(w)).cloned());
+        let focus = self.replacement_focus(remembered_focus);
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         if let Some(w)=focus { self.focus_client(&w,serial,true); }
         else { self.seat.get_keyboard().unwrap().set_focus(self,None,serial); }
