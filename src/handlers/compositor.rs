@@ -41,6 +41,31 @@ fn hidden_root_shm_preparation_preserves_ambiguous_and_capture_routes() {
     }
 }
 
+// The custom GBM SHM slot can be the last texture owner after a hidden
+// root detaches on an otherwise awake desktop. Request the existing guarded
+// GL cleanup only when a real cache owner was released, not every commit.
+// Do not release a slot still backing the current SHM attachment.
+fn retire_root_shm_release(root_shm: bool, retired: &mut bool, release: impl FnOnce() -> bool) {
+    if !root_shm && release() {
+        *retired = true;
+    }
+}
+
+#[test]
+fn root_shm_release_retires_actual_owner_only() {
+    let mut retired = false;
+    retire_root_shm_release(true, &mut retired, || panic!("current SHM slot retained"));
+    assert!(!retired);
+    retire_root_shm_release(false, &mut retired, || false);
+    assert!(!retired);
+    // No screen-state input: an actual release is an obligation on awake
+    // and sleeping outputs alike, serviced later under the native guards.
+    retire_root_shm_release(false, &mut retired, || true);
+    assert!(retired);
+    retire_root_shm_release(false, &mut retired, || false);
+    assert!(retired); // Never erase another already-pending cleanup.
+}
+
 impl CompositorHandler for MyWm {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor_state
@@ -136,9 +161,9 @@ impl CompositorHandler for MyWm {
                         .is_some_and(|b| b.data::<ShmBufferUserData>().is_some())
                 })
                 .unwrap_or(false);
-                if !root_shm && crate::shm::release(surface) && self.screen_off_due() {
-                    self.retired_buffers = true;
-                }
+                retire_root_shm_release(root_shm, &mut self.retired_buffers, || {
+                    crate::shm::release(surface)
+                });
             }
             if surface == &root {
                 self.prepare_toplevel(&root);
