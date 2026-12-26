@@ -2,7 +2,7 @@ pkgname=itsmesamey.mywm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('mywm')
 pkgver=0.1.0
-pkgrel=50
+pkgrel=51
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 license=('MIT')
@@ -38,6 +38,8 @@ check() {
   "$policy_dir/offer_source_retention"
   rustc --edition=2021 --test .tmp/smithay-0.7.0/src/backend/drm/compositor/clear_lifecycle.rs -o "$policy_dir/clear_lifecycle"
   "$policy_dir/clear_lifecycle"
+  rustc --edition=2021 --test .tmp/smithay-0.7.0/src/backend/drm/compositor/primary_fence.rs -o "$policy_dir/primary_fence"
+  "$policy_dir/primary_fence"
 }
 package() {
   cd "$startdir"

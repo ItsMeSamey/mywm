@@ -711,6 +711,17 @@ fn stale_flip_receipt_cannot_complete_new_recovery() {
     assert_eq!(recovery.completed_flip(), None);
 }
 
+fn primary_fence_handoff_allowed(empty: bool, readback: bool) -> bool {
+    !empty && !readback
+}
+#[test]
+fn primary_fence_handoff_never_skips_readback_or_unqueued_frame_sync() {
+    assert!(primary_fence_handoff_allowed(false, false));
+    for (empty, readback) in [(true, false), (false, true), (true, true)] {
+        assert!(!primary_fence_handoff_allowed(empty, readback));
+    }
+}
+
 fn theme_surface_rgb()->[f32;3]{
     let [r,g,b,_]=mywm::theme::snapshot().window;
     [f32::from(r)/255.,f32::from(g)/255.,f32::from(b)/255.]
@@ -1403,15 +1414,17 @@ impl Native {
             }
         }
         let casting = due && !window_cast;
-        // Finish the current buffer before queuing it so the driver cannot
-        // accumulate additional in-flight 4K render targets.
-        if !result.is_empty
-            || casting
-            || state.screenshot
-            || (state.selecting && state.frozen.is_none())
-        {
+        let readback = casting || state.screenshot || (state.selecting && state.frozen.is_none());
+        let mut kms_owns_primary_sync = false;
+        if !result.is_empty || readback {
             if let PrimaryPlaneElement::Swapchain(ref primary) = result.primary_element {
-                primary.sync.wait()?;
+                // Ordinary scanout may delegate to KMS only after the exact
+                // prepared plane retains an exported fence. An export error,
+                // unsupported driver, or CPU readback keeps the old wait.
+                // FrameSubmission still prevents a second in-flight render.
+                kms_owns_primary_sync = primary_fence_handoff_allowed(result.is_empty, readback)
+                    && self.surface.retain_primary_scanout_fence();
+                if !kms_owns_primary_sync { primary.sync.wait()?; }
             }
         }
         let direct = matches!(result.primary_element, PrimaryPlaneElement::Element(_));
@@ -1491,7 +1504,19 @@ impl Native {
         } else {
             let receipt = self.frames.receipt(state.locked);
             let feedback=state.presentation_feedback.collect(&result.states);
-            self.surface.queue_frame(receipt)?;
+            if let Err(error) = self.surface.queue_frame(receipt) {
+                // KMS did not accept ownership. The RenderFrameResult still
+                // retains this slot; restore the conservative CPU wait before
+                // releasing it, even though normal fenced flips need no wait.
+                if kms_owns_primary_sync {
+                    if let PrimaryPlaneElement::Swapchain(ref primary) = result.primary_element {
+                        if let Err(wait_error) = primary.sync.wait() {
+                            eprintln!("Failed queued-frame fence wait: {wait_error}");
+                        }
+                    }
+                }
+                return Err(error.into());
+            }
             self.presentation_receipt.queued(receipt.serial,feedback);
             self.hidden_imports.queued(state);
             self.frames.queued(receipt);

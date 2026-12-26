@@ -1,0 +1,88 @@
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -184,2 +184,3 @@
+ mod elements;
++mod primary_fence;
+ mod frame_result;
+@@ -2416,2 +2417,35 @@
++    /// Export and retain the prepared primary swapchain fence before the
++    /// caller decides whether it must wait on the CPU. `true` proves the
++    /// exact upcoming KMS plane configuration now owns a native fence FD,
++    /// not merely that the driver advertises fencing or exportability.
++    ///
++    /// On unsupported fencing, skipped/absent primary state, or export
++    /// failure this returns `false`; the caller must keep its CPU wait.
++    /// `build_planes` reuses the retained FD instead of exporting again.
++    pub fn retain_primary_scanout_fence(&mut self) -> bool {
++        // Only an immediate, ordinary page flip. After VT/modeset, a
++        // previous Smithay receipt can still own a pending/queued frame
++        // even if the caller has canceled its expectation. Preserve CPU
++        // synchronization on that exceptional path as well.
++        if !self.supports_fencing || self.pending_frame.is_some() || self.queued_frame.is_some()
++            || self.surface.commit_pending()
++        {
++            return false;
++        }
++        let plane = self.surface.plane();
++        let Some(primary) = self.next_frame.as_mut().and_then(|next| next.frame.plane_state_mut(plane)) else {
++            return false;
++        };
++        if primary.skip {
++            return false;
++        }
++        let Some(config) = primary.config.as_mut() else { return false; };
++        if !matches!(&config.buffer.buffer, ScanoutBuffer::Swapchain(_)) {
++            return false;
++        }
++        let Some((sync, fence)) = config.sync.as_mut() else { return false; };
++        primary_fence::retain_native_fence(true, fence, || sync.export().map(Arc::new))
++    }
++
+     /// Queues the current frame for scan-out.
+     ///
+--- /dev/null
++++ b/src/backend/drm/compositor/primary_fence.rs
+@@ -0,0 +1,43 @@
++//! The compositor may delegate synchronization to KMS only when the exact
++//! plane already retains the native fence. An advertised capability is not
++//! proof that fd export succeeded (for example under resource pressure).
++pub(crate) fn retain_native_fence<T>(supported: bool, slot: &mut Option<T>, export: impl FnOnce() -> Option<T>) -> bool {
++    if !supported { return false; }
++    if slot.is_none() { *slot = export(); }
++    slot.is_some()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::retain_native_fence;
++    use std::{cell::Cell, sync::Arc};
++
++    #[test]
++    fn unsupported_and_failed_export_never_delegate_cpu_wait() {
++        let mut fd = None::<u32>;
++        assert!(!retain_native_fence(false, &mut fd, || panic!("unsupported must not export")));
++        assert!(!retain_native_fence(true, &mut fd, || None));
++        assert!(fd.is_none());
++        assert!(retain_native_fence(true, &mut fd, || Some(17)));
++        assert_eq!(fd, Some(17));
++        assert!(!retain_native_fence(false, &mut fd, || panic!("unsupported must not export")));
++    }
++
++    #[test]
++    fn exact_retained_fence_exports_once_and_survives_queue_ownership_transfer() {
++        let calls = Cell::new(0);
++        let fd = Arc::new(42);
++        let weak = Arc::downgrade(&fd);
++        let mut slot = None;
++        assert!(retain_native_fence(true, &mut slot, || {
++            calls.set(calls.get() + 1);
++            Some(fd)
++        }));
++        assert!(retain_native_fence(true, &mut slot, || panic!("must retain first fd")));
++        assert_eq!(calls.get(), 1);
++        let queued = slot.take().unwrap();
++        assert!(Arc::ptr_eq(&queued, &weak.upgrade().unwrap()));
++        drop(queued);
++        assert!(weak.upgrade().is_none());
++    }
++}
