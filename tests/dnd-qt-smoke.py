@@ -119,6 +119,91 @@ try:
         if value is not None: assert int(line[1])==value,line
     def stop_client(p):
         p.terminate();p.wait(timeout=5)
+    if os.environ.get("MYWM_DND_TEST_STALE_START_ONLY")=="1":
+        # A separate genuine protocol negative: deliberately delay the
+        # fixture source immediately before QDrag::exec, release the real
+        # compositor button, then allow the exact stale client request.
+        # No fabricated pointer serial, compositor state or result.
+        gate=root/"stale-start-gate";gate.mkdir(mode=0o700)
+        source=client("source","copy","stale-start-source",payload,gate)
+        target=client("target","copy","stale-start-target")
+        sid,tid=source[2],target[2]
+        sx,sy=center(sid);tx,ty=center(tid)
+        assert (sx,sy)!=(tx,ty) and payload.read_bytes()==b"private dnd fixture\n"
+        source_log=root/"stale-start-source.err";target_log=root/"stale-start-target.err"
+        before=stats()["drags"];assert not stats()["drag_active"]
+        held=False;times={}
+        try:
+            move(sx,sy);times["press_ns"]=time.monotonic_ns();button(True);held=True
+            expect(source[1],"PRESS")
+            move(sx+18,sy);expect(source[1],"GATE")
+            assert (gate/"ready").read_bytes()==b"start-queued\n"
+            times["gate_ready_ns"]=time.monotonic_ns()
+            wire=source_log.read_text(errors="replace")
+            presses=re.findall(r'wl_pointer[#@]\d+\.button\((\d+), \d+, 272, 1\)',wire)
+            assert presses and not re.search(r'wl_data_device[#@]\d+\.start_drag\(',wire)
+            press_serial=presses[-1]
+            assert stats()["drags"]==before and not stats()["drag_active"]
+            # Existing button IPC responds after real compositor input
+            # dispatch. Source event loop is still blocked at the gate.
+            # Thus the native grab is retired before any new start request,
+            # independently of when Qt writes its queued release log.
+            times["release_begin_ns"]=time.monotonic_ns()
+            button(False);held=False
+            times["release_ack_ns"]=time.monotonic_ns()
+            assert stats()["drags"]==before and not stats()["drag_active"]
+            pending=gate/"release.pending";released=gate/"released"
+            with pending.open("xb") as signal:signal.write(b"button-released\n")
+            assert not released.exists()
+            times["gate_release_begin_ns"]=time.monotonic_ns()
+            pending.rename(released) # complete receipt becomes visible atomically
+            times["gate_release_done_ns"]=time.monotonic_ns()
+            expect(source[1],"START");times["client_start_received_ns"]=time.monotonic_ns()
+            expect(source[1],"RESULT",0);times["client_result_ns"]=time.monotonic_ns()
+            assert list(times.values())==sorted(times.values())
+            # A local-only Qt refusal is useful diagnostic evidence but
+            # NOT an actual compositor rejection. Require the specific
+            # real stale wire request, fresh v3+ source, exact cancel and
+            # genuine physical release event in the source trace.
+            wire=source_log.read_text(errors="replace")
+            starts=list(re.finditer(r'wl_data_device[#@]\d+\.start_drag\(wl_data_source([#@]\d+), wl_surface[#@]\d+, wl_surface[#@]\d+, (\d+)\)',wire))
+            assert len(starts)==1,("stale compositor start not exercised",wire[-3000:])
+            start=starts[0];source_number,serial=start.groups()
+            assert serial==press_serial,("not the actual stale press serial",serial,press_serial)
+            source_ref=re.escape("wl_data_source"+source_number)
+            creates=list(re.finditer(r'wl_data_device_manager([#@]\d+)\.create_data_source\(new id '+source_ref+r'\)',wire[:start.start()]))
+            assert len(creates)==1
+            manager_ref=re.escape(creates[0].group(1))
+            binds=re.findall(r'wl_registry[#@]\d+\.bind\(\d+, "wl_data_device_manager", (\d+), new id (?:\[unknown\]|wl_data_device_manager)'+manager_ref+r'\)',wire[:creates[0].start()])
+            assert len(binds)==1 and int(binds[0])>=3,(binds,manager_ref)
+            submitted=wire[creates[0].end():start.start()]
+            assert re.search(source_ref+r'\.set_actions\(3\)',submitted)
+            assert re.search(source_ref+r'\.offer\("text/uri-list"\)',submitted)
+            assert not re.search(source_ref+r'\.destroy\(',submitted)
+            assert not re.search(r'wl_data_device[#@]\d+\.set_selection\('+source_ref+r',',wire[:start.start()])
+            tail=wire[start.end():]
+            cancelled=list(re.finditer(source_ref+r'\.cancelled\(\)',tail))
+            assert len(cancelled)==1 and not re.search(source_ref+r'\.destroy\(',tail[:cancelled[0].start()])
+            assert not re.search(source_ref+r'\.(?:dnd_finished|dnd_drop_performed)\(',tail)
+            assert not re.search(source_ref+r'\.action\([123]\)',tail)
+            # Physical release may be dispatched to Qt only when it
+            # unblocks; the synchronous driver release receipt above is
+            # the ordering proof, not the client log's processing time.
+            wait(lambda:re.search(r'wl_pointer[#@]\d+\.button\(\d+, \d+, 272, 0\)',source_log.read_text(errors="replace")))
+            move(tx,ty);time.sleep(.25)
+            assert stats()["drags"]==before and not stats()["drag_active"]
+            assert not re.search(r'wl_data_device[#@]\d+\.(?:enter|drop)\(',target_log.read_text(errors="replace"))
+            try:
+                unexpected=target[1].get(timeout=.2)
+            except queue.Empty:
+                pass
+            else:raise AssertionError(("stale drag reached target",unexpected))
+            assert payload.read_bytes()==b"private dnd fixture\n"
+            print("STALE_NATIVE_RELEASE_GATE_TIMING",json.dumps(times,sort_keys=True),flush=True)
+            print("STALE_NATIVE_FRESH_V3_START_CANCELLED_PASS no admission, no target, IgnoreAction",flush=True)
+        finally:
+            if held:button(False)
+        sys.exit(0)
     if os.environ.get("MYWM_DND_TEST_WORKSPACE_ONLY")=="1":
         # Setup/membership may use the normal private IPC. Once a physical
         # button is held, workspace change is exclusively a real shortcut.
