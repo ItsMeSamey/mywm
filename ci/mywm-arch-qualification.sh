@@ -120,7 +120,7 @@ f4a05d505dc040e6f2f0ee92c00aa2190ef9f50db860990b06cf4c2e39f3fb8b  scripts/verify
 0d2222f7333e24e50e1cd9bee689e5307f10d36acdf440804df55aa06afbfcca  src/ui/shared.sha256
 e182abfbaa937ddc2c1b3ced33b228fee45db3ae77e9f21c1c221c04b6d04eca  src/ui/shared.rs
 PINS
-printf '%s  %s\n' f6d441b2cf9e52c81aab9ad5066de6d9a00fcae394f3d1be0cfd27777aedbbdf ci/product-tree.pin e67b0ad5ba7432e3184484b04bacac310eff75c8f981449591adb7962ef7fc78 ci/arch-package-closure.txt 8eb004a130c61c6245b79d99d44153ff4033a3c79156cb030eb54bfe5101d16e ci/package.entries.pin e53d7c37a5bcf073c8bda71a689932e9619f5371c0f7a0891fbbe30d50ee7959 ci/package.metadata.pin 0dabc48cbb410760933236b5992c8f465637b0899521ad017b613125a3c8c9ff ci/package.needed.pin|sha256sum --strict -c -
+printf '%s  %s\n' eb6da3f26d845c2a4acb8dc4e9414f7e989d4283e0f10020b9a4ea9e52952ccd ci/product-tree.pin e67b0ad5ba7432e3184484b04bacac310eff75c8f981449591adb7962ef7fc78 ci/arch-package-closure.txt 8eb004a130c61c6245b79d99d44153ff4033a3c79156cb030eb54bfe5101d16e ci/package.entries.pin e53d7c37a5bcf073c8bda71a689932e9619f5371c0f7a0891fbbe30d50ee7959 ci/package.metadata.pin 0dabc48cbb410760933236b5992c8f465637b0899521ad017b613125a3c8c9ff ci/package.needed.pin|sha256sum --strict -c -
 [[ $(grep -xc pkgrel=56 PKGBUILD) == 1 && $(grep -Fc 'pkgrel = 56' .SRCINFO) == 1 ]]
 makepkg --printsrcinfo >"$E/actual.SRCINFO";cmp .SRCINFO "$E/actual.SRCINFO"
 # The build image/snapshot is exactly the prior55 and MyFM54 observed 347-row

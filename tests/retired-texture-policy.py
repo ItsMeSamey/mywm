@@ -41,7 +41,7 @@ code += section(wayland, "    fn detach_buffer", "    fn reset(") + "}\n"
 assert "Some(BufferAssignment::Removed) => {\n                self.detach_buffer(states, changes);" in wayland
 assert wayland.count("self.detach_buffer(states, changes);") == 2
 assert "data.update_buffer(states, &mut changes," in wayland
-assert "changes.assigned && (hidden || self.screen_off_due())" in Path("src/handlers/compositor.rs").read_text()
+assert 'if changes.assigned && (hidden || self.screen_off_due() || self.frozen.is_some()) {\n                    self.hidden_import_dirty.insert(owner.clone());\n                }' in Path("src/handlers/compositor.rs").read_text()
 code += r"""
 #[test]
 fn detach_releases_cache_only_and_preserves_inflight_owner() {
