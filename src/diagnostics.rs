@@ -245,7 +245,6 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
     let mut out = json!({
         "pid":std::process::id(),"uptime_ms":ms,"cpu_us":cpu,"interval_ms":elapsed,
         "cpu_pct":(cpu.saturating_sub(a.last_cpu) as f64/(elapsed as f64*10.)*100.).round()/100.,
-        "cpu_interval_semantics":if a.last_ms==0{"since_compositor_startup"}else{"since_last_opt_in_periodic_sample"},
         "rss_kib":memory(&status,"VmRSS:"),"anon_kib":memory(&status,"RssAnon:"),
         "file_kib":memory(&status,"RssFile:"),"shared_kib":memory(&status,"RssShmem:"),
         "swap_kib":memory(&status,"VmSwap:"),"peak_kib":memory(&status,"VmHWM:"),
@@ -261,6 +260,7 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
         "clipboard_bytes":s.clipboard.history.iter().map(|b|b.len()).sum::<usize>(),
         "mapped_gbm_bytes":s.window_order.iter().filter_map(|w|w.toplevel()).map(|t|crate::shm::mapped_bytes(t.wl_surface())).sum::<usize>()
     });
+    out["cpu_interval_semantics"] = json!(if a.last_ms==0{"since_compositor_startup"}else{"since_last_opt_in_periodic_sample"});
     out["clipboard_resident_image_bytes"] = json!(s.clipboard.resident_image_bytes());
     out["activation_tokens"] = json!(s.activation.tokens().count());
     out["activation_expiry_armed"] = json!(s.activation_expiry.is_some());
