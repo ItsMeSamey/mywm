@@ -63,9 +63,54 @@ pub fn label(value: i64) -> String {
     }
 }
 
+use std::time::{Duration, Instant};
+use std::sync::mpsc::{SyncSender, TrySendError};
+
+/// Only the quick panel and internal lock header consume player snapshots.
+/// A full single-slot channel already guarantees a queued scan.
+pub fn refresh_visible(tx: &SyncSender<()>, last: &mut Option<Instant>, now: Instant,
+                       panel: bool, lock: bool) {
+    let interval = match (panel, lock) {
+        (true, _) => Duration::from_secs(2),
+        (_, true) => Duration::from_secs(10),
+        _ => { *last = None; return; }
+    };
+    if last.is_none_or(|at| now.saturating_duration_since(at) >= interval)
+        && matches!(tx.try_send(()), Ok(()) | Err(TrySendError::Full(())))
+    {
+        *last = Some(now);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn visible_refresh_coalesces_open_frame_and_obeys_consumer_intervals() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let start = Instant::now();
+        let mut last = None;
+        let mut tick = |ms, panel, lock| refresh_visible(
+            &tx, &mut last, start + Duration::from_millis(ms), panel, lock);
+        tick(0, true, false);
+        assert!(rx.try_recv().is_ok()); // worker already started
+        tick(1, true, false);
+        tick(1999, true, false);
+        assert!(rx.try_recv().is_err());
+        tick(2000, true, false);
+        tick(4000, true, false); // full, still just one pending request
+        assert!(rx.try_recv().is_ok());
+        tick(4001, true, false);
+        tick(5000, false, false);
+        tick(20000, false, false);
+        assert!(rx.try_recv().is_err());
+        tick(20001, false, true);
+        assert!(rx.try_recv().is_ok());
+        tick(30000, false, true);
+        assert!(rx.try_recv().is_err());
+        tick(30001, false, true);
+        assert!(rx.try_recv().is_ok());
+    }
     #[test]
     fn duration_and_position_bounds() {
         for invalid in [i64::MIN, -1, 0, MAX_DURATION+1, i64::MAX] {

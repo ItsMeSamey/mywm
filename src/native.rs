@@ -1061,18 +1061,11 @@ impl Native {
         }
         let scale = self.output.current_scale().fractional_scale();
         let drawer = crate::render::drawer_open(state) && !state.locked && state.frozen.is_none();
-        if drawer || state.internal_lock {
-            let interval = Duration::from_secs(if drawer { 2 } else { 10 });
-            if state
-                .media_checked
-                .is_none_or(|last| last.elapsed() >= interval)
-                && state.media_refresh.try_send(()).is_ok()
-            {
-                state.media_checked = Some(std::time::Instant::now());
-            }
-        } else {
-            state.media_checked = None;
-        }
+        let media_panel = drawer && crate::render::quick_panel_visible(state);
+        mywm::media_time::refresh_visible(
+            &state.media_refresh, &mut state.media_checked, std::time::Instant::now(),
+            media_panel, state.internal_lock,
+        );
         let size = state.space.output_geometry(&self.output).unwrap().size;
         let mut regions=smallvec::SmallVec::<[smithay::utils::Rectangle<i32,smithay::utils::Logical>;8]>::new();
         if drawer {
@@ -1087,15 +1080,12 @@ impl Native {
                     (240, 36).into(),
                 ));
             }
-            if let Some(service) = &state.notices {
-                for i in 0..service
-                    .active_count()
-                    .min(((size.h - 8).max(0) / 72) as usize)
-                {
-                    regions.push(smithay::utils::Rectangle::new(
-                        (size.w - 328, 8 + i as i32 * 72).into(),
-                        (320, 64).into(),
-                    ));
+            if let Some(service) = state.notices.as_ref().filter(|_|!state.notice_history&&self.font.is_some()) {
+                let limit=crate::render::active_notice_limit(size.h);
+                let raster=(scale.ceil() as u32).max(1);
+                let theme=mywm::theme::system_theme();
+                for i in 0..crate::render::active_notice_region_count(service,limit,raster,theme) {
+                    regions.push(crate::render::active_notice_rect(size.w,i));
                 }
             }
         }
@@ -2054,7 +2044,9 @@ impl Native{
         if state.selecting||state.drag.is_some()||state.panel_drag.is_some()||state.dnd.is_some(){
             plan.after(Duration::from_millis(100));
         }
-        if crate::render::active_notices_pending()||state.notices.as_ref().is_some_and(|n|n.try_active_count().is_none()){
+        if active_notice_retry_visible(state.locked,state.frozen.is_some(),crate::render::drawer_open(state),
+            state.notice_history,self.font.is_some()) && state.notices.as_ref().is_some_and(|n|
+                crate::render::active_notices_pending()||n.try_active_count().is_none()) {
             plan.after(Duration::from_millis(100));
         }
         if state.internal_lock{
@@ -2174,6 +2166,18 @@ fn offscreen_validation_deadline_is_one_shot() {
 // Drawer state survives VT pause and DPMS. It is not visible just because
 // its menu model is still open. The output-active receipt is set only on
 // actual native pause/clear/resume transitions; never infer it from focus.
+fn active_notice_retry_visible(locked:bool,frozen:bool,drawer:bool,history:bool,font:bool)->bool{
+    !locked&&!frozen&&!drawer&&!history&&font
+}
+#[test]
+fn notice_retry_only_while_active_popup_can_be_drawn(){
+    assert!(active_notice_retry_visible(false,false,false,false,true));
+    assert!(!active_notice_retry_visible(true,false,false,false,true));
+    assert!(!active_notice_retry_visible(false,true,false,false,true));
+    assert!(!active_notice_retry_visible(false,false,true,false,true));
+    assert!(!active_notice_retry_visible(false,false,false,true,true));
+    assert!(!active_notice_retry_visible(false,false,false,false,false));
+}
 fn drawer_visible(open:bool,output_active:bool,locked:bool,frozen:bool)->bool{
     open&&output_active&&!locked&&!frozen
 }

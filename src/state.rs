@@ -130,7 +130,7 @@ fn reconcile_audio_osd(
     if let Some((shown,level,_))=osd{if *shown==kind{*level=value.unwrap_or(255);}}
 }
 #[test]
-fn passive_audio_receipt_reconciles_only_matching_osd_without_extending_it(){
+fn audio_receipt_reconciles_only_matching_osd_without_extending_it(){
     use mywm::ui::Control;
     let until=std::time::Instant::now();
     let mut osd=Some((Control::Volume,42,until));
@@ -145,7 +145,9 @@ fn passive_audio_receipt_reconciles_only_matching_osd_without_extending_it(){
     assert_eq!(osd,Some((Control::Microphone,255,until)));
     reconcile_audio_osd(&mut osd,Control::Microphone,Some(1));
     assert_eq!(osd,Some((Control::Microphone,1,until)));
-    let mut hidden=None;reconcile_audio_osd(&mut hidden,Control::Volume,Some(20));assert!(hidden.is_none());
+    let mut hidden=None;
+    reconcile_audio_osd(&mut hidden,Control::Microphone,Some(1));assert!(hidden.is_none());
+    reconcile_audio_osd(&mut hidden,Control::Volume,Some(20));assert!(hidden.is_none());
 }
 pub struct MyWm {
     pub(crate) visibility: crate::visibility::Visibility,
@@ -830,10 +832,7 @@ impl MyWm {
                         if kind==Control::Volume{state.panel_values[2]=actual;}
                         reconcile_audio_osd(&mut state.osd,kind,actual);
                         if kind==Control::Microphone{
-                            if !read_only&&!state.locked{
-                                state.osd=Some((kind,result.as_ref().ok().map_or(255,|(value,_)|*value),
-                                    std::time::Instant::now()+std::time::Duration::from_secs(state.input_config.osd_seconds)));
-                            }
+                            // A late reply must not replace a newer OSD or restart its timer.
                             if let Err(e)=result{if !read_only{eprintln!("control: {e}");}}
                             return; // independent input receipt, never a speaker level
                         }

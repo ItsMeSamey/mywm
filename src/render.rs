@@ -348,6 +348,7 @@ pub(crate) fn retire_ui_rasters()->bool{
     retired|=SETTINGS_CACHE.with(|c|c.borrow_mut().take().is_some());
     retired|=PANEL_CACHE.with(|c|c.borrow_mut().take().is_some());
     retired|=SUBMENU.with(|c|c.borrow_mut().take().is_some());
+    ACTIVE_NOTICE_RETRY.with(|r|r.set(false));
     retired|=ACTIVE_NOTICES.with(|c|c.borrow_mut().take().is_some());
     retired|=NOTICE.with(|c|c.borrow_mut().take().is_some());
     REGIONS.with(|c|for slot in c.borrow_mut().iter_mut(){retired|=slot.take().is_some();});
@@ -524,6 +525,7 @@ pub fn overlays(
     tint: bool,
 ) -> Vec<MemoryRenderBufferRenderElement<GlesRenderer>> {
     PREVIEW_WAKE.with(|wake|*wake.borrow_mut()=Some(state.loop_signal.clone()));
+    ACTIVE_NOTICE_RETRY.with(|r|r.set(false));
     if state.locked||drawer_open(state)||state.notices.is_none(){ACTIVE_NOTICES.with(|c|c.borrow_mut().take());}
     if let Some(frame) = state.pending_frame.take() {
         submit_capture(state, frame);
@@ -768,14 +770,17 @@ pub fn overlays(
         }
         let drawer = crate::panel::Drawer::new(size.w, size.h);
         let fit = drawer.fit;
-        let shell =
-            state.quick_panel.is_some() || state.wireless_menu.is_some() || state.logout_confirm;
+        let shell = quick_panel_visible(state);
         if let (true, Some(font)) = (shell, font) {
             let i = state.quick_panel.unwrap_or(99);
             let status = state.battery.as_str();
             let sharing = state.share.active();
-            let muted = mywm::controls::speaker_muted();
-            let mic_muted=state.control_jobs.confirmed_mic_value(state.audio_receipt_epochs[1],mywm::controls::mic_muted());
+            let mut values = state.panel_values;
+            let (muted,level)=state.control_jobs.confirmed_audio_value(
+                mywm::ui::Control::Volume,state.audio_receipt_epochs[0],
+                Some((mywm::controls::speaker_muted(),values[2]))).unwrap_or((None,None));
+            values[2]=level;
+            let mic_muted=state.control_jobs.confirmed_audio_value(mywm::ui::Control::Microphone,state.audio_receipt_epochs[1],mywm::controls::mic_muted());
             let audio_hover=if state.quick_panel.is_some()&&fit>0.{
                 state.seat.get_pointer().and_then(|pointer|{
                     let pos=pointer.current_location()-geometry.loc.to_f64();
@@ -787,7 +792,6 @@ pub fn overlays(
                 if state.radio_pending[j] { "Updating…" } else { state.radios[j].label.as_str() },
             ));
             let players = (state.media_index(), state.media_players.len());
-            let values = state.panel_values;
             let media = state.media.as_ref().map(|m| (
                 m.bus.as_str(),m.title.as_str(),m.artist.as_str(),m.playing,m.position,m.duration,m.artwork_key,
             ));
@@ -808,7 +812,7 @@ pub fn overlays(
                     &key.radios,
                     key.sharing,
                     key.players,
-                    state.panel_values,
+                    values,
                     muted,mic_muted,audio_hover,
                     i,
                     font,
@@ -1235,8 +1239,9 @@ pub fn overlays(
             } else if drawer_open(state) {
                 vec![]
             } else {
-                active_notice_buffers(service,((size.h-8).max(0)/mywm::ui::NOTICE_STEP) as usize,raster,theme,font,|i,buffer|{
-                    if let Ok(element)=MemoryRenderBufferRenderElement::from_buffer(renderer,((size.w-328) as f64*scale,(8+i as i32*mywm::ui::NOTICE_STEP) as f64*scale),buffer,None,None,None,Kind::Unspecified){
+                active_notice_buffers(service,active_notice_limit(size.h),raster,theme,font,|i,buffer|{
+                    let rect=active_notice_rect(size.w,i);
+                    if let Ok(element)=MemoryRenderBufferRenderElement::from_buffer(renderer,(rect.loc.x as f64*scale,rect.loc.y as f64*scale),buffer,None,None,None,Kind::Unspecified){
                         overlays.push(element);
                         private_overlay=true;
                     }
@@ -1267,13 +1272,17 @@ pub fn overlays(
         }
         if let Some((kind, value, until)) = state.osd {
             if std::time::Instant::now() < until {
-                let value=if kind==mywm::ui::Control::Microphone{
-                    state.control_jobs.confirmed_mic_value(state.audio_receipt_epochs[1],Some(value)).unwrap_or(255)
-                }else{value};
+                let value=match kind {
+                    mywm::ui::Control::Microphone|mywm::ui::Control::Volume=>{
+                        let j=usize::from(kind==mywm::ui::Control::Microphone);
+                        state.control_jobs.confirmed_audio_value(kind,state.audio_receipt_epochs[j],Some(value)).unwrap_or(255)
+                    }
+                    _=>value,
+                };
                 let raster = scale.ceil() as u32;
                 let buffer = OSD_CACHE.with(|cache| {
                     let mut cache = cache.borrow_mut();
-                    let key = (kind, value, raster, kind==mywm::ui::Control::Volume&&mywm::controls::muted());
+                    let key = (kind, value, raster, value!=255&&kind==mywm::ui::Control::Volume&&mywm::controls::muted());
                     if let Some((k, b)) = cache.as_ref() {
                         if *k == key {
                             return b.clone();
@@ -1837,6 +1846,7 @@ pub fn lock_overlay(
     output: &Output,
     font: &Option<fontdue::Font>,
 ) -> Vec<MemoryRenderBufferRenderElement<GlesRenderer>> {
+    ACTIVE_NOTICE_RETRY.with(|r|r.set(false));
     ACTIVE_NOTICES.with(|c|c.borrow_mut().take());
     let scale = output.current_scale().fractional_scale();
     let raster = (scale.ceil() as u32).max(1);
@@ -1935,6 +1945,9 @@ pub fn frozen_element(
     .ok()
 }
 
+pub(crate) fn quick_panel_visible(state:&MyWm)->bool {
+    state.quick_panel.is_some() || state.wireless_menu.is_some() || state.logout_confirm
+}
 pub fn drawer_open(state: &MyWm) -> bool {
     state.menu.is_some()
         || state.quick_panel.is_some()
@@ -2026,14 +2039,56 @@ struct NoticeCard{
 struct ActiveNotices{
     key:(u64,usize,u32,mywm::policy::Theme),cards:Vec<NoticeCard>,
 }
-thread_local!{static ACTIVE_NOTICES:std::cell::RefCell<Option<ActiveNotices>>=const{std::cell::RefCell::new(None)};}
-pub fn active_notices_pending()->bool{ACTIVE_NOTICES.with(|c|c.borrow().as_ref().is_some_and(|c|c.cards.iter().any(|n|!n.ready)))}
+thread_local!{
+    static ACTIVE_NOTICES:std::cell::RefCell<Option<ActiveNotices>>=const{std::cell::RefCell::new(None)};
+    static ACTIVE_NOTICE_RETRY:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+}
+pub fn active_notices_pending()->bool{
+    ACTIVE_NOTICE_RETRY.with(|r|r.get())||ACTIVE_NOTICES.with(|c|c.borrow().as_ref().is_some_and(|c|c.cards.iter().any(|n|!n.ready)))
+}
+// Both backdrop rectangles and popup raster keys must use the same
+// shared card height/step and logical extent. Never use a stale 72px pitch.
+pub(crate) fn active_notice_limit(height:i32)->usize{
+    (height.saturating_sub(8).max(0)/mywm::ui::NOTICE_STEP) as usize
+}
+pub(crate) fn active_notice_rect(width:i32,index:usize)->Rectangle<i32,smithay::utils::Logical>{
+    Rectangle::new((width-328,8+index as i32*mywm::ui::NOTICE_STEP).into(),
+        (320,mywm::ui::NOTICE_HEIGHT).into())
+}
+// Preserve exact cached card geometry during ordinary read contention,
+// but never retain a cache the popup renderer itself would refuse.
+pub(crate) fn active_notice_region_count(service:&mywm::notifications::NotificationService,limit:usize,
+    raster:u32,theme:mywm::policy::Theme)->usize{
+    if let Some(count)=service.try_active_count(){return count.min(limit);}
+    let key=(service.revision(),limit,raster,theme);
+    ACTIVE_NOTICES.with(|c|c.borrow().as_ref().filter(|c|c.key==key).map_or(0,|c|c.cards.len()))
+}
+#[test]
+fn active_popup_geometry_uses_shared_pitch_for_rectangles_and_cache_limit(){
+    assert_eq!(active_notice_limit(0),0);
+    assert_eq!(active_notice_limit(720),12);
+    let first=active_notice_rect(1280,0);
+    let second=active_notice_rect(1280,1);
+    let last=active_notice_rect(1280,active_notice_limit(720)-1);
+    assert_eq!((first.loc.x,first.loc.y,first.size.w,first.size.h),(952,8,320,52));
+    assert_eq!(second.loc.y-first.loc.y,mywm::ui::NOTICE_STEP);
+    assert_eq!(last.loc.y+last.size.h,687);
+    assert!(last.loc.y+last.size.h<=720);
+}
 fn active_notice_buffers(service:&mywm::notifications::NotificationService,limit:usize,raster:u32,theme:mywm::policy::Theme,font:&fontdue::Font,mut visit:impl FnMut(usize,&MemoryRenderBuffer)){
     ACTIVE_NOTICES.with(|cache|{
         let mut cache=cache.borrow_mut();
         let key=(service.revision(),limit,raster,theme);
         if cache.as_ref().is_none_or(|c|c.key!=key){
-            let (revision,rows)=service.active_rows(limit);
+            let Some((revision,rows))=service.try_active_rows(limit) else {
+                // The cached key mismatches the current revision, raster or
+                // extent: do not draw potentially dismissed/stale cards.
+                // Existing native 100ms cadence services one obligation;
+                // notifier publication also wakes the compositor normally.
+                *cache=None;
+                ACTIVE_NOTICE_RETRY.with(|r|r.set(true));
+                return;
+            };
             let cards=rows.into_iter().map(|(_,title,body,image)|{
                 let slot=image.as_ref().and_then(preview);
                 let img=slot.as_ref().and_then(|s|s.get()).and_then(|v|v.as_ref());
@@ -2042,6 +2097,7 @@ fn active_notice_buffers(service:&mywm::notifications::NotificationService,limit
             }).collect();
             *cache=Some(ActiveNotices{key:(revision,limit,raster,theme),cards});
         }
+        ACTIVE_NOTICE_RETRY.with(|r|r.set(false));
         if let Some(c)=cache.as_mut(){
             for (i,card) in c.cards.iter_mut().enumerate(){
                 if !card.ready{

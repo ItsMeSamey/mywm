@@ -29,6 +29,11 @@ pub struct Media {
     can_seek: bool,
 }
 impl Media {
+    pub fn seek_by(&self, delta: i64) -> Option<Action> {
+        if !self.can_seek { return None; }
+        mywm::media_time::Timeline::new(self.position, self.duration)
+            .seek_by(delta).filter(|offset| *offset != 0).map(Action::Seek)
+    }
     pub fn seek_at(&self, x: f64) -> Option<Action> {
         if !self.can_seek { return None; }
         let position = mywm::media_time::Timeline::new(self.position, self.duration).position_at(x)?;
@@ -279,7 +284,11 @@ mod tests {
         media.position = 95_000_000;
         assert_eq!(media.seek_at(200.), expected);
         assert!(media.seek_at(f64::NAN).is_none());
-        media.can_seek = false; assert!(media.seek_at(200.).is_none());
+        assert_eq!(media.seek_by(10_000_000), Some(Action::Seek(10_000_000)));
+        assert!(media.seek_by(0).is_none());
+        media.can_seek = false;
+        assert!(media.seek_by(10_000_000).is_none());
+        assert!(media.seek_at(200.).is_none());
         media.can_seek = true; media.track_id = None; assert!(media.seek_at(200.).is_none());
         media.track_id = Some(id); media.duration = i64::MAX; assert!(media.seek_at(200.).is_none());
         let mut metadata = HashMap::new();

@@ -119,6 +119,32 @@ fn registered_address(value: &str) -> Option<(&str, &str)> {
     }
     Some((service, path))
 }
+// A bare service and that same service with its default item path are
+// one registration, not two independent aliases. Never canonicalize
+// different bus names to the same address merely because they resolve to
+// the same unique endpoint.
+fn canonical_address(mut value: String) -> Option<String> {
+    registered_address(&value)?;
+    if !value.contains('/') {
+        value.push_str("/StatusNotifierItem");
+    }
+    Some(value)
+}
+fn watcher_item_signal(
+    interface: &str,
+    member: &str,
+    sender: &str,
+    owner: &str,
+    path: Option<&str>,
+) -> bool {
+    interface == WATCHER
+        && sender == owner
+        && path == Some(WATCHER_PATH)
+        && matches!(
+            member,
+            "StatusNotifierItemRegistered" | "StatusNotifierItemUnregistered"
+        )
+}
 fn title(value: &str) -> String {
     value
         .chars()
@@ -366,6 +392,39 @@ impl Roster {
         self.blocked.clear();
         self.items.clear();
     }
+    fn admitted_addresses(&mut self, addresses: Vec<String>) -> Vec<String> {
+        // The input window and all tombstones are bounded by MAX_ITEMS.
+        // Canonicalize before deduplication and filtering, so a stale
+        // watcher cannot re-admit a withdrawn default path just by
+        // spelling it as a bare service.
+        let mut unique = Vec::with_capacity(addresses.len().min(MAX_ITEMS));
+        for address in addresses.into_iter().take(MAX_ITEMS).filter_map(canonical_address) {
+            if !unique.contains(&address) {
+                unique.push(address);
+            }
+        }
+        self.blocked.retain(|address| unique.contains(address));
+        unique.retain(|address| !self.blocked.contains(address));
+        unique
+    }
+    fn register_address(&mut self, address: &str) {
+        self.blocked.retain(|blocked| blocked != address);
+    }
+    fn unregister_address(&mut self, address: &str) {
+        // Only an already admitted canonical address creates a tombstone.
+        // Unknown or repeated signals cannot expand the bounded roster.
+        let before = self.registered.len();
+        self.registered.retain(|(known, _)| known != address);
+        if self.registered.len() == before {
+            return;
+        }
+        if !self.blocked.iter().any(|blocked| blocked == address) {
+            self.blocked.push(address.to_owned());
+        }
+        // Distinct aliases can refer to the same endpoint; keep its item
+        // until the last admitted registration disappears.
+        self.retain_registered_items();
+    }
     fn replace(
         &mut self,
         registered: Vec<(String, Endpoint)>,
@@ -394,7 +453,7 @@ impl Roster {
             let loss = endpoint.owner == old
                 && (name == old
                     || registered_address(address).is_some_and(|(service, _)| service == name));
-            if loss {
+            if loss && !self.blocked.contains(address) {
                 self.blocked.push(address.clone());
             }
             !loss
@@ -444,20 +503,13 @@ fn refresh(
         };
         addresses
     };
-    let addresses = &addresses[..addresses.len().min(MAX_ITEMS)];
-    roster.blocked.retain(|address| addresses.contains(address));
+    let addresses = roster.admitted_addresses(addresses);
     let mut registered = Vec::with_capacity(addresses.len());
     for value in addresses {
-        if roster.blocked.contains(value) {
-            continue;
-        }
-        let Some(endpoint) = resolve(dbus, value) else {
+        let Some(endpoint) = resolve(dbus, &value) else {
             continue;
         };
-        if registered.iter().any(|(address, _)| address == value) {
-            continue;
-        }
-        registered.push((value.clone(), endpoint));
+        registered.push((value, endpoint));
     }
     roster.replace(registered, |endpoint| metadata(bus, endpoint));
 }
@@ -598,19 +650,28 @@ fn run(
         let Some(owner) = &current else {
             continue;
         };
-        if interface == WATCHER
-            && sender == owner
-            && matches!(
-                member,
-                "StatusNotifierItemRegistered" | "StatusNotifierItemUnregistered"
-            )
-        {
-            // Only the current watcher's explicit registration can
-            // re-admit an address whose previous owner was lost.
+        if watcher_item_signal(
+            interface,
+            member,
+            sender,
+            owner,
+            h.path().map(|path| path.as_str()),
+        ) {
+            let Ok(address) = message.body().deserialize::<String>() else {
+                continue;
+            };
+            let Some(address) = canonical_address(address) else {
+                continue;
+            };
+            // A foreign watcher's explicit withdrawal is already an
+            // authoritative event. Retire its admitted address before
+            // asking for a property that may be stale or time out. Our
+            // own watcher is instead backed by its authoritative registry.
             if member == "StatusNotifierItemRegistered" {
-                if let Ok(address) = message.body().deserialize::<String>() {
-                    roster.blocked.retain(|blocked| blocked != &address);
-                }
+                roster.register_address(&address);
+            } else if !watcher.owns.load(Ordering::Acquire) {
+                roster.unregister_address(&address);
+                publish(&roster.items, &mut last, &notify);
             }
             refresh(&bus, &dbus, &watcher, owner, &mut roster);
             publish(&roster.items, &mut last, &notify);
@@ -744,6 +805,74 @@ mod tests {
         assert_eq!(r.blocked.len(), 2);
         assert!(r.registered.is_empty());
         assert!(r.items.is_empty());
+    }
+
+    #[test]
+    fn watcher_item_signals_require_current_owner_exact_path_and_valid_address() {
+        let member = "StatusNotifierItemUnregistered";
+        assert!(watcher_item_signal(WATCHER, member, ":1.2", ":1.2", Some(WATCHER_PATH)));
+        assert!(!watcher_item_signal(WATCHER, member, ":1.3", ":1.2", Some(WATCHER_PATH)));
+        assert!(!watcher_item_signal(WATCHER, member, ":1.2", ":1.2", Some("/Other")));
+        assert!(!watcher_item_signal(WATCHER, member, ":1.2", ":1.2", None));
+        assert!(!watcher_item_signal(ITEM, member, ":1.2", ":1.2", Some(WATCHER_PATH)));
+        assert!(!watcher_item_signal(WATCHER, "Other", ":1.2", ":1.2", Some(WATCHER_PATH)));
+        assert_eq!(canonical_address("org.app.One".into()).as_deref(), Some("org.app.One/StatusNotifierItem"));
+        assert_eq!(canonical_address("org.app.One/Other".into()).as_deref(), Some("org.app.One/Other"));
+        assert!(canonical_address("/no-owner".into()).is_none());
+        assert!(canonical_address("org.app.One/not-a-path".into()).is_none());
+    }
+
+    #[test]
+    fn foreign_unregister_retires_exact_alias_and_blocks_stale_snapshot() {
+        let endpoint = registration("org.app.One", ":1.1", "/StatusNotifierItem").endpoint;
+        let alias = ":1.1/StatusNotifierItem";
+        let first = canonical_address("org.app.One".into()).unwrap();
+        let snapshot = || vec!["org.app.One".into(), first.clone(), alias.into()];
+        let mut r = Roster::default();
+        assert_eq!(r.admitted_addresses(snapshot()), [first.as_str(), alias]);
+        r.replace(
+            vec![(first.clone(), endpoint.clone()), (alias.into(), endpoint.clone())],
+            |endpoint| Some(Item { endpoint, title: "Item".into(), menu: false }),
+        );
+        r.unregister_address(&first);
+        assert_eq!(r.blocked, [first.as_str()]);
+        assert_eq!(r.registered.len(), 1);
+        assert_eq!(r.items.len(), 1);
+        // Even a property reply that predates the unregister cannot
+        // re-admit its alternate default-path spelling.
+        assert_eq!(r.admitted_addresses(snapshot()), [alias]);
+        r.unregister_address(alias);
+        assert!(r.registered.is_empty());
+        assert!(r.items.is_empty());
+        assert!(r.admitted_addresses(snapshot()).is_empty());
+        r.register_address(&canonical_address("org.app.One".into()).unwrap());
+        assert_eq!(r.admitted_addresses(snapshot()), [first.as_str()]);
+        assert_eq!(r.blocked, [alias]);
+        r.clear(); // watcher owner replacement must not inherit tombstones
+        assert_eq!(r.admitted_addresses(snapshot()), [first.as_str(), alias]);
+    }
+
+    #[test]
+    fn foreign_unregister_tombstones_are_bounded_by_admitted_window() {
+        let addresses: Vec<_> = (0..MAX_ITEMS)
+            .map(|i| format!("org.app.Item{i}/StatusNotifierItem"))
+            .collect();
+        let mut r = Roster::default();
+        let endpoint = registration("org.app.One", ":1.1", "/StatusNotifierItem").endpoint;
+        let admitted = r.admitted_addresses(addresses.clone());
+        r.replace(admitted.into_iter().map(|a| (a, endpoint.clone())).collect(), |_| None);
+        for address in &addresses {
+            r.unregister_address(address);
+            r.unregister_address(address);
+            assert!(r.blocked.len() + r.registered.len() <= MAX_ITEMS);
+        }
+        for i in 0..MAX_ITEMS * 4 {
+            r.unregister_address(&format!("org.unknown.Item{i}/StatusNotifierItem"));
+        }
+        assert_eq!(r.blocked.len(), MAX_ITEMS);
+        assert!(r.admitted_addresses(addresses).is_empty());
+        assert!(r.admitted_addresses(Vec::new()).is_empty());
+        assert!(r.blocked.is_empty());
     }
 
     #[test]

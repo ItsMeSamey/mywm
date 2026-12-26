@@ -21,6 +21,20 @@ use crate::pointer_protocol::ClientGesture;
 // semantic action. Never route either into media seek or speaker mute.
 fn mic_shortcut(sym:u32,modified:bool)->bool{sym==0x1008ffb2||(sym==0xffc3&&!modified)}
 fn media_seek_delta(sym:u32)->Option<i64>{(sym==0xffc4).then_some(10_000_000)}
+// A deliberate press asks for an exact level even if the cache agrees.
+// Drag motion, including repeated samples at a clamped edge, stays deduplicated.
+fn slider_write(i:usize, previous:Option<u8>, target:u8, press:bool)->bool{
+    previous!=Some(target) || (i==2 && press)
+}
+#[test]
+fn speaker_press_reasserts_cached_levels_without_drag_spam(){
+    for level in [0,42,100,200] {
+        assert!(slider_write(2,Some(level),level,true));
+        assert!(!slider_write(2,Some(level),level,false));
+        assert!(!slider_write(0,Some(level),level,true));
+    }
+    assert!(slider_write(2,Some(60),61,false));
+}
 fn volume_boundary_target(previous:Option<u8>,delta:i32)->Option<u8>{
     match previous{Some(0) if delta<0=>Some(0),Some(200) if delta>0=>Some(200),_=>None}
 }
@@ -623,9 +637,8 @@ impl MyWm {
                             Some(0xff51) => self.panel_action(i, -1),
                             Some(sym) if i==11&&media_seek_delta(sym).is_some() => {
                                 if let (Some(m),Some(delta))=(&self.media,media_seek_delta(sym)){
-                                    let timeline = mywm::media_time::Timeline::new(m.position,m.duration);
-                                    if let Some(delta) = timeline.seek_by(delta) {
-                                        let _ = self.media_jobs.try_send((m.bus.clone(), crate::media::Action::Seek(delta)));
+                                    if let Some(action) = m.seek_by(delta) {
+                                        let _ = self.media_jobs.try_send((m.bus.clone(), action));
                                     }
                                 }
                             }
@@ -2326,8 +2339,12 @@ impl MyWm {
     fn adjust_control(&mut self, kind: mywm::ui::Control, delta: i32, output: String) {
         use mywm::ui::Control;
         if kind==Control::Microphone{
-            if delta==0{self.control_jobs.submit(kind,0,output,false);}
-            return; // only confirmed microphone receipt updates its OSD
+            if delta==0 && self.control_jobs.submit(kind,0,output,false) && !self.locked {
+                // Reserve the OSD on input. Only the receipt can claim on/off.
+                self.osd=Some((kind,255,std::time::Instant::now()
+                    +std::time::Duration::from_secs(self.input_config.osd_seconds)));
+            }
+            return;
         }
         let i = match kind {
             Control::Brightness => 0,
@@ -2374,8 +2391,13 @@ impl MyWm {
             ));
         }
     }
-    pub fn refresh_panel_controls(&self) {
-        let _ = self.media_refresh.try_send(());
+    pub fn refresh_panel_controls(&mut self) {
+        // Share admission with the native frame immediately following open.
+        let panel = crate::render::quick_panel_visible(self) && !self.locked && self.frozen.is_none();
+        mywm::media_time::refresh_visible(
+            &self.media_refresh, &mut self.media_checked, std::time::Instant::now(),
+            panel, self.internal_lock,
+        );
         let _ = self.radio_refresh.try_send(());
         let output = self
             .space
@@ -2415,7 +2437,7 @@ impl MyWm {
         let drawer = crate::panel::Drawer::new(g.size.w, g.size.h);
         match *drag {
             PanelDrag::Control(i) => {
-                self.slider_at(i, (pos.x - g.loc.x as f64 - drawer.right) / drawer.fit)
+                self.slider_at(i, (pos.x - g.loc.x as f64 - drawer.right) / drawer.fit, false)
             }
             PanelDrag::Setting(i, _) => self.setting_at(
                 i,
@@ -2428,9 +2450,9 @@ impl MyWm {
             }
         }
     }
-    fn slider_at(&mut self, i: usize, x: f64) {
+    fn slider_at(&mut self, i: usize, x: f64, press: bool) {
         let target = crate::panel::slider_target(i, x);
-        if self.panel_values[i] == Some(target) {
+        if !slider_write(i,self.panel_values[i],target,press) {
             return;
         }
         let kind = [
@@ -2514,7 +2536,7 @@ impl MyWm {
             self.quick_panel = Some(i);
             if i < 3 && crate::panel::slider_hit(i,x) {
                 self.panel_drag = Some(PanelDrag::Control(i));
-                self.slider_at(i, x);
+                self.slider_at(i, x, true);
             } else if i >= 3 || d != 0 {
                 if i >= 3 && i != 11 && i != 5 {
                     if self.settings_menu.is_some() {

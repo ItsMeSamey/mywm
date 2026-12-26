@@ -266,8 +266,8 @@ fn text_clipped(
         pen += m.advance_width;
     }
 }
-fn volume_color(kind: Control, accent: [u8; 4]) -> [u8; 4] {
-    if kind == Control::Volume && crate::controls::muted() {
+fn volume_color(muted: bool, accent: [u8; 4]) -> [u8; 4] {
+    if muted {
         role(|theme|theme.negative)
     } else {
         accent
@@ -296,7 +296,7 @@ pub fn slider(
         &mut p,
         [50., 18., 142.],
         (value != 255).then_some(value as f32 / max as f32),
-        volume_color(kind, c.accent),
+        volume_color(kind==Control::Volume && value!=255 && crate::controls::muted(), c.accent),
     );
 
     if let Some(f) = font {
@@ -1263,7 +1263,7 @@ pub fn quick_panel(
                 &mut p,
                 [slider_x,quick_slider_y(i),slider_width],
                 v.map(|_| frac),
-                volume_color(kind, c.accent),
+                volume_color(kind==Control::Volume && speaker_muted==Some(true), c.accent),
             );
 
             text(
@@ -1340,6 +1340,17 @@ pub fn quick_panel(
             15.,
             c.text,
         );
+    }
+    if let Some(kind)=audio_hover{
+        let (x,label)=if kind==Control::Microphone{(MIC_BUTTON_X,
+            match mic_muted{Some(true)=>"Unmute default microphone",Some(false)=>"Mute default microphone",None=>"Toggle default microphone mute"})}
+            else{(SPEAKER_BUTTON_X,match speaker_muted{Some(true)=>"Unmute speakers",Some(false)=>"Mute speakers",None=>"Toggle speaker mute"})};
+        let y=control_row(2) as f32-24.;
+        let width=if kind==Control::Microphone{
+            (label.chars().map(|ch|font.metrics(ch,11.).advance_width).sum::<f32>().ceil()+14.).max(156.).min(400.-x)
+        }else{156.};
+        round(&mut p,x,y,width,23.,4.,role(|theme|theme.window));
+        text(&mut p,font,label,(x+6.) as i32,(y+16.) as i32,11.,c.text);
     }
     let Some((bus, title, artist, playing, position, duration, art)) = media else {
         surface(&mut p, [12., 271., 376., 109.], false);
@@ -1466,17 +1477,6 @@ pub fn quick_panel(
         media_time_text(&mut p,font,&crate::media_time::label(timeline.duration.unwrap_or(0)),right as i32+8,374,true,c.text);
     } else {
         media_time_text(&mut p,font,"Unknown",286,374,true,c.muted);
-    }
-    if let Some(kind)=audio_hover{
-        let (x,label)=if kind==Control::Microphone{(MIC_BUTTON_X,
-            match mic_muted{Some(true)=>"Unmute default microphone",Some(false)=>"Mute default microphone",None=>"Toggle default microphone mute"})}
-            else{(SPEAKER_BUTTON_X,match speaker_muted{Some(true)=>"Unmute speakers",Some(false)=>"Mute speakers",None=>"Toggle speaker mute"})};
-        let y=control_row(2) as f32-24.;
-        let width=if kind==Control::Microphone{
-            (label.chars().map(|ch|font.metrics(ch,11.).advance_width).sum::<f32>().ceil()+14.).max(156.).min(400.-x)
-        }else{156.};
-        round(&mut p,x,y,width,23.,4.,role(|theme|theme.window));
-        text(&mut p,font,label,(x+6.) as i32,(y+16.) as i32,11.,c.text);
     }
 
     p

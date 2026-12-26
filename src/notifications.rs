@@ -199,9 +199,11 @@ impl NotificationService {
     pub fn try_active_count(&self)->Option<usize>{
         self.state.try_lock().ok().map(|s|s.active.len())
     }
-    pub fn active_rows(&self,limit:usize)->(u64,Vec<(u64,String,String,Option<Arc<Vec<u8>>>)>){
-        let state=self.state.lock().unwrap_or_else(|e|e.into_inner());
-        (self.revision(),state.active.iter().take(limit).map(|n|(n.id,n.title.clone(),n.body.clone(),n.image.clone())).collect())
+    /// The render thread may outrank the notification worker. Never wait on
+    /// its store mutex just to build optional active-popup presentation.
+    pub fn try_active_rows(&self,limit:usize)->Option<(u64,Vec<(u64,String,String,Option<Arc<Vec<u8>>>)>)>{
+        let state=self.state.try_lock().ok()?;
+        Some((self.revision(),state.active.iter().take(limit).map(|n|(n.id,n.title.clone(),n.body.clone(),n.image.clone())).collect()))
     }
     pub fn visit_senders(&self,mut visit:impl FnMut(&str)){
         let Ok(state)=self.state.try_lock()else{return;};
@@ -663,6 +665,27 @@ fn notification_image_stride() {
     let pix = tiny_skia::Pixmap::decode_png(&png).unwrap();
     assert_eq!(pix.data(), [255, 0, 0, 255, 0, 255, 0, 255]);
     assert!(inline_png((2, 2, 4, true, 8, 4, vec![0; 8])).is_none());
+}
+
+#[test]
+fn active_popup_snapshot_never_waits_for_store_owner() {
+    let dir=tempfile::tempdir().unwrap();
+    let service=NotificationService::new(dir.path().join("notices")).unwrap();
+    service.post("Title","Body").unwrap();
+    let before=service.revision();
+    let guard=service.state.lock().unwrap();
+    // A blocking lock here would deadlock on this same-thread owner.
+    assert!(service.try_active_rows(4).is_none());
+    assert_eq!(service.revision(),before);
+    drop(guard);
+    let (revision,rows)=service.try_active_rows(4).unwrap();
+    assert_eq!(revision,before);
+    assert_eq!(rows.len(),1);
+    assert_eq!((&rows[0].1[..],&rows[0].2[..]),("Title","Body"));
+    assert!(service.dismiss(rows[0].0).unwrap());
+    let (next_revision,next_rows)=service.try_active_rows(4).unwrap();
+    assert_ne!(next_revision,before);
+    assert!(next_rows.is_empty());
 }
 
 #[test]
