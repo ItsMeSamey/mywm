@@ -454,27 +454,27 @@ impl XdgShellHandler for MyWm {
 
     fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
         use smithay::desktop::{PopupKeyboardGrab, PopupPointerGrab, PopupUngrabStrategy};
-        if self.locked {
-            surface.send_popup_done();
-            return;
-        }
-        let Some(seat) = Seat::<MyWm>::from_resource(&seat) else {
-            return;
-        };
         let popup = PopupKind::Xdg(surface.clone());
         let Ok(root) = find_popup_root_surface(&popup) else {
+            // No known root can own this role. Preserve the locked denial
+            // event; a rooted role is instead dismissed from its tree below.
+            if self.locked {
+                surface.send_popup_done();
+            }
             return;
         };
         // A protocol-mapped surface can still be hidden on another
         // compositor workspace. Another focused toplevel of that same
         // client must not grant keyboard ownership to the hidden root.
-        let Some((k, p)) = crate::focus_policy::admit_popup(
+        let Some((seat, k, p)) = crate::focus_policy::admit_popup(
+            self.locked,
             self.popup_root_is_mapped(&root),
             || {
+                let seat = Seat::<MyWm>::from_resource(&seat)?;
                 let k = seat.get_keyboard()?;
                 let p = seat.get_pointer()?;
                 let focused = k.current_focus().is_some_and(|f| f.id().same_client_as(&root.id()));
-                (focused || check_grab(&seat, &root, serial).is_some()).then_some((k, p))
+                (focused || check_grab(&seat, &root, serial).is_some()).then_some((seat, k, p))
             },
             || {
                 // Smithay sends popup_done while removing the registered subtree.

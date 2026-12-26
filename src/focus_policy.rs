@@ -13,11 +13,12 @@ pub(crate) fn replacement<'a, T>(
 /// A denied popup was already registered by new_popup. Retire its tree
 /// entry before the next commit, even if the client delays destruction.
 pub(crate) fn admit_popup<T>(
+    locked: bool,
     visible: bool,
     input: impl FnOnce() -> Option<T>,
     dismiss: impl FnOnce(),
 ) -> Option<T> {
-    let handles = if visible { input() } else { None };
+    let handles = if !locked && visible { input() } else { None };
     if handles.is_none() {
         dismiss();
     }
@@ -43,13 +44,17 @@ mod tests {
 
     #[test]
     fn denied_popup_is_retired_once_before_a_delayed_commit() {
-        for (visible, input, allowed) in [
-            (false, true, false), (false, false, false),
-            (true, false, false), (true, true, true),
+        for (locked, visible, input, allowed) in [
+            (false, false, true, false), (false, false, false, false),
+            (false, true, false, false), (false, true, true, true),
+            // While locked even a valid visible parent/input is denied and
+            // its registered subtree is retired before a delayed commit.
+            (true, true, true, false), (true, true, false, false),
+            (true, false, true, false), (true, false, false, false),
         ] {
             let mut tree = vec!["peer", "request"];
-            let accepted = admit_popup(visible, || {
-                assert!(visible);
+            let accepted = admit_popup(locked, visible, || {
+                assert!(!locked && visible);
                 input.then_some(7)
             }, || assert_eq!(tree.pop(), Some("request")));
             assert_eq!(accepted, allowed.then_some(7));
