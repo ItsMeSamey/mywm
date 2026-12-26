@@ -5,6 +5,7 @@ mod background;
 mod blur_compute;
 mod cast;
 mod clipboard_access;
+mod selection_transfer;
 mod config;
 mod ddc;
 mod diagnostics;

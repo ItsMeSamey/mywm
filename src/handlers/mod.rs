@@ -148,13 +148,14 @@ impl SelectionHandler for MyWm {
         _: Seat<Self>,
         data: &std::sync::Arc<Vec<u8>>,
     ) {
-        use std::io::Write;
         if self.locked {
             return;
         }
+        let Ok(Some(permit)) = self.selection_writes.admit() else { return; };
+        let admitted = std::time::Instant::now();
         let bytes = data.clone();
-        mywm::worker::spawn(move || {
-            let _ = std::fs::File::from(fd).write_all(&bytes);
+        let _ = mywm::worker::spawn_named("mywm-selection", move || {
+            let _ = crate::selection_transfer::send(fd, bytes.as_slice(), &permit, admitted);
         });
     }
 }

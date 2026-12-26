@@ -297,6 +297,7 @@ pub struct MyWm {
     pub clipboard_loader: mywm::storage::SnapshotWriter<ClipboardWork>,
     pub clipboard_generation: u64,
     pub(crate) clipboard_lock_epoch: u64,
+    pub(crate) selection_writes: crate::selection_transfer::SelectionWrites,
 
     pub menu: Option<(String, usize)>,
     pub osd: Option<(mywm::ui::Control, u8, std::time::Instant)>,
@@ -337,6 +338,7 @@ impl MyWm {
     /// clipboard focus changes or on lock-owner recovery.
     pub(crate) fn fence_clipboard_lock(&mut self) {
         lock_clipboard_generations(&mut self.clipboard_generation,&mut self.clipboard_lock_epoch);
+        self.selection_writes.cancel();
         self.pending_clipboard=None;
     }
     pub fn publish_clipboard(&self) {
@@ -1034,6 +1036,7 @@ impl MyWm {
             clipboard_loader,
             clipboard_generation: 0,
             clipboard_lock_epoch: 0,
+            selection_writes: Default::default(),
 
             clipboard_menu: None,
             pending_clipboard: None,
