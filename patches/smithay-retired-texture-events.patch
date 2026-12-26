@@ -1,82 +1,114 @@
 --- a/src/backend/renderer/utils/wayland.rs
 +++ b/src/backend/renderer/utils/wayland.rs
-@@ -142,7 +142,7 @@
+@@ -140,9 +140,20 @@
+     }
+ }
  
++/// Buffer events applied across a commit, including synchronized children.
++#[derive(Default, Debug)]
++pub struct CommitBufferChanges {
++    /// A buffer was assigned or removed, even without a cached texture.
++    pub assigned: bool,
++    /// A renderer texture owner was released.
++    pub retired: bool,
++    /// A detached surface lost its independent GLES SHM cache.
++    pub detached_shm: bool,
++}
++
  impl RendererSurfaceState {
      #[profiling::function]
 -    pub(crate) fn update_buffer(&mut self, states: &SurfaceData, mut attached: impl FnMut(&WlBuffer)) {
-+    pub(crate) fn update_buffer(&mut self, states: &SurfaceData, mut attached: impl FnMut(&WlBuffer)) -> bool {
++    pub(crate) fn update_buffer(&mut self, states: &SurfaceData, changes: &mut CommitBufferChanges, mut attached: impl FnMut(&WlBuffer)) {
          #[cfg(feature = "backend_drm")]
          let mut guard = states.cached_state.get::<DrmSyncobjCachedState>();
          #[cfg(feature = "backend_drm")]
-@@ -151,6 +151,9 @@
+@@ -151,6 +162,10 @@
          let mut guard = states.cached_state.get::<SurfaceAttributes>();
          let attrs = guard.current();
  
-+        // True only when a buffer assignment actually retires cached texture
-+        // owners; damage-only commits must not cause additional cleanup.
-+        let retired = attrs.buffer.is_some() && !self.textures.is_empty();
++        if attrs.buffer.is_some() {
++            changes.assigned = true;
++            changes.retired |= !self.textures.is_empty();
++        }
          let new_buffer = matches!(attrs.buffer, Some(BufferAssignment::NewBuffer(_)));
          match attrs.buffer.take() {
              Some(BufferAssignment::NewBuffer(buffer)) => {
-@@ -159,7 +162,7 @@
+@@ -158,7 +173,7 @@
+                 if self.buffer_dimensions.is_none() {
                      // This results in us rendering nothing (can happen e.g. for failed egl-buffer-calls),
                      // but it is better than crashing the compositor for a bad buffer
-                     self.reset();
--                    return;
-+                    return retired;
+-                    self.reset();
++                    self.detach_buffer(states, changes);
+                     return;
                  }
                  self.buffer_has_alpha = buffer_has_alpha(&buffer);
-                 self.buffer_scale = attrs.buffer_scale;
-@@ -184,14 +187,14 @@
+@@ -183,7 +198,7 @@
+                 }
              }
              Some(BufferAssignment::Removed) => {
-                 self.reset();
--                return;
-+                return retired;
+-                self.reset();
++                self.detach_buffer(states, changes);
+                 return;
              }
              None => {}
-         };
- 
-         let Some(buffer_dimensions) = self.buffer_dimensions else {
-             // nothing to be done without a buffer
--            return;
-+            return retired;
-         };
- 
-         let surface_size = buffer_dimensions.to_logical(self.buffer_scale, self.buffer_transform);
-@@ -261,6 +264,7 @@
-                 self.opaque_regions = opaque_regions;
-             }
-         }
-+        retired
+@@ -348,6 +363,16 @@
+         self.surface_view
      }
  
-     /// Get the current commit position of this surface
-@@ -378,7 +382,8 @@
++    fn detach_buffer(&mut self, _states: &SurfaceData, _changes: &mut CommitBufferChanges) {
++        self.reset();
++        self.renderer_seen.clear();
++        // No current buffer remains for later hidden-import eviction.
++        #[cfg(feature = "renderer_gl")]
++        {
++            _changes.detached_shm |= crate::backend::renderer::gles::drop_detached_shm(_states);
++        }
++    }
++
+     fn reset(&mut self) {
+         self.buffer_dimensions = None;
+         self.buffer = None;
+@@ -378,7 +403,8 @@
  pub fn on_commit_buffer_handler_with<D: 'static>(
      surface: &WlSurface,
      mut attached: impl FnMut(&WlSurface, &WlBuffer),
 -) {
-+) -> bool {
-+    let mut retired = false;
++) -> CommitBufferChanges {
++    let mut changes = CommitBufferChanges::default();
      if !is_sync_subsurface(surface) {
          let mut new_surfaces = Vec::new();
          with_surface_tree_upward(
-@@ -398,7 +403,7 @@
+@@ -398,7 +424,7 @@
                      .unwrap()
                      .lock()
                      .unwrap();
 -                data.update_buffer(states, |buffer| attached(surf, buffer));
-+                retired |= data.update_buffer(states, |buffer| attached(surf, buffer));
++                data.update_buffer(states, &mut changes, |buffer| attached(surf, buffer));
              },
              |_, _, _| true,
          );
-@@ -420,6 +425,7 @@
+@@ -420,6 +446,7 @@
              });
          }
      }
-+    retired
++    changes
  }
  
  impl SurfaceView {
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -414,2 +414,14 @@
++// import_shm_buffer retains an independent Arc per context. On detach,
++// release only these cache references. Last-owner drops queue GL deletion.
++#[cfg(feature = "wayland_frontend")]
++pub(crate) fn drop_detached_shm(states: &crate::wayland::compositor::SurfaceData) -> bool {
++    type CacheMap = HashMap<ContextId<GlesTexture>, Arc<GlesTextureInternal>>;
++    let Some(cache) = states.data_map.get::<Arc<Mutex<CacheMap>>>() else { return false };
++    let mut cache = cache.lock().unwrap();
++    let retired = !cache.is_empty();
++    cache.clear();
++    retired
++}
++
+ impl GlesRenderer {
+     /// Drop a DMA-BUF import only when no other texture owner uses it.

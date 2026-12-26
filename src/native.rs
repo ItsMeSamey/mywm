@@ -1949,6 +1949,7 @@ impl WakePlan{
     fn new(now:std::time::Instant)->Self{Self{now,next:now+Duration::from_secs(30)}}
     fn after(&mut self,delay:Duration){self.next=self.next.min(self.now+delay.max(Duration::from_millis(1)));}
     fn required(&mut self,at:std::time::Instant){self.after(at.checked_duration_since(self.now).filter(|d|!d.is_zero()).unwrap_or(Duration::from_millis(100)));}
+    fn control(&mut self,at:std::time::Instant){self.after(at.saturating_duration_since(self.now));}
     fn drawer(&mut self,visible:bool){if visible{self.after(Duration::from_millis(100));}}
     fn import_deadline(&mut self,at:Option<std::time::Instant>){if let Some(at)=at{self.required(at);}}
     fn boundary(&mut self,at:std::time::Instant){if at>self.now{self.next=self.next.min(at);}}
@@ -1960,7 +1961,7 @@ impl Native{
         if state.has_polled_children(){plan.required(housekeeping+Duration::from_millis(500));}
         for (start,_,_) in &state.ipc_subscribers{plan.required(*start+Duration::from_secs(20));}
         if let Some((_,_,_,at))=state.held_control{
-            plan.after(at.saturating_duration_since(now).clamp(Duration::from_millis(1),Duration::from_millis(25)));
+            plan.control(at);
         }
         plan.drawer(visible_drawer(state));
         if !self.active{return plan.next;}
@@ -2019,6 +2020,22 @@ impl Native{
         plan.next
     }
 }
+#[test]
+fn held_control_waits_for_repeat_unless_other_work_is_due() {
+    let now = std::time::Instant::now();
+    for ms in [190, 2000] {
+        let mut plan = WakePlan::new(now);
+        plan.control(now + Duration::from_millis(ms));
+        assert_eq!(plan.next, now + Duration::from_millis(ms));
+        plan.after(Duration::from_millis(16));
+        plan.control(now + Duration::from_millis(ms));
+        assert_eq!(plan.next, now + Duration::from_millis(16));
+    }
+    let mut plan = WakePlan::new(now);
+    plan.control(now - Duration::from_millis(1));
+    assert_eq!(plan.next, now + Duration::from_millis(1));
+}
+
 #[test]
 fn idle_wake_plan_ignores_serviced_boundaries_and_backs_off_stale_obligations(){
     let now=std::time::Instant::now();let mut p=WakePlan::new(now);

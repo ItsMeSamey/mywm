@@ -92,7 +92,7 @@ impl CompositorHandler for MyWm {
         // identities there; no extra tree walk for ordinary visible frames.
         let mut attached = smallvec::SmallVec::<[_; 4]>::new();
         let mut direct_attachment_seen=false;
-        let texture_retired = on_commit_buffer_handler_with::<Self>(surface, |committed, buffer| {
+        let changes = on_commit_buffer_handler_with::<Self>(surface, |committed, buffer| {
             if observe_idle_attachment&&committed==surface{direct_attachment_seen=true;}
             if let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(buffer) {
                 attached.push(dmabuf.weak());
@@ -108,7 +108,8 @@ impl CompositorHandler for MyWm {
         // Visible rendering already observes cache ownership during its
         // renderer cleanup. A sleeping output has no next frame: preserve
         // this exact release event until the safe off-screen GL drain.
-        if texture_retired && self.screen_off_due() {
+        // A null detach can also be the last frame on an awake desktop.
+        if changes.detached_shm || (changes.retired && self.screen_off_due()) {
             self.retired_buffers = true;
         }
         if let Some(d) = self
@@ -208,7 +209,9 @@ impl CompositorHandler for MyWm {
                 // A successfully cleared output has no visible mapped
                 // clients either. Record commits so an off-screen candidate
                 // already reclaimed once can retire new imports as needed.
-                if hidden || self.screen_off_due() {
+                // The first grace scan is unconditional. Damage and callback
+                // commits alone cannot introduce a new import to retire.
+                if changes.assigned && (hidden || self.screen_off_due()) {
                     self.hidden_import_dirty.insert(owner.clone());
                 }
                 if !attached.is_empty() {
