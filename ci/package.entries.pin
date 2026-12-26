@@ -1,0 +1,12 @@
+.BUILDINFO
+.MTREE
+.PKGINFO
+usr/bin/mywm
+usr/lib/modules-load.d/mywm-ddc.conf
+usr/lib/systemd/system/mywm-display.service
+usr/lib/udev/rules.d/70-mywm-ddc.rules
+usr/share/licenses/itsmesamey.mywm/LICENSE
+usr/share/licenses/itsmesamey.mywm/LICENSE-Smithay
+usr/share/wayland-sessions/mywm.desktop
+usr/share/xdg-desktop-portal/mywm-portals.conf
+usr/share/xdg-desktop-portal/portals/mywm.portal

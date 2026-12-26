@@ -1,0 +1,123 @@
+name: Manual MyWM Arch qualification
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mywm56-arch-qualification
+  cancel-in-progress: false
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      APPROVED_COMMIT: REVIEWED_PUBLIC_WM_HOST_SOURCE_COMMIT
+      APPROVED_TREE: REVIEWED_PUBLIC_WM_HOST_SOURCE_TREE
+      APPROVED_RECIPE: REVIEWED_LITERAL_RECIPE_SHA256
+      APPROVED_VERIFIER: REVIEWED_LITERAL_VERIFIER_SHA256
+      APPROVED_COLLECTOR: REVIEWED_LITERAL_COLLECTOR_SHA256
+      APPROVED_CLOSURE: e67b0ad5ba7432e3184484b04bacac310eff75c8f981449591adb7962ef7fc78
+      APPROVED_BASE: d8ab4212ef78c63da26675c482ab484666866468d98b59a01b3fbe662d405415
+      APPROVED_PRODUCT: f6d441b2cf9e52c81aab9ad5066de6d9a00fcae394f3d1be0cfd27777aedbbdf
+    steps:
+      - name: Require public manual MyWM main
+        shell: bash
+        env:
+          IS_PRIVATE: ${{ github.event.repository.private }}
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$IS_PRIVATE" = false
+          test "$RUNNER_KIND" = github-hosted
+          test "$GITHUB_REPOSITORY" = ItsMeSamey/mywm
+          test "$GITHUB_REPOSITORY_ID" = 1506379459
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          for v in APPROVED_COMMIT APPROVED_TREE;do [[ "${!v}" =~ ^[0-9a-f]{40}$ ]];done
+          for v in APPROVED_RECIPE APPROVED_VERIFIER APPROVED_COLLECTOR APPROVED_CLOSURE APPROVED_BASE APPROVED_PRODUCT;do [[ "${!v}" =~ ^[0-9a-f]{64}$ ]];done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.APPROVED_COMMIT }}
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - name: Exact reviewed source projection
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$APPROVED_COMMIT"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$APPROVED_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          printf '%s  %s\n' "$APPROVED_RECIPE" ci/mywm-arch-qualification.sh "$APPROVED_VERIFIER" ci/verify-source.py "$APPROVED_COLLECTOR" ci/collect-mywm.py "$APPROVED_CLOSURE" ci/arch-package-closure.txt "$APPROVED_BASE" ci/base166.txt "$APPROVED_PRODUCT" ci/product-tree.pin|sha256sum --strict -c -
+          work=$(mktemp -d "$RUNNER_TEMP/mywm-qualification.XXXXXXXX")
+          mkdir -m700 "$work/input" "$work/host" "$work/out" "$work/out/evidence" "$work/out/package"
+          git ls-tree -r "$APPROVED_COMMIT" >"$work/input/source.git-tree"
+          test "$(wc -l <"$work/input/source.git-tree")" == 188
+          git rev-parse "$APPROVED_COMMIT^{tree}" >"$work/input/source.tree"
+          printf '%s\n' "$APPROVED_COMMIT" >"$work/input/source.commit"
+          git archive --format=tar "$APPROVED_COMMIT" >"$work/input/source.tar"
+          for f in mywm-arch-qualification.sh verify-source.py arch-package-closure.txt base166.txt;do git show "$APPROVED_COMMIT:ci/$f" >"$work/input/$f";done
+          (cd "$work/input";sha256sum source.git-tree source.tree source.commit source.tar mywm-arch-qualification.sh verify-source.py arch-package-closure.txt base166.txt >input.sha256)
+          (cd "$work/input";printf '%s  %s\n' "$APPROVED_RECIPE" mywm-arch-qualification.sh "$APPROVED_VERIFIER" verify-source.py "$APPROVED_CLOSURE" arch-package-closure.txt "$APPROVED_BASE" base166.txt|sha256sum --strict -c -)
+          git show "$APPROVED_COMMIT:ci/collect-mywm.py" >"$work/collector.py"
+          printf '%s  %s\n' "$APPROVED_COLLECTOR" "$work/collector.py"|sha256sum --strict -c -
+          cp "$work/input/"{source.commit,source.tree,input.sha256} "$work/host/"
+          printf 'work=%s\n' "$work" >>"$GITHUB_OUTPUT"
+      - name: Ordinary isolated build and focused tests
+        shell: bash
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+        run: |
+          set -euo pipefail
+          umask 077
+          image=docker.io/archlinux/archlinux@sha256:613150716391086bf7646b7d88e1db59ce11b4f608cb9f78c5b0ea1a77431181
+          host_gate(){
+            disk=$(df -Pk "$WORK"|awk 'END{print $4}');m=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
+            printf 'available_kib=%s disk_kib=%s\n' "$m" "$disk" >>"$WORK/host/host-resources.log"
+            [[ "$disk" -ge 31457280 && "$m" -ge 8388608 ]]
+          }
+          host_gate
+          docker pull "$image"
+          docker image inspect "$image" --format '{{json .RepoDigests}}' >"$WORK/host/image-digests.log"
+          grep -Fq 'sha256:613150716391086bf7646b7d88e1db59ce11b4f608cb9f78c5b0ea1a77431181' "$WORK/host/image-digests.log"
+          host_gate
+          rc=0
+          docker run --rm --init --pull never --security-opt=no-new-privileges --memory=10g --memory-swap=10g --cpus=4 --shm-size=512m \
+            --mount "type=bind,src=$WORK/input,dst=/input,readonly" --mount "type=bind,src=$WORK/out,dst=/out" \
+            --env "BUILD_UID=$(id -u)" --env "BUILD_GID=$(id -g)" --env "MYWM_CI_REVIEWED_SOURCE_GRANTED=$APPROVED_COMMIT" \
+            "$image" /usr/bin/bash /input/mywm-arch-qualification.sh bootstrap >"$WORK/host/container.log" 2>&1 || rc=$?
+          printf '%s\n' "$rc" >"$WORK/host/container.status"
+          test "$rc" = 0
+      - name: Verify bounded receipts after container return
+        id: collect
+        if: always() && steps.prepare.outputs.work != ''
+        shell: bash
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$APPROVED_COLLECTOR" "$WORK/collector.py"|sha256sum --strict -c -
+          python3 -I -B "$WORK/collector.py" "$WORK"
+          printf 'validated=true\n' >>"$GITHUB_OUTPUT"
+      - name: Retain exact qualification evidence only
+        if: always() && steps.collect.outputs.validated == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mywm-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.prepare.outputs.work }}/upload/evidence/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - name: Return qualified CPU-only package artifact (not release)
+        if: success() && steps.collect.outputs.validated == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mywm-arch-artifact-${{ env.APPROVED_COMMIT }}-${{ github.run_attempt }}
+          path: ${{ steps.prepare.outputs.work }}/upload/package/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
