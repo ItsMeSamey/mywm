@@ -79,6 +79,34 @@ fn protected_by_display(
     captured || (!display_cleared && (mapped || presented || pending))
 }
 
+// An unmapped but still-live root can remap with the same client buffer
+// pool. Do not discard its weak history until no actual display/capture
+// owner needs it. The renderer still decides whether each texture is
+// cache-only; a held descendant or another strong reference is never forced
+// out. Weak history itself cannot keep the client's buffer alive.
+fn retire_unowned_histories<W: Eq + std::hash::Hash + Clone>(
+    histories: &mut HashMap<W, DmaHistory>, live: &[W], protected: &impl Fn(&W) -> bool,
+    mut evict_unused: impl FnMut(&smithay::backend::allocator::dmabuf::Dmabuf) -> bool,
+) -> u64 {
+    let retired = histories.keys()
+        .filter(|w| !live.contains(w) && !protected(w))
+        .cloned().collect::<smallvec::SmallVec<[_; 4]>>();
+    let mut count = 0u64;
+    for window in retired {
+        if let Some(history) = histories.remove(&window) {
+            for key in history.keys {
+                if histories.iter().any(|(w, history)| protected(w) && history.keys.contains(&key)) {
+                    continue;
+                }
+                if let Some(buffer) = key.upgrade() {
+                    count += u64::from(evict_unused(&buffer));
+                }
+            }
+        }
+    }
+    count
+}
+
 #[derive(Default)]
 pub struct HiddenImports {
     presented: Vec<Window>,
@@ -220,21 +248,8 @@ impl HiddenImports {
         // while reclaim was guarded. Keep weak histories only for live
         // windows or a still-presented/pending frame.
         state.hidden_import_dirty.clear();
-        let retired = state.dma_history.keys()
-            .filter(|w| !state.window_order.contains(w) && !protected(w))
-            .cloned().collect::<smallvec::SmallVec<[_; 4]>>();
-        for window in retired {
-            if let Some(history) = state.dma_history.remove(&window) {
-                for key in history.keys {
-                    if state.dma_history.iter().any(|(w, history)| protected(w) && history.keys.contains(&key)) {
-                        continue;
-                    }
-                    if let Some(buffer) = key.upgrade() {
-                        dma_count += u64::from(renderer.evict_unused_dmabuf_import(&buffer));
-                    }
-                }
-            }
-        }
+        dma_count += retire_unowned_histories(&mut state.dma_history, &state.window_order,
+            &protected, |buffer| renderer.evict_unused_dmabuf_import(buffer));
         state.stats.hidden_dma_history_evictions += dma_count;
         count += dma_count;
         if count != 0 {
@@ -308,4 +323,65 @@ fn historical_only_retirement_is_not_a_current_restore_miss() {
     assert!(!Retired::default().restore_miss());
     assert!(Retired { surfaces: 1, ..Retired::default() }.restore_miss());
     assert!(Retired { surfaces: 1, history: 128, ..Retired::default() }.restore_miss());
+}
+
+#[test]
+fn unmapped_live_pool_retires_only_after_display_capture_and_remap_protection() {
+    use smithay::backend::allocator::{dmabuf::{Dmabuf, DmabufFlags}, Fourcc, Modifier};
+    fn buffer() -> Dmabuf {
+        // A synthetic identity only, no DRM allocation or EGL context.
+        let mut b = Dmabuf::builder((1, 1), Fourcc::Xrgb8888, Modifier::Linear, DmabufFlags::empty());
+        assert!(b.add_plane(std::fs::File::open("/dev/null").unwrap().into(), 0, 0, 4));
+        b.build().unwrap()
+    }
+    let client = buffer();
+    let key = client.weak();
+    let mut histories = HashMap::<u8, DmaHistory>::new();
+    histories.entry(7).or_default().record(key.clone());
+    for (live, mapped, presented, pending, captured, cleared) in [
+        (&[7u8][..], true, false, false, false, false), // original mapped
+        (&[][..], false, true, false, false, false),   // null-root unmap, old scanout
+        (&[][..], false, false, true, false, false),   // submitted frame
+        (&[][..], false, false, false, true, true),    // real live capture even after clear
+        (&[7u8][..], true, false, false, false, false), // remap before retirement
+    ] {
+        let protected = |w: &u8| *w == 7 && protected_by_display(mapped, presented, pending, captured, cleared);
+        assert_eq!(retire_unowned_histories(&mut histories, live, &protected,
+            |_| panic!("still-protected import cannot be retired")), 0);
+        assert!(histories[&7].keys.contains(&key));
+    }
+    // Another live owner may share the same protocol buffer. Retire the
+    // vanished record, not its still-protected texture.
+    histories.entry(8).or_default().record(key.clone());
+    assert_eq!(retire_unowned_histories(&mut histories, &[8], &|w| *w == 8,
+        |_| panic!("shared protected import cannot be retired")), 0);
+    assert!(!histories.contains_key(&7));
+    assert!(histories[&8].keys.contains(&key));
+    let dead = buffer();
+    let dead_key = dead.weak();
+    histories.entry(8).or_default().record(dead_key.clone());
+    drop(dead);
+    assert!(dead_key.is_gone(), "history does not own a client buffer");
+    let mut requests = 0;
+    assert_eq!(retire_unowned_histories(&mut histories, &[], &|_| false, |b| {
+        assert_eq!(b.weak(), key);
+        requests += 1;
+        true // synthetic cache-only retirement receipt, no GL required
+    }), 1);
+    assert_eq!(requests, 1);
+    assert!(histories.is_empty());
+    assert_eq!(retire_unowned_histories(&mut histories, &[], &|_| false,
+        |_| panic!("one-shot import retirement repeated")), 0);
+    drop(client);
+    assert!(key.is_gone());
+    // The renderer may report that a descendant or another real owner still
+    // holds the texture. Do not count that as reclaimed or force deletion.
+    let held = buffer();
+    histories.entry(9).or_default().record(held.weak());
+    assert_eq!(retire_unowned_histories(&mut histories, &[], &|_| false, |b| {
+        assert_eq!(b.weak(), held.weak());
+        false
+    }), 0);
+    assert!(histories.is_empty());
+    assert!(!held.weak().is_gone());
 }

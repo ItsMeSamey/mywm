@@ -450,7 +450,9 @@ impl MyWm {
             list.retain(|(v, _)| v != w);
         }
         self.hidden_import_dirty.remove(w);
-        self.dma_history.remove(w);
+        // A null root attachment does not destroy the client's wl_buffers.
+        // Keep their weak identities until HiddenImports can retire unused
+        // imports after the submitted display/capture protection is gone.
         self.retired_surfaces = true;
         if self
             .drag
