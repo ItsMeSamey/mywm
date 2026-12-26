@@ -95,9 +95,11 @@ try:
     payload=root/"payload.txt";payload.write_text("private dnd fixture\n")
     qt_env=dict(clientenv,QT_QPA_PLATFORM="wayland",QT_QPA_PLATFORMTHEME="",QT_STYLE_OVERRIDE="",WAYLAND_DEBUG="client")
     qt_env.pop("MYWM_QT_THEME_DEFAULT",None)
-    def client(kind,action,label=None):
+    def client(kind,action,label=None,source_path=payload,destination=None):
         old=set(windows())
-        p=launch([root/"client",kind,payload,action],qt_env,stdout=subprocess.PIPE,
+        args=[root/"client",kind,source_path,action]
+        if destination is not None:args.append(destination)
+        p=launch(args,qt_env,stdout=subprocess.PIPE,
                  stderr=open(root/f"{label or kind+'-'+action}.err","w"),text=True,bufsize=1)
         q=lines(p);get(q,"READY")
         diff=wait(lambda: set(windows())-old);assert len(diff)==1,diff
@@ -117,6 +119,222 @@ try:
         if value is not None: assert int(line[1])==value,line
     def stop_client(p):
         p.terminate();p.wait(timeout=5)
+    if os.environ.get("MYWM_DND_TEST_WORKSPACE_ONLY")=="1":
+        # Setup/membership may use the normal private IPC. Once a physical
+        # button is held, workspace change is exclusively a real shortcut.
+        def key(code,pressed):ipc("key",code=code,pressed=pressed)
+        def shortcut(code,super_already=False):
+            if not super_already:key(125,True)
+            try:
+                key(code,True);key(code,False)
+            finally:
+                if not super_already:key(125,False)
+        def active(bank,slot):
+            state=ipc("status")
+            return state["bank"]==bank and state["slot"]==slot and not state["locked"]
+        def members(specs):
+            snapshot=windows()
+            for wid,bank,slot,visible in specs:
+                row=snapshot.get(wid)
+                if not row or (row["bank"],row["slot"])!=(bank,slot) or bool(row["rect"])!=visible:
+                    return None
+            return snapshot
+        def setup(bank,slot):
+            ipc("workspace",bank=bank,slot=slot)
+            wait(lambda:active(bank,slot))
+        def visible_center(w,bank,slot):
+            row=wait(lambda:members(((w,bank,slot,True),)))[w]
+            x,y,width,height=row["rect"]
+            assert width>50 and height>50,row
+            return x+width//2,y+height//2
+        def raw(label):return (root/f"{label}.err").read_text(errors="replace")
+        def live_offer(label):
+            # Multi-offer aware: only the current data-device enter/serial
+            # after its last leave, and its own current accept/actions.
+            body=raw(label)
+            events=list(re.finditer(r'wl_data_device[#@]\d+\.(?:enter\((\d+),[^\n]*?wl_data_offer([#@]\d+)\)|leave\(\))',body))
+            if not events or events[-1].group(1) is None:return None
+            enter=events[-1];serial,number=enter.group(1),enter.group(2)
+            offer=re.escape("wl_data_offer"+number);tail=body[enter.end():]
+            accepted=re.findall(offer+r'\.accept\((\d+), (nil|"[^"]+")\)',tail)
+            actions=re.findall(offer+r'\.set_actions\((\d+), (\d+)\)',tail)
+            chosen=re.findall(offer+r'\.action\((\d+)\)',tail)
+            if not (accepted and accepted[-1] in ((serial,'"text/uri-list"'),(serial,'"application/vnd.portal.filetransfer"')) and
+                actions and int(actions[-1][0])&1 and int(actions[-1][1])==1 and chosen and int(chosen[-1])==1):
+                return None
+            return serial,number,enter.start()
+        def left_after(label,receipt):
+            tail=raw(label)[receipt[2]:]
+            return re.search(r'wl_data_device[#@]\d+\.leave\(\)',tail) is not None
+        def wire_finish(source_label,target_label,receipt):
+            source_wire,target_wire=raw(source_label),raw(target_label)
+            tail=target_wire[receipt[2]:]
+            offer=re.escape("wl_data_offer"+receipt[1])
+            return (re.search(r'wl_data_source[#@]\d+\.dnd_finished\(\)',source_wire) is not None and
+                re.search(r'wl_data_device[#@]\d+\.drop\(\)',tail) is not None and
+                re.search(offer+r'\.finish\(\)',tail) is not None)
+        def absent_output(path):
+            return not path.exists() and not path.is_symlink()
+        def one_file_case(label,sbank,sslot,dbank,dslot,terminal="drop"):
+            src=root/f"{label}-payload.txt";old_path=root/f"{label}-old-copy";new_path=root/f"{label}-new-copy"
+            body=(f"private unique workspace drag: {label}\n").encode()
+            src.write_bytes(body)
+            setup(sbank,sslot)
+            source=client("source","copy",label+"-source",src)
+            old_target=client("target","copy",label+"-old",src,old_path)
+            sid,oid=source[2],old_target[2]
+            setup(dbank,dslot)
+            target=client("target","copy",label+"-target",src,new_path)
+            tid=target[2]
+            setup(sbank,sslot)
+            # The last visit to the receiving bank supplies the exact
+            # remembered index for the real Super+S shortcut below.
+            wait(lambda:members(((sid,sbank,sslot,True),(oid,sbank,sslot,True),(tid,dbank,dslot,False))))
+            sx,sy=visible_center(sid,sbank,sslot);ox,oy=visible_center(oid,sbank,sslot)
+            assert (sx,sy)!=(ox,oy)
+            before=stats()["drags"]
+            move(sx,sy);button(True);held=True
+            try:
+                expect(source[1],"PRESS")
+                move(sx+18,sy);expect(source[1],"START");wait_drag(before)
+                move(ox,oy);expect(old_target[1],"ENTER",1)
+                old_offer=wait(lambda:live_offer(label+"-old"))
+                assert absent_output(old_path) and absent_output(new_path)
+                shortcut(31 if sbank!=dbank else dslot+1)
+                wait(lambda:active(dbank,dslot))
+                wait(lambda:members(((sid,sbank,sslot,False),(oid,sbank,sslot,False),(tid,dbank,dslot,True))))
+                wait(lambda:left_after(label+"-old",old_offer))
+                assert source[0].poll() is None and stats()["drag_active"] and stats()["drags"]==before+1
+                assert not re.search(r'wl_data_device[#@]\d+\.drop\(\)',raw(label+"-old")) and absent_output(old_path)
+                tx,ty=visible_center(tid,dbank,dslot);move(tx,ty)
+                expect(target[1],"ENTER",1)
+                new_offer=wait(lambda:live_offer(label+"-target"))
+                assert stats()["drag_active"] and stats()["drags"]==before+1 and absent_output(new_path) and src.read_bytes()==body
+                if terminal=="drop":
+                    button(False);held=False
+                    # Qt may reenter once during workspace geometry change;
+                    # terminal queue must still contain exactly one DROP
+                    # for this same operation, on the current visible target.
+                    until=time.monotonic()+6
+                    while True:
+                        left=until-time.monotonic();assert left>0,"missing target DROP"
+                        event=target[1].get(timeout=left)
+                        if event=="ENTER 1":continue
+                        assert event=="DROP 1",event;break
+                    expect(source[1],"RESULT",1)
+                    wait(lambda:wire_finish(label+"-source",label+"-target",new_offer))
+                    assert new_path.read_bytes()==body
+                elif terminal=="cancel":
+                    key(1,True);key(1,False);button(False);held=False
+                    expect(source[1],"RESULT",0)
+                else:
+                    assert terminal=="disconnect"
+                    stop_client(source[0]);wait(lambda:not stats()["drag_active"])
+                    button(False);held=False
+                wait(lambda:not stats()["drag_active"])
+                assert stats()["drags"]==before+1 and src.read_bytes()==body and absent_output(old_path)
+                assert not re.search(r'wl_data_device[#@]\d+\.drop\(\)',raw(label+"-old"))
+                source_wire=raw(label+"-source")
+                assert len(re.findall(r'wl_data_device[#@]\d+\.start_drag\(',source_wire))==1
+                assert re.search(r'wl_data_source[#@]\d+\.set_actions\(3\)',source_wire)
+                if terminal!="drop":
+                    # Allow terminal client dispatch before crediting the
+                    # negative. Do not kill the target to manufacture no drop.
+                    time.sleep(.2)
+                    assert absent_output(new_path)
+                    assert not re.search(r'wl_data_device[#@]\d+\.drop\(\)',raw(label+"-target"))
+                else:
+                    # Same offer must have one actual terminal Drop, not a
+                    # synthetic success obtained after a source restart.
+                    assert len(re.findall(r'wl_data_device[#@]\d+\.drop\(\)',raw(label+"-target")))==1
+                print(f"WORKSPACE_DND_FILE_{terminal.upper()}_PASS {label} {sbank}:{sslot}->{dbank}:{dslot} old-leave new-exact-offer same-source",flush=True)
+            finally:
+                if held:
+                    key(1,True);key(1,False);button(False)
+                for client_info in (source,old_target,target):
+                    if client_info[0].poll() is None:stop_client(client_info[0])
+                wait(lambda:all(w not in windows() for w in (sid,oid,tid)))
+        for source_bank,source_slot,dest_bank,dest_slot in (
+            ("normal",1,"normal",2),("normal",2,"normal",1),
+            ("special",1,"special",2),("special",2,"special",1),
+            ("normal",2,"special",1),("special",1,"normal",2)):
+            label=f"{source_bank}{source_slot}-{dest_bank}{dest_slot}"
+            one_file_case(label,source_bank,source_slot,dest_bank,dest_slot)
+        one_file_case("cancel-across","normal",2,"special",1,"cancel")
+        one_file_case("disconnect-across","special",1,"normal",2,"disconnect")
+        print("WORKSPACE_DND_QT_FILE_MATRIX_PASS",flush=True)
+
+        # An independent real Super-left window move, not a client file
+        # drag. Seed distinct workspace members only in setup; after the
+        # left press all workspace changes use the actual held shortcut.
+        setup("normal",2)
+        mover=client("target","copy","window-mover")
+        unrelated=client("target","copy","window-unrelated")
+        mid,uid=mover[2],unrelated[2]
+        setup("special",2)
+        special2=client("target","copy","window-special2")
+        setup("special",1)
+        special1=client("target","copy","window-special1")
+        setup("normal",2)
+        s1,s2=special1[2],special2[2]
+        ipc("geometry",id=mid,x=120,y=160,width=320,height=220)
+        ipc("focus",id=mid)
+        settled=[None,None]
+        def settled_mover():
+            snapshot=members(((mid,"normal",2,True),(uid,"normal",2,True),
+                (s1,"special",1,False),(s2,"special",2,False)))
+            current=snapshot[mid]["rect"] if snapshot and snapshot[mid]["floating"] and snapshot[mid]["focused"] else None
+            now=time.monotonic()
+            if current!=settled[0] or current is None:
+                settled[:]=[current,now];return None
+            return snapshot if now-settled[1]>=.20 else None
+        snapshot=wait(settled_mover)
+        start=snapshot[mid]["rect"]
+        assert snapshot[mid]["floating"] and snapshot[mid]["focused"],snapshot[mid]
+        sx,sy=start[0]+start[2]//2,start[1]+start[3]//2
+        delta=(36,22);before=stats()["drags"]
+        held=False;super_held=False
+        try:
+            move(sx,sy);key(125,True);super_held=True
+            button(True);held=True
+            move(sx+delta[0],sy+delta[1])
+            expected=[start[0]+delta[0],start[1]+delta[1],*start[2:]]
+            wait(lambda:windows().get(mid,{}).get("rect")==expected)
+            for bank,slot,code in (("special",1,31),("special",2,3),("normal",2,31)):
+                shortcut(code,super_already=True)
+                wait(lambda:active(bank,slot))
+                snapshot=wait(lambda:members(((mid,bank,slot,True),
+                    (uid,"normal",2,bank=="normal"),(s1,"special",1,bank=="special" and slot==1),
+                    (s2,"special",2,bank=="special" and slot==2))))
+                assert snapshot[mid]["rect"]==expected and snapshot[mid]["floating"],snapshot[mid]
+                assert not stats()["drag_active"] and stats()["drags"]==before
+                # A further real motion proves the original window-move
+                # grab still owns the same cursor offset after the switch.
+                delta=(delta[0]+12,delta[1]+8)
+                move(sx+delta[0],sy+delta[1])
+                expected=[start[0]+delta[0],start[1]+delta[1],*start[2:]]
+                wait(lambda:windows().get(mid,{}).get("rect")==expected)
+            button(False);held=False
+            key(125,False);super_held=False
+            move(sx+delta[0]+12,sy+delta[1]+8);time.sleep(.2)
+            assert active("normal",2)
+            snapshot=windows();assert snapshot[mid]["rect"]==expected and snapshot[mid]["floating"]
+            assert snapshot[uid]["bank"]=="normal" and snapshot[uid]["slot"]==2
+            assert not stats()["drag_active"] and stats()["drags"]==before
+            assert not re.search(r'wl_data_device[#@]\d+\.start_drag\(',raw("window-mover"))
+            print("WORKSPACE_DND_WINDOW_RELOCATION_PASS same-window real Super-left across special slots and remembered normal2, release retired",flush=True)
+        finally:
+            if held:button(False)
+            if super_held:key(125,False)
+            for info in (mover,unrelated,special1,special2):
+                if info[0].poll() is None:stop_client(info[0])
+            wait(lambda:all(w not in windows() for w in (mid,uid,s1,s2)))
+        # This native DnD fixture does not establish an actual PipeWire
+        # capture session. The existing real Share producer/receiver
+        # sentinel boundary remains the separate acceptance prerequisite.
+        print("WORKSPACE_DND_CAPTURE_NOT_EXERCISED_USE_SHARE_PIPEWIRE_BOUNDARY_SEPARATELY",flush=True)
+        print("WORKSPACE_DND_QT_PASS",flush=True)
+        sys.exit(0)
     if os.environ.get("MYWM_DND_TEST_MINIMIZE_TARGET_ONLY")=="1":
         source=client("source","copy","minimize-source")
         target=client("target","copy","minimize-target")

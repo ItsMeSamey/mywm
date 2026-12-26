@@ -91,7 +91,9 @@ try:
         "/bin/sh","-c",'[ ! -e /dev/dri ] && [ ! -e /dev/nvidiactl ] && [ ! -e /dev/snd ] && [ ! -e /dev/fuse ] && exec python3 tests/dnd-qt-smoke.py "$1" "$2"',"sh",str(binary),str(root)]
     # Forward only the explicit synthetic test mode, never ambient host env.
     childenv=dict(env,MYWM_DND_TEST_MINIMIZE_TARGET_ONLY=
-        "1" if os.environ.get("MYWM_DND_TEST_MINIMIZE_TARGET_ONLY")=="1" else "0")
+        "1" if os.environ.get("MYWM_DND_TEST_MINIMIZE_TARGET_ONLY")=="1" else "0",
+        MYWM_DND_TEST_WORKSPACE_ONLY="1" if os.environ.get("MYWM_DND_TEST_WORKSPACE_ONLY")=="1" else "0")
+    assert sum(childenv[k]=="1" for k in ("MYWM_DND_TEST_MINIMIZE_TARGET_ONLY","MYWM_DND_TEST_WORKSPACE_ONLY"))<=1
     child=subprocess.Popen(command,env=childenv);processes.append(child)
     result=child.wait(timeout=90)
     if result: raise SystemExit(result)

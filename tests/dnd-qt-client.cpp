@@ -14,7 +14,7 @@
 
 class Client final : public QWidget {
     bool source;
-    QString path;
+    QString path, destination;
     QPoint pressed;
     bool dragging=false;
     Qt::DropAction action;
@@ -53,14 +53,26 @@ protected:
         if(source || e->mimeData()->urls()!=QList<QUrl>{QUrl::fromLocalFile(path)}) {
             e->ignore();say("BAD_DROP");return;
         }
-        QFile file(path);
-        if(!file.open(QIODevice::ReadOnly) || file.readAll()!="private dnd fixture\n") {
+        // Read the actual received URI. Existing ordinary cases verify
+        // their original literal bytes. Workspace cases use a separate
+        // disposable output and compare their unique bytes in Python.
+        QFile file(e->mimeData()->urls().front().toLocalFile());
+        if(!file.open(QIODevice::ReadOnly)) {e->ignore();say("BAD_DROP");return;}
+        const auto bytes=file.read(4097);
+        if(!file.atEnd()||bytes.size()>4096||
+           (destination.isEmpty()&&bytes!="private dnd fixture\n")) {
             e->ignore();say("BAD_DROP");return;
+        }
+        if(!destination.isEmpty()){
+            QFile out(destination);
+            if(!out.open(QIODevice::WriteOnly|QIODevice::NewOnly)||out.write(bytes)!=bytes.size()||!out.flush()){
+                e->ignore();say("BAD_DROP");return;
+            }
         }
         e->setDropAction(action);e->accept();say("DROP",int(action));
     }
 public:
-    Client(bool s, QString p,Qt::DropAction a):source(s),path(std::move(p)),action(a) {
+    Client(bool s, QString p,Qt::DropAction a,QString out={}):source(s),path(std::move(p)),destination(std::move(out)),action(a) {
         setAcceptDrops(!source);
         setWindowTitle(source?"Synthetic drag source":"Synthetic drop target");
         resize(320,220);
@@ -68,9 +80,12 @@ public:
 };
 int main(int argc,char** argv) {
     QApplication app(argc,argv);
-    if(argc!=4 || app.platformName()!="wayland") return 2;
-    Client widget(QString::fromLocal8Bit(argv[1])=="source",QString::fromLocal8Bit(argv[2]),
-                  QString::fromLocal8Bit(argv[3])=="move"?Qt::MoveAction:Qt::CopyAction);
+    if((argc!=4&&argc!=5) || app.platformName()!="wayland") return 2;
+    const auto source=QString::fromLocal8Bit(argv[1])=="source";
+    if(argc==5&&(source||qEnvironmentVariable("MYWM_DND_TEST_WORKSPACE_ONLY")!="1"))return 2;
+    Client widget(source,QString::fromLocal8Bit(argv[2]),
+                  QString::fromLocal8Bit(argv[3])=="move"?Qt::MoveAction:Qt::CopyAction,
+                  argc==5?QString::fromLocal8Bit(argv[4]):QString());
     widget.show();
     std::printf("READY 0\n");std::fflush(stdout);
     return app.exec();
