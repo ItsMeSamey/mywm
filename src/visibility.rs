@@ -99,7 +99,16 @@ impl Visibility {
             && toplevel.send_pending_configure().is_some()
     }
 }
+// A cosmetic shutter is never retained through an actual inactive-output
+// transition, even when no overlay traversal occurs (DPMS/VT or nested off).
+fn retire_flash_on_output_inactive(flash:&mut Option<std::time::Instant>,active:bool){
+    if !active {*flash=None;}
+}
 impl MyWm {
+    pub(crate) fn set_output_active(&mut self,active:bool){
+        retire_flash_on_output_inactive(&mut self.capture_flash,active);
+        self.visibility.output_active(active);
+    }
     pub(crate) fn initial_visibility(&mut self, w: &Window) {
         let mapped = self.space.element_location(w).is_some();
         let captured = self.share.window() == Some(w) || workspace_captures(
@@ -176,6 +185,16 @@ mod tests {
         assert!(!workspace_captures(Some(0), 0, false, &workspaces, &11));
         assert!(!workspace_captures(None, 0, true, &workspaces, &66));
         assert!(!workspace_captures(Some(10), 0, false, &workspaces, &66));
+    }
+    #[test]
+    fn output_inactive_retires_cosmetic_flash_without_an_overlay_draw(){
+        let at=std::time::Instant::now();let mut flash=Some(at);
+        super::retire_flash_on_output_inactive(&mut flash,true);assert_eq!(flash,Some(at));
+        super::retire_flash_on_output_inactive(&mut flash,false);assert_eq!(flash,None);
+        // A rapid actual resume cannot resurrect the old mark.
+        super::retire_flash_on_output_inactive(&mut flash,true);assert_eq!(flash,None);
+        flash=Some(at);super::retire_flash_on_output_inactive(&mut flash,false);
+        super::retire_flash_on_output_inactive(&mut flash,false);assert_eq!(flash,None);
     }
     #[test]
     fn genuine_visibility_not_focus() {

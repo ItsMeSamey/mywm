@@ -890,6 +890,13 @@ impl Native {
         state.stats.display_cleanup_failures += 1;
         self.display_cleanup.failed(std::time::Instant::now());
     }
+    fn prepare_desktop_shm(&mut self,state:&mut MyWm){
+        if self.composite_clients && std::mem::take(&mut state.shm_dirty){
+            for window in state.space.elements(){
+                if let Some(t)=window.toplevel(){crate::shm::prepare(&mut self.renderer,&self.shm_device,t.wl_surface());}
+            }
+        }
+    }
     fn draw_inner(&mut self, data: &mut CalloopData) -> Result<(), Box<dyn std::error::Error>> {
         crate::cursor::clear_deadline();
         if !self.active { return Ok(()); }
@@ -974,7 +981,7 @@ impl Native {
                     c.lock();
                 }
                 self.screen_off = true;
-                state.visibility.output_active(false);
+                state.set_output_active(false);
                 self.last_desktop_valid = false;
                 self.last_desktop.clear();
                 self.surface.reset_buffers();
@@ -1000,7 +1007,7 @@ impl Native {
         } else if self.screen_off {
             self.screen_off = false;
             self.display_cleanup.resumed();
-            state.visibility.output_active(true);
+            state.set_output_active(true);
             self.surface.reset_buffer_ages();
             self.last_desktop_valid = false;
             self.last_desktop.clear();
@@ -1043,7 +1050,7 @@ impl Native {
         }
         if self.screen_off {
             if !self.display_cleanup.pending() {
-                if let Err(e) = self.hidden_imports.reclaim(state, &mut self.renderer, true) {
+                if let Err(e) = self.hidden_imports.reclaim(state, &mut self.renderer, true, false) {
                     // Imports may already have been detached when GL cleanup
                     // failed. Preserve the no-frame cleanup obligation.
                     self.defer_display_cleanup(state);
@@ -1054,7 +1061,8 @@ impl Native {
         }
         let cast_size = self.output.current_mode().unwrap().size;
         if !self.display_cleanup.pending() {
-            if let Err(e) = self.hidden_imports.reclaim(state, &mut self.renderer, false) {
+            let desktop_needed = !state.locked && state.frozen.is_none();
+            if let Err(e) = self.hidden_imports.reclaim(state, &mut self.renderer, false, desktop_needed) {
                 self.defer_display_cleanup(state);
                 return Err(e.into());
             }
@@ -1107,25 +1115,22 @@ impl Native {
             self.lock_image=None;
             self.lock_attempted=true;
         }
-        if self.composite_clients
-            && (!state.locked || (state.internal_lock && !self.lock_attempted))
-            && std::mem::take(&mut state.shm_dirty)
-        {
-            for window in state.space.elements() {
-                if let Some(t) = window.toplevel() {
-                    crate::shm::prepare(&mut self.renderer, &self.shm_device, t.wl_surface());
-                }
-            }
-        }
+        // Set only by the actual scene branch, before capture readback can
+        // mutate state.frozen. Do not infer submission ownership afterwards.
+        let mut sampled_desktop=false;
         if state.locked {
             if state.internal_lock {
                 // Sample once. Never present client surfaces on the lock path,
                 // including on import failure, VT resume or an empty desktop.
                 if !self.lock_attempted {
                     self.lock_attempted = true;
+                    // A lock backdrop may sample the desktop once; keep that
+                    // receipt conservative, while lock callbacks stay separate.
+                    self.prepare_desktop_shm(state);
                     if let (Some(program), Some(finish)) =
                         (self.blur.as_mut(), self.lock_finish.as_ref())
                     {
+                        sampled_desktop=true;
                         let snapshot =
                             (|| -> Result<Option<Backdrop>, Box<dyn std::error::Error>> {
                                 let scene: Vec<_> = smithay::desktop::space::space_render_elements(
@@ -1185,6 +1190,10 @@ impl Native {
             {
                 elements.push(NativeElement::Memory(f));
             } else {
+                // If the frozen element cannot be imported, preserve the old
+                // actual fallback branch and its real desktop ownership.
+                sampled_desktop=true;
+                self.prepare_desktop_shm(state);
                 let scene: Vec<_> = smithay::desktop::space::space_render_elements(
                     &mut self.renderer,
                     [&state.space],
@@ -1335,7 +1344,7 @@ impl Native {
             self.last_desktop.clear();
         }
         let recovering = self.allocation_recovery.active();
-        let cacheable = !recovering && !state.locked
+        let cacheable = sampled_desktop && !recovering && !state.locked
             && !drawer
             && !state.selecting
             && !state.screenshot
@@ -1460,7 +1469,7 @@ impl Native {
             if let Some(w) = state
                 .share
                 .window()
-                .filter(|w| state.space.element_location(w).is_none())
+                .filter(|w| !sampled_desktop || state.space.element_location(w).is_none())
             {
                 if self.composite_clients {
                     if let Some(t) = w.toplevel() {
@@ -1559,13 +1568,15 @@ impl Native {
                 }
             } else {
                 crate::drag::frame(state, &self.output);
-                for w in state.space.elements() {
-                    w.send_frame(
-                        &self.output,
-                        state.start_time.elapsed(),
-                        Some(Duration::from_millis(16)),
-                        |_, _| Some(self.output.clone()),
-                    );
+                if sampled_desktop {
+                    for w in state.space.elements() {
+                        w.send_frame(
+                            &self.output,
+                            state.start_time.elapsed(),
+                            Some(Duration::from_millis(16)),
+                            |_, _| Some(self.output.clone()),
+                        );
+                    }
                 }
             }
         } else {
@@ -1585,7 +1596,7 @@ impl Native {
                 return Err(error.into());
             }
             self.presentation_receipt.queued(receipt.serial,feedback);
-            self.hidden_imports.queued(state);
+            self.hidden_imports.queued(state,sampled_desktop);
             self.frames.queued(receipt);
             self.allocation_recovery.queued();
             if let Some(trimmed) = self.last_trim.take() {
@@ -1807,7 +1818,7 @@ pub fn init(
                             c.lock();
                         }
                     }
-                    if data.state.locked {
+                    if receipt.protected && data.state.locked {
                         if let Some(surface) = data.state.lock_surface.as_ref() {
                             smithay::desktop::utils::send_frames_surface_tree(
                                 surface.wl_surface(),
@@ -1817,9 +1828,11 @@ pub fn init(
                                 |_, _| Some(n.output.clone()),
                             );
                         }
-                    } else {
+                    } else if !receipt.protected && !data.state.locked {
                         crate::drag::frame(&data.state, &n.output);
-                        for w in data.state.space.elements() {
+                        // Exact accepted/presented scene, not a current mapped
+                        // list changed by freeze, unfreeze or workspace input.
+                        for w in n.hidden_imports.presented_windows().iter().filter(|w|data.state.window_order.contains(w)) {
                             w.send_frame(
                                 &n.output,
                                 data.state.start_time.elapsed(),
@@ -1906,7 +1919,7 @@ pub fn init(
                     n.backdrop = None;
                     n.lock_image = None;
                     n.active = false;
-                    data.state.visibility.output_active(false);
+                    data.state.set_output_active(false);
                     n.frames.cancel();
                     n.presentation_receipt.reset();
                     data.state.presentation_feedback.discard();
@@ -1927,7 +1940,7 @@ pub fn init(
                         n.surface.reset_buffers();
                         n.active = true;
                         n.display_cleanup.buffers_reset_on_resume();
-                        data.state.visibility.output_active(true);
+                        data.state.set_output_active(true);
                         n.screen_off = false;
                         if let Err(e) = n.draw(data) {
                             eprintln!("DRM resume: {e}");
@@ -2037,7 +2050,7 @@ impl Native{
         }
         if let Some(at)=crate::cursor::deadline(){plan.after(at.saturating_duration_since(now));}
         if let Some((_,_,until))=state.osd{plan.required(until);}
-        if state.share.live_active()||state.capture_flash.is_some()||state.pending_frame.is_some()||state.screenshot||state.full_shots!=0||state.ipc_capture_inflight{
+        if state.share.live_active()||crate::render::capture_flash_wake(state)||state.pending_frame.is_some()||state.screenshot||state.full_shots!=0||state.ipc_capture_inflight{
             plan.after(Duration::from_millis(16));
         }
         if state.share.portal.has_pending(){plan.after(Duration::from_millis(100));}
@@ -2207,6 +2220,25 @@ fn hidden_drawer_has_no_drawer_wake_deadline_until_visible_again(){
     }
 }
 
+#[test]
+fn hidden_capture_flash_has_no_16ms_wake_and_visible_flash_keeps_existing_cadence(){
+    let now=std::time::Instant::now();
+    for (active,locked,selecting,frozen,screenshot,expected) in [
+        (true,false,false,false,false,true),(true,false,true,false,false,false),
+        (true,false,false,true,false,false),(false,false,false,false,false,false),
+        (true,true,false,false,false,false),(true,false,false,false,true,false),
+    ]{
+        let visible=crate::render::capture_flash_visible_flags(active,locked,selecting,frozen,screenshot);
+        assert_eq!(visible,expected);
+        let mut plan=WakePlan::new(now);
+        plan.required(now+Duration::from_secs(2));
+        if selecting||frozen{plan.after(Duration::from_millis(100));}
+        if visible{plan.after(Duration::from_millis(16));}
+        let next=if expected{Duration::from_millis(16)}else if selecting||frozen{Duration::from_millis(100)}else{Duration::from_secs(2)};
+        assert_eq!(plan.next,now+next);
+    }
+}
+
 fn maintain_native(data:&mut CalloopData,housekeeping:&mut std::time::Instant){
     if housekeeping.elapsed()>=Duration::from_millis(500){
         data.state.reap();*housekeeping=std::time::Instant::now();
@@ -2220,7 +2252,7 @@ fn maintain_native(data:&mut CalloopData,housekeeping:&mut std::time::Instant){
 fn legacy_native_delay(state:&MyWm)->Duration{
     if let Some((_,_,_,deadline))=state.held_control{
         deadline.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_millis(1),Duration::from_millis(25))
-    }else if state.share.live_active()||state.capture_flash.is_some(){Duration::from_millis(16)}
+    }else if state.share.live_active()||crate::render::capture_flash_wake(state){Duration::from_millis(16)}
     else if state.share.has_parked(){Duration::from_secs(1)}
     else if visible_drawer(state)||state.osd.is_some()||state.notices.as_ref().is_some_and(|n|n.active_count()>0){Duration::from_millis(100)}
     else {Duration::from_millis(500)}

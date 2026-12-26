@@ -121,7 +121,7 @@ pub fn init_winit(
                     state.space.refresh();
                     state.retile();
                     state.check_idle();
-                    state.visibility.output_active(!state.screen_off_due());
+                    state.set_output_active(!state.screen_off_due());
                     for (buffer, notifier) in state.dmabuf_imports.drain() {
                         if backend.renderer().validate_dmabuf(&buffer).is_ok() {
                             let _ = notifier.successful::<MyWm>();
@@ -134,13 +134,17 @@ pub fn init_winit(
                     let backend_size_for_capture = size;
                     let scale = output.current_scale().fractional_scale();
 
+                    // Track the actual regular scene before capture readback
+                    // changes frozen state; successful backend submit owns it.
+                    let mut sampled_desktop=false;
                     {
                         let (renderer, mut framebuffer) = backend.bind().unwrap();
                         match renderer.expire_validation_imports(std::time::Instant::now()) {
                             Ok(count) => state.stats.validation_import_evictions += count,
                             Err(e) => eprintln!("validation import cleanup: {e}"),
                         }
-                        if let Err(e) = hidden_imports.reclaim(state, renderer, false) {
+                        let desktop_needed=state.visibility.is_output_active()&&!state.locked&&state.frozen.is_none();
+                        if let Err(e) = hidden_imports.reclaim(state, renderer, false, desktop_needed) {
                             eprintln!("hidden import cleanup: {e}");
                         }
                         if std::env::args().any(|a|a=="--test-cursor"){
@@ -209,6 +213,7 @@ pub fn init_winit(
                                     )
                                     .unwrap();
                             } else {
+                                sampled_desktop=true;
                                 let client_cursor=crate::cursor::client_elements(state,renderer,&output);
                                 let index=crate::drag::below_cursor(&overlays)+client_cursor.len();
                                 let mut overlays:Vec<_>=client_cursor.into_iter().map(crate::drag::Overlay::Surface)
@@ -264,7 +269,7 @@ pub fn init_winit(
                     state.stats.idle_import_evictions = evictions;
                     state.stats.idle_import_misses = misses;
                     state.stats.idle_import_grace_seconds = grace;
-                    hidden_imports.queued(state);
+                    hidden_imports.queued(state,sampled_desktop);
                     hidden_imports.presented();
                     if std::env::args().any(|a| a == "--test-capture")
                         && state.selecting
@@ -306,7 +311,7 @@ pub fn init_winit(
                         return;
                     }
                     crate::drag::frame(state, &output);
-                    state.space.elements().for_each(|window| {
+                    hidden_imports.presented_windows().iter().filter(|window|state.window_order.contains(window)).for_each(|window| {
                         window.send_frame(
                             &output,
                             state.start_time.elapsed(),

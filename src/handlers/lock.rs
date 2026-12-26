@@ -230,6 +230,21 @@ impl MyWm {
         if let Some(window) = resizing {
             self.cancel_window_grabs(&window);
         }
+        // A held click belongs to the departing workspace. Unsetting
+        // ClickGrab alone would deliver its release to the new focus.
+        if let Some(pointer) = self.seat.get_pointer() {
+            let click = pointer.with_grab(|_, grab|
+                grab.downcast_ref::<smithay::input::pointer::ClickGrab<MyWm>>().is_some()
+            ).unwrap_or(false);
+            if click {
+                if let Some(start) = pointer.grab_start_data() {
+                    let time = self.start_time.elapsed().as_millis() as u32;
+                    crate::drag::cancel_hidden_pointer_grab(
+                        self, &pointer, start, SERIAL_COUNTER.next_serial(), time,
+                    );
+                }
+            }
+        }
         self.clear_client_input_focus();
         self.dnd = None;
     }

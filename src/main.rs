@@ -341,25 +341,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let retired_capture = data.state.share.retire_closed();
         data.state.retired_buffers |= retired_capture;
         let configured = data.state.sync_visibility();
+        let native = data.state.native_wakeup.is_some();
         if let Some(mut wake) = data.state.native_wakeup.take() {
             wake(data);
             data.state.native_wakeup = Some(wake);
             data.state.sync_visibility();
+        }
+        // Smithay has now installed the selection. Queue the source's send
+        // event before flushing so the reader needn't wait for another wake.
+        let requested = data.state.pending_clipboard.take().is_some_and(|(seat, mime, fd)| {
+            smithay::wayland::selection::data_device::request_data_device_client_selection(
+                &seat, mime, fd,
+            ).is_ok()
+        });
+        if native || configured || requested {
             if let Err(e) = data.display_handle.flush_clients() {
                 eprintln!("Wayland flush: {e}");
-            }
-        } else if configured {
-            if let Err(e) = data.display_handle.flush_clients() {
-                eprintln!("Wayland visibility flush: {e}");
             }
         }
         data.state.sync_foreground_qos();
         ipc::publish(&mut data.state);
-        if let Some((seat, mime, fd)) = data.state.pending_clipboard.take() {
-            let _ = smithay::wayland::selection::data_device::request_data_device_client_selection(
-                &seat, mime, fd,
-            );
-        }
     })?;
 
     Ok(())

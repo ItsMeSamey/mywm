@@ -285,14 +285,22 @@ impl MyWm {
         }
         branch.sort_by_key(|(depth, _)| *depth);
         let visible_before = branch.iter().any(|(_, member)| self.space.element_location(member).is_some());
-        self.detach(&w);
-        if self.drag.as_ref().is_some_and(|d| {
+        if let Some(drag) = self.drag.as_ref().filter(|d| {
             branch.iter().any(|(_, member)| {
                 d.window == *member || d.members.iter().any(|(v, _)| v == member)
             })
         }) {
-            self.drag = None;
+            // Finish against the original group so every live member exits
+            // Resizing. The resize path ignores the drop position. A move
+            // must be cancelled without running any drop or join policy.
+            if drag.resize && drag.moved {
+                let start = drag.start;
+                self.finish_drag(start);
+            } else {
+                self.drag = None;
+            }
         }
+        self.detach(&w);
         if !self.floating.contains(&w) {
             self.floating.push(w.clone());
         }

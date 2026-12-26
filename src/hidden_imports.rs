@@ -107,29 +107,46 @@ fn retire_unowned_histories<W: Eq + std::hash::Hash + Clone>(
     count
 }
 
+// Only an actually submitted regular scene owns these windows. Retain the
+// current presented list until the exact matching backend receipt; a failed
+// queue must never erase it. The prospective mapped set is separate.
+struct DesktopOwners<W> {
+    presented: Vec<W>,
+    pending: Vec<W>,
+}
+impl<W> Default for DesktopOwners<W> {
+    fn default()->Self { Self { presented:Vec::new(), pending:Vec::new() } }
+}
+impl<W> DesktopOwners<W> {
+    fn queued(&mut self, sampled_desktop:bool, windows:impl IntoIterator<Item=W>) {
+        self.pending.clear();
+        if sampled_desktop { self.pending.extend(windows); }
+    }
+    fn presented(&mut self) {
+        std::mem::swap(&mut self.presented,&mut self.pending);
+        self.pending.clear();
+    }
+    fn clear(&mut self) { self.presented.clear();self.pending.clear(); }
+}
+
 #[derive(Default)]
 pub struct HiddenImports {
-    presented: Vec<Window>,
-    pending: Vec<Window>,
+    owners: DesktopOwners<Window>,
     hidden: Vec<Candidate>,
     backoff: HashMap<Window, Backoff>,
     deadline: Option<Instant>,
 }
 
 impl HiddenImports {
-    pub fn queued(&mut self, state: &MyWm) {
-        self.pending.clear();
-        self.pending.extend(state.space.elements().cloned());
+    pub fn queued(&mut self, state: &MyWm, sampled_desktop:bool) {
+        self.owners.queued(sampled_desktop,state.space.elements().cloned());
     }
-    pub fn presented(&mut self) {
-        std::mem::swap(&mut self.presented, &mut self.pending);
-        self.pending.clear();
-    }
+    pub fn presented(&mut self) { self.owners.presented(); }
+    pub fn presented_windows(&self)->&[Window] { &self.owners.presented }
     /// Only after the backend successfully clears the output and retires
     /// its submitted scanout. Neither old frame then protects an import.
     pub fn display_cleared(&mut self) {
-        self.presented.clear();
-        self.pending.clear();
+        self.owners.clear();
     }
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
@@ -139,11 +156,13 @@ impl HiddenImports {
         state: &mut MyWm,
         renderer: &mut GlesRenderer,
         display_cleared: bool,
+        desktop_needed:bool,
     ) -> Result<(), GlesError> {
         self.deadline = None;
-        // Selection, freeze, lock and drag scenes may retain additional
-        // render elements not represented by the regular mapped window set.
-        if (state.locked && !display_cleared) || state.selecting || state.screenshot || state.frozen.is_some()
+        // The first live selection sample, lock preparation and real drag
+        // retain their existing conservative protection. A completed frozen
+        // screenshot is an independently owned raster, not a live desktop.
+        if (state.locked && !display_cleared) || (state.selecting && state.frozen.is_none()) || state.screenshot
             || state.drag.is_some() || state.dnd.is_some() {
             return Ok(());
         }
@@ -155,11 +174,11 @@ impl HiddenImports {
             captured_workspace, state.active_workspace, mapped,
             &state.workspaces, w,
         );
-        let presented = &self.presented;
-        let pending = &self.pending;
+        let presented = &self.owners.presented;
+        let pending = &self.owners.pending;
         let protected = |w: &Window| {
             let mapped = space.element_location(w).is_some();
-            protected_by_display(mapped, presented.contains(w), pending.contains(w),
+            protected_by_display(mapped && desktop_needed, presented.contains(w), pending.contains(w),
                 captured(w, mapped), display_cleared)
         };
         // Keep history only for live windows that actually needed a reimport.
@@ -194,6 +213,7 @@ impl HiddenImports {
             }
         }
         let (mut count, mut bytes, mut dma_count) = (0u64, 0u64, 0u64);
+        let mut restore_mapped_shm=false;
         // Check only the candidate that received a hidden commit (or its
         // first deadline). Validation for unrelated visible clients cannot
         // trigger a traversal of every historical hidden surface.
@@ -240,6 +260,12 @@ impl HiddenImports {
             }
             c.processed = true;
             c.evicted |= retired.restore_miss();
+            // Frozen windows remain mapped, so unfreeze need not retile or
+            // receive a fresh client commit before the first live repaint.
+            // Rearm the existing SHM preparation obligation if we actually
+            // detached a mapped owner; consume it only on a live scene.
+            restore_mapped_shm |= retired.surfaces!=0 && !desktop_needed
+                && space.element_location(&c.window).is_some();
             count += retired.surfaces;
             dma_count += retired.history;
             bytes = bytes.saturating_add(retired.gbm_bytes);
@@ -251,6 +277,7 @@ impl HiddenImports {
         dma_count += retire_unowned_histories(&mut state.dma_history, &state.window_order,
             &protected, |buffer| renderer.evict_unused_dmabuf_import(buffer));
         state.stats.hidden_dma_history_evictions += dma_count;
+        state.shm_dirty |= restore_mapped_shm;
         count += dma_count;
         if count != 0 {
             state.stats.hidden_import_evictions += count;
@@ -261,6 +288,33 @@ impl HiddenImports {
         }
         Ok(())
     }
+}
+
+#[test]
+fn frozen_scene_owner_receipts_protect_first_sample_and_exact_capture_only(){
+    let mut owners=DesktopOwners::<u8>::default();
+    // The first selection frame still rendered the live desktop. A frozen
+    // raster created by readback after composition cannot change its receipt.
+    owners.queued(true,[1,2]);
+    assert_eq!(owners.pending,[1,2]);assert!(owners.presented.is_empty());
+    let protected=|o:&DesktopOwners<u8>,w:u8,mapped:bool,desktop_needed:bool,capture:Option<u8>|{
+        protected_by_display(mapped&&desktop_needed,o.presented.contains(&w),o.pending.contains(&w),capture==Some(w),false)
+    };
+    assert!(protected(&owners,1,true,false,None)); // unresolved initial flip
+    owners.presented();assert_eq!(owners.presented,[1,2]);
+    // A failed/deferred frozen queue has not accepted a new owner list.
+    assert!(protected(&owners,2,true,false,None));
+    // The next accepted independent raster owns no normal client. Old scanout
+    // stays protected until matching completion, including a delayed flip.
+    owners.queued(false,[1,2]);assert!(owners.pending.is_empty());
+    assert!(protected(&owners,1,true,false,None));
+    owners.presented();assert!(owners.presented.is_empty());
+    assert!(!protected(&owners,1,true,false,Some(2)));
+    assert!(protected(&owners,2,true,false,Some(2))); // exact live window cast
+    // Unfreeze restores prospective mapped import protection before drawing.
+    assert!(protected(&owners,1,true,true,None));
+    owners.queued(true,[1,2]);owners.presented();assert_eq!(owners.presented,[1,2]);
+    owners.clear();assert!(owners.presented.is_empty()&&owners.pending.is_empty());
 }
 
 #[test]

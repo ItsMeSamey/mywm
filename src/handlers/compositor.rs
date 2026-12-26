@@ -254,12 +254,13 @@ impl CompositorHandler for MyWm {
                         if self.idle_inhibition_direct(&root){self.idle_inhibition_geometry(&root,previous.size.is_empty(),committed.size.is_empty());}
                     }
                 }
-                // A successfully cleared output has no visible mapped
-                // clients either. Record commits so an off-screen candidate
-                // already reclaimed once can retire new imports as needed.
+                // A cleared output or independently composed frozen
+                // screenshot has no live regular mapped presentation either.
+                // Record actual assignments so a candidate already reclaimed
+                // once can retire new imports without unrelated rescans.
                 // The first grace scan is unconditional. Damage and callback
                 // commits alone cannot introduce a new import to retire.
-                if changes.assigned && (hidden || self.screen_off_due()) {
+                if changes.assigned && (hidden || self.screen_off_due() || self.frozen.is_some()) {
                     self.hidden_import_dirty.insert(owner.clone());
                 }
                 if !attached.is_empty() {

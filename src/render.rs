@@ -353,9 +353,57 @@ pub(crate) fn retire_ui_rasters()->bool{
     retired|=NOTICE.with(|c|c.borrow_mut().take().is_some());
     REGIONS.with(|c|for slot in c.borrow_mut().iter_mut(){retired|=slot.take().is_some();});
     THEME_SOLIDS.with(|c|for slot in c.borrow_mut().iter_mut(){retired|=slot.take().is_some();});
+    // Expired decoded source pixmaps are CPU-only, not another GL cleanup
+    // obligation. Keep bounded live-source previews for cheap reopen.
+    prune_expired_previews();
     retired
 }
 fn retire_osd_raster()->bool{OSD_CACHE.with(|c|c.borrow_mut().take().is_some())}
+// One shared presentation gate for the actual raster and both native wake
+// paths. The current screenshot or frozen selection owns the replacement UI;
+// the old cosmetic mark must not keep a 16ms scheduler obligation alive.
+pub(crate) fn capture_flash_visible_flags(output_active:bool, locked:bool, selecting:bool,
+    frozen:bool, screenshot:bool)->bool {
+    output_active&&!locked&&!selecting&&!frozen&&!screenshot
+}
+fn capture_flash_visible(state:&MyWm)->bool {
+    capture_flash_visible_flags(state.visibility.is_output_active(),state.locked,state.selecting,
+        state.frozen.is_some(),state.screenshot)
+}
+pub(crate) fn capture_flash_wake(state:&MyWm)->bool {
+    state.capture_flash.is_some()&&capture_flash_visible(state)
+}
+fn capture_flash_progress(flash:&mut Option<std::time::Instant>,visible:bool,now:std::time::Instant)->Option<f32>{
+    if !visible { *flash=None;return None; }
+    let t=now.saturating_duration_since((*flash)?).as_secs_f32()/0.16;
+    if t>=1. { *flash=None;None } else { Some(t) }
+}
+#[test]
+fn hidden_capture_flash_retires_without_reappearing_and_visible_flash_expires(){
+    use std::time::{Duration,Instant};
+    let at=Instant::now();
+    for (active,locked,selecting,frozen,screenshot) in [
+        (false,false,false,false,false),(true,true,false,false,false),
+        (true,false,true,false,false),(true,false,false,true,false),(true,false,false,false,true)
+    ] {
+        let mut flash=Some(at);
+        let visible=capture_flash_visible_flags(active,locked,selecting,frozen,screenshot);
+        assert!(!visible);
+        assert_eq!(capture_flash_progress(&mut flash,visible,at+Duration::from_millis(10)),None);
+        assert_eq!(flash,None);
+        assert_eq!(capture_flash_progress(&mut flash,true,at+Duration::from_millis(20)),None);
+    }
+    let visible=capture_flash_visible_flags(true,false,false,false,false);
+    assert!(visible);
+    let mut flash=Some(at);
+    assert_eq!(capture_flash_progress(&mut flash,visible,at),Some(0.));
+    assert!((capture_flash_progress(&mut flash,visible,at+Duration::from_millis(80)).unwrap()-0.5).abs()<0.001);
+    assert_eq!(capture_flash_progress(&mut flash,visible,at+Duration::from_millis(160)),None);
+    assert_eq!(flash,None);
+    // A later real capture submission is a fresh independent owner.
+    flash=Some(at+Duration::from_secs(1));
+    assert_eq!(capture_flash_progress(&mut flash,visible,at+Duration::from_secs(1)),Some(0.));
+}
 pub(crate) fn cancel_osd(state:&mut MyWm){
     state.osd=None;
     state.retired_buffers|=retire_osd_raster();
@@ -551,9 +599,9 @@ pub fn overlays(
     let theme = mywm::theme::system_theme();
     let scale = output.current_scale().fractional_scale();
     let raster = (scale.ceil() as u32).max(1);
-    let Some(geometry)=state.space.output_geometry(output) else {state.share.update_display_safe(false);return Vec::new();};
+    let Some(geometry)=state.space.output_geometry(output) else {state.capture_flash=None;prune_preview_owner_change(state);state.share.update_display_safe(false);return Vec::new();};
     let size=geometry.size;
-    if size.w<=0||size.h<=0{state.share.update_display_safe(false);return Vec::new();}
+    if size.w<=0||size.h<=0{state.capture_flash=None;prune_preview_owner_change(state);state.share.update_display_safe(false);return Vec::new();}
     let mut private_overlay=drawer_open(state)||state.history_expanded||state.selecting||state.frozen.is_some()||
         state.drag.is_some()||state.dnd.is_some();
     let mut overlays = Vec::new();
@@ -1431,40 +1479,33 @@ pub fn overlays(
         }
     }
 
-    if state.screenshot {
-        state.capture_flash = None;
-    }
-    if let Some(start) = state
-        .capture_flash
-        .filter(|_| !state.selecting && state.frozen.is_none())
-    {
-        let t = start.elapsed().as_secs_f32() / 0.16;
-        if t >= 1. {
-            state.capture_flash = None;
-        } else {
-            // A short, fading shutter mark keeps dark screens dark.
-            let a = ((1. - t).powi(2) * 164.) as u8;
-            let color = [a / 2, a - a / 4, a, a];
-            let buffer = MemoryRenderBuffer::from_slice(
-                &color,
-                smithay::backend::allocator::Fourcc::Abgr8888,
-                (1, 1),
-                1,
-                Transform::Normal,
-                None,
-            );
-            let width = 96 + (t * 64.) as i32;
-            if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                (((size.w - width) / 2) as f64 * scale, 6. * scale),
-                &buffer,
-                None,
-                Some(Rectangle::from_size((1., 1.).into())),
-                Some((width, 3).into()),
-                Kind::Unspecified,
-            ) {
-                overlays.insert(0, e);
-            }
+    // A screenshot/selection/lock/frozen scene supersedes an old shutter
+    // mark. Retire it even when the hidden overlay is not rendered; a later
+    // capture submission creates its own new mark.
+    let flash_visible = capture_flash_visible(state);
+    if let Some(t) = capture_flash_progress(&mut state.capture_flash, flash_visible, std::time::Instant::now()) {
+        // A short, fading shutter mark keeps dark screens dark.
+        let a = ((1. - t).powi(2) * 164.) as u8;
+        let color = [a / 2, a - a / 4, a, a];
+        let buffer = MemoryRenderBuffer::from_slice(
+            &color,
+            smithay::backend::allocator::Fourcc::Abgr8888,
+            (1, 1),
+            1,
+            Transform::Normal,
+            None,
+        );
+        let width = 96 + (t * 64.) as i32;
+        if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            (((size.w - width) / 2) as f64 * scale, 6. * scale),
+            &buffer,
+            None,
+            Some(Rectangle::from_size((1., 1.).into())),
+            Some((width, 3).into()),
+            Kind::Unspecified,
+        ) {
+            overlays.insert(0, e);
         }
     }
     let active_workspace=state.active_workspace;
@@ -1538,6 +1579,9 @@ pub fn overlays(
         });
     }
     state.share.update_display_safe(!private_overlay);
+    // Card/region replacement above has released its prior source owners.
+    // Only an actual source or presentation-owner transition scans the cache.
+    prune_preview_owner_change(state);
     overlays
 }
 // Read one strip at a time. A single 4K RGBA transfer otherwise pins
@@ -1848,6 +1892,7 @@ pub fn lock_overlay(
 ) -> Vec<MemoryRenderBufferRenderElement<GlesRenderer>> {
     ACTIVE_NOTICE_RETRY.with(|r|r.set(false));
     ACTIVE_NOTICES.with(|c|c.borrow_mut().take());
+    prune_preview_owner_change(state);
     let scale = output.current_scale().fractional_scale();
     let raster = (scale.ceil() as u32).max(1);
     let Some(g)=state.space.output_geometry(output) else {return Vec::new();};
@@ -2145,40 +2190,68 @@ impl ImageRef {
             _=>false,
         }
     }
+    fn alive(&self)->bool{
+        match self{Self::Raw(bytes)=>bytes.strong_count()!=0,Self::History(blob)=>blob.strong_count()!=0}
+    }
     fn load(&self)->Option<std::sync::Arc<Vec<u8>>>{
         match self{Self::Raw(bytes)=>bytes.upgrade(),Self::History(blob)=>blob.upgrade()?.load().ok()}
     }
 }
+// A queued job is not a presentation owner. A retired cache entry can drop
+// its cell before the worker decodes, and the worker must not wake for a
+// result that nobody still owns. A racing final completion may yield one
+// harmless wake; there is no polling, retry or new timer.
+type WeakPreview=std::sync::Weak<std::sync::OnceLock<Option<tiny_skia::Pixmap>>>;
+type PreviewOwnerEpoch=(u64,Option<u64>,bool,bool,bool);
+fn preview_completion_wanted(source:&ImageRef,slot:&Preview)->bool{
+    source.alive()&&std::sync::Arc::strong_count(slot)>1
+}
 struct Previews {
-    jobs: std::sync::mpsc::SyncSender<(ImageRef,u32,Preview,Option<smithay::reexports::calloop::LoopSignal>)>,
+    jobs: std::sync::mpsc::SyncSender<(ImageRef,u32,WeakPreview,Option<smithay::reexports::calloop::LoopSignal>)>,
     entries: std::collections::VecDeque<(ImageRef,u32,Preview)>,
+    owner_epoch:Option<PreviewOwnerEpoch>,
+}
+impl Previews {
+    fn prune_expired(&mut self){self.entries.retain(|(source,_,_)|source.alive());}
+    fn prune_owner_change(&mut self,epoch:PreviewOwnerEpoch){
+        if self.owner_epoch!=Some(epoch){self.owner_epoch=Some(epoch);self.prune_expired();}
+    }
 }
 impl Default for Previews {
     fn default() -> Self {
-        let (jobs,rx)=std::sync::mpsc::sync_channel::<(ImageRef,u32,Preview,Option<smithay::reexports::calloop::LoopSignal>)>(32);
+        let (jobs,rx)=std::sync::mpsc::sync_channel::<(ImageRef,u32,WeakPreview,Option<smithay::reexports::calloop::LoopSignal>)>(32);
         mywm::worker::spawn(move||{
             while let Ok((source,size,slot,wake))=rx.recv(){
+                let Some(slot)=slot.upgrade() else {continue;};
                 let image=source.load().and_then(|bytes|mywm::ui::thumbnail(&bytes,size));
                 let _=slot.set(image);
-                if let Some(wake)=wake{wake.wakeup();}
+                if preview_completion_wanted(&source,&slot){if let Some(wake)=wake{wake.wakeup();}}
             }
         });
-        Self{jobs,entries:Default::default()}
+        Self{jobs,entries:Default::default(),owner_epoch:None}
     }
 }
-thread_local! {static PREVIEWS:std::cell::RefCell<Previews>=Default::default();}
+// A pure owner-retirement check never starts the image worker.
+thread_local! {static PREVIEWS:std::cell::RefCell<Option<Previews>>=const{std::cell::RefCell::new(None)};}
+fn prune_expired_previews(){PREVIEWS.with(|c|if let Some(cache)=c.borrow_mut().as_mut(){cache.prune_expired();});}
+fn prune_preview_owner_change(state:&MyWm){
+    let epoch=(state.clipboard_generation,state.notices.as_ref().map(|n|n.revision()),drawer_open(state),state.frozen.is_some(),state.locked);
+    PREVIEWS.with(|c|if let Some(cache)=c.borrow_mut().as_mut(){cache.prune_owner_change(epoch);});
+}
 thread_local! {static PREVIEW_WAKE:std::cell::RefCell<Option<smithay::reexports::calloop::LoopSignal>>=const{std::cell::RefCell::new(None)};}
 fn preview_source(weak:ImageRef,size:u32)->Option<Preview>{
     PREVIEWS.with(|cache|{
-        let mut c=cache.borrow_mut();
+        let mut cache=cache.borrow_mut();
+        let c=cache.get_or_insert_with(Previews::default);
         if let Some(i)=c.entries.iter().position(|(k,s,_)|*s==size&&k.ptr_eq(&weak)){
             let entry=c.entries.remove(i)?;
             let ready=entry.2.get().is_some().then(||entry.2.clone());
             c.entries.push_front(entry);
             return ready;
         }
+        c.prune_expired();
         let slot=Preview::default();
-        if c.jobs.try_send((weak.clone(),size,slot.clone(),PREVIEW_WAKE.with(|w|w.borrow().clone()))).is_ok(){
+        if c.jobs.try_send((weak.clone(),size,std::sync::Arc::downgrade(&slot),PREVIEW_WAKE.with(|w|w.borrow().clone()))).is_ok(){
             c.entries.push_front((weak,size,slot));c.entries.truncate(64);
         }
         None
@@ -2189,4 +2262,26 @@ fn preview(bytes:&std::sync::Arc<Vec<u8>>)->Option<Preview>{
 }
 fn clipboard_preview(blob:&mywm::clipboard_blob::Blob,size:u32)->Option<Preview>{
     preview_source(ImageRef::History(std::sync::Arc::downgrade(blob)),size)
+}
+
+#[test]
+fn expired_preview_sources_retire_without_dropping_live_reuse_or_waking_retired_jobs(){
+    use std::sync::Arc;
+    let (jobs,_rx)=std::sync::mpsc::sync_channel(1);
+    let mut cache=Previews{jobs,entries:Default::default(),owner_epoch:None};
+    let live=Arc::new(vec![1]);let dead=Arc::new(vec![2]);
+    let live_ref=ImageRef::Raw(Arc::downgrade(&live));let dead_ref=ImageRef::Raw(Arc::downgrade(&dead));
+    let live_slot=Preview::default();let dead_slot=Preview::default();let queued_dead=Arc::downgrade(&dead_slot);
+    cache.entries.push_back((live_ref.clone(),96,live_slot.clone()));cache.entries.push_back((dead_ref,96,dead_slot));
+    let epoch=(1,Some(1),true,false,false);cache.prune_owner_change(epoch);assert_eq!(cache.entries.len(),2);
+    drop(dead);
+    // No per-frame scan for the same epoch. The actual source change retires
+    // the obsolete cell; a queued job now cannot even begin decoding it.
+    cache.prune_owner_change(epoch);assert_eq!(cache.entries.len(),2);
+    cache.prune_owner_change((1,Some(2),true,false,false));assert_eq!(cache.entries.len(),1);
+    assert!(queued_dead.upgrade().is_none()&&Arc::ptr_eq(&cache.entries[0].2,&live_slot));
+    let worker=live_slot.clone();assert!(preview_completion_wanted(&live_ref,&worker));
+    cache.entries.clear();drop(live_slot);assert!(!preview_completion_wanted(&live_ref,&worker));
+    // An in-flight source can also die even if a cache cell is still held.
+    let other_owner=worker.clone();drop(live);assert!(!preview_completion_wanted(&live_ref,&worker));drop(other_owner);
 }
