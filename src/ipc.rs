@@ -231,6 +231,9 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
     if s.locked {
         return Err("session locked".into());
     }
+    if action == "resources" {
+        return Ok(crate::diagnostics::resource_summary(s));
+    }
     let serial = SERIAL_COUNTER.next_serial();
     let time = s.start_time.elapsed().as_micros() as u64;
     match action {
@@ -641,7 +644,8 @@ pub fn publish(s: &mut MyWm) {
 const CLI_HELP: &str = r#"Usage: mywm cli '<JSON request>' (ctl is an alias)
 Set WAYLAND_DISPLAY and XDG_RUNTIME_DIR to the target session.
 Actions and JSON fields:
-  status, windows, outputs, pointer_position, settings, screenshot, lock
+  status, resources, windows, outputs, pointer_position, settings, screenshot, lock
+  resources: on-demand aggregate known compositor resources (no driver or host mapping queries)
   workspace: workspace (stable absolute ID), or slot (one-based configured count) [bank: normal/special]
   move_workspace: id, workspace or slot [bank]
   launch: program, args (string array), workspace or slot [bank]

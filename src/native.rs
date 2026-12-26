@@ -2011,7 +2011,7 @@ impl WakePlan{
 impl Native{
     fn next_deadline(&self,state:&MyWm,housekeeping:std::time::Instant,now:std::time::Instant)->std::time::Instant{
         let mut plan=WakePlan::new(now);
-        plan.required(crate::diagnostics::next_deadline(state));
+        if let Some(at)=crate::diagnostics::next_deadline(state){plan.required(at);}
         if state.has_polled_children(){plan.required(housekeeping+Duration::from_millis(500));}
         for (start,_,_) in &state.ipc_subscribers{plan.required(*start+Duration::from_secs(20));}
         if let Some((_,_,_,at))=state.held_control{

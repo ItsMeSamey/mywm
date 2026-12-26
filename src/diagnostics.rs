@@ -25,6 +25,7 @@ pub(crate) struct NativeCacheSample {
 }
 #[derive(Default)]
 pub struct Stats {
+    periodic_log: bool,
     pub drags: u64,
     pub icon_frames: u64,
     pub wakeups: u64,
@@ -77,6 +78,24 @@ pub struct Stats {
     last_commits: u64,
     last_windows: u64,
 }
+impl Stats {
+    // Read once near the compositor uptime baseline, not on a frame or
+    // maintenance wake. No default background logger or new config write.
+    pub(crate) fn from_startup() -> Self {
+        Self {
+            periodic_log: std::env::var_os("MYWM_LOG_STATS").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+            last_cpu: cpu_us(),
+            ..Self::default()
+        }
+    }
+
+    fn log_interval_ms(&self) -> Option<u64> {
+        self.periodic_log.then(|| {
+            if self.last_windows == self.opened + self.closed { 30000 } else { 2500 }
+        })
+    }
+}
 fn cpu_us() -> u64 {
     let t = clock_gettime(ClockId::ProcessCPUTime);
     t.tv_sec as u64 * 1_000_000 + t.tv_nsec as u64 / 1000
@@ -86,6 +105,137 @@ fn memory(text: &str, key: &str) -> u64 {
         .find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse().ok())
         .unwrap_or_default()
 }
+// Reuse the existing fixed-size lifetime counters. Do not add a driver
+// query, per-frame profiling, or a second allocation-accounting scheme.
+fn gpu_resource_accounting(a: &Stats) -> Value {
+    use smithay::backend::resource_stats::{self, Class};
+    let samples = resource_stats::snapshot();
+    let classes: serde_json::Map<String, Value> = Class::ALL.into_iter().map(|class| {
+        let v=samples[class as usize];
+        (class.name().into(),json!({
+            "live_handles":v.live,"known_bytes":v.bytes,"unknown_size_handles":v.unknown,
+            "peak_live_handles":v.peak,"peak_known_bytes":v.peak_bytes,
+            "allocations":v.allocations,"releases":v.releases,
+            "cumulative_known_allocated_bytes":v.allocated_bytes,
+            "cumulative_known_released_bytes":v.released_bytes,
+            "byte_semantics":class.semantics()
+        }))
+    }).collect();
+    let [shm_storage, memory_storage, offscreen_storage, renderbuffer_storage, readback_storage] =
+        resource_stats::storage_requests();
+    json!({
+        "classes":classes,
+        "native_cache_counts":a.native_cache_sample.map(|v|json!({
+            "primary_scanout_allocated_slots":v.scanout.slots,"primary_scanout_held_slots":v.scanout.held,
+            "primary_scanout_width":v.scanout.width,"primary_scanout_height":v.scanout.height,
+            "primary_scanout_format":format!("{:?}",v.scanout.format),
+            "primary_scanout_known_capacity_bytes":v.scanout.known_capacity_bytes,
+            "primary_scanout_held_known_capacity_bytes":v.scanout.held_known_capacity_bytes,
+            "primary_scanout_unknown_capacity_slots":v.scanout.unknown_capacity_slots,
+            "dmabuf_texture_cache_entries":v.dmabuf,"dmabuf_framebuffer_cache_entries":v.fbo,
+            "scanout_semantics":"Current primary swapchain generation; capacity from cached pitch*height estimates, subset of allocator-owned class, not extra bytes or residency. Held capacity is subset of current scanout. Older still-held BOs can remain in allocator lifetime metrics."
+        })),
+        "gl_texture_delete_requests":resource_stats::texture_delete_requests(),
+        "gl_storage_requests":{
+            "shm_texture_definitions":shm_storage,
+            "memory_texture_definitions":memory_storage,
+            "offscreen_texture_definitions":offscreen_storage,
+            "renderbuffer_storage":renderbuffer_storage,
+            "readback_pbo_storage":readback_storage,
+            "semantics":"Count of actual GL storage-definition calls; a driver may reuse storage or reject a request. Includes redefinition of existing texture handle."
+        },
+        "semantics":"Handle lifetimes and logical/capacity estimates, not physical VRAM. Imported and mapped storage can overlap; do not sum classes. Native cache counts are last draw samples; cross-field samples are not transactional."
+    })
+}
+
+#[derive(Default)]
+struct RootOwnerBin {
+    roots: u64,
+    known_root_gbm_mapping_bytes: u64,
+}
+impl RootOwnerBin {
+    fn add(&mut self, bytes: usize) {
+        self.roots = self.roots.saturating_add(1);
+        self.known_root_gbm_mapping_bytes = self.known_root_gbm_mapping_bytes.saturating_add(bytes as u64);
+    }
+    fn json(&self) -> Value {
+        json!({"roots":self.roots,"known_root_gbm_mapping_bytes":self.known_root_gbm_mapping_bytes})
+    }
+}
+#[derive(Default)]
+struct RootOwnerSummary {
+    desktop_only: RootOwnerBin,
+    capture_only: RootOwnerBin,
+    both: RootOwnerBin,
+    neither: RootOwnerBin,
+}
+impl RootOwnerSummary {
+    fn add(&mut self, desktop_candidate: bool, explicit_live_capture: bool, bytes: usize) {
+        match (desktop_candidate, explicit_live_capture) {
+            (true, false) => &mut self.desktop_only,
+            (false, true) => &mut self.capture_only,
+            (true, true) => &mut self.both,
+            (false, false) => &mut self.neither,
+        }.add(bytes);
+    }
+    fn json(&self) -> Value {
+        json!({
+            "desktop_candidate_only":self.desktop_only.json(),
+            "explicit_live_capture_only":self.capture_only.json(),
+            "desktop_candidate_and_explicit_live_capture":self.both.json(),
+            "neither_current_candidate":self.neither.json(),
+            "semantics":"Each current Window root counted once; known GBM mapping capacity from the root's compositor cache only, not subsurfaces or exclusive/physical memory. Desktop candidate is prospective mapped visibility with output active and no lock/frozen replacement, not proof of pixels sampled. Explicit capture is the current live window/workspace admission, not parked/frozen display capture. Neither candidate does NOT mean safe to evict: old presented/pending native scanout and other holders are not observable here."
+        })
+    }
+}
+
+// Explicit existing control-socket request only. No periodic wake, extra
+// listener, host mapping/fd enumeration, NVIDIA utility, or client identity.
+// This is an on-demand view of known ownership, not a leak/VRAM estimate.
+pub(crate) fn resource_summary(s: &MyWm) -> Value {
+    let desktop_needed = s.visibility.is_output_active() && !s.locked && s.frozen.is_none();
+    let captured = s.share.window();
+    let captured_workspace = s.share.captured_workspace();
+    let mut roots = RootOwnerSummary::default();
+    for w in &s.window_order {
+        let mapped = s.space.element_location(w).is_some();
+        let live_capture = captured == Some(w) || crate::visibility::workspace_captures(
+            captured_workspace, s.active_workspace, mapped, &s.workspaces, w);
+        let bytes = w.toplevel().map_or(0, |t| crate::shm::mapped_bytes(t.wl_surface()));
+        roots.add(mapped && desktop_needed, live_capture, bytes);
+    }
+    json!({
+        "pid":std::process::id(),"uptime_ms":s.start_time.elapsed().as_millis() as u64,
+        "output_active":s.visibility.is_output_active(),"frozen_replacement":s.frozen.is_some(),
+        "capture_active_or_parked":s.share.any_active(),"capture_parked_or_blocked":s.share.has_parked(),
+        "current_root_owners":roots.json(),
+        "dmabuf_pending_requests":s.dmabuf_imports.len(),"dmabuf_pending_charged_bytes":s.dmabuf_imports.bytes(),
+        "hidden_import_dirty_roots":s.hidden_import_dirty.len(),"dma_weak_history_roots":s.dma_history.len(),
+        "hidden_import_evictions":s.stats.hidden_import_evictions,
+        "hidden_import_misses":s.stats.hidden_import_misses,
+        "hidden_gbm_reclaimed_bytes":s.stats.hidden_gbm_reclaimed_bytes,
+        "frozen_rgba_logical_bytes":s.frozen.as_ref().map(|f|f.0.len()),
+        "pending_capture_rgba_logical_bytes":s.pending_frame.as_ref().map(|f|f.rgba.len()),
+        "capture_buffer_semantics":"Known CPU logical bytes only; these Arc payloads can share backing and worker-owned payloads are not enumerated. Do not sum with root mappings or allocator classes.",
+        "gpu_resource_accounting":gpu_resource_accounting(&s.stats)
+    })
+}
+
+#[test]
+fn resource_summary_root_candidates_are_disjoint_and_do_not_infer_scanout_lifetime() {
+    let mut r = RootOwnerSummary::default();
+    r.add(true,false,12); r.add(false,true,24); r.add(true,true,48);
+    // A mapped window replaced by a frozen scene can be neither current
+    // candidate, yet an unresolved older scanout may still retain it.
+    r.add(false,false,96); r.add(false,false,0);
+    let v = r.json();
+    assert_eq!(v["desktop_candidate_only"], json!({"roots":1,"known_root_gbm_mapping_bytes":12}));
+    assert_eq!(v["explicit_live_capture_only"], json!({"roots":1,"known_root_gbm_mapping_bytes":24}));
+    assert_eq!(v["desktop_candidate_and_explicit_live_capture"], json!({"roots":1,"known_root_gbm_mapping_bytes":48}));
+    assert_eq!(v["neither_current_candidate"], json!({"roots":2,"known_root_gbm_mapping_bytes":96}));
+    assert!(v["semantics"].as_str().unwrap().contains("does NOT mean safe to evict"));
+}
+
 fn snapshot(s: &MyWm, detail: bool) -> Value {
     let a = &s.stats;
     let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -95,6 +245,7 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
     let mut out = json!({
         "pid":std::process::id(),"uptime_ms":ms,"cpu_us":cpu,"interval_ms":elapsed,
         "cpu_pct":(cpu.saturating_sub(a.last_cpu) as f64/(elapsed as f64*10.)*100.).round()/100.,
+        "cpu_interval_semantics":if a.last_ms==0{"since_compositor_startup"}else{"since_last_opt_in_periodic_sample"},
         "rss_kib":memory(&status,"VmRSS:"),"anon_kib":memory(&status,"RssAnon:"),
         "file_kib":memory(&status,"RssFile:"),"shared_kib":memory(&status,"RssShmem:"),
         "swap_kib":memory(&status,"VmSwap:"),"peak_kib":memory(&status,"VmHWM:"),
@@ -152,46 +303,7 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
         .filter_map(|w| w.toplevel())
         .map(|t| crate::shm::mapped_bytes(t.wl_surface()))
         .sum::<usize>());
-    if detail {
-        use smithay::backend::resource_stats::{self, Class};
-        let samples = resource_stats::snapshot();
-        let classes: serde_json::Map<String, Value> = Class::ALL.into_iter().map(|class| {
-            let v=samples[class as usize];
-            (class.name().into(),json!({
-                "live_handles":v.live,"known_bytes":v.bytes,"unknown_size_handles":v.unknown,
-                "peak_live_handles":v.peak,"peak_known_bytes":v.peak_bytes,
-                "allocations":v.allocations,"releases":v.releases,
-                "cumulative_known_allocated_bytes":v.allocated_bytes,
-                "cumulative_known_released_bytes":v.released_bytes,
-                "byte_semantics":class.semantics()
-            }))
-        }).collect();
-        let [shm_storage, memory_storage, offscreen_storage, renderbuffer_storage, readback_storage] =
-            resource_stats::storage_requests();
-        out["gpu_resource_accounting"] = json!({
-            "classes":classes,
-            "native_cache_counts":a.native_cache_sample.map(|v|json!({
-                "primary_scanout_allocated_slots":v.scanout.slots,"primary_scanout_held_slots":v.scanout.held,
-                "primary_scanout_width":v.scanout.width,"primary_scanout_height":v.scanout.height,
-                "primary_scanout_format":format!("{:?}",v.scanout.format),
-                "primary_scanout_known_capacity_bytes":v.scanout.known_capacity_bytes,
-                "primary_scanout_held_known_capacity_bytes":v.scanout.held_known_capacity_bytes,
-                "primary_scanout_unknown_capacity_slots":v.scanout.unknown_capacity_slots,
-                "dmabuf_texture_cache_entries":v.dmabuf,"dmabuf_framebuffer_cache_entries":v.fbo,
-                "scanout_semantics":"Current primary swapchain generation; capacity from cached pitch*height estimates, subset of allocator-owned class, not extra bytes or residency. Held capacity is subset of current scanout. Older still-held BOs can remain in allocator lifetime metrics."
-            })),
-            "gl_texture_delete_requests":resource_stats::texture_delete_requests(),
-            "gl_storage_requests":{
-                "shm_texture_definitions":shm_storage,
-                "memory_texture_definitions":memory_storage,
-                "offscreen_texture_definitions":offscreen_storage,
-                "renderbuffer_storage":renderbuffer_storage,
-                "readback_pbo_storage":readback_storage,
-                "semantics":"Count of actual GL storage-definition calls; a driver may reuse storage or reject a request. Includes redefinition of existing texture handle."
-            },
-            "semantics":"Handle lifetimes and logical/capacity estimates, not physical VRAM. Imported and mapped storage can overlap; do not sum classes. Native cache counts are last draw samples; cross-field samples are not transactional."
-        });
-    }
+    if detail { out["gpu_resource_accounting"] = gpu_resource_accounting(a); }
     if detail && !s.locked {
         out["layout"]=Value::Array(s.window_order.iter().enumerate().take(128).map(|(i,w)|{
             let rect=s.space.element_geometry(w).map(|r|[r.loc.x,r.loc.y,r.size.w,r.size.h]);
@@ -203,23 +315,16 @@ fn snapshot(s: &MyWm, detail: bool) -> Value {
     }
     out
 }
-pub fn next_deadline(s: &MyWm) -> std::time::Instant {
+pub fn next_deadline(s: &MyWm) -> Option<std::time::Instant> {
     let a = &s.stats;
-    s.start_time
-        + std::time::Duration::from_millis(a.last_ms.saturating_add(
-            if a.last_windows == a.opened + a.closed {
-                30000
-            } else {
-                2500
-            },
-        ))
+    a.log_interval_ms().map(|interval| s.start_time
+        + std::time::Duration::from_millis(a.last_ms.saturating_add(interval)))
 }
 pub fn tick(s: &mut MyWm) {
     let a = &s.stats;
+    let Some(interval) = a.log_interval_ms() else { return; };
     let elapsed = s.start_time.elapsed().as_millis() as u64 - a.last_ms;
-    if elapsed < 30000 && (elapsed < 2500 || a.last_windows == a.opened + a.closed) {
-        return;
-    }
+    if elapsed < interval { return; }
     let v = snapshot(s, false);
     eprintln!("mywm.stats {v}");
     let a = &mut s.stats;
@@ -230,6 +335,21 @@ pub fn tick(s: &mut MyWm) {
     a.last_wakes = a.wakeups;
     a.last_commits = a.commits;
     a.last_windows = a.opened + a.closed;
+}
+#[test]
+fn periodic_logger_default_off_and_opt_in_preserves_old_deadlines() {
+    let mut a = Stats::default();
+    assert_eq!(a.log_interval_ms(), None);
+    a.opened = 1;
+    assert_eq!(a.log_interval_ms(), None);
+    a.periodic_log = true;
+    assert_eq!(a.log_interval_ms(), Some(2500));
+    a.last_windows = 1;
+    assert_eq!(a.log_interval_ms(), Some(30000));
+    a.closed = 1;
+    assert_eq!(a.log_interval_ms(), Some(2500));
+    a.periodic_log = false;
+    assert_eq!(a.log_interval_ms(), None);
 }
 fn path(display: &str) -> io::Result<PathBuf> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")

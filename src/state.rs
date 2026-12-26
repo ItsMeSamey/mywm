@@ -372,6 +372,7 @@ impl MyWm {
     }
     pub fn new(event_loop: &mut EventLoop<'static, CalloopData>, display: Display<Self>) -> Self {
         let start_time = std::time::Instant::now();
+        let stats = crate::diagnostics::Stats::from_startup();
 
         let dh = display.handle();
 
@@ -971,7 +972,7 @@ impl MyWm {
             idle_inhibition: Default::default(),
             presentation_feedback: Default::default(),
             foreground_qos: crate::foreground_qos::Qos::new(),
-            stats: Default::default(),
+            stats,
             forwarded_keys: Default::default(),
             consumed_dnd_keys: Default::default(),
             consumed_mic_keys: Default::default(),
