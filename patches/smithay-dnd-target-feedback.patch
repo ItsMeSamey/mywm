@@ -293,3 +293,60 @@
      /// The drag'n'drop action was finished by the user releasing the buttons
      ///
      /// At this point, any pointer icon should be removed.
+--- a/src/wayland/selection/data_device/device.rs
++++ b/src/wayland/selection/data_device/device.rs
+@@ -28 +28 @@
+-use super::{dnd_grab, DataDeviceHandler, DataDeviceState};
++use super::{dnd_grab, source::DataSourceUserData, DataDeviceHandler, DataDeviceState};
+@@ -69,0 +70,3 @@
++                let fresh_source = source.as_ref()
++                    .and_then(|s| s.data::<DataSourceUserData>())
++                    .is_some_and(DataSourceUserData::mark_submitted);
+@@ -117,0 +121,9 @@
++                // There is no admitted operation and no matching implicit
++                // grab. A modern fresh source needs terminal cancellation
++                // so a late client drag loop can finish; never cancel a
++                // source already submitted for selection or another drag.
++                if fresh_source {
++                    if let Some(source) = source.filter(|s| s.version() >= 3) {
++                        source.cancelled();
++                    }
++                }
+@@ -119,0 +132,3 @@
++                if let Some(data) = source.as_ref().and_then(|s| s.data::<DataSourceUserData>()) {
++                    data.mark_submitted();
++                }
+--- a/src/wayland/selection/data_device/source.rs
++++ b/src/wayland/selection/data_device/source.rs
+@@ -2 +2 @@
+-use std::sync::Mutex;
++use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
+@@ -39,0 +40 @@
++    submitted: AtomicBool,
+@@ -42,0 +44,8 @@
++    // A source is protocol-single-use for selection or drag. Remember
++    // its first submission even if denied, without retaining the source.
++    // This lets a rejected fresh drag retire itself without cancelling an
++    // already-submitted clipboard or an active drag.
++    pub(super) fn mark_submitted(&self) -> bool {
++        !self.submitted.swap(true, Ordering::Relaxed)
++    }
++
+@@ -46,0 +56 @@
++            submitted: AtomicBool::new(false),
+@@ -113,0 +124,15 @@
++    }
++}
++
++#[cfg(test)]
++mod submission_tests {
++    use super::DataSourceUserData;
++
++    #[test]
++    fn a_source_submission_claim_is_one_shot() {
++        let a = DataSourceUserData::new();
++        let b = DataSourceUserData::new();
++        assert!(a.mark_submitted());
++        assert!(!a.mark_submitted());
++        assert!(b.mark_submitted());
++        assert!(!b.mark_submitted());
