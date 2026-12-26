@@ -814,7 +814,7 @@ impl Native {
             let pending = self.frames.pending();
             if !pending { self.allocation_recovery.defer(now); }
             self.draw_failure_retry.failed(now, self.active, pending,
-                self.allocation_recovery.active(), self.display_cleanup.deadline().is_some());
+                self.allocation_recovery.active(), self.display_cleanup.maintenance_deadline(None, None).is_some());
         } else {
             self.draw_failure_retry.clear();
         }
