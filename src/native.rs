@@ -746,6 +746,49 @@ fn primary_fence_handoff_never_skips_readback_or_unqueued_frame_sync() {
     }
 }
 
+// The common unblurred route has no prefix elements. Transfer the existing
+// scene allocation rather than extending a new vector and freeing its source.
+fn append_scene<T>(elements: &mut Vec<T>, scene: Vec<T>) {
+    if elements.capacity() == 0 {
+        *elements = scene;
+    } else {
+        elements.extend(scene);
+    }
+}
+#[test]
+fn unprefixed_scene_transfers_backing_without_allocating() {
+    use crate::render::cache_tests::count_allocations;
+    use std::hint::black_box;
+    let expected: Vec<u64> = (0..64).collect();
+    let scene = expected.clone();
+    let allocation = scene.as_ptr();
+    let mut elements = Vec::new();
+    let moved = count_allocations(|| append_scene(black_box(&mut elements), black_box(scene)));
+    assert_eq!(moved, [0, 0, 0]);
+    assert_eq!(elements.as_ptr(), allocation);
+    assert_eq!(elements, expected);
+
+    // Compare the previous exact hot-route operation, keeping outputs live.
+    let mut old = Vec::new();
+    let old_scene = expected.clone();
+    let previous = count_allocations(|| black_box(&mut old).extend(black_box(old_scene)));
+    assert_eq!(old, expected);
+    assert!(previous[0] + previous[1] > moved[0] + moved[1]);
+    eprintln!("unprefixed scene old/new alloc,realloc,free: {previous:?}/{moved:?}");
+
+    // Frost prefix, source order, and already-reserved empty buffers retain
+    // the previous append semantics. Empty scenes are valid too.
+    let mut prefixed = vec![91, 92];
+    append_scene(&mut prefixed, vec![1, 2, 3]);
+    append_scene(&mut prefixed, Vec::new());
+    assert_eq!(prefixed, [91, 92, 1, 2, 3]);
+    let mut reserved = Vec::with_capacity(16);
+    let reserved_ptr = reserved.as_ptr();
+    append_scene(&mut reserved, vec![7, 8]);
+    assert_eq!(reserved.as_ptr(), reserved_ptr);
+    assert_eq!(reserved, [7, 8]);
+}
+
 fn theme_surface_rgb()->[f32;3]{
     let [r,g,b,_]=mywm::theme::snapshot().window;
     [f32::from(r)/255.,f32::from(g)/255.,f32::from(b)/255.]
@@ -1224,7 +1267,7 @@ impl Native {
                     elements.extend(self.frost.iter().map(NativeElement::LockBlur));
                 }
                 if !drawer || self.frost.is_empty() {
-                    elements.extend(scene);
+                    append_scene(&mut elements, scene);
                 }
             }
             let ui = crate::render::overlays(
