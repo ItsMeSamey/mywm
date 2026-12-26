@@ -527,6 +527,30 @@ impl AllocationRecovery {
     }
 }
 
+// Render/queue errors without a submitted flip also owe visible clients
+// progress. Allocation and GL-cleanup failures have their own retry
+// deadlines; an ordinary transient error must not wait for the next
+// unrelated input or the 30-second idle diagnostics tick.
+#[derive(Default)]
+struct DrawFailureRetry {
+    failures: u8,
+    deadline: Option<std::time::Instant>,
+}
+impl DrawFailureRetry {
+    fn clear(&mut self) { *self = Self::default(); }
+    fn failed(&mut self, now: std::time::Instant, active: bool, pending_flip: bool,
+        allocation_retry: bool, cleanup_retry: bool) {
+        if !active || pending_flip || allocation_retry || cleanup_retry {
+            self.clear();
+            return;
+        }
+        self.failures = self.failures.saturating_add(1).min(5);
+        let delay = (100u64 << self.failures.saturating_sub(1)).min(1000);
+        self.deadline = Some(now + Duration::from_millis(delay));
+    }
+    fn deadline(&self) -> Option<std::time::Instant> { self.deadline }
+}
+
 // Smithay may keep an old page flip pending over a VT pause. Its receipt
 // can complete and submit a newly queued frame without presenting that new
 // frame. Match receipts, not merely a CRTC event or an external pending bit.
@@ -735,6 +759,7 @@ struct Native {
     last_trim: Option<std::time::Instant>,
     trim_delay: Duration,
     allocation_recovery: AllocationRecovery,
+    draw_failure_retry: DrawFailureRetry,
     scene_key: SceneKey,
     ui_scene: SceneKey,
     frost: Vec<TextureShaderElement>,
@@ -781,8 +806,17 @@ impl Native {
         data.state.stats.idle_import_evictions = evictions;
         data.state.stats.idle_import_misses = misses;
         data.state.stats.idle_import_grace_seconds = grace;
-        if result.is_err() && !self.frames.pending() {
-            self.allocation_recovery.defer(std::time::Instant::now());
+        // Only an actual failed draw owns this extra wake. The ordinary
+        // render path still runs on every real event; no new gate delays
+        // input, no fake callback or presentation receipt is manufactured.
+        if result.is_err() {
+            let now = std::time::Instant::now();
+            let pending = self.frames.pending();
+            if !pending { self.allocation_recovery.defer(now); }
+            self.draw_failure_retry.failed(now, self.active, pending,
+                self.allocation_recovery.active(), self.display_cleanup.deadline().is_some());
+        } else {
+            self.draw_failure_retry.clear();
         }
         result
     }
@@ -1685,6 +1719,7 @@ pub fn init(
         last_trim: None,
         trim_delay: Duration::from_secs(4),
         allocation_recovery: AllocationRecovery::default(),
+        draw_failure_retry: DrawFailureRetry::default(),
         frost: vec![],
         frost_theme_revision: 0,
         regions: vec![],
@@ -1953,6 +1988,7 @@ impl Native{
         }
         plan.import_deadline(self.display_cleanup.maintenance_deadline(
             self.renderer.validation_deadline(), self.hidden_imports.deadline()));
+        plan.import_deadline(self.draw_failure_retry.deadline());
         if self.screen_off{return plan.next;}
         if state.input_config.cursor_hide_seconds!=0{
             if let Some(at)=state.cursor_activity{plan.boundary(at+Duration::from_secs(state.input_config.cursor_hide_seconds));}
@@ -1990,6 +2026,55 @@ fn idle_wake_plan_ignores_serviced_boundaries_and_backs_off_stale_obligations(){
     p.boundary(now+Duration::from_secs(2));assert_eq!(p.next,now+Duration::from_secs(2));
     p.required(now-Duration::from_secs(1));assert_eq!(p.next,now+Duration::from_millis(100));
     p.after(Duration::from_millis(16));assert_eq!(p.next,now+Duration::from_millis(16));
+}
+
+#[test]
+fn failed_draw_wakes_visible_callback_retry_without_unrelated_input() {
+    let now = std::time::Instant::now();
+    let mut retry = DrawFailureRetry::default();
+    let mut idle = WakePlan::new(now);
+    idle.import_deadline(retry.deadline());
+    assert_eq!(idle.next, now + Duration::from_secs(30));
+    // A transient error happened before any real frame could be queued.
+    // The compositor will re-enter its ordinary draw/callback path promptly
+    // even if the waiting client sends no further event.
+    retry.failed(now, true, false, false, false);
+    let mut wake = WakePlan::new(now);
+    wake.import_deadline(retry.deadline());
+    assert_eq!(wake.next, now + Duration::from_millis(100));
+    let mut at = wake.next;
+    for delay in [200, 400, 800, 1000, 1000] {
+        retry.failed(at, true, false, false, false);
+        let mut wake = WakePlan::new(at);
+        wake.import_deadline(retry.deadline());
+        assert_eq!(wake.next, at + Duration::from_millis(delay));
+        at = wake.next;
+    }
+    // First successful draw retires the special wake and its backoff.
+    retry.clear();
+    let mut idle = WakePlan::new(at);
+    idle.import_deadline(retry.deadline());
+    assert_eq!(idle.next, at + Duration::from_secs(30));
+    retry.failed(at, true, false, false, false);
+    assert_eq!(retry.deadline(), Some(at + Duration::from_millis(100)));
+}
+
+#[test]
+fn draw_failure_retry_never_duplicates_real_flip_or_existing_recovery() {
+    let now = std::time::Instant::now();
+    let mut retry = DrawFailureRetry::default();
+    for (active, pending, allocator, cleanup) in [
+        (false, false, false, false), // VT inactive
+        (true, true, false, false),   // real outstanding KMS flip
+        (true, false, true, false),   // allocation backoff already owns wake
+        (true, false, false, true),   // GL cleanup already owns wake
+    ] {
+        retry.failed(now, true, false, false, false);
+        assert!(retry.deadline().is_some());
+        retry.failed(now, active, pending, allocator, cleanup);
+        assert_eq!(retry.deadline(), None);
+        assert_eq!(retry.failures, 0);
+    }
 }
 
 #[test]
