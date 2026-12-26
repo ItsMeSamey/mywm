@@ -1,4 +1,7 @@
 mod widgets;
+mod shared;
+pub use shared::{PANEL_HEIGHT,SPEAKER_BUTTON_X,MIC_BUTTON_X,control_row,tile_x,audio_button_rect,audio_button_contains,quick_slider_geometry,quick_slider_y,quick_slider_hit};
+use shared::CROSS_PATHS;
 use crate::policy::Theme;
 use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
 use widgets::card as surface;
@@ -1010,7 +1013,7 @@ fn symbol(p: &mut Pixmap, id: &str, x: f32, y: f32, c: [u8; 4]) {
     let mut b = PathBuilder::new();
     let paths: &[&[(i8, i8)]] = match id {
         "tick" => &[&[(2, 10), (8, 16), (18, 4)]],
-        "cross" => &[&[(4, 4), (16, 16)], &[(4, 16), (16, 4)]],
+        "cross" => CROSS_PATHS,
         "up" => &[&[(4, 13), (10, 7), (16, 13)]],
         "alarm" => {
             b.push_circle(10., 11., 7.);
@@ -1177,23 +1180,6 @@ fn symbol(p: &mut Pixmap, id: &str, x: f32, y: f32, c: [u8; 4]) {
         None,
     );
 }
-pub fn control_row(i: usize) -> usize {
-    match i {
-        0..=2 => 44 + 38 * i,
-        3..=10 => 166 + (i - 3) / 2 * 51,
-        _ => 272,
-    }
-}
-pub fn tile_x(i: usize) -> usize {
-    12 + 191 * ((i - 3) % 2)
-}
-pub const PANEL_HEIGHT: u32 = 390;
-// Exact shared raster/hit geometry for the independent audio buttons.
-pub const SPEAKER_BUTTON_X:f32=12.;
-pub const MIC_BUTTON_X:f32=48.;
-pub const AUDIO_BUTTON_WIDTH:f32=34.;
-pub const VOLUME_SLIDER_X:f32=90.;
-pub const VOLUME_SLIDER_WIDTH:f32=136.;
 pub fn quick_panel(
     rows: &[&str],
     battery: &str,
@@ -1257,11 +1243,12 @@ pub fn quick_panel(
         if i < 3 {
             let kind = [Control::Brightness, Control::Contrast, Control::Volume][i];
             if i==2{
-                for (x,kind,muted) in [(SPEAKER_BUTTON_X,Control::Volume,speaker_muted),
-                    (MIC_BUTTON_X,Control::Microphone,mic_muted)]{
+                for (mic,kind,muted) in [(false,Control::Volume,speaker_muted),
+                    (true,Control::Microphone,mic_muted)]{
+                    let [x,top,width,height]=audio_button_rect(mic);
                     let color=match muted{Some(true)=>role(|theme|theme.negative),Some(false)=>c.text,None=>c.muted};
-                    round(&mut p,x,y+4.,AUDIO_BUTTON_WIDTH,30.,15.,role(|theme|theme.button));
-                    icon(&mut p,kind,color,x+AUDIO_BUTTON_WIDTH/2.,y+19.);
+                    round(&mut p,x,top,width,height,height/2.,role(|theme|theme.button));
+                    icon(&mut p,kind,color,x+width/2.,top+height/2.);
                     if muted==Some(true){
                         let mut b=PathBuilder::new();b.move_to(x+9.,y+10.);b.line_to(x+25.,y+28.);
                         let r=raster_scale(&p);p.stroke_path(&b.finish().unwrap(),&paint(color),&Stroke{width:1.8,..Default::default()},
@@ -1271,9 +1258,10 @@ pub fn quick_panel(
             }else{icon(&mut p,kind,c.text,30.,y+19.);}
             let v = values[i];
             let frac = v.unwrap_or(0) as f32 / if i == 2 { 200. } else { 100. };
+            let [slider_x,slider_width]=quick_slider_geometry(i);
             widgets::slider(
                 &mut p,
-                [if i==2{VOLUME_SLIDER_X}else{52.}, y + 19., if i==2{VOLUME_SLIDER_WIDTH}else{174.}],
+                [slider_x,quick_slider_y(i),slider_width],
                 v.map(|_| frac),
                 volume_color(kind, c.accent),
             );

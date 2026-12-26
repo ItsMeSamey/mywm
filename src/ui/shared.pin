@@ -1,0 +1,7 @@
+repository=https://github.com/SmallThingz/ui
+commit=bbf7bb1dac775f1acb8cae3effa09331a5c1658e
+tree=880c5d6f7e1b2d09be286b39c5d476f8fb50580b
+180c076515a29948831669c556aa063c973eda24d269c7188531fe7e8c3a1790  native/applications/mywm/quick_panel.json
+642f7162a929e5efe0ca40cb35dbe752b49d8e8a348591599990e95660278dad  scripts/export_mywm_native.py
+8374cc34466259a127b88bc1dc568718967744a4f060caaec6e3bb9ce6368862  native/applications/mywm/LICENSE
+e182abfbaa937ddc2c1b3ced33b228fee45db3ae77e9f21c1c221c04b6d04eca  src/ui/shared.rs

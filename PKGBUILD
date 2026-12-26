@@ -12,6 +12,7 @@ optdepends=('xdg-desktop-portal-gtk: GTK file chooser' 'xdg-desktop-portal-kde: 
 makedepends=('rust' 'pkgconf' 'gcc' 'curl' 'patch')
 prepare() {
   cd "$startdir"
+  ./scripts/verify-shared-ui.sh
   ./scripts/prepare-smithay.sh
   cargo fetch --locked
 }
