@@ -178,6 +178,18 @@ impl ClientDndGrabHandler for MyWm {
             self.stats.drags += 1;
         }
     }
+    fn pointer_grab_started(&mut self, seat: Seat<Self>) {
+        // The protocol grab exists now (started() only admitted its icon).
+        // A delayed QDrag start can arrive after the pointer has already
+        // crossed onto the destination. Establish that real target now,
+        // using current geometry and modal policy, not a synthetic move,
+        // button, acceptance, keyboard focus or timer.
+        if !self.locked && self.dnd.is_some() && seat == self.seat
+            && seat.get_pointer().is_some_and(|pointer| crate::drag::pointer_grab_active(&pointer))
+        {
+            self.refresh_workspace_pointer();
+        }
+    }
     fn dropped(&mut self, _: Option<WlSurface>, _: bool, _: Seat<Self>) {
         self.dnd = None;
         self.retired_buffers = true;

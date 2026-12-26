@@ -262,3 +262,34 @@
 +                    offer.action(chosen_action);
 +                    if source.version() >= 3 { source.action(chosen_action); }
 +                }
+--- a/src/wayland/selection/data_device/device.rs
++++ b/src/wayland/selection/data_device/device.rs
+@@ -84,10 +84,11 @@
+                         let start_data = pointer.grab_start_data().unwrap();
+                         pointer.set_grab(
+                             handler,
+-                            dnd_grab::DnDGrab::new_pointer(dh, start_data, source, origin, seat, icon),
++                            dnd_grab::DnDGrab::new_pointer(dh, start_data, source, origin, seat.clone(), icon),
+                             serial,
+                             Focus::Clear,
+                         );
++                        handler.pointer_grab_started(seat);
+                         return;
+                     }
+                 }
+--- a/src/wayland/selection/data_device/mod.rs
++++ b/src/wayland/selection/data_device/mod.rs
+@@ -133,7 +133,12 @@
+     ///   during the drag'n'drop.
+     /// * `seat` - The seat on which the DnD operation was started
+     fn started(&mut self, source: Option<WlDataSource>, icon: Option<WlSurface>, seat: Seat<Self>) {}
+-
++
++    /// The client pointer DnD grab is now fully installed. Compositors can
++    /// establish the actual current hit target without waiting for further
++    /// physical motion (which may never arrive before button release).
++    fn pointer_grab_started(&mut self, seat: Seat<Self>) {}
++
+     /// The drag'n'drop action was finished by the user releasing the buttons
+     ///
+     /// At this point, any pointer icon should be removed.

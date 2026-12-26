@@ -154,6 +154,51 @@ try:
         print("MINIMIZE_DND_SOURCE_RETARGETS_VISIBLE_PEER",flush=True)
         print("MINIMIZE_DND_TARGET_WAYLAND_PASS",flush=True)
         sys.exit(0)
+    if os.environ.get("MYWM_DND_TEST_FIRST_CROSS_ONLY")=="1":
+        source=client("source","copy","first-cross-source")
+        target=client("target","copy","first-cross-target")
+        sx,sy=center(source[2]);tx,ty=center(target[2])
+        assert abs(sx-tx)+abs(sy-ty)>48,windows()
+        before=stats()["drags"]
+        move(sx,sy);button(True);expect(source[1],"PRESS")
+        held=True
+        try:
+            # This one motion crosses the real surface boundary while the
+            # source's implicit press grab holds. QDrag starts from that
+            # actual Qt mouse motion; do not nudge the target afterward.
+            move(tx,ty);expect(source[1],"START");wait_drag(before)
+            expect(target[1],"ENTER",1)
+            # The offer must reach and be accepted by the independent Qt
+            # target BEFORE release, not on the release re-hit-test.
+            trace=root/"first-cross-target.err"
+            def accepted():
+                raw=trace.read_text(errors="replace")
+                enters=re.findall(r'wl_data_device#\d+\.enter\([^\n]*wl_data_offer#(\d+)\)',raw)
+                if len(enters)!=1:return False
+                offer=re.escape("wl_data_offer#"+enters[0])
+                # Match the exact receiver offer, not a previous clipboard
+                # offer or arbitrary action. Copy may be one of several
+                # supported actions; the target can legitimately use the
+                # portal URI alias or plain text/uri-list.
+                accepted=re.findall(offer+r'\.accept\(\d+, (nil|"[^"]+")\)',raw)
+                actions=re.findall(offer+r'\.set_actions\((\d+), (\d+)\)',raw)
+                chosen=re.findall(offer+r'\.action\((\d+)\)',raw)
+                return bool(accepted and accepted[-1] in ('"text/uri-list"', '"application/vnd.portal.filetransfer"')
+                    and actions and int(actions[-1][0])&1 and int(actions[-1][1])==1
+                    and chosen and int(chosen[-1])==1)
+            wait(accepted)
+            assert stats()["drag_active"] and center(target[2])==(tx,ty)
+            print("FIRST_CROSS_TARGET_ACCEPTED_BEFORE_RELEASE_NO_NUDGE",flush=True)
+            button(False);held=False
+            expect(target[1],"DROP",1);expect(source[1],"RESULT",1)
+            assert not stats()["drag_active"]
+            print("FIRST_CROSS_NATIVE_QT_URI_AND_BYTES_PASS",flush=True)
+        finally:
+            if held:
+                for pressed in (True,False):
+                    ipc("key",code=1,pressed=pressed)
+                button(False)
+        sys.exit(0)
     # Test copy and explicit move negotiation. The target validates actual URL and bytes.
     for action,value in (("copy",1),("move",2)):
         source=client("source",action);target=client("target",action)
