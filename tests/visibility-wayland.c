@@ -63,6 +63,7 @@ static struct window windows[2];
 static struct wl_keyboard *keyboard;
 static struct wl_pointer *pointer;
 static struct window *keyboard_window, *pointer_window;
+static wl_fixed_t pointer_x, pointer_y;
 static struct window *lookup(struct wl_surface *surface){
     for(int i=0;i<2;i++)if(windows[i].surface==surface)return &windows[i];
     return NULL;
@@ -82,13 +83,13 @@ static const struct wl_keyboard_listener keyboard_l={
     .keymap=keymap,.enter=key_enter,.leave=key_leave,.key=key_event,.modifiers=key_mod
 };
 static void pointer_enter(void*data,struct wl_pointer*p,uint32_t serial,struct wl_surface*s,wl_fixed_t x,wl_fixed_t y){
-    pointer_window=lookup(s);if(pointer_window)pointer_window->pointer_enter++;
+    pointer_window=lookup(s);if(pointer_window){pointer_window->pointer_enter++;pointer_x=x;pointer_y=y;}
 }
 static void pointer_leave(void*data,struct wl_pointer*p,uint32_t serial,struct wl_surface*s){
     struct window*w=lookup(s);if(w)w->pointer_leave++;pointer_window=NULL;
 }
 static void pointer_motion(void*data,struct wl_pointer*p,uint32_t time,wl_fixed_t x,wl_fixed_t y){
-    if(pointer_window)pointer_window->motions++;
+    if(pointer_window){pointer_window->motions++;pointer_x=x;pointer_y=y;}
 }
 static void pointer_button(void*data,struct wl_pointer*p,uint32_t serial,uint32_t time,uint32_t button,uint32_t state){
     if(pointer_window)pointer_window->buttons++;
@@ -327,6 +328,33 @@ int main(int argc,char**argv){
             else if(!strcmp(action,"burst"))request_tokens(v,128);
             else if(!strcmp(action,"activate")){if(!saved_token||!v->surface)abort();xdg_activation_v1_activate(activation,saved_token,v->surface);}
             else if(!strcmp(action,"destroy"))destroy_window(v);
+            else if(!strcmp(action,"geometry-grow")||!strcmp(action,"geometry-shift")){
+                // Smithay reads the newly committed xdg geometry before
+                // Window::on_commit updates its cached buffer bbox. Grow
+                // the actual buffer so the old bbox clamps this geometry
+                // and the compositor's previous/committed comparison fires.
+                // Offset additionally moves the surface origin beneath the
+                // stationary global pointer, requiring real local motion.
+                int shift=!strcmp(action,"geometry-shift");
+                if(!v->surface||!v->buffer||v->w<=16||v->h<=0||v->w>4096)abort();
+                int w=v->w+(shift?24:8),x=shift?8:0;
+                struct wl_buffer*b=make_buffer(v,w,v->h);
+                wl_surface_attach(v->surface,b,0,0);wl_surface_damage(v->surface,0,0,w,v->h);
+                wl_buffer_destroy(v->buffer);v->buffer=b;v->w=w;v->attaches++;
+                xdg_surface_set_window_geometry(v->xdg,x,0,w-x,v->h);
+                wl_surface_commit(v->surface);
+            }
+            else if(!strcmp(action,"geometry-origin-only")){
+                // Keep the exact same committed buffer and bbox, and move
+                // only the xdg geometry origin (8 -> 16 logical units).
+                if(!v->surface||!v->buffer||v->w<=32||v->h<=0)abort();
+                xdg_surface_set_window_geometry(v->xdg,16,0,v->w-16,v->h);
+                wl_surface_commit(v->surface);
+            }
+            else if(!strcmp(action,"pointer-coordinates")){
+                sync_roundtrips();if(pointer_window!=v)abort();
+                printf("DONE pointer-coordinates %d %d %d\n",i,(int)pointer_x,(int)pointer_y);fflush(stdout);continue;
+            }
 #endif
 #ifdef MYWM_TEST_PIXEL_METADATA
             else if(!strcmp(action,"metadata")){

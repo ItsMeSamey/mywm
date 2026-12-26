@@ -18,6 +18,25 @@ use smithay::{
 
 use super::xdg_shell;
 
+// Smithay merges xdg cached state before invoking CompositorHandler::commit.
+// Window::geometry() before on_commit() can therefore already see a new
+// geometry origin, even though the cached buffer bbox is still the old one.
+// Keep the previously observed effective geometry with its exact Window
+// (no extra surface owner, global map, timer, or per-frame allocation).
+#[derive(Default)]
+struct CommittedGeometry(std::cell::Cell<Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>>);
+
+fn remember_committed_geometry(window: &smithay::desktop::Window,
+    geometry: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+) -> Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>> {
+    let data = window.user_data();
+    if let Some(last) = data.get::<CommittedGeometry>() {
+        return last.0.replace(Some(geometry));
+    }
+    data.insert_if_missing(|| CommittedGeometry(std::cell::Cell::new(Some(geometry))));
+    None
+}
+
 // Suppress only confirmed hidden toplevel roots. Unknown roots, popup
 // owners, visible roots and capture/special scenes keep conservative admission.
 // A genuine remap/retile or display resume independently sets shm_dirty.
@@ -221,6 +240,10 @@ impl CompositorHandler for MyWm {
                     if owner.toplevel().is_some_and(|t| t.wl_surface() == &root) {
                         let previous = owner.geometry();
                         owner.on_commit();
+                        // Hidden owners may commit before they are revealed.
+                        // Record the new effective rect without any input work.
+                        let committed = owner.geometry();
+                        let _ = remember_committed_geometry(&owner, committed);
                         if surface == &root && self.client_unmapped(&owner, previous) {
                             // The pending toplevel will be configured on its
                             // next initial commit, not this null-buffer unmap.
@@ -228,7 +251,7 @@ impl CompositorHandler for MyWm {
                             return;
                         }
                         self.center_transient_commit(&owner);
-                        if self.idle_inhibition_direct(&root){self.idle_inhibition_geometry(&root,previous.size.is_empty(),owner.geometry().size.is_empty());}
+                        if self.idle_inhibition_direct(&root){self.idle_inhibition_geometry(&root,previous.size.is_empty(),committed.size.is_empty());}
                     }
                 }
                 // A successfully cleared output has no visible mapped
@@ -250,6 +273,12 @@ impl CompositorHandler for MyWm {
                 let previous_geometry = window.geometry();
                 let empty = previous_geometry.size.is_empty();
                 window.on_commit();
+                // Remember even an unmap: client_unmapped retains the same
+                // Window in pending_toplevels for a later initial configure.
+                // Transient centering below changes only the Space location,
+                // not this surface-local rectangle. Reuse the one read.
+                let committed_geometry=window.geometry();
+                let last_effective = remember_committed_geometry(&window, committed_geometry);
                 if surface == &root && self.client_unmapped(&window, previous_geometry) {
                     xdg_shell::handle_commit(&mut self.popups, surface);
                     return;
@@ -257,7 +286,6 @@ impl CompositorHandler for MyWm {
                 if surface == &root {
                     self.center_transient_commit(&window);
                 }
-                let committed_geometry=window.geometry();
                 self.idle_inhibition_geometry(&root,empty,committed_geometry.size.is_empty());
                 if empty
                     && !committed_geometry.size.is_empty()
@@ -269,9 +297,14 @@ impl CompositorHandler for MyWm {
                 {
                     self.focus_client(&window, smithay::utils::SERIAL_COUNTER.next_serial(), true);
                 }
-                if committed_geometry != previous_geometry && !(empty && self.is_transient(&window))
+                if (committed_geometry != previous_geometry
+                    || last_effective.is_some_and(|old| old != committed_geometry))
+                    && !(empty && self.is_transient(&window))
                 {
-                    self.refresh_hover_focus();
+                    // A configure response (including one arriving after a
+                    // workspace return) is not real pointer input. Reconcile
+                    // pointer geometry without stealing explicit keyboard focus.
+                    self.refresh_committed_geometry_pointer(&window);
                 }
             }
         };

@@ -1219,6 +1219,9 @@ impl MyWm {
                             .dispatch_clients(&mut state.state)
                             .unwrap();
                     }
+                    // The backend has now removed disconnected clients. Do
+                    // not wait for an active VT, page flip or Winit redraw.
+                    state.state.dmabuf_imports.reap_disconnected(&state.display_handle);
                     Ok(PostAction::Continue)
                 },
             )

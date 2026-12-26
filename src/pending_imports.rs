@@ -2,6 +2,7 @@
 //! page flip or inactive VT must preserve scanout resources, but clients
 //! must not turn that waiting interval into an unbounded import reservation.
 use smithay::{backend::allocator::{Buffer, dmabuf::Dmabuf},
+    reexports::wayland_server::{backend::ClientId, DisplayHandle},
     wayland::dmabuf::ImportNotifier};
 
 // A single 4K RGBA buffer is about 32 MiB. Leave normal multi-buffer and
@@ -44,7 +45,7 @@ fn charge(buffer: &Dmabuf) -> Option<u64> {
 }
 
 struct Queue<B,N> {
-    pending: Vec<(B,N)>,
+    pending: Vec<(B,N,u64)>,
     bytes: u64,
 }
 impl<B,N> Queue<B,N> {
@@ -59,27 +60,41 @@ impl<B,N> Queue<B,N> {
             return false;
         }
         self.bytes=next.unwrap();
-        self.pending.push((buffer,notifier));
+        self.pending.push((buffer,notifier,bytes.unwrap()));
         true
     }
-    fn drain(&mut self) -> std::vec::Drain<'_,(B,N)> {
+    fn cancel_if(&mut self, mut gone: impl FnMut(&N) -> bool, mut cancel: impl FnMut(N)) {
+        for (_buffer, notifier, charge) in self.pending.extract_if(.., |(_, n, _)| gone(n)) {
+            self.bytes -= charge;
+            cancel(notifier);
+        }
+    }
+    fn drain(&mut self) -> impl Iterator<Item=(B,N)> + '_ {
         self.bytes=0;
-        self.pending.drain(..)
+        self.pending.drain(..).map(|(b,n,_)| (b,n))
     }
 }
 
-pub(crate) struct PendingImports(Queue<Dmabuf,ImportNotifier>);
+pub(crate) struct PendingImports(Queue<Dmabuf,(ClientId,ImportNotifier)>);
 impl Default for PendingImports {
     fn default()->Self { Self(Queue::new()) }
 }
 impl PendingImports {
     pub(crate) fn admit(&mut self,buffer:Dmabuf,notifier:ImportNotifier)->bool {
         if self.len()>=MAX_PENDING { notifier.failed(); return false; }
+        // Capture the connection identity during the request. A live client
+        // may destroy its params object immediately after create_immed.
+        let Some(client) = notifier.client() else { notifier.failed(); return false };
         let bytes=charge(&buffer);
-        self.0.admit(buffer,notifier,bytes,ImportNotifier::failed)
+        self.0.admit(buffer,(client.id(),notifier),bytes,|(_,n)| n.failed())
     }
-    pub(crate) fn drain(&mut self)->std::vec::Drain<'_,(Dmabuf,ImportNotifier)> {
-        self.0.drain()
+    pub(crate) fn reap_disconnected(&mut self, display: &DisplayHandle) {
+        if self.len() == 0 { return; }
+        let backend = display.backend_handle();
+        self.0.cancel_if(|(id,_)| backend.get_client_data(id.clone()).is_err(), |(_,n)| n.failed());
+    }
+    pub(crate) fn drain(&mut self)->impl Iterator<Item=(Dmabuf,ImportNotifier)> + '_ {
+        self.0.drain().map(|(b,(_,n))| (b,n))
     }
     pub(crate) fn len(&self)->usize { self.0.pending.len() }
     pub(crate) fn bytes(&self)->u64 { self.0.bytes }
@@ -120,6 +135,38 @@ mod tests {
         assert!(q.admit(16,16,Some(four_k),|_|panic!("new import after drain")));
         assert_eq!(q.drain().next(),Some((16,16)));
     }
+    #[test]
+    fn disconnect_releases_only_dead_imports_before_any_renderer_drain() {
+        use std::{io::Read, os::unix::net::UnixStream, sync::Arc};
+        let mut q = Queue::new();
+        let mut peers = Vec::new();
+        // Both the queued buffer and its notifier own the backing fd.
+        for (owner, bytes) in [(1, 32), (2, 48), (1, MAX_BYTES-96), (3, 16)] {
+            let (fd, peer) = UnixStream::pair().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            peers.push(peer);
+            let buffer = Arc::new(fd);
+            assert!(q.admit(buffer.clone(), (owner,buffer), Some(bytes), |_| panic!()));
+        }
+        assert_eq!(q.bytes, MAX_BYTES);
+        let mut cancelled = 0;
+        q.cancel_if(|(owner,_)| *owner == 1, |(_,fd)| {
+            assert_eq!(Arc::strong_count(&fd), 2);
+            cancelled += 1;
+        });
+        assert_eq!(cancelled, 2);
+        assert_eq!(q.bytes, 64);
+        q.cancel_if(|(owner,_)| *owner == 1, |_| panic!("duplicate cancellation"));
+        for i in [0,2] { assert_eq!(peers[i].read(&mut [0]).unwrap(), 0); }
+        for i in [1,3] {
+            assert_eq!(peers[i].read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+        let fd = Arc::new(UnixStream::pair().unwrap().0);
+        assert!(q.admit(fd.clone(), (4,fd), Some(MAX_BYTES-64), |_| panic!()));
+        assert_eq!(q.drain().map(|(_, (id,_))| id).collect::<Vec<_>>(), [2,3,4]);
+        assert_eq!(q.bytes, 0);
+    }
+
     #[test]
     fn count_bound_terminal_receipts_no_overgrowth() {
         let mut q=Queue::new();let mut failures=0;

@@ -1799,7 +1799,15 @@ pub fn init(
                     if n.frames.cancel() { n.allocation_recovery.defer(std::time::Instant::now()); }
                     n.presentation_receipt.discard();
                     data.state.stats.pending_flip_ms = 0;
-                    if let Err(e) = completion { eprintln!("DRM frame completion: {e}"); }
+                    if let Err(e) = completion {
+                        // Completing an older flip can fail to submit the
+                        // desktop queued behind it. Force a full retry while
+                        // retaining the actual scanout and its storage.
+                        n.last_desktop_valid = false;
+                        n.last_desktop.clear();
+                        n.surface.reset_buffer_ages();
+                        eprintln!("DRM frame completion: {e}");
+                    }
                 }
             }
             DrmEvent::Error(e) => eprintln!("DRM event: {e}"),

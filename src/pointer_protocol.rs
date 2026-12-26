@@ -264,6 +264,32 @@ impl MyWm {
             (start, false)
         }
     }
+    /// A client geometry commit may move the surface beneath a stationary
+    /// pointer. Update real pointer enter/leave/local coordinates when needed,
+    /// but never convert a client's commit into a keyboard focus action.
+    pub(crate) fn refresh_committed_geometry_pointer(&mut self, changed: &smithay::desktop::Window) {
+        let Some(pointer) = self.seat.get_pointer() else { return; };
+        // Leave existing grabs (including client drag and explicit popups),
+        // compositor overlays and locked pointers on their previous protocol
+        // paths. The ordinary refresh still retires invalid constraints.
+        if pointer.is_grabbed() || !self.pointer_protocol_allowed(&pointer)
+            || self.pointer_limits(&pointer).is_some_and(|(_, _, _, locked)| locked)
+        {
+            self.refresh_pointer_protocol();
+            return;
+        }
+        let pos = pointer.current_location();
+        let affected = self.space.element_under(pos).is_some_and(|(w, _)| w == changed);
+        let target = self.surface_under(pos).map(|(surface, _)| surface);
+        if affected || pointer.current_focus() != target {
+            // This path sends pointer motion/frame only; it deliberately
+            // does not call focus_hovered_window().
+            self.refresh_workspace_pointer();
+        } else {
+            // An unrelated commit must not manufacture pointer motion either.
+            self.refresh_pointer_protocol();
+        }
+    }
     pub(crate) fn refresh_pointer_protocol(&mut self) {
         let Some(pointer) = self.seat.get_pointer() else {
             return;

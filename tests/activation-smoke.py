@@ -92,6 +92,76 @@ try:
         p.stdin.write("quit\n");p.stdin.flush();p.wait(timeout=3);assert p.returncode==0
         raise SystemExit(0)
     b=make(1)
+    if os.environ.get("MYWM_TEST_GEOMETRY_FOCUS_ONLY")=="1":
+        def counts(i):
+            return dict(zip(("keye","keyl","keys","ptre","ptrl","motions","buttons","axes"),
+                            map(int,command("status",i)[-8:])))
+        def point(w):
+            x,y,width,height=windows()[w]["rect"]
+            return dict(x=x+width//2,y=y+height//2)
+        # Actual pointer motion focuses B. Explicit keyboard focus A is
+        # deliberately different from the stationary pointer target.
+        ipc("pointer",**point(b))
+        wait(lambda:windows()[b]["focused"])
+        assert counts(1)["ptre"]>0
+        focus(a)
+        before=counts(0);other=counts(1)
+        assert before["keye"]>0 and windows()[a]["focused"]
+        rect=windows()[a]["rect"]
+        pos=ipc("pointer_position")
+        # The client grows the actual SHM buffer and committed geometry
+        # without input, traversing the compositor's cached-bbox change gate.
+        command("geometry-grow",0)
+        after=counts(0);post_other=counts(1)
+        assert windows()[a]["focused"] and not windows()[b]["focused"],windows()
+        assert after["keyl"]==before["keyl"],(before,after)
+        assert windows()[a]["rect"][2]==rect[2]+8,(rect,windows()[a])
+        assert ipc("pointer_position")==pos
+        assert all(post_other[k]==other[k] for k in ("ptre","ptrl","motions")),(other,post_other)
+        # Now change the geometry of the actual pointer target B. The
+        # surface origin moves left eight logical units (Space render_location
+        # = window location - geometry.loc), while the pointer stays fixed.
+        # Exact wl_fixed_t motion coordinates must increase by eight units.
+        old_local=tuple(map(int,command("pointer-coordinates",1)[-2:]))
+        target_rect=windows()[b]["rect"]
+        command("geometry-shift",1)
+        affected=counts(1);local=tuple(map(int,command("pointer-coordinates",1)[-2:]))
+        assert windows()[a]["focused"] and not windows()[b]["focused"],windows()
+        assert counts(0)["keyl"]==after["keyl"]
+        assert windows()[b]["rect"][2]==target_rect[2]+16,(target_rect,windows()[b])
+        assert ipc("pointer_position")==pos
+        assert affected["ptre"]==post_other["ptre"] and affected["ptrl"]==post_other["ptrl"]
+        assert affected["motions"]>post_other["motions"],(post_other,affected)
+        assert local==(old_local[0]+8*256,old_local[1]),(old_local,local)
+        print("AFFECTED_GEOMETRY_POINTER_LOCAL_COORDINATES_PRESERVED_KEYBOARD_FOCUS",flush=True)
+        # A pure xdg geometry change can already be current before the
+        # handler's before/after cached-bbox comparison. Keep the same
+        # buffer (no new attach), change the origin another eight units.
+        # This must also reconcile real local coordinates, without an
+        # application losing keyboard focus or a pointer enter/leave pair.
+        same_buffer_attaches=int(command("status",1)[9])
+        unchanged_bbox_rect=windows()[b]["rect"]
+        assert int(command("geometry-origin-only",1)[9])==same_buffer_attaches
+        pure=counts(1);pure_local=tuple(map(int,command("pointer-coordinates",1)[-2:]))
+        assert int(command("status",1)[9])==same_buffer_attaches
+        assert windows()[a]["focused"] and not windows()[b]["focused"]
+        assert counts(0)["keyl"]==after["keyl"]
+        assert windows()[b]["rect"][2]==unchanged_bbox_rect[2]-8,(unchanged_bbox_rect,windows()[b])
+        assert ipc("pointer_position")==pos
+        assert pure["ptre"]==affected["ptre"] and pure["ptrl"]==affected["ptrl"]
+        assert pure["motions"]>affected["motions"],(affected,pure)
+        assert pure_local==(local[0]+8*256,local[1]),(local,pure_local)
+        print("SAME_BUFFER_XDG_GEOMETRY_POINTER_COORDINATES_UPDATED_WITHOUT_KEYBOARD_TRANSFER",flush=True)
+        # Genuine subsequent pointer movement still selects B and is
+        # delivered to the real pointer target; no fake focus suppression.
+        pt=point(b);pt["x"]+=1
+        ipc("pointer",**pt)
+        wait(lambda:windows()[b]["focused"])
+        assert counts(0)["keyl"]>after["keyl"]
+        assert counts(1)["motions"]>pure["motions"]
+        print("CLIENT_GEOMETRY_COMMIT_PRESERVED_KEYBOARD_FOCUS_AND_REAL_POINTER_TRANSFER",flush=True)
+        p.stdin.write("quit\n");p.stdin.flush();p.wait(timeout=3);assert p.returncode==0
+        raise SystemExit(0)
     if os.environ.get("MYWM_TEST_UNIVERSE_ONLY")=="1":
         def counts(i):
             return dict(zip(("keye","keyl","keys","ptre","ptrl","motions","buttons","axes"),
