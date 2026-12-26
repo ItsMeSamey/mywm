@@ -17,17 +17,35 @@ pub struct NotificationService {
 }
 impl NotificationService {
     pub fn new(path: PathBuf) -> std::io::Result<Self> {
+        Self::load(path, None)
+    }
+    pub fn with_limit(path: PathBuf, limit: usize) -> std::io::Result<Self> {
+        Self::load(path, Some(limit))
+    }
+    fn load(path: PathBuf, limit: Option<usize>) -> std::io::Result<Self> {
         let mut state: Notifications = storage::load(&path)?;
+        // The configured limit is not part of the history file. Apply it
+        // before pruning, so a larger configured history survives restart.
+        state.limit = limit;
+        let count = state.active.len() + state.history.len();
         state.prune();
+        let pruned = state.active.len() + state.history.len() != count;
+        let writer = Arc::new(storage::SnapshotWriter::start(move || {
+            move |n: &Notifications| storage::save(&path, n)
+        }));
+        // Startup only needs to persist rows actually removed by the
+        // configured limit or byte budget, not the in-memory limit itself.
+        // Preserve the standalone constructor's existing lazy save behavior.
+        if limit.is_some() && pruned {
+            writer.submit(&state);
+        }
         Ok(Self {
             bus: Default::default(),
             state: Arc::new(Mutex::new(state)),
             revision: Default::default(),
             expiry_wake: Default::default(),
             compositor_wake: Default::default(),
-            writer: Arc::new(storage::SnapshotWriter::start(move || {
-                move |n: &Notifications| storage::save(&path, n)
-            })),
+            writer,
         })
     }
     /// The callback only wakes the compositor; call it after publishing
@@ -388,6 +406,42 @@ impl NotificationService {
     #[zbus(signal)]
     async fn notification_closed(emitter: &zbus::object_server::SignalEmitter<'_>, id: u32, reason: u32) -> zbus::Result<()>;
 
+}
+
+#[test]
+fn notification_startup_only_persists_actual_pruning() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notices");
+    drop(NotificationService::with_limit(path.clone(), 10).unwrap());
+    assert!(!path.exists(), "empty startup must not create a history file");
+
+    // Model a saved history above the default count without repeatedly
+    // pruning on construction. The persisted format is unchanged.
+    let count = crate::policy::HISTORY_COUNT + 1;
+    let rows: Vec<_> = (1..=count).map(|id| {
+        serde_json::json!({"id":id,"title":"T","body":"B"})
+    }).collect();
+    storage::save(&path, &serde_json::json!({"next":count,"active":rows,"history":[]})).unwrap();
+    let original = std::fs::File::open(&path).unwrap();
+    let old_inode = original.metadata().unwrap().ino();
+    let before = std::fs::read(&path).unwrap();
+
+    let kept = NotificationService::with_limit(path.clone(), count).unwrap();
+    assert_eq!(kept.snapshot().active.len(), count);
+    drop(kept);
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), old_inode);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    let smaller = NotificationService::with_limit(path.clone(), count - 2).unwrap();
+    assert_eq!(smaller.snapshot().active.first().unwrap().id, 3);
+    drop(smaller); // The existing writer drains the actual changed snapshot.
+    let saved: Notifications = storage::load(&path).unwrap();
+    assert_eq!(saved.active.len(), count - 2);
+    assert_eq!(saved.active.first().unwrap().id, 3);
+    assert_ne!(std::fs::metadata(&path).unwrap().ino(), old_inode);
+    // Keep the original open through the inode comparison to avoid reuse.
+    drop(original);
 }
 
 #[test]

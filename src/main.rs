@@ -214,10 +214,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let _notification_connection =
         if std::env::args().any(|a| a == "--with-notifications" || a == "--native") {
-            let service = mywm::notifications::NotificationService::new(
+            let service = mywm::notifications::NotificationService::with_limit(
                 mywm::storage::state_path("notifications.json")?,
+                data.state.input_config.notification_history_limit,
             )?;
-            service.set_limit(data.state.input_config.notification_history_limit);
             let signal=event_loop.get_signal();
             service.set_wakeup(move || signal.wakeup());
             match service.clone().serve() {
