@@ -143,7 +143,9 @@ impl XdgShellHandler for MyWm {
         self.minimized.retain(|(v, _, _)| v != &w);
         self.restore_rects.retain(|(v, _)| v != &w);
         self.detach(&w);
-        self.window_order.retain(|v| v != &w);
+        crate::hidden_imports::retire_window_membership(
+            &mut self.window_order, &mut self.hidden_import_dirty, &w,
+        );
         self.floating.retain(|v| v != &w);
         self.center_dialogs.retain(|v| v != &w);
         for workspace in &mut self.workspaces {

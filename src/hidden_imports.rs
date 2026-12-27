@@ -73,6 +73,53 @@ struct Candidate {
     evicted: bool,
 }
 
+/// Leaving the managed window order also retires its queued hidden-import
+/// assignment, even if the renderer is blocked by an inactive VT, lock or
+/// outstanding presentation. The DMA history and actual display owners
+/// have independent lifetimes and must not be cleared here.
+pub(crate) fn retire_window_membership<W: Eq + std::hash::Hash>(
+    order: &mut Vec<W>, dirty: &mut HashSet<W>, window: &W,
+) {
+    order.retain(|w| w != window);
+    dirty.remove(window);
+}
+
+#[test]
+fn destroyed_hidden_windows_release_dirty_ownership_without_renderer_reclaim() {
+    use std::sync::Arc;
+    let live = Arc::new(0u32);
+    let mut order = vec![live.clone()];
+    let mut dirty = HashSet::from([live.clone()]);
+    // Imitate a guarded renderer which cannot run HiddenImports::reclaim
+    // while independent hidden clients map, assign a buffer and close.
+    for id in 1..=1024 {
+        let window = Arc::new(id);
+        let weak = Arc::downgrade(&window);
+        order.push(window.clone());
+        dirty.insert(window.clone());
+        retire_window_membership(&mut order, &mut dirty, &window);
+        drop(window);
+        assert!(weak.upgrade().is_none(), "destroyed hidden owner retained");
+        assert_eq!(order.as_slice(), &[live.clone()]);
+        assert_eq!(dirty.len(), 1);
+        assert!(dirty.contains(&live));
+    }
+    // A separately owned submitted frame (or a pending remap) stays alive;
+    // dropping the obsolete dirty entry must not retire that real owner.
+    let window = Arc::new(1025u32);
+    let independent_owner = window.clone();
+    let weak = Arc::downgrade(&window);
+    order.push(window.clone());
+    dirty.insert(window.clone());
+    retire_window_membership(&mut order, &mut dirty, &window);
+    drop(window);
+    assert!(weak.upgrade().is_some());
+    drop(independent_owner);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(order.as_slice(), &[live.clone()]);
+    assert_eq!(dirty, HashSet::from([live]));
+}
+
 fn protected_by_display(
     mapped: bool, presented: bool, pending: bool, captured: bool, display_cleared: bool,
 ) -> bool {

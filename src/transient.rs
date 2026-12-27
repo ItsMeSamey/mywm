@@ -453,7 +453,9 @@ impl MyWm {
         self.cancel_window_grabs(w);
         self.detach(w);
         self.space.unmap_elem(w);
-        self.window_order.retain(|v| v != w);
+        crate::hidden_imports::retire_window_membership(
+            &mut self.window_order, &mut self.hidden_import_dirty, w,
+        );
         self.reparent_children(&t);
         set_parent(&t, None);
         self.visibility.forget(w);
@@ -465,7 +467,6 @@ impl MyWm {
         for list in &mut self.workspaces {
             list.retain(|(v, _)| v != w);
         }
-        self.hidden_import_dirty.remove(w);
         // A null root attachment does not destroy the client's wl_buffers.
         // Keep their weak identities until HiddenImports can retire unused
         // imports after the submitted display/capture protection is gone.
