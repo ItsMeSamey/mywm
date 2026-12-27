@@ -87,3 +87,35 @@ The implementation was factored from the actually qualified MyFM57
 incoming/raw-out/stock-Qt private tests and their previous MyWM headless
 harness contract. This source extraction is not itself a new native test
 receipt or an authorization for real desktop/FUSE/portal access.
+
+## SHM client lifecycle stress
+
+Use `shm-client-lifecycle.py` for bounded SHM resource-retirement regression.
+The outer runner builds only `shm-churn-client.c` with the pinned xdg-shell
+client header and protocol C from wayland-scanner (stock Wayland client
+libraries). It reuses the normal MyWM product executable and official signed
+Weston headless/pixman runtime; verify the runtime archive contents and linked
+ABI before execution. Inside the isolated runner, invoke:
+
+```text
+python3 shm-client-lifecycle.py /work/run /weston /inputs/mywm /inputs/client /inputs/pins.json
+```
+
+The Python module must be beside `private_headless.py`. The final argument is
+a JSON object mapping artifact names to SHA-256 hex strings, including `mywm`
+and `client`; also pin the test source, runtime manifest, toolchain and runner.
+The runner provides the actual parent mount/PID namespace identities using
+`MYWM_TEST_PARENT_MNT_NS` and `MYWM_TEST_PARENT_PID_NS`, the exact inherited
+soft/hard 16 MiB file-size limit, and at most 1.5 GiB memory, two CPU cores
+and a five-minute deadline. Keep the private disk-backed root empty and mode
+0700; never expose the host root, home, runtime sockets or real devices.
+
+A stable sentinel remains while four warmup and 64 independent clients exercise
+visible and hidden windows, actual frame/release callbacks, and graceful or
+abrupt disconnection. The test checks all ten resource-accounting classes,
+window/surface ownership, synthetic SHM mappings, file descriptors and ten
+seconds of quiet after retirement. Process RSS and PSS are recorded separately
+from handle lifetimes; allocator RSS is not a physical VRAM or leak measure.
+The nested Winit/software GL result is not native KMS, VT, scanout or idle CPU
+qualification. The outer runner must retire its private cgroup and preserve
+the generated receipt and bounded logs outside Git.

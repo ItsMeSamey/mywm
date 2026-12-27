@@ -210,7 +210,7 @@ class PrivateHeadlessSession:
         self.bus = self.outer = self.wm = None
         self.display = None
 
-    def _spawn(self, args, env, tag):
+    def _spawn(self, args, env, tag, *, command_pipe=False):
         if self.closed or not _NAME.fullmatch(tag):
             raise ValueError("invalid fixture process tag")
         exe = Path(args[0]).resolve(strict=True)
@@ -223,6 +223,7 @@ class PrivateHeadlessSession:
                      | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             p = subprocess.Popen([str(exe), *map(str, args[1:])], env=env,
+                                 stdin=subprocess.PIPE if command_pipe else None,
                                  stdout=fd, stderr=subprocess.STDOUT)
         finally:
             os.close(fd)
@@ -349,8 +350,9 @@ class PrivateHeadlessSession:
         return dict(self.env, WAYLAND_DISPLAY="outer" if outer else self.display,
                     **additions)
 
-    def launch_client(self, args, tag, additions=None):
-        return self._spawn(args, self.client_env(additions), tag)
+    def launch_client(self, args, tag, additions=None, *, command_pipe=False):
+        return self._spawn(args, self.client_env(additions), tag,
+                           command_pipe=command_pipe)
 
     def _reply(self, path, owner, request=None):
         with self._connect(path, owner) as sock:
@@ -472,6 +474,8 @@ class PrivateHeadlessSession:
         self.closed = True
         errors = []
         for tag, p in reversed(self.processes):
+            if p.stdin is not None:
+                p.stdin.close()
             if p.poll() is None:
                 try:
                     p.terminate()
