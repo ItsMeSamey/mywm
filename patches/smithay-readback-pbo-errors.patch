@@ -1,0 +1,56 @@
+Backport Smithay upstream commit 9479cd6c75dfd0e2b169b5c6026dcdb934a2cfaf
+renderer/gles: free PBO on ExportMem error paths
+https://github.com/Smithay/smithay/commit/9479cd6c75dfd0e2b169b5c6026dcdb934a2cfaf
+Adapt only context for pinned 0.7.0 (existing accounting and STREAM_READ retained).
+
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -1496,13 +1496,13 @@
+ 
+         let (_, has_alpha) = target.0.format().ok_or(GlesError::UnknownPixelFormat)?;
+         let (_, format, layout) = fourcc_to_gl_formats(fourcc).ok_or(GlesError::UnknownPixelFormat)?;
++        let bpp = gl_bpp(format, layout).ok_or(GlesError::UnsupportedPixelLayout)? / 8;
+ 
+         let mut pbo = 0;
+         let err = unsafe {
+             self.gl.GetError(); // clear errors
+             self.gl.GenBuffers(1, &mut pbo);
+             self.gl.BindBuffer(ffi::PIXEL_PACK_BUFFER, pbo);
+-            let bpp = gl_bpp(format, layout).ok_or(GlesError::UnsupportedPixelLayout)? / 8;
+             let size = (region.size.w * region.size.h * bpp as i32) as isize;
+             resource_stats::note_storage_request(4);
+             self.gl
+@@ -1538,8 +1538,14 @@
+                 mapping: AtomicPtr::new(ptr::null_mut()),
+                 destruction_callback_sender: self.destruction_callback_sender.clone(),
+             }),
+-            ffi::INVALID_ENUM | ffi::INVALID_OPERATION => Err(GlesError::UnsupportedPixelFormat(fourcc)),
+-            _ => Err(GlesError::UnknownPixelFormat),
++            err => {
++                unsafe { self.gl.DeleteBuffers(1, &pbo) };
++                Err(if matches!(err, ffi::INVALID_ENUM | ffi::INVALID_OPERATION) {
++                    GlesError::UnsupportedPixelFormat(fourcc)
++                } else {
++                    GlesError::UnknownPixelFormat
++                })
++            }
+         }
+     }
+ 
+@@ -1600,8 +1606,14 @@
+                 mapping: AtomicPtr::new(ptr::null_mut()),
+                 destruction_callback_sender: self.destruction_callback_sender.clone(),
+             }),
+-            ffi::INVALID_ENUM | ffi::INVALID_OPERATION => Err(GlesError::UnsupportedPixelFormat(fourcc)),
+-            _ => Err(GlesError::UnknownPixelFormat),
++            err => {
++                unsafe { self.gl.DeleteBuffers(1, &pbo) };
++                Err(if matches!(err, ffi::INVALID_ENUM | ffi::INVALID_OPERATION) {
++                    GlesError::UnsupportedPixelFormat(fourcc)
++                } else {
++                    GlesError::UnknownPixelFormat
++                })
++            }
+         }
+     }
+ 

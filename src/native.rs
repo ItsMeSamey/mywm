@@ -2346,6 +2346,8 @@ fn apply_input_config(
 
 #[cfg(test)]
 mod blur_tests;
+#[cfg(test)]
+mod readback_pbo_tests;
 
 #[test]
 fn compositor_signal_dispatches_without_an_ordinary_event() {
