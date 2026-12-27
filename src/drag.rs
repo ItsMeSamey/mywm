@@ -12,18 +12,20 @@ use smithay::{
     },
     input::pointer as pt,
     output::Output,
-    reexports::wayland_server::{protocol::wl_surface::WlSurface, Resource},
+    reexports::wayland_server::{protocol::{wl_surface::WlSurface, wl_data_source::WlDataSource}, Resource},
     utils::{Logical, Point, Rectangle, Serial, Transform},
     wayland::compositor::{with_states, SurfaceAttributes},
 };
 pub struct Icon {
     pub surface: Option<WlSurface>,
+    source: Option<WlDataSource>,
     offset: Point<i32, Logical>,
 }
 impl Icon {
-    pub fn new(surface: Option<WlSurface>, hotspot: Point<i32, Logical>) -> Self {
+    pub fn new(surface: Option<WlSurface>, source: Option<WlDataSource>, hotspot: Point<i32, Logical>) -> Self {
         let mut icon = Self {
             surface: surface.clone(),
+            source,
             offset: (hotspot.x.saturating_neg(), hotspot.y.saturating_neg()).into(),
         };
         if let Some(s) = surface {
@@ -53,6 +55,45 @@ pub(crate) fn pointer_grab_active(pointer: &smithay::input::pointer::PointerHand
         grab.downcast_ref::<DnDGrab<MyWm>>().is_some() ||
         grab.downcast_ref::<ServerDnDGrab<MyWm>>().is_some()
     ).unwrap_or(false)
+}
+
+// Only the active client pointer grab owns this operation. A client may
+// explicitly destroy its source, or its original press surface may die
+// on disconnect, while both the physical button and target remain held.
+// An absent icon or local (source-less) drag does not imply owner death.
+pub(crate) fn retire_dead_client_pointer_dnd(state: &mut MyWm) {
+    let Some(dnd) = state.dnd.as_ref() else { return; };
+    let Some(pointer) = state.seat.get_pointer() else { return; };
+    use smithay::wayland::selection::data_device::DnDGrab;
+    let client_grab = pointer.with_grab(|_, grab|
+        grab.downcast_ref::<DnDGrab<MyWm>>().is_some()).unwrap_or(false);
+    let source_dead = dnd.source.as_ref().is_some_and(|source| !source.is_alive());
+    let origin_dead = pointer.grab_start_data().is_some_and(|start|
+        start.focus.as_ref().is_some_and(|(surface, _)| !surface.is_alive()));
+    if !dead_client_dnd_owner(client_grab, source_dead, origin_dead) { return; }
+    // Existing cancellation leaves/inactivates the exact target offer
+    // before unsetting the grab, releases icon ownership and installs a
+    // release drain. Smithay's dead-origin unset also cannot validate a
+    // drop. Do not wait for a future pointer event or compositor redraw.
+    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+    let time = state.start_time.elapsed().as_millis() as u32;
+    cancel_pointer_dnd(state, &pointer, serial, time);
+}
+
+fn dead_client_dnd_owner(client_grab: bool, source_dead: bool, origin_dead: bool) -> bool {
+    client_grab && (source_dead || origin_dead)
+}
+
+#[test]
+fn only_dead_exact_client_pointer_drag_owner_retires() {
+    for (client, source, origin, expected) in [
+        (true,false,false,false), (true,true,false,true),
+        (true,false,true,true), (true,true,true,true),
+        (false,false,false,false), (false,true,false,false),
+        (false,false,true,false), (false,true,true,false),
+    ] {
+        assert_eq!(dead_client_dnd_owner(client, source, origin), expected);
+    }
 }
 
 /// Only a real client pointer DnD with its original live press surface

@@ -169,12 +169,12 @@ impl DataDeviceHandler for MyWm {
 impl ClientDndGrabHandler for MyWm {
     fn started(
         &mut self,
-        _source: Option<smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource>,
+        source: Option<smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource>,
         icon: Option<WlSurface>,
         _: Seat<Self>,
     ) {
         if !self.locked {
-            self.dnd = Some(crate::drag::Icon::new(icon, self.cursor_hotspot));
+            self.dnd = Some(crate::drag::Icon::new(icon, source, self.cursor_hotspot));
             self.stats.drags += 1;
         }
     }

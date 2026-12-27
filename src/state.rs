@@ -1222,6 +1222,8 @@ impl MyWm {
                             .dispatch_clients(&mut state.state)
                             .unwrap();
                     }
+                    // Source and origin resource destruction has completed.
+                    crate::drag::retire_dead_client_pointer_dnd(&mut state.state);
                     // The backend has now removed disconnected clients. Do
                     // not wait for an active VT, page flip or Winit redraw.
                     state.state.dmabuf_imports.reap_disconnected(&state.display_handle);
