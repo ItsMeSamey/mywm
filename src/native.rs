@@ -259,6 +259,7 @@ impl Blur {
         output: &Output,
         scene: &[NativeElement],
         lock: bool,
+        background: [u8; 4],
     ) -> Result<Backdrop, Box<dyn std::error::Error>> {
         use smithay::{
             backend::renderer::{
@@ -279,7 +280,7 @@ impl Blur {
             let mut target = renderer.bind(&mut tex)?;
             let mut frame = renderer.render(&mut target, (w, h).into(), Transform::Normal)?;
             let damage = [Rectangle::from_size((w, h).into())];
-            frame.clear(mywm::theme::snapshot().background().into(), &damage)?;
+            frame.clear(background.map(|v| f32::from(v) / 255.).into(), &damage)?;
             let antialias=self.scene_antialias.is_some() && (w<size.w || h<size.h);
             if antialias{
                 if let Some(program)=self.scene_antialias.as_ref(){
@@ -340,6 +341,84 @@ struct VisibleElement {
     src: smithay::utils::Rectangle<f64, smithay::utils::Buffer>,
     transform: Transform,
     alpha: f32,
+}
+impl VisibleElement {
+    fn of<E: smithay::backend::renderer::element::Element>(element: &E, scale: f64) -> Self {
+        Self {
+            id: element.id().clone(),
+            commit: element.current_commit(),
+            rect: element.geometry(scale.into()),
+            src: element.src(),
+            transform: element.transform(),
+            alpha: element.alpha(),
+        }
+    }
+}
+
+// A same-sized viewport crop can change which pixels we sample without
+// advancing its buffer damage counter. The scene clear colour is sampled too.
+#[derive(Default)]
+struct BackdropSceneKey {
+    background: Option<[u8; 4]>,
+    elements: Vec<VisibleElement>,
+}
+impl BackdropSceneKey {
+    fn matches(&self, background: [u8; 4], elements: impl Iterator<Item = VisibleElement>) -> bool {
+        self.background == Some(background) && elements.eq(self.elements.iter().cloned())
+    }
+    fn replace(&mut self, background: [u8; 4], elements: impl Iterator<Item = VisibleElement>) {
+        self.background = Some(background);
+        self.elements.clear();
+        self.elements.extend(elements);
+    }
+    fn clear(&mut self) {
+        self.background = None;
+        self.elements.clear();
+    }
+}
+
+#[test]
+fn backdrop_scene_key_tracks_crop_transform_alpha_palette_and_reuses_unchanged_storage() {
+    let base = VisibleElement {
+        id: smithay::backend::renderer::element::Id::new(),
+        commit: Default::default(),
+        rect: smithay::utils::Rectangle::new((20, 20).into(), (120, 90).into()),
+        src: smithay::utils::Rectangle::new((0., 0.).into(), (240., 180.).into()),
+        transform: Transform::Normal,
+        alpha: 1.,
+    };
+    let background = [32, 35, 38, 255];
+    let other_background = [239, 240, 241, 255];
+    let mut key = BackdropSceneKey::default();
+    assert!(!key.matches(background, std::iter::once(base.clone())));
+    key.replace(background, std::iter::once(base.clone()));
+    let capacity = key.elements.capacity();
+    assert_eq!(crate::render::cache_tests::count_allocations(|| {
+        for _ in 0..100 {
+            assert!(key.matches(background, std::iter::once(base.clone())));
+        }
+    }), [0, 0, 0]);
+    // Crop-only viewport commit: the same surface, damage and destination
+    // geometry now sample different pixels from the retained buffer.
+    let mut crop = base.clone();
+    crop.src.loc.x = 60.;
+    assert!(!key.matches(background, std::iter::once(crop.clone())));
+    key.replace(background, std::iter::once(crop.clone()));
+    assert!(key.matches(background, std::iter::once(crop.clone())));
+    assert_eq!(key.elements.capacity(), capacity);
+    let mut rotated = crop.clone();
+    rotated.transform = Transform::_180;
+    assert!(!key.matches(background, std::iter::once(rotated)));
+    let mut translucent = crop.clone();
+    translucent.alpha = 0.7;
+    assert!(!key.matches(background, std::iter::once(translucent)));
+    assert!(!key.matches(other_background, std::iter::once(crop.clone())));
+    key.replace(other_background, std::iter::once(crop.clone()));
+    assert!(key.matches(other_background, std::iter::once(crop.clone())));
+    assert!(!key.matches(other_background, std::iter::empty()));
+    key.clear();
+    assert!(!key.matches(other_background, std::iter::once(crop)));
+    assert_eq!(key.elements.capacity(), capacity);
 }
 // A new frame soon after reclaim means the workload was only briefly quiet.
 // Back off repeated release/reallocate cycles, but still reclaim after real idle.
@@ -803,7 +882,7 @@ struct Native {
     trim_delay: Duration,
     allocation_recovery: AllocationRecovery,
     draw_failure_retry: DrawFailureRetry,
-    scene_key: SceneKey,
+    scene_key: BackdropSceneKey,
     ui_scene: SceneKey,
     frost: Vec<TextureShaderElement>,
     frost_theme_revision: u64,
@@ -1146,7 +1225,8 @@ impl Native {
                                     return Ok(None);
                                 }
                                 program
-                                    .backdrop(&mut self.renderer, &self.output, &scene, true)
+                                    .backdrop(&mut self.renderer, &self.output, &scene, true,
+                                        mywm::theme::snapshot().window)
                                     .map(Some)
                             })();
                         match snapshot {
@@ -1204,17 +1284,12 @@ impl Native {
                 .map(NativeElement::Space)
                 .collect();
                 if !regions.is_empty() {
-                    use smithay::backend::renderer::element::Element;
-                    let keys = || {
-                        scene
-                            .iter()
-                            .map(|e| (e.id().clone(), e.current_commit(), e.geometry(scale.into())))
-                    };
-                    let changed = !keys().eq(self.scene_key.iter().cloned());
+                    let background = mywm::theme::snapshot().window;
+                    let keys = || scene.iter().map(|e| VisibleElement::of(e, scale));
+                    let changed = !self.scene_key.matches(background, keys());
                     if changed || self.backdrop.is_none() {
                         if changed {
-                            self.scene_key.clear();
-                            self.scene_key.extend(keys());
+                            self.scene_key.replace(background, keys());
                         }
                         self.frost.clear();
                         self.backdrop = None;
@@ -1224,7 +1299,7 @@ impl Native {
                                 .filter(|_| !scene.is_empty())
                                 .and_then(|program| {
                                     program
-                                        .backdrop(&mut self.renderer, &self.output, &scene, false)
+                                        .backdrop(&mut self.renderer, &self.output, &scene, false, background)
                                         .map_err(|e| eprintln!("live backdrop: {e}"))
                                         .ok()
                                 });
@@ -1232,8 +1307,8 @@ impl Native {
                     let theme_revision=mywm::theme::revision();
                     if self.regions.as_slice()!=regions.as_slice() || self.frost.is_empty()
                         || self.frost_theme_revision!=theme_revision {
-                        // Rebuild only finish elements on a palette change,
-                        // keeping the existing blurred scene texture.
+                        // Finish-only tint changes reuse the scene texture.
+                        // A sampled background colour change invalidates it above.
                         self.frost_theme_revision=theme_revision;
                         self.regions.clear();self.regions.extend_from_slice(&regions);
                         self.frost.clear();
@@ -1352,16 +1427,7 @@ impl Native {
             && state.dnd.is_none()
             && state.drag.is_none()
             && self.composite_clients;
-        let visible = || {
-            elements.iter().map(|e| VisibleElement {
-                id: e.id().clone(),
-                commit: e.current_commit(),
-                rect: e.geometry(scale.into()),
-                src: e.src(),
-                transform: e.transform(),
-                alpha: e.alpha(),
-            })
-        };
+        let visible = || elements.iter().map(|e| VisibleElement::of(e, scale));
         if cacheable && self.last_desktop_valid && visible().eq(self.last_desktop.iter().cloned()) {
             state.stats.skipped += 1;
             // Retain an essential front/back pair: reclaiming the back
@@ -1754,7 +1820,7 @@ pub fn init(
     )?;
     let native = Rc::new(RefCell::new(Native {
         shm_device: gbm,
-        scene_key: vec![],
+        scene_key: BackdropSceneKey::default(),
         ui_scene: vec![],
         hidden_imports: Default::default(),
         last_desktop: Vec::new(),
