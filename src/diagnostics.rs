@@ -14,6 +14,11 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::PathBuf,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        mpsc::SyncSender,
+        Arc,
+    },
     time::Duration,
 };
 
@@ -705,6 +710,53 @@ fn mapping_stats(out: &mut Value) {
             "semantics":"Host process maps classified by pathname, not GPU memory. Shared mappings occur in both compositor and client RSS; PSS is proportional. Virtual span, RSS, PSS, swap and driver capacity are distinct, not additive."});
     }
 }
+// Reserve the single queued snapshot before touching compositor state. The
+// worker releases this permit as soon as it receives a job, so one active
+// report plus one waiting report remain possible just as before. Closed is
+// terminal: dropping a queued or failed-send permit cannot reopen the gate.
+const SNAPSHOT_READY: u8 = 0;
+const SNAPSHOT_RESERVED: u8 = 1;
+const SNAPSHOT_CLOSED: u8 = 2;
+
+struct SnapshotAdmission(AtomicU8);
+impl Default for SnapshotAdmission {
+    fn default() -> Self { Self(AtomicU8::new(SNAPSHOT_READY)) }
+}
+impl SnapshotAdmission {
+    fn reserve(self: &Arc<Self>) -> Option<SnapshotPermit> {
+        self.0.compare_exchange(SNAPSHOT_READY, SNAPSHOT_RESERVED, Ordering::AcqRel, Ordering::Relaxed)
+            .ok().map(|_| SnapshotPermit(self.clone()))
+    }
+    fn close(&self) {
+        self.0.store(SNAPSHOT_CLOSED, Ordering::Release);
+    }
+}
+struct SnapshotPermit(Arc<SnapshotAdmission>);
+impl Drop for SnapshotPermit {
+    fn drop(&mut self) {
+        let _ = self.0.0.compare_exchange(SNAPSHOT_RESERVED, SNAPSHOT_READY, Ordering::Release, Ordering::Relaxed);
+    }
+}
+struct SnapshotWorkerLifetime(Arc<SnapshotAdmission>);
+impl Drop for SnapshotWorkerLifetime {
+    fn drop(&mut self) { self.0.close(); }
+}
+
+fn submit_snapshot<T>(
+    tx: &SyncSender<(T, SnapshotPermit)>,
+    admission: &Arc<SnapshotAdmission>,
+    capture: impl FnOnce() -> T,
+) -> bool {
+    let Some(permit) = admission.reserve() else { return false; };
+    // Only the event-loop producer uses tx, and every waiting message owns
+    // its permit, so Full is impossible under this protocol. Fail closed
+    // on any send failure, including a disconnected worker.
+    match tx.try_send((capture(), permit)) {
+        Ok(()) => true,
+        Err(error) => { admission.close(); drop(error); false }
+    }
+}
+
 pub fn listen(ev: &EventLoop<CalloopData>, s: &MyWm) -> io::Result<()> {
     let p = path(&s.socket_name.to_string_lossy())?;
     if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_socket()) {
@@ -713,11 +765,15 @@ pub fn listen(ev: &EventLoop<CalloopData>, s: &MyWm) -> io::Result<()> {
     let listener = UnixListener::bind(&p)?;
     fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(UnixStream, Value)>(1);
+    let admission = Arc::new(SnapshotAdmission::default());
+    let worker_lifetime = SnapshotWorkerLifetime(admission.clone());
+    let (tx, rx) = std::sync::mpsc::sync_channel::<((UnixStream, Value), SnapshotPermit)>(1);
     std::thread::Builder::new()
         .name("mywm-stats".into())
         .spawn(move || {
-            while let Ok((mut stream, mut report)) = rx.recv() {
+            let _lifetime = worker_lifetime;
+            while let Ok(((mut stream, mut report), permit)) = rx.recv() {
+                drop(permit);
                 mapping_stats(&mut report);
                 // This private worker, not the compositor, can wait briefly
                 // for a caller reading expanded diagnostic records.
@@ -736,7 +792,7 @@ pub fn listen(ev: &EventLoop<CalloopData>, s: &MyWm) -> io::Result<()> {
             move |_, l, data| {
                 if let Ok((stream, _)) = l.accept() {
                     if stream.set_nonblocking(true).is_ok() {
-                        let _ = tx.try_send((stream, snapshot(&data.state, true)));
+                        let _ = submit_snapshot(&tx, &admission, || (stream, snapshot(&data.state, true)));
                     }
                 }
                 Ok(PostAction::Continue)
@@ -745,6 +801,50 @@ pub fn listen(ev: &EventLoop<CalloopData>, s: &MyWm) -> io::Result<()> {
         .map_err(|e| io::Error::other(e.error))?;
     Ok(())
 }
+#[test]
+fn diagnostics_busy_queue_does_not_capture_discarded_snapshots() {
+    let admission = Arc::new(SnapshotAdmission::default());
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut captures = 0;
+    assert!(submit_snapshot(&tx, &admission, || { captures += 1; 11 }));
+    assert!(!submit_snapshot(&tx, &admission, || { captures += 1; 99 }));
+    assert_eq!(captures, 1);
+    let (active, permit) = rx.try_recv().unwrap();
+    assert_eq!(active, 11);
+    drop(permit); // worker now handles active report, with one queued slot free
+    assert!(submit_snapshot(&tx, &admission, || { captures += 1; 22 }));
+    assert!(!submit_snapshot(&tx, &admission, || { captures += 1; 99 }));
+    assert_eq!(captures, 2);
+    let (waiting, permit) = rx.try_recv().unwrap();
+    assert_eq!(waiting, 22);
+    drop(permit);
+    assert!(submit_snapshot(&tx, &admission, || 33));
+    assert_eq!(rx.try_recv().unwrap().0, 33);
+}
+
+#[test]
+fn diagnostics_snapshot_permit_drop_and_disconnect_remain_fail_closed() {
+    let admission = Arc::new(SnapshotAdmission::default());
+    let permit = admission.reserve().unwrap();
+    assert!(admission.reserve().is_none());
+    drop(permit);
+    let worker_lifetime = SnapshotWorkerLifetime(admission.clone());
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    assert!(submit_snapshot(&tx, &admission, || 11));
+    drop(worker_lifetime);
+    drop(rx); // destroys queued permit, must not reopen a closed gate
+    assert!(admission.reserve().is_none());
+    assert!(!submit_snapshot(&tx, &admission, || panic!("closed worker captured")));
+
+    // A disconnect racing an already admitted capture is discovered by the
+    // failed send and also makes all subsequent requests cheap.
+    let admission = Arc::new(SnapshotAdmission::default());
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    assert!(!submit_snapshot(&tx, &admission, || { drop(rx); 22 }));
+    assert!(admission.reserve().is_none());
+    assert!(!submit_snapshot(&tx, &admission, || panic!("disconnected worker recaptured")));
+}
+
 pub fn report() -> Result<(), Box<dyn std::error::Error>> {
     let display = std::env::var("WAYLAND_DISPLAY")?;
     let mut buf = String::new();
