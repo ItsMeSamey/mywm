@@ -158,7 +158,7 @@ pub struct MyWm {
     pub share: crate::cast::Share,
     pub forwarded_keys: std::collections::HashSet<u32>,
     pub(crate) consumed_dnd_keys: std::collections::HashSet<u32>,
-    pub(crate) consumed_mic_keys: std::collections::HashSet<u32>,
+    pub(crate) consumed_mic_keys: crate::input::MicKeys,
     pub type_pending: bool,
     pub workspace_selection: mywm::policy::WorkspaceSelection,
     pub workspace_page: Option<usize>,

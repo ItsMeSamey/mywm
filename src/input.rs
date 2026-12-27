@@ -75,6 +75,86 @@ fn click_activation_cannot_bypass_refused_keyboard_or_modal_focus() {
     assert!(!blank_deactivation_admitted(true,false));
 }
 
+// Smithay tracks one pressed state per mapped seat key, not per device.
+// Keep physical mic ownership (device + raw key) separately, with the
+// original mapped key until that aggregate seat press is retired. A
+// repeat or a second keyboard holding the same seat key cannot toggle
+// again or release the other keyboard's ownership.
+#[derive(Default)]
+pub(crate) struct MicKeys {
+    held: Vec<(String,u32,u32)>,
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum MicKeyRoute { Forward, Consume, Release(u32) }
+impl MicKeys {
+    fn is_empty(&self)->bool{self.held.is_empty()}
+    fn begin(&mut self,device:String,raw:u32,mapped:u32)->bool{
+        if self.held.iter().any(|(id,key,_)|id==&device&&*key==raw){return false;}
+        self.held.push((device,raw,mapped));true
+    }
+    fn route(&mut self,device:&str,raw:u32,mapped:u32,press:bool)->MicKeyRoute{
+        let exact=self.held.iter().position(|(id,key,_)|id==device&&*key==raw);
+        if let Some(i)=exact{
+            if press{return MicKeyRoute::Consume;}
+            let (_,_,owned)=self.held.swap_remove(i);
+            return if self.held.iter().any(|(_,_,key)|*key==owned){MicKeyRoute::Consume}
+                else{MicKeyRoute::Release(owned)};
+        }
+        if !self.held.iter().any(|(_,_,key)|*key==mapped){return MicKeyRoute::Forward;}
+        if press{
+            // An additional physical hold joins the already intercepted
+            // seat key; no duplicate down reaches XKB or the clients.
+            self.held.push((device.to_owned(),raw,mapped));
+        }
+        // An unrelated release has no claim on the aggregate.
+        MicKeyRoute::Consume
+    }
+    fn remove_device(&mut self,device:&str)->Vec<u32>{
+        let mut retired=Vec::new();
+        self.held.retain(|(id,_,mapped)|{
+            if id==device{retired.push(*mapped);false}else{true}
+        });
+        retired.retain(|mapped|!self.held.iter().any(|(_,_,key)|key==mapped));
+        retired.sort_unstable();retired.dedup();retired
+    }
+}
+#[test]
+fn mic_key_repeat_and_same_mapped_key_on_two_devices_keep_exact_ownership(){
+    use MicKeyRoute::*;
+    let mut keys=MicKeys::default();
+    assert!(keys.begin("keyboard-a".into(),41,75));
+    assert!(!keys.begin("keyboard-a".into(),41,75));
+    assert_eq!(keys.route("keyboard-a",41,75,true),Consume);
+    assert_eq!(keys.route("keyboard-b",41,75,true),Consume);
+    assert_eq!(keys.route("unrelated",41,75,false),Consume);
+    assert_eq!(keys.route("unrelated",82,82,true),Forward);
+    // Even if remapping changes while held, release the original seat key.
+    assert_eq!(keys.route("keyboard-a",41,82,false),Consume);
+    assert_eq!(keys.route("keyboard-b",41,75,true),Consume);
+    assert_eq!(keys.route("keyboard-b",41,75,false),Release(75));
+    assert!(keys.is_empty());
+    assert_eq!(keys.route("keyboard-a",41,75,true),Forward);
+    assert!(keys.begin("keyboard-a".into(),41,75));
+}
+#[test]
+fn mic_key_unplug_retires_only_last_physical_owner_and_no_stale_next_press(){
+    use MicKeyRoute::*;
+    let mut keys=MicKeys::default();
+    assert!(keys.begin("keyboard-a".into(),41,75));
+    assert!(keys.begin("keyboard-a".into(),42,190));
+    assert_eq!(keys.route("keyboard-b",61,75,true),Consume);
+    assert!(keys.remove_device("unrelated").is_empty());
+    assert_eq!(keys.remove_device("keyboard-a"),vec![190]);
+    assert_eq!(keys.route("keyboard-b",61,75,true),Consume);
+    assert_eq!(keys.remove_device("keyboard-b"),vec![75]);
+    assert!(keys.is_empty());
+    assert!(keys.remove_device("keyboard-b").is_empty());
+    // A new device may reuse an old backend id; no stale owner remains.
+    assert_eq!(keys.route("keyboard-b",61,75,true),Forward);
+    assert!(keys.begin("keyboard-b".into(),61,75));
+    assert_eq!(keys.route("keyboard-b",61,75,false),Release(75));
+}
+
 // A compositor-consumed press has never entered Smithay's physical
 // pressed set. Its exact device/button release must stay local, even if
 // workspace, lock, owner or modal transitions retire the visual Drag.
@@ -157,6 +237,13 @@ impl MyWm {
         if drag.resize && drag.moved { self.finish_drag(drag.start); }
         else { self.drag = None; }
     }
+    fn release_mic_seat_key(&mut self,mapped:u32){
+        if let Some(keyboard)=self.seat.get_keyboard(){
+            // Retire only XKB/Smithay's local pressed state. The mic press
+            // never went to a client, so neither may its matching release.
+            keyboard.input_intercept(self,mapped.into(),smithay::backend::input::KeyState::Released,|_,_,_|());
+        }
+    }
     fn reconcile_compositor_drag(&mut self) {
         if self.locked || self.selecting || self.share.prompt().is_some()
             || crate::render::drawer_open(self) || self.submenu_open() {
@@ -219,9 +306,13 @@ impl MyWm {
         }
         self.reconcile_compositor_drag();
         if let InputEvent::DeviceRemoved { device } = &event {
-            if self.compositor_drag_buttons.remove_device(&device.id()) {
+            let id=device.id();
+            if self.compositor_drag_buttons.remove_device(&id) {
                 self.cancel_compositor_drag();
                 self.refresh_workspace_pointer();
+            }
+            for mapped in self.consumed_mic_keys.remove_device(&id){
+                self.release_mic_seat_key(mapped);
             }
         }
         // This precedes lock, selection, prompt and data-device routing:
@@ -250,11 +341,18 @@ impl MyWm {
         // Keep an intercepted DnD Escape paired even if a session lock
         // or new keyboard owner appears before its physical release.
         if let InputEvent::Keyboard { event, .. } = &event {
-            let mapped = mywm::remap::keycode(event.device().usb_id(), event.key_code().raw());
-            if self.consumed_dnd_keys.contains(&mapped)||self.consumed_mic_keys.contains(&mapped) {
+            let raw=event.key_code().raw();
+            let mapped = mywm::remap::keycode(event.device().usb_id(), raw);
+            if !self.consumed_mic_keys.is_empty(){
+                match self.consumed_mic_keys.route(&event.device().id(),raw,mapped,event.state()==smithay::backend::input::KeyState::Pressed){
+                    MicKeyRoute::Forward=>{},
+                    MicKeyRoute::Consume=>return,
+                    MicKeyRoute::Release(key)=>{self.release_mic_seat_key(key);return;}
+                }
+            }
+            if self.consumed_dnd_keys.contains(&mapped) {
                 if event.state() == smithay::backend::input::KeyState::Released {
                     self.consumed_dnd_keys.remove(&mapped);
-                    self.consumed_mic_keys.remove(&mapped);
                 }
                 if let Some(keyboard) = self.seat.get_keyboard() {
                     keyboard.input::<(), _>(
@@ -531,7 +629,7 @@ impl MyWm {
                     if shortcut==Some(0x20000008){
                         // A press already forwarded with modifiers cannot be
                         // converted to a toggle by a subsequent held repeat.
-                        if !self.forwarded_keys.contains(&mapped)&&self.consumed_mic_keys.insert(mapped){
+                        if !self.forwarded_keys.contains(&mapped)&&self.consumed_mic_keys.begin(event.device().id(),raw,mapped){
                             self.adjust_control(mywm::ui::Control::Microphone,0,String::new());
                         }
                         return;
