@@ -119,3 +119,56 @@ from handle lifetimes; allocator RSS is not a physical VRAM or leak measure.
 The nested Winit/software GL result is not native KMS, VT, scanout or idle CPU
 qualification. The outer runner must retire its private cgroup and preserve
 the generated receipt and bounded logs outside Git.
+
+## Raw cross-workspace data-device and frame callbacks
+
+`raw-workspace-client.c` and `raw-workspace-smoke.py` exercise the actual
+standard Wayland `wl_data_device` v3 protocol from separate native clients,
+without Qt, document portals or FUSE. The origin uses its received pointer
+press serial and an ordinary SHM drag icon. Both Normal-to-Special and the
+reverse transfers require the old offer's leave, an accepted current offer,
+one drop, actual URI-list fd transfer, byte equality and the same offer's
+finish. Escape cancellation and source disconnection must not deliver a drop.
+An independent Super-left window move crosses banks and workspace slots
+while preserving its held pointer offset. Callback-only commits test an
+unfocused visible window, hidden suppression and the pending callback on
+reveal without replacing attachment content.
+
+The outer runner supplies the same authenticated private session, exact
+verified product and Weston runtime, and isolated resource guard described
+above. Build only the fixture with the pinned xdg-shell client header and
+protocol C from `wayland-scanner`, using the stock Wayland client library:
+
+```sh
+cc -std=c11 -O2 -Wformat=2 -Werror=format -I "$protocol_build" \
+    tests/raw-workspace-client.c "$protocol_build/xdg-shell.c" \
+    -lwayland-client -o "$private_build/raw-workspace-client"
+```
+
+Bind the exact compiled fixture, `raw-workspace-smoke.py`, adjacent
+`private_headless.py`, and the exact MyWM executable read-only into the
+private namespace. The fixture uses the strictly synthetic `/work/run/`
+root for its URI payloads; the outer runner must create that empty,
+caller-owned mode-0700 disk-backed directory and mount it at `/work/run`.
+Supply the parent mount/PID namespace identities and a JSON artifact hash
+map, including the executable, fixture, source, shared helper and verified
+runtime manifest. Invoke inside the isolated runner (not on a live desktop):
+
+```text
+python3 raw-workspace-smoke.py /work/run /weston /inputs/mywm /inputs/client /inputs/pins.json
+```
+
+Apply the memory/CPU/deadline guard and exact inherited 16 MiB file-size
+limit from the SHM lifecycle fixture. Keep real `/home`, `/run/user`,
+DRM, audio, USB, `/dev/fuse`, live display sockets and network unavailable.
+A successful run records the six explicitly named checks and hashes the
+bounded actual client wire logs and synthetic files. Never infer success
+from a process exit alone; validate `raw-workspace.result.json` and both
+successful output files, then retire the unit and namespace.
+
+This covers the compositor's raw Wayland URI transfer and callback/ownership
+semantics under nested software GL. It does not establish stock Qt URL
+drag-and-drop through the document FileTransfer portal, browser/file-manager
+integration, drag-icon pixel appearance, native DRM/KMS or physical VRAM.
+The separate Qt fixture retains its own explicit portal prerequisites; this
+fixture does not bypass those checks.
