@@ -370,11 +370,17 @@ impl NotificationService {
             .filter(|c| !c.is_control())
             .take(48)
             .collect();
+        // New IDs always advance the persisted sequence. An owned
+        // replacement keeps its ID and position, so only serialized
+        // fields (not the live action or owner) can dirty its snapshot.
+        let mut persisted_changed = true;
         let id = if let Some(n) = next
             .active
             .iter_mut()
             .find(|n| n.id == u64::from(replaces_id) && n.owner.as_deref() == Some(owner.as_ref()))
         {
+            persisted_changed = n.app != app || n.image != image ||
+                n.title != summary || n.body != body;
             n.app = app;
             n.image = image;
             n.title = summary;
@@ -393,15 +399,19 @@ impl NotificationService {
             n.owner = Some(owner);
             n.default_action = actions.chunks_exact(2).any(|pair| pair[0] == "default");
             // The default lifetime is until dismissal. Only explicit deadlines expire.
-            n.expires = (expire_timeout > 0).then(|| {
+            let expires = (expire_timeout > 0).then(|| {
                 std::time::SystemTime::now()
                     + std::time::Duration::from_millis(expire_timeout as u64)
             });
+            persisted_changed |= n.expires != expires;
+            n.expires = expires;
         }
+        let count = next.active.len() + next.history.len();
         next.prune();
+        persisted_changed |= next.active.len() + next.history.len() != count;
         self.revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.writer.submit(&next, true);
+        self.writer.submit(&next, persisted_changed);
         *state = next;
         drop(state);
         self.changed(true);
@@ -740,6 +750,164 @@ fn restart_preserves_active_and_dismissed_notices() {
     assert_eq!(state.active[0].id, active);
     assert_eq!(state.history.len(), 1);
     assert_eq!(state.history[0].id, dismissed);
+}
+
+
+#[test]
+fn unchanged_notice_replacement_preserves_durable_file_and_live_action() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notices");
+    let service = NotificationService::new(path.clone()).unwrap();
+    // A slash-bearing synthetic app name skips desktop icon lookup; no
+    // real account, notification bus, or user notification data is needed.
+    let post = |id, actions| service.notify_owned(
+        Arc::from(":1.42"), "Test/Fixture".into(), id, String::new(),
+        "Title".into(), "Body".into(), actions, Default::default(), 0
+    ).unwrap();
+    let id = post(0, vec!["default".into(), "Open".into()]);
+    wait_notice_durable(&service);
+    let initial = std::fs::File::open(&path).unwrap();
+    let inode = initial.metadata().unwrap().ino();
+    let bytes = std::fs::read(&path).unwrap();
+    let generation = service.writer.content.load(Ordering::Acquire);
+    let revision = service.revision();
+    let wakes = Arc::new(AtomicU64::new(0));
+    let observed = wakes.clone();
+    service.set_wakeup(move || { observed.fetch_add(1, Ordering::Relaxed); });
+    assert_eq!(post(id, vec![]), id);
+    assert!(!service.snapshot().active[0].default_action);
+    assert_eq!(service.snapshot().active[0].owner.as_deref(), Some(":1.42"));
+    assert_eq!(service.revision(), revision + 1);
+    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    let actual_generation = service.writer.content.load(Ordering::Acquire);
+    // Drain the actual worker before checking inode/bytes, including on the
+    // baseline so the test exposes the actual unnecessary durable rewrite.
+    drop(service);
+    let actual_inode = std::fs::metadata(&path).unwrap().ino();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!((actual_generation, actual_inode), (generation, inode),
+        "unchanged replacement rewrote the durable snapshot");
+    drop(initial);
+}
+
+#[cfg(test)]
+fn wait_notice_durable(service: &NotificationService) {
+    let generation = service.writer.content.load(Ordering::Acquire);
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while service.writer.saved.load(Ordering::Acquire) != generation {
+        assert!(std::time::Instant::now() < until, "notice write did not complete");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn notice_replacement_persisted_fields_expiry_and_pruning_still_write() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notices");
+    let red_path = dir.path().join("red.png");
+    let blue_path = dir.path().join("blue.png");
+    let red_copy = dir.path().join("red-copy.png");
+    let red = inline_png((1, 1, 3, false, 8, 3, vec![255,0,0])).unwrap();
+    let blue = inline_png((1, 1, 3, false, 8, 3, vec![0,0,255])).unwrap();
+    std::fs::write(&red_path, &red).unwrap();
+    std::fs::write(&red_copy, &red).unwrap();
+    std::fs::write(&blue_path, &blue).unwrap();
+    let service = NotificationService::with_limit(path.clone(), 2).unwrap();
+    let post = |sender: &str, id, app: &str, icon: &std::path::Path, title: &str, body: &str, timeout| {
+        service.notify_owned(Arc::from(sender), app.into(), id,
+            icon.to_str().unwrap().into(), title.into(), body.into(),
+            vec![], Default::default(), timeout).unwrap()
+    };
+    let id = post(":1.42", 0, "Test/Fixture", &red_path, "T", "B", 0);
+    wait_notice_durable(&service);
+    let first = std::fs::File::open(&path).unwrap();
+    let original_image = service.snapshot().active[0].image.clone().unwrap();
+    let g = service.writer.content.load(Ordering::Acquire);
+    // Different image path with equal encoded bytes is an unchanged
+    // persisted image, even when its Arc identity differs.
+    assert_eq!(post(":1.42", id, "Test/Fixture", &red_copy, "T", "B", 0), id);
+    assert_eq!(service.writer.content.load(Ordering::Acquire), g);
+    let same_image = service.snapshot().active[0].image.clone().unwrap();
+    assert!(!Arc::ptr_eq(&original_image, &same_image));
+    assert_eq!(original_image, same_image);
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), first.metadata().unwrap().ino());
+
+    let mut generation = g;
+    for (app, icon, title, body, timeout) in [
+        ("Test/Fixture2", &red_path, "T", "B", 0), // app
+        ("Test/Fixture2", &blue_path, "T", "B", 0), // image
+        ("Test/Fixture2", &blue_path, "T2", "B", 0), // title
+        ("Test/Fixture2", &blue_path, "T2", "B2", 0), // body
+        ("Test/Fixture2", &blue_path, "T2", "B2", 10000), // new expiry
+        ("Test/Fixture2", &blue_path, "T2", "B2", 20000), // refreshed expiry
+        ("Test/Fixture2", &blue_path, "T2", "B2", 0), // cleared expiry
+    ] {
+        let previous = std::fs::File::open(&path).unwrap();
+        assert_eq!(post(":1.42", id, app, icon, title, body, timeout), id);
+        generation += 1;
+        assert_eq!(service.writer.content.load(Ordering::Acquire), generation);
+        wait_notice_durable(&service);
+        assert_ne!(std::fs::metadata(&path).unwrap().ino(), previous.metadata().unwrap().ino());
+        // Live-only owner/action fields are skipped in the persistent schema.
+        let durable: Notifications = storage::load(&path).unwrap();
+        let live = service.snapshot();
+        assert_eq!(durable.active.len(), 1);
+        assert_eq!(serde_json::to_value(&durable).unwrap(), serde_json::to_value(&live).unwrap());
+        drop(previous);
+    }
+    let second = post(":1.42", 0, "Test/Fixture2", &blue_path, "T2", "B2", 0);
+    generation += 1;
+    assert_ne!(second, id);
+    wait_notice_durable(&service);
+    assert_eq!(post(":1.42", id, "Test/Fixture2", &blue_path, "T2", "B2", 0), id);
+    assert_eq!(service.writer.content.load(Ordering::Acquire), generation);
+    assert_eq!(service.snapshot().active.iter().map(|n| n.id).collect::<Vec<_>>(), vec![id as u64, second as u64]);
+    // A foreign sender cannot replace the original. Its new ID triggers
+    // ordinary count retention, removing the oldest notice.
+    let other = post(":1.43", id, "Test/Fixture2", &blue_path, "T2", "B2", 0);
+    assert_ne!(other, id);
+    assert_ne!(other, second);
+    generation += 1;
+    assert_eq!(service.writer.content.load(Ordering::Acquire), generation);
+    wait_notice_durable(&service);
+    assert_eq!(service.snapshot().active.iter().map(|n| n.id).collect::<Vec<_>>(), vec![second as u64, other as u64]);
+    drop(service);
+    let durable: Notifications = storage::load(&path).unwrap();
+    assert_eq!(durable.active.iter().map(|n| n.id).collect::<Vec<_>>(), vec![second as u64, other as u64]);
+    assert!(durable.active.iter().all(|n| n.owner.is_none()));
+    drop(first);
+}
+
+#[test]
+fn unchanged_notice_replacement_retries_failed_content_generation() {
+    let (tx, rx) = mpsc::channel();
+    let mut attempts = 0;
+    let service = NotificationService {
+        bus: Default::default(),
+        state: Arc::new(Mutex::new(Notifications::default())),
+        revision: Default::default(),
+        writer: Arc::new(HistoryWriter::start(false, move |state| {
+            attempts += 1;
+            tx.send((attempts, state.active[0].title.clone())).unwrap();
+            if attempts == 1 { Err(std::io::Error::other("fixture failure")) } else { Ok(()) }
+        })),
+        expiry_wake: Default::default(),
+        compositor_wake: Default::default(),
+    };
+    let post = |id| service.notify_owned(Arc::from(":1.42"), "Test/Fixture".into(), id,
+        String::new(), "Title".into(), "Body".into(), vec![], Default::default(), 0).unwrap();
+    let id = post(0);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (1, "Title".into()));
+    assert_eq!(service.writer.saved.load(Ordering::Acquire), 0);
+    assert_eq!(post(id), id);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (2, "Title".into()));
+    wait_notice_durable(&service);
+    assert_eq!(service.writer.content.load(Ordering::Acquire), 1);
+    assert_eq!(post(id), id);
+    drop(service);
+    assert!(rx.try_recv().is_err(), "successful unchanged retry must not write again");
 }
 
 #[test]
