@@ -75,7 +75,94 @@ fn click_activation_cannot_bypass_refused_keyboard_or_modal_focus() {
     assert!(!blank_deactivation_admitted(true,false));
 }
 
+// A compositor-consumed press has never entered Smithay's physical
+// pressed set. Its exact device/button release must stay local, even if
+// workspace, lock, owner or modal transitions retire the visual Drag.
+#[derive(Default)]
+pub(crate) struct CompositorDragButtons {
+    owner: Option<(String, u32)>,
+    held: Vec<(String, u32)>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompositorButton { Forward, Consume, Finish }
+impl CompositorDragButtons {
+    fn begin(&mut self, device: String, button: u32) {
+        let key = (device, button);
+        if !self.held.contains(&key) { self.held.push(key.clone()); }
+        self.owner = Some(key);
+    }
+    fn route(&mut self, device: String, button: u32, press: bool, active: bool) -> CompositorButton {
+        let key = (device, button);
+        if !active { self.owner = None; }
+        if let Some(i) = self.held.iter().position(|k| k == &key) {
+            if !press {
+                self.held.swap_remove(i);
+                if self.owner.as_ref() == Some(&key) {
+                    self.owner = None;
+                    return CompositorButton::Finish;
+                }
+            }
+            return CompositorButton::Consume;
+        }
+        if press && active {
+            // Secondary presses suppressed during the move need their own
+            // paired releases, even after the initiating button finishes.
+            self.held.push(key);
+            return CompositorButton::Consume;
+        }
+        CompositorButton::Forward
+    }
+    fn remove_device(&mut self, device: &str) -> bool {
+        self.held.retain(|(id, _)| id != device);
+        if self.owner.as_ref().is_some_and(|(id, _)| id == device) {
+            self.owner = None;
+            true
+        } else { false }
+    }
+}
+#[test]
+fn compositor_drag_press_lifetime_outlives_visual_and_other_devices() {
+    use CompositorButton::*;
+    let mut b = CompositorDragButtons::default();
+    let key = |id: &str| id.to_string();
+    b.begin(key("mouse"), 272);
+    assert_eq!(b.route(key("mouse"),273,true,true), Consume);
+    assert_eq!(b.route(key("different"),272,false,true), Forward);
+    assert_eq!(b.route(key("mouse"),272,false,true), Finish);
+    assert_eq!(b.route(key("different"),273,false,false), Forward);
+    assert_eq!(b.route(key("mouse"),273,false,false), Consume);
+    assert_eq!(b.route(key("mouse"),272,true,false), Forward);
+    assert_eq!(b.route(key("mouse"),272,false,false), Forward);
+    b.begin(key("mouse"),273);
+    // A workspace/modal clears the visual before releasing. A different
+    // client grab or new compositor owner cannot inherit that release.
+    assert_eq!(b.route(key("different"),272,true,false), Forward);
+    b.begin(key("different"),272);
+    assert_eq!(b.route(key("mouse"),273,false,true), Consume);
+    assert_eq!(b.route(key("different"),272,false,true), Finish);
+    b.begin(key("mouse"),272);
+    assert!(!b.remove_device("different"));
+    assert!(b.remove_device("mouse"));
+    assert_eq!(b.route(key("mouse"),272,true,false), Forward);
+}
+
 impl MyWm {
+    fn compositor_drag_active(&self) -> bool {
+        self.drag.as_ref().is_some_and(|d| !d.client_drag)
+    }
+    fn cancel_compositor_drag(&mut self) {
+        let Some(drag) = self.drag.as_ref().filter(|d| !d.client_drag) else { return; };
+        // A resize already in progress must exit Resizing on its existing
+        // group; a move must not run drop/join policy during cancellation.
+        if drag.resize && drag.moved { self.finish_drag(drag.start); }
+        else { self.drag = None; }
+    }
+    fn reconcile_compositor_drag(&mut self) {
+        if self.locked || self.selecting || self.share.prompt().is_some()
+            || crate::render::drawer_open(self) || self.submenu_open() {
+            self.cancel_compositor_drag();
+        }
+    }
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         let ime_before=self.sync_ime_input_owner();
         let changes_owner = !matches!(&event, InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. });
@@ -83,6 +170,7 @@ impl MyWm {
         // A keyboard or pointer action can open another owner before the
         // next event. Retire the old setting even if that action returned early.
         if changes_owner { self.reconcile_settings_drag(); }
+        self.reconcile_compositor_drag();
         self.refresh_pointer_protocol();
         let ime_after=self.sync_ime_input_owner();
         if ime_before||ime_after{let _=self.display_handle.flush_clients();}
@@ -128,6 +216,36 @@ impl MyWm {
             | InputEvent::PointerButton { .. }
             | InputEvent::PointerAxis { .. } => self.cursor_activity = Some(self.last_activity),
             _ => {}
+        }
+        self.reconcile_compositor_drag();
+        if let InputEvent::DeviceRemoved { device } = &event {
+            if self.compositor_drag_buttons.remove_device(&device.id()) {
+                self.cancel_compositor_drag();
+                self.refresh_workspace_pointer();
+            }
+        }
+        // This precedes lock, selection, prompt and data-device routing:
+        // Smithay must not see a release for a press it never received.
+        if let InputEvent::PointerButton { event, .. } = &event {
+            let active = self.compositor_drag_active();
+            let owned = self.compositor_drag_buttons.route(event.device().id(),
+                event.button_code(), event.state() == ButtonState::Pressed, active);
+            match owned {
+                CompositorButton::Forward => {},
+                CompositorButton::Consume => return,
+                CompositorButton::Finish => {
+                    if let Some(pointer) = self.seat.get_pointer() {
+                        let pos = pointer.current_location();
+                        self.finish_drag(pos);
+                        self.focus_hovered_window(pos);
+                        let under = self.surface_under(pos);
+                        pointer.motion(self, under, &MotionEvent { location: pos,
+                            serial: SERIAL_COUNTER.next_serial(), time: event.time_msec() });
+                        pointer.frame(self);
+                    } else { self.cancel_compositor_drag(); }
+                    return;
+                }
+            }
         }
         // Keep an intercepted DnD Escape paired even if a session lock
         // or new keyboard owner appears before its physical release.
@@ -1120,7 +1238,7 @@ impl MyWm {
                         return;
                     }
                 }
-                if let Some(d) = &self.drag {
+                if let Some(d) = self.drag.as_ref().filter(|d| d.client_drag) {
                     if button == d.button && button_state == ButtonState::Released {
                         let pos = pointer.current_location();
                         if d.client_drag {
@@ -1391,6 +1509,7 @@ impl MyWm {
                             }));
                             if mods.logo && matches!(button, 272 | 273) && !fullscreen {
                                 if let Some(rect) = self.space.element_geometry(&window) {
+                                    self.compositor_drag_buttons.begin(event.device().id(), button);
                                     self.drag = Some(crate::layout::Drag {
                                         client_drag: false,
                                         members: self.drag_members(&window),
@@ -1417,7 +1536,9 @@ impl MyWm {
                     }
                 };
 
-                if self.drag.is_some() {
+                if self.drag.is_some() && button_state == ButtonState::Pressed {
+                    // The just-admitted compositor press is recorded above.
+                    // Unowned releases from other devices keep ordinary routing.
                     return;
                 }
                 pointer.button(

@@ -22,6 +22,7 @@ static struct xdg_wm_base *wm;
 struct window {struct wl_surface *surface;struct xdg_surface *xdg;struct xdg_toplevel *top;struct wl_buffer *buffer;int w,h,cw,ch,configured,dismissed;};
 static struct window w[1];
 static int kfocus=-1,pfocus=-1,buttons,keys,absolute,relative,locks,unlocks,confines,unconfines,gestures;
+static unsigned left_press,left_release,right_press,right_release;
 static uint64_t relative_time;
 static wl_fixed_t px,py,dx,dy,rawx,rawy;
 static struct zwp_relative_pointer_manager_v1 *relmgr;
@@ -43,7 +44,10 @@ static const struct wl_keyboard_listener k_l={.keymap=keymap,.enter=enter,.leave
 static void penter(void*p,struct wl_pointer*x,uint32_t serial,struct wl_surface*s,wl_fixed_t a,wl_fixed_t b){pfocus=id(s);px=a;py=b;}
 static void pleave(void*p,struct wl_pointer*x,uint32_t serial,struct wl_surface*s){if(pfocus==id(s))pfocus=-1;}
 static void motion(void*p,struct wl_pointer*x,uint32_t t,wl_fixed_t a,wl_fixed_t b){absolute++;px=a;py=b;}
-static void button(void*p,struct wl_pointer*x,uint32_t serial,uint32_t t,uint32_t code,uint32_t state){if(state==WL_POINTER_BUTTON_STATE_PRESSED){pressed_serial=serial;buttons++;}}
+static void button(void*p,struct wl_pointer*x,uint32_t serial,uint32_t t,uint32_t code,uint32_t state){
+ if(state==WL_POINTER_BUTTON_STATE_PRESSED){pressed_serial=serial;buttons++;if(code==272)left_press++;if(code==273)right_press++;}
+ else if(state==WL_POINTER_BUTTON_STATE_RELEASED){if(code==272)left_release++;if(code==273)right_release++;}
+}
 static void axis(void*p,struct wl_pointer*x,uint32_t t,uint32_t a,wl_fixed_t v){}
 static void frame(void*p,struct wl_pointer*x){}
 static void axis_source(void*p,struct wl_pointer*x,uint32_t source){}
@@ -120,5 +124,5 @@ int main(void){d=wl_display_connect(NULL);if(!d)return 1;struct wl_registry*r=wl
  else if(!strcmp(cmd,"confine")){if(locked||confined||b<=0)return 6;struct wl_region *reg=region(a,b);confined=zwp_pointer_constraints_v1_confine_pointer(constraints,w[0].surface,pointer,reg,ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);zwp_confined_pointer_v1_add_listener(confined,&confined_l,NULL);wl_region_destroy(reg);}
  else if(!strcmp(cmd,"region")){if(!confined||b<=0)return 6;struct wl_region *reg=region(a,b);zwp_confined_pointer_v1_set_region(confined,reg);wl_region_destroy(reg);wl_surface_commit(w[0].surface);}
  else if(!strcmp(cmd,"clear"))clear_constraint();else if(!strcmp(cmd,"unmap"))hide_root();else if(strcmp(cmd,"status"))return 7;
- sync_display();printf("DONE %s %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %llu\n",cmd,kfocus,pfocus,buttons,absolute,relative,locks,unlocks,confines,unconfines,gestures,px,py,dx,dy,rawx,rawy,(unsigned long long)relative_time);fflush(stdout);}}
+ sync_display();printf("DONE %s %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %llu %u %u %u %u\n",cmd,kfocus,pfocus,buttons,absolute,relative,locks,unlocks,confines,unconfines,gestures,px,py,dx,dy,rawx,rawy,(unsigned long long)relative_time,left_press,left_release,right_press,right_release);fflush(stdout);}}
  wl_display_disconnect(d);return 0;}

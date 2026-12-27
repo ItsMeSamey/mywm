@@ -66,7 +66,7 @@ try:
         old=set(windows());p=launch([root/"client"],clientenv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=open(root/"client.err","a"),text=True,bufsize=1)
         q=lines(p);get(q,"READY");new=wait(lambda:set(windows())-old);assert len(new)==1,new
         return p,q,new.pop()
-    keys="keyboard pointer buttons absolute relative locks unlocks confines unconfines gestures px py dx dy rawx rawy time".split()
+    keys="keyboard pointer buttons absolute relative locks unlocks confines unconfines gestures px py dx dy rawx rawy time left_press left_release right_press right_release".split()
     def command(pair,action):
         p,q,_=pair;p.stdin.write(action+"\n");p.stdin.flush();values=get(q,"DONE "+action.split()[0],8)
         assert len(values[2:])==len(keys),values
@@ -89,6 +89,81 @@ try:
         return wait(lambda:s if (s:=status(pair))["pointer"]==0 and s["keyboard"]==0 else None)
     def changed(pair,name,previous):return wait(lambda:s if (s:=status(pair))[name]>previous else None)
     a=client();b=client();aid=a[2];bid=b[2]
+    if os.environ.get("MYWM_TEST_COMPOSITOR_BUTTON_ONLY")=="1":
+        # No portal/FUSE or synthetic result injection. Observe real native
+        # wl_pointer button events independently from window geometry.
+        def key(code,pressed):ipc("key",code=code,pressed=pressed)
+        def button(code,pressed):ipc("button",code=code,pressed=pressed)
+        fields=("left_press","left_release","right_press","right_release")
+        def counts(pair):return tuple(status(pair)[f] for f in fields)
+        def both():return counts(a),counts(b)
+        def select(bank,slot=1):
+            ipc("workspace",bank=bank,slot=slot)
+            assert (ipc("status")["bank"],ipc("status")["slot"])==(bank,slot)
+        def ordinary(pair,code):
+            focus_at(pair);before=counts(pair)
+            button(code,True);button(code,False)
+            want=list(before);offset=0 if code==272 else 2
+            want[offset]+=1;want[offset+1]+=1
+            assert counts(pair)==tuple(want),(before,counts(pair))
+        def toggle_drawer():
+            key(30,True);key(30,False) # Super+A
+        def start_move(code=272):
+            focus_at(a);key(125,True);button(code,True)
+        def end_move(code=272):
+            button(code,False);key(125,False)
+        ipc("geometry",id=aid,x=80,y=100,width=320,height=220)
+        ipc("move_workspace",id=bid,bank="special",slot=1)
+        select("special");ipc("geometry",id=bid,x=640,y=100,width=320,height=220)
+        select("normal")
+        # Real Super+left crossing carries original window and exact
+        # cursor offset. Secondary right released after left is still local.
+        focus_at(a);start=windows()[aid]["rect"];before=both()
+        start_move();x,y=position();move(x+20,y+12)
+        key(31,True);key(31,False) # Super+S
+        assert ipc("status")["bank"]=="special"
+        assert windows()[aid]["bank"]=="special"
+        button(273,True)
+        x,y=position();move(x+10,y+6)
+        want=[start[0]+30,start[1]+18,*start[2:]]
+        wait(lambda:windows()[aid]["rect"]==want)
+        end_move();button(273,False)
+        assert both()==before,(before,both())
+        ordinary(b,272);ordinary(b,273)
+        print("COMPOSITOR_CROSS_BANK_AND_SECONDARY_RELEASE_PAIR_PASS",flush=True)
+
+        # Non-shortcut switch cancels the compositor drag, not the held
+        # physical press. Neither source nor new focus may see its release.
+        ipc("move_workspace",id=aid,bank="normal",slot=1)
+        select("normal")
+        for code in (272,273):
+            before=both();start_move(code)
+            select("special");focus_at(b);end_move(code)
+            assert both()==before,(code,before,both())
+            ordinary(b,code);select("normal")
+        print("COMPOSITOR_NONCARRY_LEFT_RIGHT_RELEASE_DRAIN_PASS",flush=True)
+
+        # A drawer can open while the button is held. Release while it is
+        # open; once it closes, pointer motion must not move the old window.
+        before=both();start_move();x,y=position();move(x+20,y+12)
+        old=windows()[aid]["rect"]
+        toggle_drawer();button(272,False);toggle_drawer();key(125,False)
+        x,y=position();move(x+30,y+14);status(a)
+        assert windows()[aid]["rect"]==old,(old,windows()[aid])
+        assert both()==before,(before,both())
+        ordinary(a,272)
+        print("COMPOSITOR_MODAL_RELEASE_NO_STALE_MOVE_PASS",flush=True)
+
+        # Exact owner unmaps while held; another actual surface becomes
+        # visible before the hardware release. Never leak it to that client.
+        ipc("move_workspace",id=bid,bank="normal",slot=1)
+        before=both();start_move();command(a,"unmap")
+        wait(lambda:not windows().get(aid,{}).get("rect"));focus_at(b);end_move()
+        assert both()==before,(before,both())
+        ordinary(b,272);ordinary(b,273)
+        print("COMPOSITOR_OWNER_UNMAP_RELEASE_AND_NEXT_CLICK_PASS",flush=True)
+        print("COMPOSITOR_DRAG_BUTTON_OWNERSHIP_NATIVE_PASS",flush=True)
+        sys.exit(0)
     s=focus_at(a);assert s["gestures"]==0,s
     pos=position();move(pos[0]+9,pos[1]+5)
     r=changed(a,"relative",s["relative"])
