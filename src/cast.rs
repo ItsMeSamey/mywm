@@ -117,12 +117,22 @@ impl CloseWake {
         self.pending.swap(false, Ordering::AcqRel)
     }
 }
-fn take_closed<T>(slot: &mut Option<T>, closed: impl FnOnce(&T) -> bool) -> Option<T> {
-    if slot.as_ref().is_some_and(closed) {
+fn take_matching<T>(slot: &mut Option<T>, matches: impl FnOnce(&T) -> bool) -> Option<T> {
+    if slot.as_ref().is_some_and(matches) {
         slot.take()
     } else {
         None
     }
+}
+fn take_window_owners<T>(
+    active: &mut Option<T>,
+    parked: &mut [Option<T>; 2],
+    owns_window: impl Fn(&T) -> bool,
+) -> (Option<T>, [Option<T>; 2]) {
+    (
+        take_matching(active, &owns_window),
+        std::array::from_fn(|bank| take_matching(&mut parked[bank], &owns_window)),
+    )
 }
 
 impl Portal {
@@ -766,24 +776,46 @@ impl Share {
         }
         let pending = {
             let mut q = self.portal.0.lock().unwrap();
-            take_closed(&mut *q, |p| p.closed.load(Ordering::Acquire))
+            take_matching(&mut *q, |p| p.closed.load(Ordering::Acquire))
         };
         if let Some(p) = pending {
             self.clear_request_if_owned(p.since);
             p.cancel();
         }
         let mut texture_retired = false;
-        if let Some(a) = take_closed(&mut self.active, |a| a.prompt.closed.load(Ordering::Acquire)) {
+        if let Some(a) = take_matching(&mut self.active, |a| a.prompt.closed.load(Ordering::Acquire)) {
             self.clear_request_if_owned(a.prompt.since);
             texture_retired = self.texture.take().is_some();
             Self::retire_active(a);
         }
         for slot in &mut self.parked {
-            if let Some(a) = take_closed(slot, |a| a.prompt.closed.load(Ordering::Acquire)) {
+            if let Some(a) = take_matching(slot, |a| a.prompt.closed.load(Ordering::Acquire)) {
                 Self::retire_active(a);
             }
         }
         texture_retired
+    }
+    /// An XDG role destruction or null root attachment ends the exact
+    /// window source independently of renderer progress. Workspace hiding
+    /// alone must not terminate either bank's established stream.
+    pub(crate) fn retire_window_source(&mut self, window: &Window) -> bool {
+        let (active, parked) = take_window_owners(&mut self.active, &mut self.parked, |a| {
+            matches!(&a.source, Source::Window(owner) if owner == window)
+        });
+        let had_texture = self.texture.is_some();
+        if let Some(a) = active {
+            self.clear_request_if_owned(a.prompt.since);
+            self.texture = None;
+            Self::retire_active(a);
+        }
+        for a in parked.into_iter().flatten() {
+            Self::retire_active(a);
+        }
+        // Preserve the existing picker rule: a vanished row may not shift
+        // another source under the pointer. Only its matching request is
+        // canceled; a later queued request stays intact.
+        self.validate_choices(|owner| owner != window);
+        had_texture && self.texture.is_none()
     }
     pub fn stop_all(&mut self) {
         self.stop();
@@ -1107,14 +1139,14 @@ mod tests {
         let mut parked = [Some((2, &parked_flag)), None];
         let fresh = AtomicBool::new(false);
         let mut pending = Some((3, &fresh));
-        assert_eq!(take_closed(&mut active, |x| x.1.load(Ordering::Acquire)).unwrap().0, 1);
-        assert_eq!(take_closed(&mut parked[0], |x| x.1.load(Ordering::Acquire)).unwrap().0, 2);
-        assert!(take_closed(&mut parked[1], |x| x.1.load(Ordering::Acquire)).is_none());
-        assert!(take_closed(&mut pending, |x| x.1.load(Ordering::Acquire)).is_none());
+        assert_eq!(take_matching(&mut active, |x| x.1.load(Ordering::Acquire)).unwrap().0, 1);
+        assert_eq!(take_matching(&mut parked[0], |x| x.1.load(Ordering::Acquire)).unwrap().0, 2);
+        assert!(take_matching(&mut parked[1], |x| x.1.load(Ordering::Acquire)).is_none());
+        assert!(take_matching(&mut pending, |x| x.1.load(Ordering::Acquire)).is_none());
         assert_eq!(pending.as_ref().unwrap().0, 3);
         wake.close(&fresh);
         assert!(wake.take_pending());
-        assert_eq!(take_closed(&mut pending, |x| x.1.load(Ordering::Acquire)).unwrap().0, 3);
+        assert_eq!(take_matching(&mut pending, |x| x.1.load(Ordering::Acquire)).unwrap().0, 3);
 
         let mut share = Share::default(); // no stream or broker allocation
         let old = Instant::now();
@@ -1127,6 +1159,66 @@ mod tests {
         share.clear_request_if_owned(newer);
         assert_eq!(share.request, None);
         assert!(share.choices.is_empty());
+    }
+    #[test]
+    fn window_source_retirement_matches_active_and_parked_without_cross_retirement() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum TestSource { Window(u32), Display }
+        use TestSource::*;
+        // A window explicitly moved between banks could be the source of
+        // two established sessions. Both exact owners end on protocol unmap.
+        let mut active = Some(Window(7));
+        let mut parked = [Some(Display), Some(Window(7))];
+        let (ended_active, ended_parked) =
+            take_window_owners(&mut active, &mut parked, |s| s == &Window(7));
+        assert_eq!(ended_active, Some(Window(7)));
+        assert_eq!(ended_parked, [None, Some(Window(7))]);
+        assert_eq!(active, None);
+        assert_eq!(parked, [Some(Display), None]);
+
+        // Parked-only retirement cannot remove a different active source
+        // (and the caller therefore retains that source's active texture).
+        active = Some(Window(9));
+        parked = [Some(Window(7)), Some(Display)];
+        let (ended_active, ended_parked) =
+            take_window_owners(&mut active, &mut parked, |s| s == &Window(7));
+        assert_eq!(ended_active, None);
+        assert_eq!(ended_parked, [Some(Window(7)), None]);
+        assert_eq!(active, Some(Window(9)));
+        assert_eq!(parked, [None, Some(Display)]);
+        let (ended_active, ended_parked) =
+            take_window_owners(&mut active, &mut parked, |s| s == &Window(7));
+        assert_eq!(ended_active, None);
+        assert_eq!(ended_parked, [None, None]);
+    }
+    #[test]
+    fn retired_window_owner_cannot_clear_replacement_picker_or_resume_on_reattach() {
+        let old = Instant::now();
+        let newer = old + Duration::from_millis(1);
+        let mut share = Share::default();
+        share.request = Some(newer);
+        share.choices.push(("replacement display".into(), None));
+
+        let mut active = Some((7, old));
+        let mut parked = [None, Some((8, newer))];
+        let (ended_active, ended_parked) =
+            take_window_owners(&mut active, &mut parked, |session| session.0 == 7);
+        assert_eq!(ended_active, Some((7, old)));
+        assert_eq!(ended_parked, [None, None]);
+        if let Some((_, since)) = ended_active {
+            share.clear_request_if_owned(since);
+        }
+        assert_eq!(share.request, Some(newer));
+        assert_eq!(share.choices.len(), 1);
+        assert_eq!(parked, [None, Some((8, newer))]);
+        // Reuse of the same Window object on a later buffer attach cannot
+        // resurrect an ended capture session.
+        let (ended_active, ended_parked) =
+            take_window_owners(&mut active, &mut parked, |session| session.0 == 7);
+        assert_eq!(ended_active, None);
+        assert_eq!(ended_parked, [None, None]);
+        assert!(active.is_none());
+        assert_eq!(share.request, Some(newer));
     }
     #[test]
     fn two_banks_keep_independent_sessions_and_fail_closed() {

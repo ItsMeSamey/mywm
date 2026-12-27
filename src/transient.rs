@@ -420,7 +420,13 @@ impl MyWm {
     ) -> bool {
         // The root commit already observed exact buffer ownership for QoS.
         // Reuse that snapshot instead of acquiring renderer state twice.
-        if previous.size.is_empty() || root_mapped {
+        if root_mapped {
+            return false;
+        }
+        // A null root attachment is a terminal source transition, even if
+        // an ordinary render cannot progress (e.g. a pending KMS receipt).
+        self.retired_buffers |= self.share.retire_window_source(w);
+        if previous.size.is_empty() {
             return false;
         }
         let Some(t) = w.toplevel().cloned() else {

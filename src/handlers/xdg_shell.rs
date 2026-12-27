@@ -124,11 +124,13 @@ impl XdgShellHandler for MyWm {
                 .position(|p| p.window.toplevel() == Some(&surface))
             {
                 let pending = self.pending_toplevels.remove(i);
+                self.retired_buffers |= self.share.retire_window_source(&pending.window);
                 self.ipc_ids.retain(|(v, _)| v != &pending.window);
                 self.stats.closed += 1;
             }
             return;
         };
+        self.retired_buffers |= self.share.retire_window_source(&w);
         let was_visible = self.space.element_location(&w).is_some();
         let parent = self.parent_window(&w);
         self.cancel_window_grabs(&w);
