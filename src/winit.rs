@@ -137,6 +137,7 @@ pub fn init_winit(
                     // Track the actual regular scene before capture readback
                     // changes frozen state; successful backend submit owns it.
                     let mut sampled_desktop=false;
+                    let mut sampled_frozen=None;
                     {
                         let (renderer, mut framebuffer) = backend.bind().unwrap();
                         match renderer.expire_validation_imports(std::time::Instant::now()) {
@@ -202,6 +203,7 @@ pub fn init_winit(
                             );
                             if let Some(f) = crate::render::frozen_element(state, renderer, &output)
                             {
+                                sampled_frozen=state.frozen.as_ref().map(|f|std::sync::Arc::downgrade(&f.0));
                                 overlays.push(f);
                                 damage_tracker
                                     .render_output(
@@ -271,6 +273,7 @@ pub fn init_winit(
                     state.stats.idle_import_grace_seconds = grace;
                     hidden_imports.queued(state,sampled_desktop);
                     hidden_imports.presented();
+                    state.visibility.frozen_scene.presented(sampled_frozen);
                     if std::env::args().any(|a| a == "--test-capture")
                         && state.selecting
                         && state.frozen.is_some()

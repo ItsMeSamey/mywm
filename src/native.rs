@@ -1197,6 +1197,7 @@ impl Native {
         // Set only by the actual scene branch, before capture readback can
         // mutate state.frozen. Do not infer submission ownership afterwards.
         let mut sampled_desktop=false;
+        let mut sampled_frozen=None;
         if state.locked {
             if state.internal_lock {
                 // Sample once. Never present client surfaces on the lock path,
@@ -1268,10 +1269,15 @@ impl Native {
         } else {
             if let Some(f) = crate::render::frozen_element(state, &mut self.renderer, &self.output)
             {
+                sampled_frozen = state.frozen.as_ref().map(|f| std::sync::Arc::downgrade(&f.0));
+                state.visibility.frozen_scene.live_fallback(false);
                 elements.push(NativeElement::Memory(f));
             } else {
                 // If the frozen element cannot be imported, preserve the old
                 // actual fallback branch and its real desktop ownership.
+                // Preserve its last accepted raster identity separately;
+                // a live fallback needs clients even if queueing fails.
+                state.visibility.frozen_scene.live_fallback(state.frozen.is_some());
                 sampled_desktop=true;
                 self.prepare_desktop_shm(state);
                 let scene: Vec<_> = smithay::desktop::space::space_render_elements(
@@ -1663,6 +1669,7 @@ impl Native {
             }
             self.presentation_receipt.queued(receipt.serial,feedback);
             self.hidden_imports.queued(state,sampled_desktop);
+            state.visibility.frozen_scene.queued(receipt.serial, sampled_frozen);
             self.frames.queued(receipt);
             self.allocation_recovery.queued();
             if let Some(trimmed) = self.last_trim.take() {
@@ -1869,6 +1876,7 @@ pub fn init(
                     let output=n.output.clone();
                     n.presentation_receipt.presented(receipt.serial,&output,metadata.as_ref().copied());
                     n.hidden_imports.presented();
+                    data.state.visibility.frozen_scene.completed(receipt.serial);
                     data.state.stats.pending_flip_ms = 0;
                     if was_stalled {
                         data.state.stats.late_flips += 1;
@@ -1910,6 +1918,7 @@ pub fn init(
                 } else {
                     if n.frames.cancel() { n.allocation_recovery.defer(std::time::Instant::now()); }
                     n.presentation_receipt.discard();
+                    data.state.visibility.frozen_scene.cancel_pending();
                     data.state.stats.pending_flip_ms = 0;
                     if let Err(e) = completion {
                         // Completing an older flip can fail to submit the

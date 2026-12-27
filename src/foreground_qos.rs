@@ -32,6 +32,13 @@ fn presentation_weight(mapped: bool, captured: bool, buffered: bool, focused: bo
     Some(if mapped && focused { FOCUSED } else { VISIBLE })
 }
 
+// A physically mapped window is capture-only while the independent raster
+// replaces the physical desktop. An ordinary visible cast is already in
+// the mapped iterator and must not be submitted twice.
+fn capture_only(mapped: bool, desktop_live: bool) -> bool {
+    !mapped || !desktop_live
+}
+
 fn user_bus(uid: u32) -> bool {
     let runtime = format!("/run/user/{uid}");
     std::env::var_os("XDG_RUNTIME_DIR").as_deref() == Some(OsStr::new(&runtime))
@@ -542,9 +549,10 @@ impl MyWm {
             // unblocked exact window cast can add a hidden presentation
             // source today. Do not scan unrelated inactive workspaces on
             // every keyboard-focus transition.
+            let desktop_live = !self.frozen_desktop_presented();
             let captured = self.share.window().filter(|w|
-                self.space.element_location(w).is_none() && self.window_order.contains(w));
-            let presented_windows = self.space.elements().map(|w| (w, true))
+                capture_only(self.space.element_location(w).is_some(), desktop_live) && self.window_order.contains(w));
+            let presented_windows = self.space.elements().filter(|_| desktop_live).map(|w| (w, true))
                 .chain(captured.into_iter().map(|w| (w, false)));
             for (w, mapped) in presented_windows {
                 let Some(t) = w.toplevel().filter(|t| t.alive()) else {
@@ -608,6 +616,27 @@ mod tests {
         }
         // A captured hidden window never acquires keyboard-owner weight.
         assert_eq!(presentation_weight(false,true,true,true), Some(VISIBLE));
+    }
+    #[test]
+    fn frozen_raster_retains_only_exact_live_window_capture_without_focus_weight() {
+        // Production routing: mapped windows are filtered by desktop_live;
+        // only the exact live window cast can add a capture-only entry.
+        let mapped=[1,2];
+        for (live,capture,expected) in [
+            (true,Some(1),vec![(1,FOCUSED),(2,VISIBLE)]),
+            (true,Some(3),vec![(1,FOCUSED),(2,VISIBLE),(3,VISIBLE)]),
+            (false,None,vec![]),
+            (false,Some(1),vec![(1,VISIBLE)]),
+            (false,Some(3),vec![(3,VISIBLE)]),
+            (true,None,vec![(1,FOCUSED),(2,VISIBLE)]),
+        ] {
+            let capture=capture.filter(|w|capture_only(mapped.contains(w),live));
+            let actual=mapped.into_iter().filter(|_|live).map(|w|(w,true))
+                .chain(capture.into_iter().map(|w|(w,false)))
+                .filter_map(|(w,mapped)| presentation_weight(mapped,!mapped,true,w==1).map(|weight|(w,weight)))
+                .collect::<Vec<_>>();
+            assert_eq!(actual,expected);
+        }
     }
     #[test]
     fn focused_scope_keeps_max_weight_across_visible_windows() {

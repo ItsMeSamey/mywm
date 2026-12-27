@@ -8,7 +8,43 @@ use smithay::{
         wayland_protocols::xdg::shell::server::xdg_toplevel::State, wayland_server::Resource,
     },
 };
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::{Arc, Weak}};
+
+/// The single physical output may present a frozen raster independently
+/// of the mapped desktop. Track only weak identity, never its pixel bytes.
+/// A desired freeze or a failed/stale queue does not establish presentation.
+#[derive(Default)]
+pub(crate) struct FrozenPresentation {
+    pending: Option<(u64, Option<Weak<Vec<u8>>>)>,
+    presented: Option<Weak<Vec<u8>>>,
+    live_fallback: bool,
+}
+impl FrozenPresentation {
+    pub(crate) fn queued(&mut self, serial: u64, raster: Option<Weak<Vec<u8>>>) {
+        self.pending = Some((serial, raster));
+    }
+    pub(crate) fn completed(&mut self, serial: u64) {
+        if self.pending.as_ref().is_some_and(|(expected, _)| *expected == serial) {
+            let (_, raster) = self.pending.take().unwrap();
+            self.presented(raster);
+        }
+    }
+    pub(crate) fn cancel_pending(&mut self) { self.pending = None; }
+    pub(crate) fn presented(&mut self, raster: Option<Weak<Vec<u8>>>) {
+        self.presented = raster;
+        self.live_fallback = false;
+    }
+    pub(crate) fn clear(&mut self) {
+        self.cancel_pending();
+        self.presented(None);
+    }
+    pub(crate) fn live_fallback(&mut self, needed: bool) { self.live_fallback = needed; }
+    fn matches(&self, current: Option<&Arc<Vec<u8>>>) -> bool {
+        !self.live_fallback && self.presented.as_ref().zip(current)
+            .is_some_and(|(raster, current)| raster.as_ptr() == Arc::as_ptr(current))
+    }
+}
+
 
 /// A live desktop capture may target an inactive workspace without mapping
 /// it on the physical output. Only the exact selected absolute workspace
@@ -28,8 +64,8 @@ pub(crate) fn workspace_captures<T: PartialEq, L>(
     }
 }
 
-fn suspended(mapped: bool, captured: bool, blocked: bool) -> bool {
-    blocked || !(mapped || captured)
+fn suspended(mapped: bool, captured: bool, blocked: bool, frozen_presented: bool) -> bool {
+    blocked || !((mapped && !frozen_presented) || captured)
 }
 
 /// Cache requested state, not the last acknowledged client state: an older
@@ -38,6 +74,8 @@ pub(crate) struct Visibility {
     dirty: bool,
     output_active: bool,
     blocked: bool,
+    frozen_presented: bool,
+    pub(crate) frozen_scene: FrozenPresentation,
     captured: Option<Window>,
     captured_workspace: Option<usize>,
     suspended: HashSet<Window>,
@@ -48,6 +86,8 @@ impl Default for Visibility {
             dirty: true,
             output_active: true,
             blocked: false,
+            frozen_presented: false,
+            frozen_scene: FrozenPresentation::default(),
             captured: None,
             captured_workspace: None,
             suspended: HashSet::new(),
@@ -59,7 +99,11 @@ impl Visibility {
         self.dirty = true;
     }
     pub(crate) fn is_output_active(&self) -> bool { self.output_active }
+    fn desktop_changed(&self, blocked: bool, frozen_presented: bool) -> bool {
+        self.dirty || self.blocked != blocked || self.frozen_presented != frozen_presented
+    }
     pub(crate) fn output_active(&mut self, active: bool) {
+        if !active { self.frozen_scene.clear(); }
         if self.output_active != active {
             self.output_active = active;
             self.changed();
@@ -109,12 +153,19 @@ impl MyWm {
         retire_flash_on_output_inactive(&mut self.capture_flash,active);
         self.visibility.output_active(active);
     }
+    pub(crate) fn frozen_desktop_presented(&self) -> bool {
+        // Both current backends own one physical output. If that changes,
+        // a single raster receipt cannot establish that every output has
+        // stopped displaying a mapped client.
+        self.space.outputs().count() == 1
+            && self.visibility.frozen_scene.matches(self.frozen.as_ref().map(|f| &f.0))
+    }
     pub(crate) fn initial_visibility(&mut self, w: &Window) {
         let mapped = self.space.element_location(w).is_some();
         let captured = self.share.window() == Some(w) || workspace_captures(
             self.share.captured_workspace(), self.active_workspace, mapped, &self.workspaces, w,
         );
-        let want = suspended(mapped, captured, self.locked || !self.visibility.output_active);
+        let want = suspended(mapped, captured, self.locked || !self.visibility.output_active, self.frozen_desktop_presented());
         self.visibility.set(w, want, true);
         self.visibility.changed();
     }
@@ -133,9 +184,9 @@ impl MyWm {
         self.sync_idle_inhibition(idle_visibility_changed);
         let captured = self.share.window();
         let captured_workspace = self.share.captured_workspace();
+        let frozen_presented = self.frozen_desktop_presented();
         let visibility = &mut self.visibility;
-        if !visibility.dirty
-            && visibility.blocked == blocked
+        if !visibility.desktop_changed(blocked, frozen_presented)
             && visibility.captured.as_ref() == captured
             && visibility.captured_workspace == captured_workspace
         {
@@ -144,6 +195,7 @@ impl MyWm {
         if let Some(qos)=self.foreground_qos.as_mut() {qos.changed();}
         visibility.dirty = false;
         visibility.blocked = blocked;
+        visibility.frozen_presented = frozen_presented;
         visibility.captured = captured.cloned();
         visibility.captured_workspace = captured_workspace;
         visibility
@@ -158,7 +210,7 @@ impl MyWm {
             let live_capture = captured == Some(w) || workspace_captures(
                 captured_workspace, self.active_workspace, mapped, &self.workspaces, w,
             );
-            let want = suspended(mapped, live_capture, blocked);
+            let want = suspended(mapped, live_capture, blocked, frozen_presented);
             sent |= visibility.set(w, want, false);
         }
         if visibility.suspended.capacity() > 64
@@ -197,12 +249,64 @@ mod tests {
         super::retire_flash_on_output_inactive(&mut flash,false);assert_eq!(flash,None);
     }
     #[test]
+    fn freeze_receipt_is_exact_weak_and_fallback_resumes_live_demand() {
+        use super::{Arc,FrozenPresentation,Visibility};
+        let first=Arc::new(vec![1]);
+        let second=Arc::new(vec![1]); // byte-equal, different screenshot
+        let mut v=Visibility::default();
+        v.dirty=false;
+        let mut f=FrozenPresentation::default();
+        assert!(!f.matches(Some(&first))); // requested freeze, live first sample
+        f.queued(11,Some(Arc::downgrade(&first)));
+        assert_eq!(Arc::strong_count(&first),1);
+        assert!(!f.matches(Some(&first)));
+        f.completed(10); // stale receipt
+        assert!(!f.matches(Some(&first)));
+        f.completed(11);
+        assert!(f.matches(Some(&first)));
+        assert!(!f.matches(Some(&second)));
+        assert!(!f.matches(None));
+        assert!(v.desktop_changed(false,f.matches(Some(&first))));
+        v.frozen_presented=true;
+        assert!(!v.desktop_changed(false,f.matches(Some(&first))));
+        assert!(v.desktop_changed(false,f.matches(None))); // unfreeze restores
+        assert!(suspended(true,false,false,true));
+        assert!(!suspended(true,true,false,true)); // exact capture survives
+        assert!(!suspended(false,true,false,true));
+        assert!(suspended(false,true,true,true)); // lock/inactive blocks
+        f.live_fallback(true);
+        assert!(!f.matches(Some(&first)));
+        assert!(!suspended(true,false,false,f.matches(Some(&first))));
+        assert!(v.desktop_changed(false,f.matches(Some(&first))));
+        // Existing accepted raster can resume with an unchanged/empty frame;
+        // import success alone never admits a different requested snapshot.
+        f.live_fallback(false);
+        assert!(f.matches(Some(&first)));
+        assert!(!f.matches(Some(&second)));
+        f.queued(12,None);
+        f.cancel_pending(); // failed queue/receipt can't remove accepted raster
+        f.completed(12);
+        assert!(f.matches(Some(&first)));
+        f.queued(13,None);
+        f.completed(13);
+        assert!(!f.matches(Some(&first)));
+        f.queued(14,Some(Arc::downgrade(&second)));
+        f.clear(); // output inactive
+        f.completed(14);
+        assert!(!f.matches(Some(&second)));
+        f.presented(Some(Arc::downgrade(&second))); // nested accepted submit
+        assert!(f.matches(Some(&second)));
+        assert_eq!(Arc::strong_count(&second),1);
+        drop(second);
+        assert!(f.presented.as_ref().unwrap().upgrade().is_none());
+    }
+    #[test]
     fn genuine_visibility_not_focus() {
-        assert!(!suspended(true, false, false));
-        assert!(suspended(false, false, false));
-        assert!(!suspended(false, true, false)); // hidden selected window cast
-        assert!(!suspended(true, true, false));
-        assert!(suspended(true, false, true)); // lock, inactive display
-        assert!(suspended(false, true, true)); // capture halted when locked/off
+        assert!(!suspended(true, false, false, false));
+        assert!(suspended(false, false, false, false));
+        assert!(!suspended(false, true, false, false)); // hidden selected window cast
+        assert!(!suspended(true, true, false, false));
+        assert!(suspended(true, false, true, false)); // lock, inactive display
+        assert!(suspended(false, true, true, false)); // capture halted when locked/off
     }
 }
