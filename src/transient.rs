@@ -416,8 +416,11 @@ impl MyWm {
         &mut self,
         w: &Window,
         previous: Rectangle<i32, Logical>,
+        root_mapped: bool,
     ) -> bool {
-        if previous.size.is_empty() || client_mapped(w) {
+        // The root commit already observed exact buffer ownership for QoS.
+        // Reuse that snapshot instead of acquiring renderer state twice.
+        if previous.size.is_empty() || root_mapped {
             return false;
         }
         let Some(t) = w.toplevel().cloned() else {

@@ -24,6 +24,14 @@ const VISIBLE: u64 = 150;
 const FOCUSED: u64 = 200;
 const HELPER: &str = "--mywm-managed-app";
 
+// A live window cast is presentation, even when its exact source is off
+// the physical workspace. A frozen/parked cast does not supply this bit.
+// Only a physically mapped actual keyboard owner can earn FOCUSED.
+fn presentation_weight(mapped: bool, captured: bool, buffered: bool, focused: bool) -> Option<u64> {
+    if !buffered || !(mapped || captured) { return None; }
+    Some(if mapped && focused { FOCUSED } else { VISIBLE })
+}
+
 fn user_bus(uid: u32) -> bool {
     let runtime = format!("/run/user/{uid}");
     std::env::var_os("XDG_RUNTIME_DIR").as_deref() == Some(OsStr::new(&runtime))
@@ -530,10 +538,22 @@ impl MyWm {
             let focus = self
                 .popup_keyboard_root()
                 .or_else(|| self.seat.get_keyboard()?.current_focus());
-            for w in self.space.elements() {
+            // Display casts are frozen when their bank is parked. Only an
+            // unblocked exact window cast can add a hidden presentation
+            // source today. Do not scan unrelated inactive workspaces on
+            // every keyboard-focus transition.
+            let captured = self.share.window().filter(|w|
+                self.space.element_location(w).is_none() && self.window_order.contains(w));
+            let presented_windows = self.space.elements().map(|w| (w, true))
+                .chain(captured.into_iter().map(|w| (w, false)));
+            for (w, mapped) in presented_windows {
                 let Some(t) = w.toplevel().filter(|t| t.alive()) else {
                     continue;
                 };
+                let Some(weight) = presentation_weight(mapped, !mapped,
+                    !w.geometry().size.is_empty() && crate::transient::client_mapped(w),
+                    focus.as_ref() == Some(t.wl_surface()))
+                else { continue; };
                 let Some(client) = t.wl_surface().client() else {
                     continue;
                 };
@@ -542,11 +562,6 @@ impl MyWm {
                     .and_then(|s| s.qos_peer.clone())
                 else {
                     continue;
-                };
-                let weight = if focus.as_ref() == Some(t.wl_surface()) {
-                    FOCUSED
-                } else {
-                    VISIBLE
                 };
                 presented.push((peer, weight));
             }
@@ -575,6 +590,25 @@ impl MyWm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn presentation_weight_requires_real_buffer_and_exact_live_capture() {
+        for mapped in [false, true] {
+            for captured in [false, true] {
+                for buffered in [false, true] {
+                    for focused in [false, true] {
+                        let expected = match (mapped, captured, buffered, focused) {
+                            (_, _, false, _) | (false, false, _, _) => None,
+                            (true, _, true, true) => Some(FOCUSED),
+                            _ => Some(VISIBLE),
+                        };
+                        assert_eq!(presentation_weight(mapped, captured, buffered, focused), expected);
+                    }
+                }
+            }
+        }
+        // A captured hidden window never acquires keyboard-owner weight.
+        assert_eq!(presentation_weight(false,true,true,true), Some(VISIBLE));
+    }
     #[test]
     fn focused_scope_keeps_max_weight_across_visible_windows() {
         let mut desired = HashMap::new();

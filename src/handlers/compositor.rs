@@ -24,17 +24,51 @@ use super::xdg_shell;
 // Keep the previously observed effective geometry with its exact Window
 // (no extra surface owner, global map, timer, or per-frame allocation).
 #[derive(Default)]
-struct CommittedGeometry(std::cell::Cell<Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>>);
+struct CommittedGeometry {
+    geometry: std::cell::Cell<Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>>,
+    root_mapped: std::cell::Cell<bool>,
+}
+
+// Only an actual root commit can change root-buffer ownership. A subsurface
+// commit must not overwrite it, even if it changes the cached window bounds.
+fn remember_root_mapping(previous: &std::cell::Cell<bool>, actual: Option<bool>) -> bool {
+    actual.is_some_and(|mapped| previous.replace(mapped) != mapped)
+}
 
 fn remember_committed_geometry(window: &smithay::desktop::Window,
     geometry: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
-) -> Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>> {
+    root_mapped: Option<bool>,
+) -> (Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>>, bool) {
     let data = window.user_data();
     if let Some(last) = data.get::<CommittedGeometry>() {
-        return last.0.replace(Some(geometry));
+        return (last.geometry.replace(Some(geometry)), remember_root_mapping(&last.root_mapped, root_mapped));
     }
-    data.insert_if_missing(|| CommittedGeometry(std::cell::Cell::new(Some(geometry))));
-    None
+    let initial = CommittedGeometry {
+        geometry: std::cell::Cell::new(Some(geometry)),
+        root_mapped: std::cell::Cell::new(false),
+    };
+    let changed = remember_root_mapping(&initial.root_mapped, root_mapped);
+    data.insert_if_missing(|| initial);
+    (None, changed)
+}
+
+#[test]
+fn root_mapping_changes_independently_of_geometry_and_ignores_subsurface_commits() {
+    let mapped = std::cell::Cell::new(false);
+    assert!(!remember_root_mapping(&mapped, None));
+    assert!(!remember_root_mapping(&mapped, Some(false)));
+    // A real root attachment may leave the effective bounds unchanged.
+    assert!(remember_root_mapping(&mapped, Some(true)));
+    assert!(mapped.get());
+    assert!(!remember_root_mapping(&mapped, None));
+    assert!(mapped.get());
+    assert!(!remember_root_mapping(&mapped, Some(true)));
+    assert!(remember_root_mapping(&mapped, Some(false)));
+    assert!(!mapped.get());
+    assert!(!remember_root_mapping(&mapped, None));
+    assert!(!remember_root_mapping(&mapped, Some(false)));
+    // Remap of the same retained Window re-arms the transition.
+    assert!(remember_root_mapping(&mapped, Some(true)));
 }
 
 // Suppress only confirmed hidden toplevel roots. Unknown roots, popup
@@ -243,8 +277,14 @@ impl CompositorHandler for MyWm {
                         // Hidden owners may commit before they are revealed.
                         // Record the new effective rect without any input work.
                         let committed = owner.geometry();
-                        let _ = remember_committed_geometry(&owner, committed);
-                        if surface == &root && self.client_unmapped(&owner, previous) {
+                        let root_mapped = (surface == &root).then(|| crate::transient::client_mapped(&owner));
+                        let (last_effective, root_changed) = remember_committed_geometry(&owner, committed, root_mapped);
+                        // Geometry and root attachment are distinct. A
+                        // same-bounds root attach/detach can change QoS too.
+                        if root_changed || last_effective.unwrap_or(previous).size.is_empty() != committed.size.is_empty() {
+                            self.qos_changed();
+                        }
+                        if root_mapped.is_some_and(|mapped| self.client_unmapped(&owner, previous, mapped)) {
                             // The pending toplevel will be configured on its
                             // next initial commit, not this null-buffer unmap.
                             xdg_shell::handle_commit(&mut self.popups, surface);
@@ -279,8 +319,12 @@ impl CompositorHandler for MyWm {
                 // Transient centering below changes only the Space location,
                 // not this surface-local rectangle. Reuse the one read.
                 let committed_geometry=window.geometry();
-                let last_effective = remember_committed_geometry(&window, committed_geometry);
-                if surface == &root && self.client_unmapped(&window, previous_geometry) {
+                let root_mapped = (surface == &root).then(|| crate::transient::client_mapped(&window));
+                let (last_effective, root_changed) = remember_committed_geometry(&window, committed_geometry, root_mapped);
+                if root_changed || last_effective.unwrap_or(previous_geometry).size.is_empty() != committed_geometry.size.is_empty() {
+                    self.qos_changed();
+                }
+                if root_mapped.is_some_and(|mapped| self.client_unmapped(&window, previous_geometry, mapped)) {
                     xdg_shell::handle_commit(&mut self.popups, surface);
                     return;
                 }
