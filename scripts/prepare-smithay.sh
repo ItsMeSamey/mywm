@@ -23,7 +23,8 @@ dnd="$root/patches/smithay-dnd-target-feedback.patch"
 subsurface="$root/patches/smithay-subsurface-detach.patch"
 primary_fence="$root/patches/smithay-primary-fence-admission.patch"
 readback="$root/patches/smithay-shared-readback.patch"
-key=$(sha256sum "$patch" "$accounting" "$popup" "$primary" "$lock" "$clipboard" "$sampling" "$idle" "$dpms" "$retired" "$scoped" "$pointer" "$ime" "$dnd" "$subsurface" "$primary_fence" "$readback" | cut -d' ' -f1 | sha256sum | cut -d' ' -f1)
+role_retirement="$root/patches/smithay-role-retirement.patch"
+key=$(sha256sum "$patch" "$accounting" "$popup" "$primary" "$lock" "$clipboard" "$sampling" "$idle" "$dpms" "$retired" "$scoped" "$pointer" "$ime" "$dnd" "$subsurface" "$primary_fence" "$readback" "$role_retirement" | cut -d' ' -f1 | sha256sum | cut -d' ' -f1)
 mkdir -p "$work"
 if [ -f "$work/$crate/.mywm-patch" ] && [ "$(cat "$work/$crate/.mywm-patch")" = "$key" ]; then exit 0; fi
 valid() { [ -f "$1" ] && printf '%s  %s\n' "$sha" "$1" | sha256sum -c --status -; }
@@ -56,6 +57,7 @@ patch -d "$stage/$crate" --batch -p1 < "$dnd"
 patch -d "$stage/$crate" --batch -p1 < "$subsurface"
 patch -d "$stage/$crate" --batch -p1 < "$primary_fence"
 patch -d "$stage/$crate" --batch -p1 < "$readback"
+patch -d "$stage/$crate" --batch -p1 < "$role_retirement"
 printf '%s\n' "$key" > "$stage/$crate/.mywm-patch"
 if [ -e "$work/$crate" ]; then mv "$work/$crate" "$work/$crate.old.$$"; fi
 mv "$stage/$crate" "$work/$crate"

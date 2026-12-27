@@ -1,0 +1,37 @@
+--- a/src/backend/renderer/utils/wayland.rs
++++ b/src/backend/renderer/utils/wayland.rs
+@@ -382,6 +382,34 @@
+         self.buffer_has_alpha = None;
+         self.opaque_regions.clear();
+     }
++}
++
++/// Retire the committed renderer attachment of a surface whose protocol role
++/// has been destroyed and thereby unmapped, without a null-buffer commit.
++///
++/// Call only for an actual role retirement, never a hidden workspace or
++/// temporary occlusion. Do not walk descendants: their attachments have
++/// their own protocol lifetime. Submitted render elements retain their
++/// cloned Buffer and Texture owners; dropping the surface state does not
++/// release those owners prematurely. The caller must schedule normal
++/// renderer cache cleanup if this returns true.
++///
++/// This does not mutate pending wl_surface requests or assign a new role.
++pub fn retire_role_surface_buffer(surface: &WlSurface) -> bool {
++    compositor::with_states(surface, |states| {
++        let mut changes = CommitBufferChanges::default();
++        if let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() {
++            let mut data = data.lock().unwrap();
++            changes.retired = data.buffer.is_some() || !data.textures.is_empty();
++            data.detach_buffer(states, &mut changes);
++        } else {
++            #[cfg(feature = "renderer_gl")]
++            {
++                changes.detached_shm = crate::backend::renderer::gles::drop_detached_shm(states);
++            }
++        }
++        changes.retired || changes.detached_shm
++    })
+ }
+ 
+ /// Handler to let smithay take over buffer management.

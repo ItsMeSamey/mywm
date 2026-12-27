@@ -107,6 +107,10 @@ impl XdgShellHandler for MyWm {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        // An XDG role can be destroyed while its wl_surface and wl_buffer
+        // stay alive. Role destruction is an actual protocol unmap, not
+        // mere workspace hiding. Retire the old root's attachment now.
+        self.retire_xdg_role_buffer(surface.wl_surface());
         let focused_popup = self.dismiss_tracked_popup_grab(Some(surface.wl_surface())).is_some();
         let closed = self
             .window_order
@@ -333,6 +337,7 @@ impl XdgShellHandler for MyWm {
     }
 
     fn popup_destroyed(&mut self, surface: PopupSurface) {
+        self.retire_xdg_role_buffer(surface.wl_surface());
         self.idle_inhibition_hierarchy_changed();
         // xdg_popup destruction is independent of wl_surface destruction.
         // Smithay has marked the role dead before delivering this callback.
@@ -508,6 +513,17 @@ impl XdgShellHandler for MyWm {
                 k.set_grab(state, PopupKeyboardGrab::new(&grab), serial);
             });
         self.active_popup_grab = Some(grab);
+    }
+}
+
+impl MyWm {
+    /// Retire only the destroyed role root. A submitted render element
+    /// retains its own Buffer/Texture Arc, just as on a null-buffer commit.
+    /// The renderer's existing cleanup path drains last-owner GL releases.
+    fn retire_xdg_role_buffer(&mut self, surface: &WlSurface) {
+        let retired = smithay::backend::renderer::utils::retire_role_surface_buffer(surface);
+        let copied_shm = crate::shm::release(surface);
+        self.retired_buffers |= retired || copied_shm;
     }
 }
 
