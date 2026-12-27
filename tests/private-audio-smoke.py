@@ -76,10 +76,10 @@ def graph():
     return nodes
 def proof():
     nodes=graph()
-    if set(nodes)!={"mywm_test_sink_a","mywm_test_sink_b","mywm_test_mic"}:return None
-    a,b,m=(nodes[k] for k in ("mywm_test_sink_a","mywm_test_sink_b","mywm_test_mic"))
-    assert len({a[0],b[0],m[0]})==3 and len({a[1],b[1],m[1]})==3
-    assert a[2]==b[2]=="Audio/Sink" and m[2] in ("Audio/Source","Audio/Source/Virtual")
+    if set(nodes)!={"mywm_test_sink_a","mywm_test_sink_b","mywm_test_mic","mywm_test_mic_b"}:return None
+    a,b,m,n=(nodes[k] for k in ("mywm_test_sink_a","mywm_test_sink_b","mywm_test_mic","mywm_test_mic_b"))
+    assert len({a[0],b[0],m[0],n[0]})==4 and len({a[1],b[1],m[1],n[1]})==4
+    assert a[2]==b[2]=="Audio/Sink" and all(x[2] in ("Audio/Source","Audio/Source/Virtual") for x in (m,n))
     return nodes
 def list_names(kind):
     return {line.split()[1] for line in pactl("list","short",kind).splitlines()}
@@ -99,12 +99,13 @@ try:
         module=pactl("load-module","module-null-sink","sink_name="+name).strip()
         assert module.isdigit();modules.append(module)
     until(lambda:list_names("sinks")=={"mywm_test_sink_a","mywm_test_sink_b"})
-    module=pactl("load-module","module-remap-source","master=mywm_test_sink_a.monitor",
-                 "source_name=mywm_test_mic","remix=no").strip()
-    assert module.isdigit();modules.append(module)
+    for sink,name in (("mywm_test_sink_a","mywm_test_mic"),("mywm_test_sink_b","mywm_test_mic_b")):
+        module=pactl("load-module","module-remap-source","master="+sink+".monitor",
+                     "source_name="+name,"remix=no").strip()
+        assert module.isdigit();modules.append(module)
     nodes=until(proof)
     assert list_names("sinks")=={"mywm_test_sink_a","mywm_test_sink_b"}
-    assert list_names("sources")=={"mywm_test_sink_a.monitor","mywm_test_sink_b.monitor","mywm_test_mic"}
+    assert list_names("sources")=={"mywm_test_sink_a.monitor","mywm_test_sink_b.monitor","mywm_test_mic","mywm_test_mic_b"}
     # Only these separately identified synthetic endpoints are admitted.
     pactl("set-default-sink","mywm_test_sink_a")
     pactl("set-default-source","mywm_test_mic")
@@ -117,24 +118,26 @@ try:
     until(defaults)
     for name,value in (("mywm_test_sink_a","10%"),("mywm_test_sink_b","21%")):
         pactl("set-sink-volume",name,value);pactl("set-sink-mute",name,"0")
-    pactl("set-source-volume","mywm_test_mic","10%");pactl("set-source-mute","mywm_test_mic","0")
+    for name in ("mywm_test_mic","mywm_test_mic_b"):
+        pactl("set-source-volume",name,"10%");pactl("set-source-mute",name,"0")
     assert proof()==nodes and defaults()
-    print("MYWM_PRIVATE_AUDIO_GRAPH_PROVEN distinct=3 no_hardware=1",flush=True)
+    print("MYWM_PRIVATE_AUDIO_GRAPH_PROVEN distinct=4 no_hardware=1",flush=True)
     result=subprocess.run(["/fixture-test","--exact","audio_watch::tests::actual_private_audio_endpoints_and_events",
                            "--ignored","--test-threads=1","--nocapture"],stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=65)
     print(result.stdout,end="",flush=True)
     assert result.returncode==0 and "test result: ok. 1 passed; 0 failed;" in result.stdout
     for marker in ("MYWM_PRIVATE_AUDIO_INDEPENDENT_BOUNDARIES_PASS","MYWM_PRIVATE_AUDIO_EXTERNAL_EVENTS_PASS",
-                   "MYWM_PRIVATE_AUDIO_DEFAULT_EVENT_PASS","MYWM_PRIVATE_AUDIO_ACTUAL_PASS"):
+                   "MYWM_PRIVATE_AUDIO_DEFAULT_EVENT_PASS","MYWM_PRIVATE_AUDIO_SOURCE_DEFAULT_EVENT_PASS","MYWM_PRIVATE_AUDIO_ACTUAL_PASS"):
         assert result.stdout.count(marker)==1,marker
     assert proof()==nodes
     assert inspect("@DEFAULT_AUDIO_SINK@")[2]=="mywm_test_sink_b"
-    assert inspect("@DEFAULT_AUDIO_SOURCE@")[2]=="mywm_test_mic"
+    assert inspect("@DEFAULT_AUDIO_SOURCE@")[2]=="mywm_test_mic_b"
     # The active target and the inactive old sink retain independent state.
     assert re.search(r"/\s*37%",pactl("get-sink-volume","mywm_test_sink_a"))
     assert re.search(r"/\s*21%",pactl("get-sink-volume","mywm_test_sink_b"))
     assert pactl("get-source-mute","mywm_test_mic").strip()=="Mute: yes"
+    assert pactl("get-source-mute","mywm_test_mic_b").strip()=="Mute: no"
     print("MYWM_PRIVATE_AUDIO_FIXTURE_PASS",flush=True)
 finally:
     for p in reversed(children):

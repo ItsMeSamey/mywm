@@ -767,8 +767,13 @@ impl MyWm {
         let (control_tx, control_rx) = smithay::reexports::calloop::channel::channel::<ControlNotice>();
         let watch_jobs=control_jobs.clone();let watch_tx=control_tx.clone();
         let (audio_watch_rearm,audio_watch_supervisor)=crate::audio_watch::lifecycle();
-        mywm::worker::spawn(move||audio_watch_supervisor.run(|kind,topology|{
-            let (_,notify)=watch_jobs.external_audio_change(kind,topology);
+        mywm::worker::spawn(move||audio_watch_supervisor.run(|kind,observation|{
+            use crate::audio_watch::Observation;
+            let (_,notify)=match observation{
+                Observation::Changed=>watch_jobs.external_audio_change(kind,false),
+                Observation::Topology=>watch_jobs.external_audio_change(kind,true),
+                Observation::Unavailable=>watch_jobs.audio_observation_unavailable(kind),
+            };
             if notify{let _=watch_tx.send(ControlNotice::Topology{kind});}
         }));
         for audio in [false, true] {
@@ -826,7 +831,7 @@ impl MyWm {
                     }
                 }
                 ControlNotice::Receipt{kind,result,read_only,revision,epoch,explicit_audio}=>{
-                    if !revisions.receipt_current(kind,revision,epoch){return;}
+                    if !revisions.admit_receipt(kind,revision,epoch,explicit_audio){return;}
                     if matches!(kind,Control::Volume|Control::Microphone){
                         if explicit_audio&&result.is_ok(){audio_watch_rearm.successful_explicit_receipt();}
                         let j=if kind==Control::Volume{0}else{1};

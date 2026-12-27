@@ -1,41 +1,34 @@
-//! Optional event-driven Pulse compatibility notifications. The actual
-//! commands and exact receipts still use the existing WirePlumber worker.
+//! Native read-only PipeWire default and mixer observation. Control actions
+//! and exact read receipts still use the existing WirePlumber worker.
 use mywm::ui::Control;
-use std::{io::{self,BufRead,BufReader},os::unix::process::CommandExt,process::{Command,Stdio},time::{Duration,Instant}};
+use std::{ffi::c_void,time::{Duration,Instant}};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Event{Sink(bool),Source(bool),Both}
-fn event(line:&[u8])->Option<Event>{
-    let line=std::str::from_utf8(line).ok()?.trim();
-    let mut fields=line.split_whitespace();
-    if fields.next()!=Some("Event"){return None;}
-    let topology=match fields.next()?{"'change'"=>false,"'new'"|"'remove'"=>true,_=>return None};
-    if fields.next()!=Some("on"){return None;}
-    let object=fields.next()?;
-    let id=fields.next()?.strip_prefix('#')?;
-    if id.is_empty()||!id.bytes().all(|b|b.is_ascii_digit())||fields.next().is_some(){return None;}
-    match object{"sink"=>Some(Event::Sink(topology)),"source"=>Some(Event::Source(topology)),
-        "server"=>Some(Event::Both),_=>None}
+enum Event{Ready,Sink(bool),Source(bool),SinkUnavailable,SourceUnavailable}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum Observation{Changed,Topology,Unavailable}
+fn event(value:u32)->Option<Event>{
+    match value{0=>Some(Event::Ready),1=>Some(Event::Sink(true)),2=>Some(Event::Source(true)),
+        3=>Some(Event::Sink(false)),4=>Some(Event::Source(false)),5=>Some(Event::SinkUnavailable),
+        6=>Some(Event::SourceUnavailable),_=>None}
 }
-fn consume(mut reader:impl BufRead,mut notify:impl FnMut(Event))->io::Result<()>{
-    // pactl emits tiny fixed event records; cap all lines even on a broken
-    // pipe. Never retain or log device names, metadata or unrelated text.
-    let mut line=[0u8;256];let mut len=0;let mut overflow=false;
-    loop{
-        let bytes=reader.fill_buf()?;
-        if bytes.is_empty(){return Ok(());}
-        let n=bytes.len();
-        for &b in bytes{
-            if b==b'\n'{
-                if !overflow{if let Some(e)=event(&line[..len]){notify(e);}}
-                len=0;overflow=false;
-            }else if len<line.len(){line[len]=b;len+=1;}else{overflow=true;}
-        }
-        reader.consume(n);
+unsafe extern "C" {
+    fn mywm_audio_observe(notify:unsafe extern "C" fn(*mut c_void,u32)->bool, userdata:*mut c_void)->i32;
+}
+fn observe(mut callback:impl FnMut(Event))->bool{
+    unsafe extern "C" fn dispatch<F:FnMut(Event)>(data:*mut c_void,value:u32)->bool{
+        let Some(event)=event(value)else{return false;};
+        // FFI never unwinds into C. The callback belongs to this exact
+        // blocking native loop and its storage outlives all removed hooks.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(||unsafe{(&mut *data.cast::<F>())(event)})).is_ok()
     }
+    fn run<F:FnMut(Event)>(callback:&mut F)->bool{
+        unsafe{mywm_audio_observe(dispatch::<F>,(callback as *mut F).cast())==0}
+    }
+    run(&mut callback)
 }
 // One supervisor per compositor. It waits indefinitely (no timer, no
-// polling or child) after the existing bounded subscribe reconnect burst.
+// polling or child) after the existing bounded observer reconnect burst.
 // A successful explicit audio receipt can supply exactly one new burst.
 use std::sync::{Arc,Mutex,mpsc::{self,SyncSender,Receiver}};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -74,51 +67,57 @@ impl Supervisor{
         *state=WatchState::Watching;
         true
     }
-    pub(crate) fn run(self,mut refresh:impl FnMut(Control,bool)){
+    pub(crate) fn run(self,mut refresh:impl FnMut(Control,Observation)){
         loop{
             watch(&mut refresh);
             self.exhausted();
             // Sender belongs to the event-loop receipt handler. Its
-            // destruction retires an idle supervisor; an active direct
-            // child still has the existing compositor parent-death fence.
+            // destruction retires an idle supervisor; the native worker
+            // owns no process that can survive compositor exit.
             if !self.wait(){return;}
         }
     }
 }
-pub(crate) fn watch(mut refresh:impl FnMut(Control,bool)){
-    refresh(Control::Volume,true);refresh(Control::Microphone,true);
+#[derive(Default)]
+struct ObservationGate { available:[bool;2] }
+impl ObservationGate {
+    fn event(&mut self,e:Event)->Option<(Control,Observation)>{
+        let (kind,index,state)=match e{
+            Event::Ready=>return None, // registry ACK, not endpoint availability
+            Event::Sink(true)=>(Control::Volume,0,Observation::Topology),
+            Event::Source(true)=>(Control::Microphone,1,Observation::Topology),
+            Event::Sink(false)=>(Control::Volume,0,Observation::Changed),
+            Event::Source(false)=>(Control::Microphone,1,Observation::Changed),
+            Event::SinkUnavailable=>(Control::Volume,0,Observation::Unavailable),
+            Event::SourceUnavailable=>(Control::Microphone,1,Observation::Unavailable),
+        };
+        match state{
+            Observation::Topology=>self.available[index]=true,
+            Observation::Unavailable if self.available[index]=>self.available[index]=false,
+            // Initial/reconnect unknown is not loss of an observed identity.
+            // Never invalidate an independent user read because of this.
+            Observation::Unavailable=>return None,
+            Observation::Changed if !self.available[index]=>return None,
+            Observation::Changed=>(),
+        }
+        Some((kind,state))
+    }
+    fn loss(&mut self,mut refresh:impl FnMut(Control,Observation)){
+        for event in [Event::SinkUnavailable,Event::SourceUnavailable]{
+            if let Some((kind,state))=self.event(event){refresh(kind,state);}
+        }
+    }
+}
+pub(crate) fn watch(mut refresh:impl FnMut(Control,Observation)){
     let mut failures=0;
     loop{
-        let parent=std::process::id();
-        let mut command=Command::new("/usr/bin/pactl");
-        command.arg("subscribe").env("LC_ALL","C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-        // This is our own direct child. Parent death must retire it even
-        // if the compositor exits before the server closes the stream.
-        unsafe{command.pre_exec(move||{
-            if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGTERM as libc::c_ulong,0,0,0)!=0{return Err(io::Error::last_os_error());}
-            if libc::getppid()!=parent as libc::pid_t{return Err(io::Error::from_raw_os_error(libc::ECHILD));}
-            Ok(())
-        });}
-        let Ok(mut child)=command.spawn()else{return;}; // optional existing tool
         let started=Instant::now();
-        // A reconnect may successfully subscribe without an initial event.
-        // Read both endpoints once through the same coalescing worker.
-        refresh(Control::Volume,true);refresh(Control::Microphone,true);
-        if let Some(stdout)=child.stdout.take(){
-            let _=consume(BufReader::new(stdout),|e|match e{
-                Event::Sink(topology)=>refresh(Control::Volume,topology),
-                Event::Source(topology)=>refresh(Control::Microphone,topology),
-                Event::Both=>{refresh(Control::Volume,true);refresh(Control::Microphone,true);}
-            });
-        }
-        // No broad process lookup or signal. Child is ours and not reaped.
-        let _=child.kill();let _=child.wait();
-        // Real subscription loss or server restart invalidates both
-        // endpoints. Retry only a bounded reconnect burst, never poll
-        // missing audio indefinitely. Panel/hotkey reads remain available.
-        refresh(Control::Volume,true);refresh(Control::Microphone,true);
-        if started.elapsed()>=Duration::from_secs(30){failures=0;}
+        let mut gate=ObservationGate::default();
+        let ready=observe(|e|{if let Some((kind,state))=gate.event(e){refresh(kind,state);}});
+        gate.loss(&mut refresh);
+        if ready&&started.elapsed()>=Duration::from_secs(30){failures=0;}
         failures+=1;if failures>3{return;}
+        // Bounded retry backoff only after failure, never a readiness guess.
         std::thread::sleep(Duration::from_secs(1u64<<(failures-1)));
     }
 }
@@ -126,12 +125,38 @@ pub(crate) fn watch(mut refresh:impl FnMut(Control,bool)){
 mod tests{
     use super::*;
     #[test]
-    fn subscription_parses_only_bounded_endpoint_events(){
-        let mut input=b"Event 'change' on sink #12\nEvent 'new' on source #8\nEvent 'remove' on sink #12\nEvent 'change' on server #0\nEvent 'change' on sink-input #12\nEvent 'change' on source-output #4\n".to_vec();
-        input.extend(std::iter::repeat(b'x').take(300));input.extend(b"Event 'change' on sink #1\n");
-        input.extend(b"Event 'change' on source #8\nEvent 'change' on sink #bad\n");
-        let mut got=vec![];consume(BufReader::new(input.as_slice()),|e|got.push(e)).unwrap();
-        assert_eq!(got,vec![Event::Sink(false),Event::Source(true),Event::Sink(true),Event::Both,Event::Source(false)]);
+    fn initial_and_reconnect_unknown_never_retire_an_independent_explicit_receipt(){
+        let q=crate::control_queue::Queue::new();
+        assert!(q.submit(Control::Volume,0,String::new(),true));
+        let explicit=q.recv(true);assert!(q.complete(explicit.kind,explicit.revision));
+        let mut gate=ObservationGate::default();
+        assert_eq!(gate.event(Event::Ready),None);
+        assert_eq!(gate.event(Event::SinkUnavailable),None);
+        assert_eq!(gate.event(Event::SourceUnavailable),None);
+        gate.loss(|_,_|panic!("never-observed identity is not a loss"));
+        assert!(q.admit_receipt(explicit.kind,explicit.revision,explicit.audio_epoch,true));
+        assert_eq!(gate.event(Event::Sink(true)),Some((Control::Volume,Observation::Topology)));
+        q.external_audio_change(Control::Volume,true);
+        assert_eq!(gate.event(Event::SourceUnavailable),None);
+        assert_eq!(gate.event(Event::SinkUnavailable),Some((Control::Volume,Observation::Unavailable)));
+        q.audio_observation_unavailable(Control::Volume);
+        assert!(!q.receipt_current(explicit.kind,explicit.revision,explicit.audio_epoch));
+        assert_eq!(gate.event(Event::SinkUnavailable),None);
+        gate.loss(|_,_|panic!("already-lost identity is not a second loss"));
+        // A user subsequently requests a read while the observer is unavailable.
+        assert!(q.submit(Control::Volume,0,String::new(),true));
+        let second=q.recv(true);assert!(q.complete(second.kind,second.revision));
+        let mut reconnect=ObservationGate::default();
+        assert_eq!(reconnect.event(Event::Ready),None);
+        assert_eq!(reconnect.event(Event::SinkUnavailable),None);
+        reconnect.loss(|_,_|panic!("failed reconnect cannot clear user read"));
+        assert!(q.admit_receipt(second.kind,second.revision,second.audio_epoch,true));
+    }
+    #[test]
+    fn native_event_abi_keeps_ready_and_endpoints_distinct(){
+        assert_eq!((0..8).map(event).collect::<Vec<_>>(),vec![Some(Event::Ready),Some(Event::Sink(true)),
+            Some(Event::Source(true)),Some(Event::Sink(false)),Some(Event::Source(false)),
+            Some(Event::SinkUnavailable),Some(Event::SourceUnavailable),None]);
     }
 
     #[test]
@@ -159,7 +184,7 @@ mod tests{
     #[ignore = "requires the isolated synthetic PipeWire fixture"]
     fn actual_private_audio_endpoints_and_events() {
         use mywm::controls::{audio_request,AudioAction};
-        use std::{path::Path,sync::mpsc,thread,time::Duration};
+        use std::{path::Path,process::Command,sync::mpsc,thread,time::Duration};
         assert_eq!(std::env::var("MYWM_PRIVATE_AUDIO_TEST").as_deref(),Ok("1"));
         for (key,value) in [("HOME","/fixture/home"),("XDG_RUNTIME_DIR","/fixture/runtime"),
             ("PIPEWIRE_RUNTIME_DIR","/fixture/runtime"),("PIPEWIRE_REMOTE","pipewire-0"),
@@ -201,7 +226,7 @@ mod tests{
         let m=default_identity(mic,"mywm_test_mic","Audio/Source");
         assert!(a.0!=m.0&&a.1!=m.1);
         for (list,expected) in [("sinks",vec!["mywm_test_sink_a","mywm_test_sink_b"]),
-            ("sources",vec!["mywm_test_mic","mywm_test_sink_a.monitor","mywm_test_sink_b.monitor"])] {
+            ("sources",vec!["mywm_test_mic","mywm_test_mic_b","mywm_test_sink_a.monitor","mywm_test_sink_b.monitor"])] {
             let text=command("/usr/bin/pactl",&["list","short",list]);
             let mut names:Vec<_>=text.lines().map(|l|l.split_whitespace().nth(1).unwrap()).collect();
             names.sort_unstable();assert_eq!(names,expected);
@@ -209,22 +234,24 @@ mod tests{
         let (tx,rx)=mpsc::sync_channel(64);
         let jobs=crate::control_queue::Queue::new();
         let watcher_jobs=jobs.clone();
-        let _watcher=thread::spawn(move||watch(|kind,topology|{
-            let _=watcher_jobs.external_audio_change(kind,topology);
-            let _=tx.try_send((kind,topology));
-        }));
-        // Startup publishes both topology receipts once before and once
-        // after the exact subscribe child starts. Require real connection
-        // evidence as well: the listing command and watcher are distinct
-        // pactl clients on this private Pulse server.
-        for _ in 0..4 {assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().1);}
-        let until=Instant::now()+Duration::from_secs(5);
-        loop {
-            let text=command("/usr/bin/pactl",&["list","short","clients"]);
-            if text.lines().filter(|l|l.split_whitespace().last()==Some("pactl")).count()>=2 {break;}
-            assert!(Instant::now()<until,"private subscribe client did not connect");
-            thread::sleep(Duration::from_millis(50));
-        }
+        let _watcher=thread::spawn(move||{
+            let mut gate=ObservationGate::default();
+            observe(|e|{
+                if let Some((kind,observation))=gate.event(e){
+                    match observation{
+                        Observation::Changed=>{let _=watcher_jobs.external_audio_change(kind,false);}
+                        Observation::Topology=>{let _=watcher_jobs.external_audio_change(kind,true);}
+                        Observation::Unavailable=>{let _=watcher_jobs.audio_observation_unavailable(kind);}
+                    }
+                }
+                let _=tx.try_send(e);
+            })
+        });
+        // The production native watcher emits Ready only after real server
+        // registry+binding acknowledgements. No process-listing heuristic.
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),Event::Ready);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),Event::Sink(true));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),Event::Source(true));
         let read=|kind|audio_request(kind,AudioAction::Read).unwrap();
         let toggle=|kind|audio_request(kind,AudioAction::Toggle).unwrap();
         assert!(!read(Control::Volume).muted&&!read(Control::Microphone).muted);
@@ -246,48 +273,52 @@ mod tests{
                 match rx.recv_timeout(Duration::from_millis(150)) {
                     Ok(_)=>assert!(Instant::now()<until,"private event stream never settled"),
                     Err(mpsc::RecvTimeoutError::Timeout)=>return,
-                    Err(e)=>panic!("private subscriber ended: {e}"),
+                    Err(e)=>panic!("private native observer ended: {e}"),
                 }
             }
         };
         let wait_event=|wanted| {
             let until=Instant::now()+Duration::from_secs(5);
             loop {
-                let got=rx.recv_timeout(until.saturating_duration_since(Instant::now())).expect("actual private pactl event");
+                let got=rx.recv_timeout(until.saturating_duration_since(Instant::now())).expect("actual private native PipeWire event");
                 if got==wanted {return;}
-                assert!(Instant::now()<until,"actual private pactl event missing");
+                assert!(Instant::now()<until,"actual private native PipeWire event missing");
             }
         };
         drain();
         command("/usr/bin/pactl",&["set-sink-volume","mywm_test_sink_a","37%"]);
-        wait_event((Control::Volume,false));
+        wait_event(Event::Sink(false));
         assert_eq!(read(Control::Volume).value,37);
         assert!(!read(Control::Microphone).muted);
         drain();
         command("/usr/bin/pactl",&["set-source-mute","mywm_test_mic","1"]);
-        wait_event((Control::Microphone,false));
+        wait_event(Event::Source(false));
         assert!(read(Control::Microphone).muted);assert_eq!(read(Control::Volume).value,37);
         println!("MYWM_PRIVATE_AUDIO_EXTERNAL_EVENTS_PASS");
         drain();
         let prior_epoch=jobs.audio_epoch(Control::Volume);
         command("/usr/bin/pactl",&["set-default-sink","mywm_test_sink_b"]);
-        wait_event((Control::Volume,true));
-        let until=Instant::now()+Duration::from_secs(5);
-        // The Pulse daemon's server event can precede WirePlumber's
-        // default propagation. Read only; never replay a write.
-        loop {
-            let text=command("/usr/bin/wpctl",&["inspect",sink]);
-            if text.lines().any(|l|l.trim().trim_start_matches('*').trim()=="node.name = \"mywm_test_sink_b\""){break;}
-            assert!(Instant::now()<until,"default sink did not propagate");thread::sleep(Duration::from_millis(50));
-        }
+        wait_event(Event::Sink(true));
         let b=default_identity(sink,"mywm_test_sink_b","Audio/Sink");
         assert!(b.0!=a.0&&b.1!=a.1&&b.0!=m.0&&b.1!=m.1);
         assert_eq!(default_identity(mic,"mywm_test_mic","Audio/Source"),m);
         assert_eq!(read(Control::Volume).value,21);assert!(read(Control::Microphone).muted);
         assert!(jobs.audio_epoch(Control::Volume)!=prior_epoch);
         println!("MYWM_PRIVATE_AUDIO_DEFAULT_EVENT_PASS");
-        // The exact fixture process exits after this one ignored test;
-        // production parent-death signal retires the subscribe child.
+        drain();
+        let prior_mic_epoch=jobs.audio_epoch(Control::Microphone);
+        let prior_sink_epoch=jobs.audio_epoch(Control::Volume);
+        command("/usr/bin/pactl",&["set-default-source","mywm_test_mic_b"]);
+        wait_event(Event::Source(true));
+        let n=default_identity(mic,"mywm_test_mic_b","Audio/Source");
+        assert!(n.0!=m.0&&n.1!=m.1&&n.0!=b.0&&n.1!=b.1);
+        assert_eq!(default_identity(sink,"mywm_test_sink_b","Audio/Sink"),b);
+        assert!(!read(Control::Microphone).muted);assert_eq!(read(Control::Volume).value,21);
+        assert!(jobs.audio_epoch(Control::Microphone)!=prior_mic_epoch);
+        assert_eq!(jobs.audio_epoch(Control::Volume),prior_sink_epoch);
+        println!("MYWM_PRIVATE_AUDIO_SOURCE_DEFAULT_EVENT_PASS");
+        // The exact fixture process owns only a native observer thread;
+        // no separate subscribe process can survive the fixture.
         println!("MYWM_PRIVATE_AUDIO_ACTUAL_PASS");
     }
 }

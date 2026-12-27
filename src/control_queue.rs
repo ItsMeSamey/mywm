@@ -12,6 +12,10 @@ struct State {
     // Explicit UI observation can coalesce into a currently running
     // observer read. Record that admission until the exact receipt retires.
     in_flight_audio_explicit:[bool;2],
+    in_flight_audio_epoch:[u64;2],
+    // One independently fenced status read after an obsolete user receipt.
+    // Separate from passive observer timers; never a write or recursive retry.
+    audio_catchup:[bool;2],
     turn: usize,
     passive_audio_turn: usize,
     revisions: [u64; 4],
@@ -22,7 +26,8 @@ struct State {
 impl Default for State{
     fn default()->Self{
         Self{pending:Default::default(),audio:VecDeque::with_capacity(AUDIO_QUEUE_LIMIT),
-            audio_overflow_reported:false,in_flight:Default::default(),in_flight_audio_explicit:[false;2],turn:0,passive_audio_turn:0,
+            audio_overflow_reported:false,in_flight:Default::default(),in_flight_audio_explicit:[false;2],
+            in_flight_audio_epoch:[0;2],audio_catchup:[false;2],turn:0,passive_audio_turn:0,
             revisions:Default::default(),audio_epochs:[0;2],audio_refresh:[None;2],audio_topology_notice:[false;2]}
     }
 }
@@ -128,7 +133,7 @@ impl Queue {
             if kind==Control::Microphone&&(delta!=0||target.is_some()){return false;}
             if read_only{
                 if state.audio.iter().any(|job|job.kind==kind){return true;}
-                if state.in_flight[i].is_some(){
+                if state.in_flight[i].is_some()&&state.in_flight_audio_epoch[i-2]==state.audio_epochs[i-2]{
                     state.in_flight_audio_explicit[i-2]=true;
                     return true;
                 }
@@ -175,8 +180,26 @@ impl Queue {
                     job.audio_epoch=state.audio_epochs[i-2];
                     state.in_flight[i]=Some(job.revision);
                     state.in_flight_audio_explicit[i-2]=true;
+                    state.in_flight_audio_epoch[i-2]=job.audio_epoch;
+                    state.audio_catchup[i-2]=false; // this current ordered request covers status
                     state.audio_overflow_reported=false;
                     return job;
+                }
+                // Catch-up is a single explicit-status read, ordered after
+                // already accepted user work and ahead of passive deadlines.
+                // It has no user-origin marker, so an obsolete catch-up
+                // cannot schedule another one. Real panel reads may adopt it.
+                let first=state.passive_audio_turn;
+                for j in [first,1-first]{
+                    if state.audio_catchup[j]{
+                        state.audio_catchup[j]=false;state.audio_refresh[j]=None;
+                        state.passive_audio_turn=1-j;
+                        let i=j+2;let revision=state.revisions[i];let epoch=state.audio_epochs[j];
+                        state.in_flight[i]=Some(revision);state.in_flight_audio_explicit[j]=false;
+                        state.in_flight_audio_epoch[j]=epoch;
+                        return Job{kind:if j==0{Control::Volume}else{Control::Microphone},
+                            delta:0,target:None,output:String::new(),read_only:true,revision,audio_epoch:epoch};
+                    }
                 }
                 // External events are observational and may arrive while a
                 // write is in flight. Coalesce without dropping that dirty
@@ -197,6 +220,7 @@ impl Queue {
                             let i=j+2;let revision=state.revisions[i];
                             state.in_flight[i]=Some(revision);
                             state.in_flight_audio_explicit[j]=false;
+                            state.in_flight_audio_epoch[j]=state.audio_epochs[j];
                             return Job{kind:if j==0{Control::Volume}else{Control::Microphone},
                                 delta:0,target:None,output:String::new(),read_only:true,revision,audio_epoch:state.audio_epochs[j]};
                         }
@@ -247,6 +271,17 @@ impl Queue {
         if new{state.audio_refresh[j]=Some(Instant::now()+Duration::from_millis(75));}
         let epoch=state.audio_epochs[j];if new{cv.notify_all();}(epoch,notify_topology)
     }
+    // An observer that lost exact default identity or readable execution
+    // rights cannot schedule a passive read as if it still watched it.
+    // Explicit user requests remain queued/available normally.
+    pub(crate) fn audio_observation_unavailable(&self,kind:Control)->(u64,bool){
+        assert!(matches!(kind,Control::Volume|Control::Microphone));
+        let (lock,cv)=&*self.0;let mut state=lock.lock().unwrap();let j=index(kind)-2;
+        state.audio_epochs[j]=state.audio_epochs[j].wrapping_add(1);
+        state.audio_refresh[j]=None;
+        let notify=!state.audio_topology_notice[j];state.audio_topology_notice[j]=true;
+        let epoch=state.audio_epochs[j];cv.notify_all();(epoch,notify)
+    }
     pub fn take_audio_topology(&self,kind:Control)->Option<u64>{
         let mut state=self.0.0.lock().unwrap();let j=index(kind)-2;
         std::mem::take(&mut state.audio_topology_notice[j]).then_some(state.audio_epochs[j])
@@ -261,6 +296,22 @@ impl Queue {
         let state=self.0.0.try_lock().ok()?;
         if state.audio_epochs[index(kind)-2]==receipt_epoch{value}else{None}
     }
+    // Check at actual UI receipt delivery, not only worker completion: an
+    // observer transition can arrive while a completed reply is queued in
+    // calloop. An old-target write is never replayed or claimed successful.
+    pub(crate) fn admit_receipt(&self,kind:Control,revision:u64,epoch:u64,user_explicit:bool)->bool{
+        let (lock,cv)=&*self.0;let mut s=lock.lock().unwrap();let i=index(kind);
+        if s.revisions[i]!=revision{return false;} // newer user work owns the status
+        if i<2||s.audio_epochs[i-2]==epoch{return true;}
+        if user_explicit{
+            let j=i-2;
+            let queued=s.audio.iter().any(|job|job.kind==kind);
+            let current_inflight=s.in_flight[i]==Some(revision)&&s.in_flight_audio_epoch[j]==s.audio_epochs[j];
+            if !queued&&!current_inflight&&!s.audio_catchup[j]{s.audio_catchup[j]=true;cv.notify_all();}
+        }
+        false
+    }
+    #[cfg(test)]
     pub fn receipt_current(&self,kind:Control,revision:u64,audio_epoch:u64)->bool{
         let state=self.0.0.lock().unwrap();let i=index(kind);
         state.revisions[i]==revision&&(i<2||state.audio_epochs[i-2]==audio_epoch)
@@ -269,6 +320,99 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn obsolete_explicit_inflight_or_completed_receipt_gets_one_fenced_read_not_a_replay(){
+        for loss_before_complete in [false,true]{
+            let q=Queue::new();let kind=Control::Volume;
+            assert!(q.submit(kind,5,String::new(),false));
+            let original=q.recv(true);assert!(!original.read_only&&original.delta==5);
+            if loss_before_complete{q.audio_observation_unavailable(kind);}
+            let explicit=q.complete(kind,original.revision);assert!(explicit);
+            if !loss_before_complete{q.audio_observation_unavailable(kind);}
+            assert!(!q.admit_receipt(kind,original.revision,original.audio_epoch,explicit));
+            {let s=q.0.0.lock().unwrap();assert_eq!(s.audio_catchup,[true,false]);assert!(s.audio.is_empty());}
+            // Same stale receipt while the bounded read is already pending doesn't add work.
+            assert!(!q.admit_receipt(kind,original.revision,original.audio_epoch,explicit));
+            let read=q.recv(true);
+            assert!(read.read_only&&read.delta==0&&read.target.is_none());
+            assert_eq!(read.revision,original.revision);assert_ne!(read.audio_epoch,original.audio_epoch);
+            let user_origin=q.complete(kind,read.revision);assert!(!user_origin);
+            // A second loss makes the catch-up stale. It cannot recursively retry.
+            q.audio_observation_unavailable(kind);
+            assert!(!q.admit_receipt(kind,read.revision,read.audio_epoch,user_origin));
+            let s=q.0.0.lock().unwrap();assert_eq!(s.audio_catchup,[false,false]);assert!(s.audio.is_empty());
+            assert!(s.audio_refresh[0].is_none());
+        }
+    }
+    #[test]
+    fn catchup_has_bounded_capacity_and_current_read_receipt_is_admitted(){
+        let q=Queue::new();let kind=Control::Volume;
+        assert!(q.submit(kind,0,String::new(),false));let original=q.recv(true);
+        q.audio_observation_unavailable(kind);assert!(q.complete(kind,original.revision));
+        for _ in 0..AUDIO_QUEUE_LIMIT{assert!(q.submit(Control::Microphone,0,String::new(),false));}
+        assert!(!q.admit_receipt(kind,original.revision,original.audio_epoch,true));
+        {let s=q.0.0.lock().unwrap();assert_eq!(s.audio.len(),AUDIO_QUEUE_LIMIT);assert_eq!(s.audio_catchup,[true,false]);}
+        for _ in 0..AUDIO_QUEUE_LIMIT{
+            let job=q.recv(true);assert_eq!(job.kind,Control::Microphone);assert!(job.is_mute());
+            assert!(q.complete(job.kind,job.revision));
+        }
+        let read=q.recv(true);assert_eq!(read.kind,kind);assert!(read.read_only);
+        let user_origin=q.complete(kind,read.revision);assert!(!user_origin);
+        assert!(q.admit_receipt(kind,read.revision,read.audio_epoch,user_origin));
+        assert_eq!(q.0.0.lock().unwrap().audio_catchup,[false,false]);
+    }
+    #[test]
+    fn fresh_panel_read_does_not_coalesce_into_obsolete_inflight_action(){
+        let q=Queue::new();let kind=Control::Microphone;
+        assert!(q.submit(kind,0,String::new(),false));
+        let original=q.recv(true);assert!(original.is_mute());
+        q.audio_observation_unavailable(kind);
+        assert!(q.submit(kind,0,String::new(),true));
+        {let s=q.0.0.lock().unwrap();assert!(s.audio.front().unwrap().read_only);}
+        let explicit=q.complete(kind,original.revision);assert!(explicit);
+        assert!(!q.admit_receipt(kind,original.revision,original.audio_epoch,explicit));
+        assert_eq!(q.0.0.lock().unwrap().audio_catchup,[false,false]); // queued read covers it
+        let current=q.recv(true);assert!(current.read_only&&current.audio_epoch!=original.audio_epoch);
+        assert!(q.complete(kind,current.revision));
+        assert!(q.admit_receipt(kind,current.revision,current.audio_epoch,true));
+    }
+    #[test]
+    fn newer_revision_or_current_epoch_inflight_already_owns_receipt(){
+        let q=Queue::new();let kind=Control::Volume;
+        assert!(q.submit(kind,5,String::new(),false));let original=q.recv(true);
+        assert!(q.complete(kind,original.revision));q.audio_observation_unavailable(kind);
+        assert!(q.submit(kind,0,String::new(),true));let current=q.recv(true);
+        assert_eq!(current.revision,original.revision);
+        assert!(!q.admit_receipt(kind,original.revision,original.audio_epoch,true));
+        assert_eq!(q.0.0.lock().unwrap().audio_catchup,[false,false]); // current-epoch in-flight read covers status
+        assert!(q.complete(kind,current.revision));
+        assert!(q.admit_receipt(kind,current.revision,current.audio_epoch,true));
+        assert!(q.submit(kind,5,String::new(),false));let old=q.recv(true);
+        q.audio_observation_unavailable(kind);
+        assert!(q.submit(kind,-5,String::new(),false));
+        assert!(q.complete(kind,old.revision));
+        assert!(!q.admit_receipt(kind,old.revision,old.audio_epoch,true));
+        assert_eq!(q.0.0.lock().unwrap().audio_catchup,[false,false]); // newer revision owns status
+        let next=q.recv(true);assert!(!next.read_only&&next.delta==-5&&next.revision!=old.revision);
+    }
+    #[test]
+    fn unavailable_observation_invalidates_only_owned_endpoint_and_keeps_explicit_requests(){
+        let q=Queue::new();
+        let old=q.audio_epoch(Control::Volume);
+        let mic=q.audio_epoch(Control::Microphone);
+        q.external_audio_change(Control::Volume,false);
+        q.external_audio_change(Control::Microphone,false);
+        assert!(q.submit(Control::Volume,5,String::new(),false));
+        let (epoch,notify)=q.audio_observation_unavailable(Control::Volume);
+        assert!(notify&&old!=epoch);
+        {let s=q.0.0.lock().unwrap();assert!(s.audio_refresh[0].is_none());assert!(s.audio_refresh[1].is_some());}
+        assert_eq!(q.take_audio_topology(Control::Volume),Some(epoch));
+        assert_eq!(q.audio_epoch(Control::Microphone),mic);
+        let job=q.recv(true);assert_eq!(job.kind,Control::Volume);assert_eq!(job.delta,5);
+        assert_eq!(job.audio_epoch,epoch);
+        assert!(!q.receipt_current(Control::Volume,job.revision,old));
+        assert!(q.receipt_current(Control::Volume,job.revision,epoch));
+    }
     #[test]
     fn observer_reads_do_not_rearm_but_explicit_coalesced_receipts_do(){
         let q=Queue::new();
