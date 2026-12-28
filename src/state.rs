@@ -331,6 +331,7 @@ pub struct MyWm {
     pub(crate) dictation: Option<std::os::unix::net::UnixDatagram>,
     pub(crate) dictation_key: u32,
     pub(crate) dictating: Option<u32>,
+    pub(crate) dictation_keys: crate::input::MicKeys,
     pub popups: PopupManager,
     pub(crate) active_popup_grab: Option<smithay::desktop::PopupGrab<MyWm>>,
 
@@ -1150,7 +1151,7 @@ impl MyWm {
             clipboard_access,
             clipboard_lease_token:None,
             ime_input_blocked:false,
-            dictation,dictation_key:0,dictating:None,
+            dictation,dictation_key:0,dictating:None,dictation_keys:Default::default(),
             popups,
             active_popup_grab: None,
             seat,

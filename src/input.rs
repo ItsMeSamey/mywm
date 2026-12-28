@@ -307,7 +307,7 @@ impl MyWm {
         self.reconcile_compositor_drag();
         if let InputEvent::DeviceRemoved { device } = &event {
             let id=device.id();
-            if self.dictating.take().is_some(){
+            if !self.dictation_keys.remove_device(&id).is_empty() && self.dictating.take().is_some(){
                 if let Some(control)=&self.dictation{let _=control.send(b"x");}
             }
             if self.compositor_drag_buttons.remove_device(&id) {
@@ -346,6 +346,20 @@ impl MyWm {
         if let InputEvent::Keyboard { event, .. } = &event {
             let raw=event.key_code().raw();
             let mapped = mywm::remap::keycode(event.device().usb_id(), raw);
+            // The WM owns repeats and key-up, even if Super or the editor was released first.
+            if !self.dictation_keys.is_empty(){
+                match self.dictation_keys.route(&event.device().id(),raw,mapped,event.state()==smithay::backend::input::KeyState::Pressed){
+                    MicKeyRoute::Forward=>{},
+                    MicKeyRoute::Consume=>return,
+                    MicKeyRoute::Release(key)=>{
+                        if self.dictating.take().is_some(){
+                            if let Some(control)=&self.dictation{let _=control.send(b"u");}
+                        }
+                        self.release_mic_seat_key(key);
+                        return;
+                    }
+                }
+            }
             if !self.consumed_mic_keys.is_empty(){
                 match self.consumed_mic_keys.route(&event.device().id(),raw,mapped,event.state()==smithay::backend::input::KeyState::Pressed){
                     MicKeyRoute::Forward=>{},
@@ -484,8 +498,8 @@ impl MyWm {
                     self.seat.text_input().with_active_text_input(|_,_|editor=true);
                 }
                 let pressed=event.state()==smithay::backend::input::KeyState::Pressed;
-                let allow_voice=!editor && !self.locked && self.visibility.is_output_active()
-                    && !self.compositor_text_input_owned() && !keyboard.is_grabbed();
+                let allow_voice=!self.locked && self.visibility.is_output_active()
+                    && !self.compositor_text_input_owned() && !self.grab_owns_focus();
                 let (decision, mods_changed) =
                     keyboard.input_intercept::<FilterResult<u32>, _>(
                         self,
@@ -516,16 +530,15 @@ impl MyWm {
                             } else {
                                 key.modified_sym().raw()
                             };
-                            if pressed && state.dictating==Some(mapped){return FilterResult::Intercept(0);}
+
                             if pressed && allow_voice && modifiers.logo && !(modifiers.shift||modifiers.alt||modifiers.ctrl)
-                                && state.dictation_key!=0 && sym==state.dictation_key {
+                                && state.dictation_key!=0 && sym==state.dictation_key && !state.forwarded_keys.contains(&mapped) {
                                 if let Some(control)=&state.dictation{
-                                    let mut msg=[b'd';9];
+                                    let mut msg=[if editor {b'i'} else {b'd'};9];
                                     msg[1..].copy_from_slice(&state.clipboard_lock_epoch.to_le_bytes());
-                                    if control.send(&msg).is_ok(){
-                                        state.dictating=Some(mapped);
-                                        return FilterResult::Intercept(0);
-                                    }
+                                    state.dictation_keys.begin(event.device().id(),raw,mapped);
+                                    if control.send(&msg).is_ok(){state.dictating=Some(mapped);}
+                                    return FilterResult::Intercept(0);
                                 }
                             }
                             if mic_shortcut(sym,modifiers.logo||modifiers.ctrl||modifiers.alt||modifiers.shift){
