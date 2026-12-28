@@ -40,7 +40,7 @@ fn trusted_program(path: &Path) -> io::Result<PathBuf> {
 /// foreground provider. Its server end alone may receive a trusted client
 /// data bit; ordinary listening-socket clients cannot acquire that bit.
 /// This function is not invoked automatically. The caller must register only
-/// this returned server end and retain/reap the child without restarting it.
+/// this returned server end and replace both channels when restarting the child.
 pub(crate) fn spawn_opt_in(program: &Path) -> io::Result<(UnixStream, Child, UnixDatagram)> {
     let program = trusted_program(program)?;
     let (server, client) = UnixStream::pair()?;
@@ -146,7 +146,7 @@ fn inherited_test_socket(fd: i32) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
-pub(crate) fn configured_endpoint() -> io::Result<Option<(UnixStream, Option<(Child,UnixDatagram)>)>> {
+pub(crate) fn fixture_endpoint() -> io::Result<UnixStream> {
     if let Some(fd) = std::env::var_os("MYWM_PRIVATE_IME_SERVER_FD") {
         let nested = !std::env::args().any(|arg| arg == "--native")
             && std::env::args().any(|arg| arg == "--test-ime-private")
@@ -162,12 +162,9 @@ pub(crate) fn configured_endpoint() -> io::Result<Option<(UnixStream, Option<(Ch
             .to_str()
             .and_then(|value| value.parse().ok())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid private IME fd"))?;
-        return inherited_test_socket(fd).map(|stream| Some((stream, None)));
+        return inherited_test_socket(fd);
     }
-    let Some(path) = std::env::var_os("MYWM_IME_EXEC") else {
-        return Ok(None);
-    };
-    spawn_opt_in(Path::new(&path)).map(|(stream, child, control)| Some((stream, Some((child,control)))))
+    Err(io::Error::other("missing fixture socket"))
 }
 
 #[cfg(test)]

@@ -1,0 +1,6 @@
+[Unit]
+Description=Restart the MyWM keyboard provider
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/mywm cli restart-keyboard

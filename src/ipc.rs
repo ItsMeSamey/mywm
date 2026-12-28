@@ -143,7 +143,11 @@ pub fn cli(raw: &str) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", CLI_HELP);
         return Ok(());
     }
-    let value = request(&serde_json::from_str(raw)?)?;
+    let value = if raw == "restart-keyboard" {
+        request(&json!({"action":"restart-keyboard"}))?
+    } else {
+        request(&serde_json::from_str(raw)?)?
+    };
     println!("{}", serde_json::to_string_pretty(&value)?);
     if value["ok"] != true {
         return Err("control request failed".into());
@@ -237,6 +241,10 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
     let serial = SERIAL_COUNTER.next_serial();
     let time = s.start_time.elapsed().as_micros() as u64;
     match action {
+        "restart-keyboard" => {
+            s.restart_ime()?;
+            return Ok(json!({"requested":true}));
+        }
         "input_sequence" => {
             let events = v["events"].as_array().ok_or("missing events")?;
             if events.len() > 128 {
@@ -643,6 +651,7 @@ pub fn publish(s: &mut MyWm) {
 
 const CLI_HELP: &str = r#"Usage: mywm cli '<JSON request>' (ctl is an alias)
 Set WAYLAND_DISPLAY and XDG_RUNTIME_DIR to the target session.
+Run mywm cli restart-keyboard to restart the configured input method.
 Actions and JSON fields:
   status, resources, windows, outputs, pointer_position, settings, screenshot, lock
   resources: on-demand aggregate known compositor resources (no driver or host mapping queries)

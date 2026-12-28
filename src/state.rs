@@ -328,6 +328,7 @@ pub struct MyWm {
     pub(crate) clipboard_access: crate::clipboard_access::Gate,
     pub(crate) clipboard_lease_token: Option<smithay::reexports::calloop::RegistrationToken>,
     pub(crate) ime_input_blocked: bool,
+    ime: Option<ImeSupervisor>,
     pub(crate) dictation: Option<std::os::unix::net::UnixDatagram>,
     pub(crate) dictation_key: u32,
     pub(crate) dictating: Option<u32>,
@@ -477,7 +478,7 @@ impl MyWm {
         // Outputs become views of a part of the Space and can be rendered via Space::render_output.
         let space = Space::default();
 
-        let (socket_name,dictation) = Self::init_wayland_listener(display, event_loop);
+        let (socket_name,ime) = Self::init_wayland_listener(display, event_loop);
 
         // Get the loop signal, used to stop the event loop
         let loop_signal = event_loop.get_signal();
@@ -1151,7 +1152,7 @@ impl MyWm {
             clipboard_access,
             clipboard_lease_token:None,
             ime_input_blocked:false,
-            dictation,dictation_key:0,dictating:None,dictation_keys:Default::default(),
+            ime,dictation:None,dictation_key:0,dictating:None,dictation_keys:Default::default(),
             popups,
             active_popup_grab: None,
             seat,
@@ -1161,7 +1162,7 @@ impl MyWm {
     fn init_wayland_listener(
         display: Display<MyWm>,
         event_loop: &mut EventLoop<CalloopData>,
-    ) -> (OsString,Option<std::os::unix::net::UnixDatagram>) {
+    ) -> (OsString,Option<ImeSupervisor>) {
         // Creates a new listening socket, automatically choosing the next available `wayland` socket name.
         let listening_socket = ListeningSocketSource::new_auto().unwrap();
 
@@ -1184,49 +1185,27 @@ impl MyWm {
             }
         }).expect("Failed to init fence cancellation source");
 
-        // The IME is not a same-UID public-socket privilege. Only the
-        // explicitly chosen inherited private connection gets this capability;
-        // without a provider, text-input-v3 remains ordinary focus only.
-        let mut dictation=None;
-        match crate::ime_connection::configured_endpoint() {
-            Ok(Some((stream,mut child)))=>{
-                let mut client=ClientState::new(fence_cancel_tx.clone());
-                client.trusted_ime=true;
-                let mut dh=display.handle();
-                if dh.insert_client(stream,Arc::new(client)).is_ok(){
-                    smithay::wayland::input_method::InputMethodManagerState::new::<Self,_>(&dh,crate::handlers::ime::trusted_ime_client);
-                    crate::handlers::ime::register_passthrough(&dh);
-                    if let Some((process,control))=child.take(){
-                        // The private provider announces only the configured shortcut.
-                        // A clipboard result carries the lock epoch of its key-down.
-                        if let Ok(reader)=control.try_clone(){
-                            let mut buf=vec![0u8;65536];
-                            if loop_handle.insert_source(Generic::new(reader,Interest::READ,Mode::Level),move |_,socket,data|{
-                                if let Ok(n)=socket.recv(&mut buf){
-                                    let state=&mut data.state;
-                                    if let [b'k',key]=&buf[..n] {
-                                        state.dictation_key=if key.is_ascii_lowercase(){*key as u32}else{0};
-                                    } else if n>9 && n<buf.len() && buf[0]==b't' && !state.locked
-                                        && buf[1..9]==state.clipboard_lock_epoch.to_le_bytes()
-                                        && std::str::from_utf8(&buf[9..n]).is_ok() {
-                                        if let Some(job)=state.clipboard.copy_job(Arc::new(buf[9..n].to_vec()),false){
-                                            state.clipboard_generation=state.clipboard_generation.wrapping_add(1);
-                                            state.clipboard_loader.submit_owned(ClipboardWork::Copy(job,state.clipboard_generation,true));
-                                        }
-                                    }
-                                }
-                                Ok(PostAction::Continue)
-                            }).is_ok(){dictation=Some(control);}
-                        }
-                        // Only an explicitly configured foreground provider
-                        // has this sleeping reaper; no polling or auto-restart.
-                        let child=Arc::new(std::sync::Mutex::new(Some(process)));let waiter=child.clone();
-                        if std::thread::Builder::new().name("mywm-ime-reaper".into()).stack_size(64*1024).spawn(move||{if let Some(mut process)=waiter.lock().unwrap().take(){let _=process.wait();}}).is_err(){if let Some(mut process)=child.lock().unwrap().take(){let _=process.kill();let _=process.wait();}}
+        let mut ime = None;
+        if std::env::var_os("MYWM_PRIVATE_IME_SERVER_FD").is_some() ||
+            std::env::var_os("MYWM_IME_EXEC").is_some() {
+            let mut dh = display.handle();
+            smithay::wayland::input_method::InputMethodManagerState::new::<Self,_>(
+                &dh, crate::handlers::ime::trusted_ime_client);
+            crate::handlers::ime::register_passthrough(&dh);
+            if std::env::var_os("MYWM_PRIVATE_IME_SERVER_FD").is_some() {
+                // A nested test owns its endpoint and has no supervised child.
+                match crate::ime_connection::fixture_endpoint() {
+                    Ok(stream) => {
+                        let mut client = ClientState::new(fence_cancel_tx.clone());
+                        client.trusted_ime = true;
+                        dh.insert_client(stream, Arc::new(client)).expect("private test IME");
                     }
-                }else if let Some((mut process,_))=child.take(){let _=process.kill();let _=process.wait();}
+                    Err(e) => eprintln!("private test IME unavailable: {e}"),
+                }
+            } else {
+                ime = Some(ImeSupervisor::new(fence_cancel_tx.clone()));
+                loop_handle.insert_idle(|data| data.state.start_ime());
             }
-            Ok(None)=>{}
-            Err(error)=>eprintln!("configured input method unavailable: {error}"),
         }
 
         loop_handle
@@ -1268,7 +1247,7 @@ impl MyWm {
             )
             .unwrap();
 
-        (socket_name,dictation)
+        (socket_name,ime)
     }
 
     // A window may be mapped or stored in exactly one workspace. Ambiguous
@@ -1443,6 +1422,10 @@ impl MyWm {
             })
     }
 }
+
+#[path = "ime_supervisor.rs"]
+mod ime_supervisor;
+use ime_supervisor::ImeSupervisor;
 
 type FenceToken = smithay::reexports::calloop::RegistrationToken;
 

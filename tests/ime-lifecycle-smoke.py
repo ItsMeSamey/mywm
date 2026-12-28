@@ -58,11 +58,17 @@ try:
         weston=launch([weston_bin,"--backend=headless","--renderer=pixman","--shell=kiosk","--socket=primary-parent","--width=1280","--height=720","--no-config","--idle-time=0",f"--log={root}/weston.log"],we,stdout=open(root/"weston-start.log","w"),stderr=subprocess.STDOUT)
         wait(lambda:(runtime/"primary-parent").is_socket())
         outer=dict(env,WAYLAND_DISPLAY="primary-parent")
-    server,provider_socket=socket.socketpair()
-    outer.pop("MYWM_IME_EXEC",None)
-    outer.update(MYWM_PRIVATE_IME_FIXTURE="1",MYWM_PRIVATE_IME_SERVER_FD=str(server.fileno()))
-    wm=launch([binary,"--test-ime-private"],outer,pass_fds=(server.fileno(),),stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
-    server.close()
+    supervised=os.getenv("MYWM_TEST_IME_RESTART")=="1"
+    if supervised:
+        outer.pop("MYWM_PRIVATE_IME_SERVER_FD",None)
+        outer["MYWM_IME_EXEC"]="/usr/lib/mywm/mykb/mykb-ime"
+        wm=launch([binary],outer,stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
+    else:
+        server,provider_socket=socket.socketpair()
+        outer.pop("MYWM_IME_EXEC",None)
+        outer.update(MYWM_PRIVATE_IME_FIXTURE="1",MYWM_PRIVATE_IME_SERVER_FD=str(server.fileno()))
+        wm=launch([binary,"--test-ime-private"],outer,pass_fds=(server.fileno(),),stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
+        server.close()
     def ready():
         m=re.search(r"mywm nested socket: ([^\s]+)",(root/"wm.log").read_text(errors="replace"))
         return m.group(1) if m and (runtime/f"mywm-{m.group(1)}.ctl").is_socket() else None
@@ -100,6 +106,39 @@ try:
     def focus(client,id):
         ipc("focus",id=id);wait(lambda:windows()[id]["focused"])
         return cmd(client,"round")
+    if supervised:
+        import signal
+        def provider(previous=None):
+            assert wm.poll() is None
+            children=pathlib.Path(f"/proc/{wm.pid}/task/{wm.pid}/children")
+            pids=[int(pid) for pid in children.read_text().split()
+                  if pathlib.Path(f"/proc/{pid}/comm").read_text().strip()=="mykb-ime"]
+            assert len(pids)<=1,pids
+            return pids[0] if pids and pids[0]!=previous else None
+        current=wait(provider)
+        time.sleep(.5)
+        client,window=editor()
+        focus(client,window)
+        for n,mode in enumerate(("initial","crash","manual","stuck")):
+            if n:
+                count=cmd(client,"round")[0]
+                if mode=="crash":
+                    os.kill(current,signal.SIGKILL)
+                else:
+                    if mode=="stuck":os.kill(current,signal.SIGSTOP)
+                    subprocess.run([binary,"cli","restart-keyboard"],env=clientenv,check=True)
+                current=wait(lambda:provider(current))
+                wait(lambda:cmd(client,"round")[0]>count)
+                time.sleep(.45)
+            assert provider()==current and windows()[window]["focused"]
+            before=cmd(client,"enable 0")
+            time.sleep(.15)
+            for down in (True,False):ipc("key",code=15,pressed=down)
+            time.sleep(.15)
+            after=cmd(client,"round")
+            assert after[3]==n+1 and after[14]==before[14],(mode,before,after)
+            print("IME_RESTART_PASS",mode,wm.pid,current,flush=True)
+        sys.exit(0)
     m=raw("METHOD");provider_socket.close()
     a,aid=editor();a0=focus(a,aid);assert a0[0]>=1,a0
     a1=cmd(a,"late");assert a1[0]==a0[0] and a1[7]==1,a1
