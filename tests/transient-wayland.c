@@ -34,7 +34,7 @@ struct window {
     struct zxdg_toplevel_decoration_v1 *decoration;
     struct xdg_dialog_v1 *dialog;
     struct wl_buffer *buffer;
-    int natural_w,natural_h,cfg_w,cfg_h,bound_w,bound_h,actual_w,actual_h,tiles,configured,unmapping;
+    int natural_w,natural_h,cfg_w,cfg_h,bound_w,bound_h,actual_w,actual_h,tiles,expanded,configured,unmapping;
     const char *name;
 };
 static struct window mainw, pre, late, modalw, orphan, foreignw, cleared, unmapped_parent, mid, grand, late_child;
@@ -54,8 +54,11 @@ static struct wl_buffer *make_buffer(int w,int h){
 static void ping(void *p,struct xdg_wm_base *b,uint32_t s){xdg_wm_base_pong(b,s);}
 static const struct xdg_wm_base_listener wm_l={.ping=ping};
 static void top_config(void *p,struct xdg_toplevel*t,int32_t w,int32_t h,struct wl_array *states){
-    struct window *v=p;v->cfg_w=w;v->cfg_h=h;v->tiles=0;
-    uint32_t *s;wl_array_for_each(s,states)if(*s>=XDG_TOPLEVEL_STATE_TILED_LEFT&&*s<=XDG_TOPLEVEL_STATE_TILED_BOTTOM)v->tiles++;
+    struct window *v=p;v->cfg_w=w;v->cfg_h=h;v->tiles=0;v->expanded=0;
+    uint32_t *s;wl_array_for_each(s,states){
+        if(*s>=XDG_TOPLEVEL_STATE_TILED_LEFT&&*s<=XDG_TOPLEVEL_STATE_TILED_BOTTOM)v->tiles++;
+        if(*s==XDG_TOPLEVEL_STATE_MAXIMIZED||*s==XDG_TOPLEVEL_STATE_FULLSCREEN)v->expanded++;
+    }
 }
 static void top_close(void *p,struct xdg_toplevel*t){}
 static void top_bounds(void *p,struct xdg_toplevel*t,int32_t w,int32_t h){struct window*v=p;v->bound_w=w;v->bound_h=h;}
@@ -93,7 +96,7 @@ static const struct zxdg_exported_v2_listener export_l={.handle=handle};
 static void foreign_destroyed(void*p,struct zxdg_imported_v2*x){}
 static const struct zxdg_imported_v2_listener import_l={.destroyed=foreign_destroyed};
 static void roundtrips(void){if(wl_display_roundtrip(d)<0||wl_display_roundtrip(d)<0){fprintf(stderr,"Wayland failed: %s\n",strerror(wl_display_get_error(d)));exit(4);}}
-static void create(struct window*v,const char*name,int w,int h,struct window*parent,int modal,int foreign){
+static void create_probe(struct window*v,const char*name,int w,int h,struct window*parent,int modal,int foreign,int early_modes){
     *v=(struct window){.name=name,.natural_w=w,.natural_h=h};
     v->surface=wl_compositor_create_surface(compositor);
     v->xdg=xdg_wm_base_get_xdg_surface(wm,v->surface);
@@ -112,10 +115,50 @@ static void create(struct window*v,const char*name,int w,int h,struct window*par
     }
     if(foreign>0)zxdg_imported_v2_set_parent_of(imported,v->surface);
     if(foreign<0)xdg_toplevel_set_parent(v->top,NULL);
+    if(early_modes){
+        // Requests before the initial commit must be folded into the
+        // natural configure, never produce a premature surface configure.
+        xdg_toplevel_set_maximized(v->top);
+        xdg_toplevel_set_fullscreen(v->top,NULL);
+        xdg_toplevel_unset_maximized(v->top);
+        xdg_toplevel_unset_fullscreen(v->top);
+    }
     // Before empty initial commit, no configure is legal.
     roundtrips();if(v->configured){fprintf(stderr,"premature configure %s\n",name);exit(5);}
     wl_surface_commit(v->surface);roundtrips();
     if(!v->configured){fprintf(stderr,"missing initial configure %s\n",name);exit(6);}
+}
+static void create(struct window*v,const char*name,int w,int h,struct window*parent,int modal,int foreign){
+    create_probe(v,name,w,h,parent,modal,foreign,0);
+}
+static void denied_mode_receipts(struct window*v){
+    static const char *names[]={"maximize","maximize-repeat","unmaximize","unmaximize-repeat",
+        "fullscreen","fullscreen-repeat","unfullscreen","unfullscreen-repeat"};
+    roundtrips();int settled=v->configured;roundtrips();
+    if(v->configured!=settled||v->expanded||v->tiles||v->cfg_w||v->cfg_h||
+       v->actual_w!=v->natural_w||v->actual_h!=v->natural_h){
+        fprintf(stderr,"transient mode fixture not settled at natural size\n");exit(16);
+    }
+    for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);++i){
+        int before=v->configured;
+        switch(i/2){
+            case 0:xdg_toplevel_set_maximized(v->top);break;
+            case 1:xdg_toplevel_unset_maximized(v->top);break;
+            case 2:xdg_toplevel_set_fullscreen(v->top,NULL);break;
+            case 3:xdg_toplevel_unset_fullscreen(v->top);break;
+        }
+        roundtrips();
+        if(v->configured==before){
+            fprintf(stderr,"missing mandatory transient configure: %s\n",names[i]);exit(17);
+        }
+        if(v->configured!=before+1||v->expanded||v->tiles||v->cfg_w||v->cfg_h||
+           v->actual_w!=v->natural_w||v->actual_h!=v->natural_h){
+            fprintf(stderr,"unexpected transient mode configure: %s\n",names[i]);exit(18);
+        }
+        printf("MODE_RECEIPT %s %d %d %d %d %d %d\n",names[i],before,v->configured,
+               v->cfg_w,v->cfg_h,v->actual_w,v->actual_h);
+        fflush(stdout);
+    }
 }
 static void destroy(struct window*v){
     if(v->dialog)xdg_dialog_v1_destroy(v->dialog);
@@ -165,6 +208,8 @@ int main(void){
             struct window*v=NULL;
             if(!strcmp(command,"main")){v=&mainw;create(v,"main",420,300,NULL,-1,0);}
             else if(!strcmp(command,"pre")){v=&pre;create(v,"pre",320,220,&mainw,0,0);}
+            else if(!strcmp(command,"pre-early-modes")){v=&pre;create_probe(v,"pre-early-modes",320,220,&mainw,0,0,1);}
+            else if(!strcmp(command,"denied-modes")){v=&pre;denied_mode_receipts(v);}
             else if(!strcmp(command,"clear-before")){v=&cleared;create(v,"cleared",260,170,&mainw,-1,-1);}
             else if(!strcmp(command,"late")){v=&late;create(v,"late",360,190,NULL,-1,0);}
             else if(!strcmp(command,"late-parent")){v=&late;xdg_toplevel_set_parent(v->top,mainw.top);roundtrips();}

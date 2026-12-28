@@ -173,8 +173,12 @@ impl XdgShellHandler for MyWm {
         output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
     ) {
         if self.protocol_transient(&surface) {
+            // xdg_toplevel requires a configure response even when policy
+            // denies the requested mode and the pending state is unchanged.
+            // Before the first legal empty commit, prepare_toplevel sends
+            // the natural-size initial configure instead.
             if surface.is_initial_configure_sent() {
-                surface.send_pending_configure();
+                surface.send_configure();
             }
             return;
         }
@@ -208,8 +212,12 @@ impl XdgShellHandler for MyWm {
     }
     fn maximize_request(&mut self, surface: ToplevelSurface) {
         if self.protocol_transient(&surface) {
+            // xdg_toplevel requires a configure response even when policy
+            // denies the requested mode and the pending state is unchanged.
+            // Before the first legal empty commit, prepare_toplevel sends
+            // the natural-size initial configure instead.
             if surface.is_initial_configure_sent() {
-                surface.send_pending_configure();
+                surface.send_configure();
             }
             return;
         }
