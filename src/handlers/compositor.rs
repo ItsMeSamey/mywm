@@ -304,9 +304,11 @@ impl CompositorHandler for MyWm {
                     self.hidden_import_dirty.insert(owner.clone());
                 }
                 if !attached.is_empty() {
-                    let history = self.dma_history.entry(owner).or_default();
-                    for key in attached {
-                        history.record(key);
+                    if let Some(id) = crate::hidden_imports::dma_owner(&owner) {
+                        let history = self.dma_history.entry(id).or_default();
+                        for key in attached {
+                            history.record(key);
+                        }
                     }
                 }
             }

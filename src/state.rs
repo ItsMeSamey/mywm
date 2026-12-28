@@ -247,7 +247,7 @@ pub struct MyWm {
     pub dmabuf_state: smithay::wayland::dmabuf::DmabufState,
     pub shm_dirty: bool,
     pub hidden_import_dirty: std::collections::HashSet<Window>,
-    pub dma_history: std::collections::HashMap<Window, crate::hidden_imports::DmaHistory>,
+    pub dma_history: std::collections::HashMap<crate::hidden_imports::DmaOwnerId, crate::hidden_imports::DmaHistory>,
     pub retired_surfaces: bool,
     pub retired_buffers: bool,
     pub(crate) dmabuf_imports: crate::pending_imports::PendingImports,
