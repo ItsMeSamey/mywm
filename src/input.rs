@@ -250,7 +250,31 @@ impl MyWm {
             self.cancel_compositor_drag();
         }
     }
+    fn modal_pointer_owner(&self) -> bool {
+        self.locked || self.selecting || self.share.prompt().is_some()
+            || crate::render::drawer_open(self) || self.submenu_open()
+    }
+    fn reconcile_modal_client_click(&mut self) {
+        if !self.modal_pointer_owner() { return; }
+        let Some(pointer) = self.seat.get_pointer() else { return; };
+        // A modal can open between an ordinary client press and its physical
+        // release. Do not let its button routing swallow the release before
+        // Smithay retires the implicit grab/pressed-button state. Only an
+        // ordinary ClickGrab is ours to cancel here; DnD, resize and explicit
+        // popup grabs have their own lifetime/admission paths.
+        let start = pointer.with_grab(|_, grab| {
+            grab.downcast_ref::<pt::ClickGrab<MyWm>>()
+                .map(|_| grab.start_data().clone())
+        }).flatten();
+        if let Some(start) = start {
+            let time = self.start_time.elapsed().as_millis() as u32;
+            crate::drag::cancel_hidden_pointer_grab(self, &pointer, start,
+                SERIAL_COUNTER.next_serial(), time);
+        }
+    }
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        let modal_before = self.modal_pointer_owner();
+        self.reconcile_modal_client_click();
         let ime_before=self.sync_ime_input_owner();
         let changes_owner = !matches!(&event, InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. });
         self.process_input_event_inner(event);
@@ -258,6 +282,14 @@ impl MyWm {
         // next event. Retire the old setting even if that action returned early.
         if changes_owner { self.reconcile_settings_drag(); }
         self.reconcile_compositor_drag();
+        self.reconcile_modal_client_click();
+        if modal_before && !self.modal_pointer_owner()
+            && self.seat.get_pointer().is_some_and(|p|
+                !p.is_grabbed() || crate::drag::cancel_drain_active(&p)) {
+            // The drain keeps focus local until the final held release; a
+            // closed modal should otherwise restore the real stationary hit.
+            self.refresh_workspace_pointer();
+        }
         self.refresh_pointer_protocol();
         let ime_after=self.sync_ime_input_owner();
         if ime_before||ime_after{let _=self.display_handle.flush_clients();}
@@ -1623,6 +1655,19 @@ impl MyWm {
                 }
 
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
+                    // An asynchronously closed modal may have left no
+                    // client pointer focus, even if the hardware stayed
+                    // stationary. Restore only the missing actual hit.
+                    if pointer.current_focus().is_none() {
+                        let pos = pointer.current_location();
+                        if let Some(hit) = self.surface_under(pos) {
+                            pointer.motion(self, Some(hit), &MotionEvent {
+                                location: pos, serial, time: event.time_msec(),
+                            });
+                            pointer.frame(self);
+                            serial = SERIAL_COUNTER.next_serial();
+                        }
+                    }
                     if let Some((window, _loc)) = self
                         .space
                         .element_under(pointer.current_location())
