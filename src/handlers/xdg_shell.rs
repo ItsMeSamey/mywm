@@ -694,25 +694,34 @@ impl MyWm {
         (current.alive() && keyboard.current_focus().as_ref() == Some(&current)).then_some(root)
     }
 
-    /// Hand a fresh outside right press to the normal pointer route.
-    /// Never steal an unrelated grab or split another held button stream.
-    /// The client is the actual input-region hit, not the keyboard focus
-    /// or a guessed popup parent.
-    pub(crate) fn retire_popup_for_outside_right(&mut self,
-        pointer: &smithay::input::pointer::PointerHandle<MyWm>) -> bool {
-        let Some(root) = self.current_popup_keyboard_root() else {return false;};
+    /// Transfer a fresh outside right press or drain a still-held stream.
+    /// The target is the actual input-region hit, not the keyboard focus
+    /// or a guessed popup parent. Never steal an unrelated pointer grab.
+    pub(crate) fn route_outside_popup_press(&mut self,
+        pointer: &smithay::input::pointer::PointerHandle<MyWm>, button: u32)
+        -> crate::focus_policy::OutsidePopupPress {
+        use crate::focus_policy::OutsidePopupPress;
+        let Some(root) = self.current_popup_keyboard_root() else {return OutsidePopupPress::Ignore;};
         let owns_popup = self.active_popup_grab.as_ref()
             .is_some_and(|grab| grab.owns_pointer_grab(pointer));
         let distinct_hit = self.surface_under(pointer.current_location())
             .is_some_and(|(hit, _)| hit.is_alive() && !hit.id().same_client_as(&root.id()));
-        if !crate::focus_policy::outside_popup_right_handoff(
-            owns_popup, pointer.has_pressed_buttons(), distinct_hit) { return false; }
-        if self.dismiss_tracked_popup_grab(Some(&root)).is_none() { return false; }
-        // Teardown may send a leave and restore the old root. Re-enter the
-        // actual current hit with no prior grab, before ordinary dispatch
-        // allocates the fresh button serial. No button is replayed.
-        self.refresh_workspace_pointer();
-        true
+        let route = crate::focus_policy::outside_popup_press(
+            owns_popup, pointer.has_pressed_buttons(), distinct_hit, button == 273);
+        if route == OutsidePopupPress::Ignore { return route; }
+        if self.dismiss_tracked_popup_grab(Some(&root)).is_none() { return OutsidePopupPress::Ignore; }
+        if route == OutsidePopupPress::Handoff {
+            // Teardown may send a leave. Re-enter the actual current hit
+            // before ordinary dispatch allocates its fresh serial.
+            self.refresh_workspace_pointer();
+        } else {
+            // Compositor dismissal captured the exact old held stream and
+            // installed its cancellation drain. The new press joins this
+            // drain, not the peer; both physical releases are absorbed.
+            debug_assert!(crate::drag::cancel_drain_active(pointer));
+            self.implicit_popup_press = None;
+        }
+        route
     }
 
     /// Dismiss only a popup grab owned by this window. Return whether it

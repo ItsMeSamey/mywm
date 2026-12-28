@@ -25,12 +25,20 @@ pub(crate) fn admit_popup<T>(
     handles
 }
 
-/// Only an exact live pointer popup, a fresh button stream and a real
-/// different-client hit can transfer an outside right press.
-pub(crate) fn outside_popup_right_handoff(
-    owns_popup: bool, held_buttons: bool, distinct_hit: bool,
-) -> bool {
-    owns_popup && !held_buttons && distinct_hit
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutsidePopupPress { Ignore, Handoff, Drain }
+
+/// An exact live pointer popup can dismiss on a real different-client hit.
+/// A prior held stream must finish locally before a new client can receive
+/// any button. Only a fresh right press uses normal handoff; preserve the
+/// ordinary unheld non-right behavior.
+pub(crate) fn outside_popup_press(
+    owns_popup: bool, held_buttons: bool, distinct_hit: bool, right: bool,
+) -> OutsidePopupPress {
+    if !owns_popup || !distinct_hit { OutsidePopupPress::Ignore }
+    else if held_buttons { OutsidePopupPress::Drain }
+    else if right { OutsidePopupPress::Handoff }
+    else { OutsidePopupPress::Ignore }
 }
 
 /// A real first button press owns the implicit click grab. A later right
@@ -74,12 +82,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn outside_popup_right_handoff_requires_all_three_ownership_invariants() {
+    fn outside_popup_press_handoff_or_drain_requires_exact_owner_and_hit() {
         for owns in [false, true] {
             for held in [false, true] {
                 for distinct in [false, true] {
-                    assert_eq!(outside_popup_right_handoff(owns, held, distinct),
-                        (owns, held, distinct) == (true, false, true));
+                    for right in [false, true] {
+                        let expected = match (owns, held, distinct, right) {
+                            (true, true, true, _) => OutsidePopupPress::Drain,
+                            (true, false, true, true) => OutsidePopupPress::Handoff,
+                            _ => OutsidePopupPress::Ignore,
+                        };
+                        assert_eq!(outside_popup_press(owns, held, distinct, right), expected);
+                    }
                 }
             }
         }

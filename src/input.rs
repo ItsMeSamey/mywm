@@ -1687,14 +1687,25 @@ impl MyWm {
                     return;
                 }
 
-                // Smithay's popup grab can deliver an outside press to a
-                // different client after unsetting itself, but that direct
-                // delivery has no new implicit ClickGrab. Retire the exact
-                // old popup before a fresh right press crosses clients so
-                // the normal route owns its real hit, focus and serial.
-                if button == 273 && button_state == ButtonState::Pressed
-                    && self.retire_popup_for_outside_right(&pointer) {
-                    serial = SERIAL_COUNTER.next_serial();
+                // Smithay's popup grab may directly deliver an outside
+                // press after unsetting itself, without a new implicit
+                // ClickGrab. Only a fresh right stream can hand off normally.
+                // When another button is held, route this physical press
+                // through the exact cancelled-popup drain instead; otherwise
+                // the peer could later receive its unmatched release.
+                if button_state == ButtonState::Pressed {
+                    use crate::focus_policy::OutsidePopupPress;
+                    match self.route_outside_popup_press(&pointer, button) {
+                        OutsidePopupPress::Ignore => {},
+                        OutsidePopupPress::Handoff => { serial = SERIAL_COUNTER.next_serial(); },
+                        OutsidePopupPress::Drain => {
+                            serial = SERIAL_COUNTER.next_serial();
+                            pointer.button(self, &ButtonEvent { button, state: button_state,
+                                serial, time: event.time_msec() });
+                            pointer.frame(self);
+                            return;
+                        },
+                    }
                 }
 
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {

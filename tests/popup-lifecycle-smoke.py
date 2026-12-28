@@ -162,6 +162,66 @@ try:
             print("EXPLICIT_MODAL_HELD_RELEASE_DRAIN_CROSS_RIGHT_CONFIGURED",recv[4],flush=True)
         print("EXPLICIT_MODAL_HELD_WAYLAND_PASS",flush=True)
         sys.exit(0)
+    if os.environ.get("MYWM_POPUP_TEST_OUTSIDE_HELD_CROSS") == "1":
+        ipc("focus",id=aid)
+        before_a=command(a,"status");before_b=command(b,"status")
+        # A real second right press within the same popup owner is not an
+        # outside transfer. Both buttons and matching releases must remain
+        # with A, even while the first left button is held.
+        click(aid,True)
+        wait(lambda:(v if (v:=command(a,"status"))[8]==before_a[8]+1 else None))
+        same=command(a,"popup 1 0")
+        assert same[0]==1 and same[12]>0,same
+        x,y,w,h=windows()[aid]["rect"]
+        ipc("pointer",x=x+70,y=y+70)
+        wait(lambda:(v if (v:=command(a,"status"))[1]==1 else None))
+        ipc("button",code=273,pressed=True)
+        own=wait(lambda:(v if (v:=command(a,"status"))[10]==before_a[10]+1 else None))
+        assert own[0]==1 and own[5]==same[5],own
+        ipc("button",code=273,pressed=False)
+        ipc("button",code=272,pressed=False)
+        released=command(a,"status")
+        assert released[8:12]==[before_a[8]+1,before_a[9]+1,before_a[10]+1,before_a[11]+1],released
+        assert command(b,"status")[8:12]==before_b[8:12]
+        command(a,"clear")
+        print("OUTSIDE_HELD_SAME_OWNER_BOTH_BUTTONS_AND_RELEASES",flush=True)
+        before_a=command(a,"status");before_b=command(b,"status")
+        click(aid,True)
+        wait(lambda:(v if (v:=command(a,"status"))[8]==before_a[8]+1 else None))
+        held=command(a,"popup 1 0")
+        assert held[0]==1 and held[12]>0 and held[9]==before_a[9],held
+        # A's opening left press remains held. A new right press into a
+        # distinct client cannot create a fresh implicit click stream yet.
+        click(bid,True,273)
+        old=command(a,"status")
+        assert old[5]==held[5]+1,old
+        if baseline_negative:
+            recv=wait(lambda:(v if (v:=command(b,"status"))[10]==before_b[10]+1 else None))
+            popup=command(b,"popup 1 0")
+            assert popup[5]==before_b[5]+1 and popup[12]==0,popup
+        else:
+            assert command(b,"status")[8:12]==before_b[8:12]
+        ipc("button",code=273,pressed=False)
+        right_up=command(b,"status")
+        ipc("button",code=272,pressed=False)
+        left_up=command(b,"status");after_a=command(a,"status")
+        assert after_a[9]==before_a[9],after_a
+        if baseline_negative:
+            assert right_up[11]==before_b[11]+1 and left_up[9]==before_b[9]+1 and left_up[8]==before_b[8],left_up
+            print("OUTSIDE_HELD_BASELINE_UNMATCHED_LEFT_RELEASE_TO_PEER",flush=True)
+        else:
+            assert right_up[8:12]==before_b[8:12] and left_up[8:12]==before_b[8:12],left_up
+            print("OUTSIDE_HELD_DRAIN_ABSORBS_NEW_PRESS_AND_BOTH_RELEASES",flush=True)
+        command(a,"clear");command(b,"clear")
+        # After both physical releases, the first fresh B right press
+        # must create its own actual popup, no recovery click.
+        before=command(b,"status");click(bid,True,273)
+        wait(lambda:(v if (v:=command(b,"status"))[10]==before[10]+1 else None))
+        popup=command(b,"popup 1 0");assert popup[0]==1 and popup[12]>0,popup
+        ipc("button",code=273,pressed=False)
+        released=command(b,"status");assert released[11]==before[11]+1,released
+        print("OUTSIDE_HELD_NEXT_FRESH_RIGHT_CONFIGURED",flush=True)
+        sys.exit(0)
     if outside_right_only:
         # Distinct, actual Wayland connections. A menu owns both grabs;
         # its opening right button has been fully released. The next
