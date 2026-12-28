@@ -80,6 +80,14 @@ struct Candidate {
     deadline: Instant,
     processed: bool,
     evicted: bool,
+    pending_unmap: bool,
+}
+
+// A root can unmap after an ordinary hidden-window scan. Give its retained
+// descendants one new scan without turning every pending commit into work.
+fn observe_pending_unmap(processed: &mut bool, was_pending: &mut bool, pending: bool) {
+    if pending && !*was_pending { *processed = false; }
+    *was_pending = pending;
 }
 
 /// Leaving the managed window order also retires its queued hidden-import
@@ -253,9 +261,14 @@ impl HiddenImports {
         // Keep history only for live windows that actually needed a reimport.
         // Decay lazily on transitions, never wake the compositor just to age it.
         self.backoff.retain(|w, b| state.window_order.contains(w) && b.aged(now) != 0);
+        let pending_unmapped = || state.pending_toplevels.iter()
+            .filter(|p| p.reclaim_imports && p.window.toplevel().is_some_and(|top| top.alive()))
+            .map(|p| &p.window);
         let mut misses = 0u64;
-        self.hidden.retain(|c| {
-            if !state.window_order.contains(&c.window) { return false; }
+        self.hidden.retain_mut(|c| {
+            let managed = state.window_order.contains(&c.window);
+            let pending = !managed && pending_unmapped().any(|w| w == &c.window);
+            if !managed && !pending { return false; }
             if protected(&c.window) {
                 if c.evicted && (state.space.element_location(&c.window).is_some()
                     || captured(&c.window, false)) {
@@ -270,14 +283,17 @@ impl HiddenImports {
                 }
                 return false;
             }
+            observe_pending_unmap(&mut c.processed, &mut c.pending_unmap, pending);
             true
         });
         state.stats.hidden_import_misses += misses;
-        for window in state.window_order.iter().filter(|w| !protected(w)) {
+        for (window, pending_unmap) in state.window_order.iter().map(|w| (w, false))
+            .chain(pending_unmapped().map(|w| (w, true))).filter(|(w, _)| !protected(w)) {
             if !self.hidden.iter().any(|c| &c.window == window) {
                 let delay = self.backoff.get(window).map_or(Duration::from_secs(MIN_GRACE), |b| b.delay(now));
                 self.hidden.push(Candidate {
                     window: window.clone(), since: now, deadline: now + delay, processed: false, evicted: false,
+                    pending_unmap,
                 });
             }
         }
@@ -557,4 +573,36 @@ fn dma_history_role_keys_do_not_retain_destroyed_windows_during_deferred_reclaim
     assert_eq!(evictions, 1);
     assert!(histories.is_empty());
     assert!(!key.is_gone());
+}
+
+#[test]
+fn pending_unmap_rearms_once_and_preserves_real_display_owners() {
+    // A previously hidden and processed owner transitions to null-root
+    // unmap while descendants may still hold compositor imports.
+    let mut processed = true;
+    let mut pending = false;
+    observe_pending_unmap(&mut processed, &mut pending, true);
+    assert!(pending && !processed);
+    // Rendering remains guarded by the same submitted/presented/capture
+    // identities. No eviction is authorized until all are gone.
+    let mut owners = DesktopOwners::<u8>::default();
+    owners.queued(true, [7]);
+    assert!(protected_by_display(false, false, owners.pending.contains(&7), false, false));
+    owners.presented();
+    assert!(protected_by_display(false, owners.presented.contains(&7), false, false, false));
+    owners.queued(false, []);
+    owners.presented();
+    assert!(protected_by_display(false, false, false, true, false));
+    assert!(!protected_by_display(false, false, false, false, false));
+    // One scan detaches imports only; repeated pending state does not rearm.
+    processed = true;
+    for _ in 0..1024 { observe_pending_unmap(&mut processed, &mut pending, true); }
+    assert!(processed && pending);
+    // Same role remaps before a scan or after it: ordinary mapped owner is
+    // protected, and a later independent unmap can earn one new scan.
+    observe_pending_unmap(&mut processed, &mut pending, false);
+    assert!(processed && !pending);
+    assert!(protected_by_display(true, false, false, false, false));
+    observe_pending_unmap(&mut processed, &mut pending, true);
+    assert!(!processed && pending);
 }

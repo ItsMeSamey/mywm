@@ -99,6 +99,7 @@ impl XdgShellHandler for MyWm {
                 workspace,
                 group,
                 restore_float: None,
+                reclaim_imports: false,
             });
     }
 

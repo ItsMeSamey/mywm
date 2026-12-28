@@ -20,6 +20,9 @@ pub(crate) struct PendingToplevel {
     pub workspace: usize,
     pub group: Option<Window>,
     pub restore_float: Option<Rectangle<i32, Logical>>,
+    // A previously managed root may retain imported descendant textures
+    // across null-buffer unmap. Fresh, never-mapped roles need no scan.
+    pub reclaim_imports: bool,
 }
 
 fn protocol_parent(t: &ToplevelSurface) -> Option<WlSurface> {
@@ -196,6 +199,7 @@ impl MyWm {
             workspace,
             group,
             restore_float,
+            reclaim_imports: _,
         } = self.pending_toplevels.remove(i);
         let Some(t) = window.toplevel().cloned() else {
             return;
@@ -489,6 +493,7 @@ impl MyWm {
             workspace: ws,
             group: None,
             restore_float,
+            reclaim_imports: true,
         });
         self.retile_with_hover_focus(was_visible);
         if !self.locked {
