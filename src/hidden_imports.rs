@@ -74,8 +74,10 @@ impl Retired {
     }
 }
 
-struct Candidate {
-    window: Window,
+// Reclaim metadata is not a display owner. A renderer blocked by lock,
+// inactive output or another guard must not keep a destroyed Window alive.
+struct Candidate<K = DmaOwnerId> {
+    owner: K,
     since: Instant,
     deadline: Instant,
     processed: bool,
@@ -135,6 +137,45 @@ fn destroyed_hidden_windows_release_dirty_ownership_without_renderer_reclaim() {
     assert!(weak.upgrade().is_none());
     assert_eq!(order.as_slice(), &[live.clone()]);
     assert_eq!(dirty, HashSet::from([live]));
+}
+
+#[test]
+fn guarded_candidate_and_backoff_metadata_do_not_own_destroyed_windows() {
+    use std::sync::Arc;
+    let now = Instant::now();
+    let mut candidates: Vec<Candidate<u64>> = Vec::new();
+    let mut backoff = HashMap::<u64, Backoff>::new();
+    let mut real_display = DesktopOwners::<Arc<u64>>::default();
+    // One independently submitted owner is intentionally strong. Metadata
+    // can survive a long guard without retaining any other destroyed Arc.
+    let presented = Arc::new(0u64);
+    let weak_presented = Arc::downgrade(&presented);
+    real_display.queued(true, [presented.clone()]);real_display.presented();
+    drop(presented);
+    for id in 1..=1024 {
+        let window = Arc::new(id);let weak = Arc::downgrade(&window);
+        candidates.push(Candidate { owner: *window, since: now,
+            deadline: now + Duration::from_secs(MIN_GRACE), processed: true,
+            evicted: true, pending_unmap: false });
+        backoff.insert(*window, Backoff::miss(None, now));
+        drop(window);
+        assert!(weak.upgrade().is_none(), "guarded metadata retained a destroyed owner");
+    }
+    assert_eq!(candidates.len(),1024);assert_eq!(backoff.len(),1024);
+    assert!(weak_presented.upgrade().is_some());
+    // Once an eligible scan runs, the metadata is pruned by exact live role
+    // identities. A same-role remap retains its processed/grace state; a new
+    // role never inherits another role's history.
+    candidates.retain(|c| c.owner==1024);
+    backoff.retain(|id,_| *id==1024);
+    assert!(candidates[0].processed && candidates[0].evicted);
+    assert!(backoff.contains_key(&1024) && !backoff.contains_key(&1025));
+    assert_eq!(candidates[0].deadline,now+Duration::from_secs(MIN_GRACE));
+    let candidate = &mut candidates[0];
+    observe_pending_unmap(&mut candidate.processed,&mut candidate.pending_unmap,true);
+    assert!(!candidate.processed && candidate.pending_unmap);
+    real_display.clear();
+    assert!(weak_presented.upgrade().is_none());
 }
 
 fn protected_by_display(
@@ -197,7 +238,7 @@ impl<W> DesktopOwners<W> {
 pub struct HiddenImports {
     owners: DesktopOwners<Window>,
     hidden: Vec<Candidate>,
-    backoff: HashMap<Window, Backoff>,
+    backoff: HashMap<DmaOwnerId, Backoff>,
     deadline: Option<Instant>,
 }
 
@@ -260,68 +301,35 @@ impl HiddenImports {
             .any(|w| dma_owner(w).as_ref() == Some(id) && protected(w));
         // Keep history only for live windows that actually needed a reimport.
         // Decay lazily on transitions, never wake the compositor just to age it.
-        self.backoff.retain(|w, b| state.window_order.contains(w) && b.aged(now) != 0);
+        self.backoff.retain(|id, b| live_dma(id) && b.aged(now) != 0);
         let pending_unmapped = || state.pending_toplevels.iter()
             .filter(|p| p.reclaim_imports && p.window.toplevel().is_some_and(|top| top.alive()))
             .map(|p| &p.window);
-        let mut misses = 0u64;
-        self.hidden.retain_mut(|c| {
-            let managed = state.window_order.contains(&c.window);
-            let pending = !managed && pending_unmapped().any(|w| w == &c.window);
-            if !managed && !pending { return false; }
-            if protected(&c.window) {
-                if c.evicted && (state.space.element_location(&c.window).is_some()
-                    || captured(&c.window, false)) {
-                    misses += 1;
-                    // Only learn from misses that a larger grace could have
-                    // prevented. A window hidden for minutes should still
-                    // release promptly next time.
-                    if now.saturating_duration_since(c.since) <= Duration::from_secs(30) {
-                        let next = Backoff::miss(self.backoff.get(&c.window), now);
-                        self.backoff.insert(c.window.clone(), next);
-                    }
-                }
-                return false;
-            }
-            observe_pending_unmap(&mut c.processed, &mut c.pending_unmap, pending);
-            true
-        });
-        state.stats.hidden_import_misses += misses;
-        for (window, pending_unmap) in state.window_order.iter().map(|w| (w, false))
-            .chain(pending_unmapped().map(|w| (w, true))).filter(|(w, _)| !protected(w)) {
-            if !self.hidden.iter().any(|c| &c.window == window) {
-                let delay = self.backoff.get(window).map_or(Duration::from_secs(MIN_GRACE), |b| b.delay(now));
-                self.hidden.push(Candidate {
-                    window: window.clone(), since: now, deadline: now + delay, processed: false, evicted: false,
-                    pending_unmap,
-                });
-            }
-        }
         let (mut count, mut bytes, mut dma_count) = (0u64, 0u64, 0u64);
         let mut restore_mapped_shm=false;
-        // Check only the candidate that received a hidden commit (or its
-        // first deadline). Validation for unrelated visible clients cannot
-        // trigger a traversal of every historical hidden surface.
-        for c in &mut self.hidden {
+        let deadline = &mut self.deadline;
+        // Resolve a candidate only as part of its existing live-membership
+        // check. Scan that same borrowed Window now, not a second lookup,
+        // retained Arc or per-frame scratch owner vector.
+        let mut scan_candidate = |c: &mut Candidate, window: &Window| {
             let at = c.deadline;
             if now < at {
-                self.deadline = Some(self.deadline.map_or(at, |old| old.min(at)));
-                state.hidden_import_dirty.remove(&c.window);
-                continue;
+                *deadline = Some(deadline.map_or(at, |old| old.min(at)));
+                state.hidden_import_dirty.remove(window);
+                return;
             }
-            if c.processed && !state.hidden_import_dirty.remove(&c.window) {
-                continue;
+            if c.processed && !state.hidden_import_dirty.remove(window) {
+                return;
             }
-            state.hidden_import_dirty.remove(&c.window);
+            state.hidden_import_dirty.remove(window);
             state.stats.hidden_import_scans += 1;
             let mut retired = Retired::default();
-            let owner = dma_owner(&c.window);
             let keep_dma = |key: &WeakDmabuf| {
-                state.dma_history.iter().any(|(id, history)| Some(id) != owner.as_ref()
+                state.dma_history.iter().any(|(id, history)| id != &c.owner
                     && history.keys.contains(key) && protected_dma(id))
             };
             let mut has_unreimportable = false;
-            c.window.with_surfaces(|_, states| {
+            window.with_surfaces(|_, states| {
                 let (changed, freed, unreimportable) = crate::shm::evict_hidden(renderer, states, &keep_dma);
                 has_unreimportable |= unreimportable;
                 retired.surfaces += u64::from(changed);
@@ -331,8 +339,7 @@ impl HiddenImports {
             // A's GL import is now cache-only, but the client still owns A.
             // Retire every associated unused import, not the currently
             // committed surface alone. Never evict a visible swapchain key.
-            if let Some(history) = owner.as_ref().and_then(|id| state.dma_history.get(id))
-                .filter(|_| !has_unreimportable) {
+            if let Some(history) = state.dma_history.get(&c.owner).filter(|_| !has_unreimportable) {
                 for key in &history.keys {
                     if !keep_dma(key) {
                         if let Some(buffer) = key.upgrade() {
@@ -341,7 +348,7 @@ impl HiddenImports {
                     }
                 }
             }
-            if let Some(history) = owner.as_ref().and_then(|id| state.dma_history.get_mut(id)) {
+            if let Some(history) = state.dma_history.get_mut(&c.owner) {
                 history.keys.retain(|key| !key.is_gone());
                 history.compact();
             }
@@ -352,11 +359,52 @@ impl HiddenImports {
             // Rearm the existing SHM preparation obligation if we actually
             // detached a mapped owner; consume it only on a live scene.
             restore_mapped_shm |= retired.surfaces!=0 && !desktop_needed
-                && space.element_location(&c.window).is_some();
+                && space.element_location(window).is_some();
             count += retired.surfaces;
             dma_count += retired.history;
             bytes = bytes.saturating_add(retired.gbm_bytes);
+        };
+        let mut misses = 0u64;
+        self.hidden.retain_mut(|c| {
+            let managed = live_order.iter().find(|w| dma_owner(w).as_ref() == Some(&c.owner));
+            let pending = managed.is_none();
+            let Some(window) = managed.or_else(|| pending_unmapped().find(|w|
+                dma_owner(w).as_ref() == Some(&c.owner))) else { return false; };
+            if protected(window) {
+                if c.evicted && (space.element_location(window).is_some()
+                    || captured(window, false)) {
+                    misses += 1;
+                    // Only learn from misses that a larger grace could have
+                    // prevented. A window hidden for minutes should still
+                    // release promptly next time.
+                    if now.saturating_duration_since(c.since) <= Duration::from_secs(30) {
+                        let next = Backoff::miss(self.backoff.get(&c.owner), now);
+                        self.backoff.insert(c.owner.clone(), next);
+                    }
+                }
+                return false;
+            }
+            observe_pending_unmap(&mut c.processed, &mut c.pending_unmap, pending);
+            // Only a dirty candidate (or its first deadline) scans surfaces;
+            // unrelated visible commits never inspect all historical buffers.
+            scan_candidate(c, window);
+            true
+        });
+        for (window, pending_unmap) in live_order.iter().map(|w| (w, false))
+            .chain(pending_unmapped().map(|w| (w, true))).filter(|(w, _)| !protected(w)) {
+            let Some(owner) = dma_owner(window) else { continue; };
+            if !self.hidden.iter().any(|c| c.owner == owner) {
+                let delay = self.backoff.get(&owner).map_or(Duration::from_secs(MIN_GRACE), |b| b.delay(now));
+                let mut candidate = Candidate {
+                    owner, since: now, deadline: now + delay, processed: false, evicted: false,
+                    pending_unmap,
+                };
+                scan_candidate(&mut candidate, window);
+                self.hidden.push(candidate);
+            }
         }
+        drop(scan_candidate);
+        state.stats.hidden_import_misses += misses;
         // Clear stale dirty entries for windows that became visible or died
         // while reclaim was guarded. Keep weak histories only for live
         // windows or a still-presented/pending frame.
