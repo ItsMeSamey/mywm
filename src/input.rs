@@ -9,12 +9,30 @@ use smithay::{
         keyboard::FilterResult,
         pointer::{self as pt, AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
     },
-    reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::SERIAL_COUNTER,
+    reexports::wayland_server::{protocol::wl_surface::WlSurface, backend::ObjectId, Resource},
+    utils::{Serial, SERIAL_COUNTER},
 };
 
 use crate::state::MyWm;
 use crate::pointer_protocol::ClientGesture;
+
+type ImplicitPress = crate::focus_policy::ImplicitPopupPress<Serial, ObjectId>;
+
+// The public handle only exposes its first implicit-grab serial. Validate
+// the exact current ClickGrab, live start surface and actual focused
+// surface, never just the client name or a numerical button/serial guess.
+pub(crate) fn implicit_popup_owner(pointer: &pt::PointerHandle<MyWm>,
+    press: &ImplicitPress) -> Option<WlSurface> {
+    let focus = pointer.current_focus()?.clone();
+    if !focus.is_alive() { return None; }
+    pointer.with_grab(|serial, grab| {
+        grab.downcast_ref::<pt::ClickGrab<MyWm>>()?;
+        let start = grab.start_data();
+        let (owner, _) = start.focus.as_ref()?;
+        (owner == &focus && owner.is_alive()
+            && press.owns_click(serial, &owner.id(), start.button)).then(|| owner.clone())
+    }).flatten()
+}
 
 // Bare F6 is the user's independent microphone shortcut; modified F6
 // remains available to clients. The physical mic media key has the same
@@ -267,6 +285,7 @@ impl MyWm {
                 .map(|_| grab.start_data().clone())
         }).flatten();
         if let Some(start) = start {
+            self.implicit_popup_press = None;
             let time = self.start_time.elapsed().as_millis() as u32;
             crate::drag::cancel_hidden_pointer_grab(self, &pointer, start,
                 SERIAL_COUNTER.next_serial(), time);
@@ -338,6 +357,7 @@ impl MyWm {
         }
         self.reconcile_compositor_drag();
         if let InputEvent::DeviceRemoved { device } = &event {
+            self.implicit_popup_press = None;
             let id=device.id();
             if !self.dictation_keys.remove_device(&id).is_empty() && self.dictating.take().is_some(){
                 if let Some(control)=&self.dictation{let _=control.send(b"x");}
@@ -353,6 +373,11 @@ impl MyWm {
         // This precedes lock, selection, prompt and data-device routing:
         // Smithay must not see a release for a press it never received.
         if let InputEvent::PointerButton { event, .. } = &event {
+            // Invalidate receipts even when the compositor owns this event.
+            if self.implicit_popup_press.as_mut().is_some_and(|press|
+                !press.observe_button(event.button_code())) {
+                self.implicit_popup_press = None;
+            }
             let active = self.compositor_drag_active();
             let owned = self.compositor_drag_buttons.route(event.device().id(),
                 event.button_code(), event.state() == ButtonState::Pressed, active);
@@ -1724,6 +1749,17 @@ impl MyWm {
                     // Unowned releases from other devices keep ordinary routing.
                     return;
                 }
+                // Capture only ordinary wire dispatch, then revalidate the
+                // actual ClickGrab after button delivery. Explicit popup,
+                // DnD, cancellation and compositor-owned paths never mint
+                // this receipt. The first grab remains entirely unchanged.
+                let first = if button_state == ButtonState::Pressed && !pointer.is_grabbed() {
+                    pointer.current_focus().filter(|s| s.is_alive())
+                        .map(|s| ImplicitPress::new(serial, s.id(), button))
+                } else { None };
+                let second_right = button_state == ButtonState::Pressed && button == 273
+                    && self.implicit_popup_press.as_ref().is_some_and(|press|
+                        implicit_popup_owner(&pointer, press).is_some());
                 pointer.button(
                     self,
                     &ButtonEvent {
@@ -1733,6 +1769,14 @@ impl MyWm {
                         time: event.time_msec(),
                     },
                 );
+                if let Some(press) = first.filter(|press| implicit_popup_owner(&pointer, press).is_some()) {
+                    self.implicit_popup_press = Some(press);
+                } else if second_right {
+                    if let Some(press) = self.implicit_popup_press.as_mut()
+                        .filter(|press| implicit_popup_owner(&pointer, press).is_some()) {
+                        press.delivered_right(serial);
+                    }
+                }
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {

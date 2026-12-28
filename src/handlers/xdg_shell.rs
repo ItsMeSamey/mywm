@@ -481,6 +481,25 @@ impl XdgShellHandler for MyWm {
             }
             return;
         };
+        // The initial click grab is keyed by its first held button. A real
+        // second right press can have a newer serial; accept only the exact
+        // ordinary click owner of that delivered press, on this actual seat
+        // and within this popup's mapped root. Consume the receipt once.
+        let secondary_right = self.implicit_popup_press.as_ref().is_some_and(|press| {
+            press.has_right(serial)
+                && Seat::<MyWm>::from_resource(&seat).filter(|s| s == &self.seat)
+                    .and_then(|s| s.get_pointer())
+                    .and_then(|p| crate::input::implicit_popup_owner(&p, press))
+                    .is_some_and(|mut owner| {
+                        while let Some(parent) = smithay::wayland::compositor::get_parent(&owner) {
+                            owner = parent;
+                        }
+                        owner == root || self.popups.find_popup(&owner)
+                            .and_then(|popup| find_popup_root_surface(&popup).ok())
+                            .as_ref() == Some(&root)
+                    })
+        });
+        if secondary_right { self.implicit_popup_press = None; }
         // A protocol-mapped surface can still be hidden on another
         // compositor workspace. Another focused toplevel of that same
         // client must not grant keyboard ownership to the hidden root.
@@ -492,7 +511,7 @@ impl XdgShellHandler for MyWm {
                 let k = seat.get_keyboard()?;
                 let p = seat.get_pointer()?;
                 let focused = k.current_focus().is_some_and(|f| f.id().same_client_as(&root.id()));
-                (focused || check_grab(&seat, &root, serial).is_some()).then_some((seat, k, p))
+                (focused || secondary_right || check_grab(&seat, &root, serial).is_some()).then_some((seat, k, p))
             },
             || {
                 // Smithay sends popup_done while removing the registered subtree.
@@ -510,7 +529,7 @@ impl XdgShellHandler for MyWm {
         };
         let previous = grab.previous_serial().unwrap_or(serial);
         if (k.is_grabbed() && !k.has_grab(serial) && !k.has_grab(previous))
-            || (p.is_grabbed() && !p.has_grab(serial) && !p.has_grab(previous))
+            || (p.is_grabbed() && !p.has_grab(serial) && !p.has_grab(previous) && !secondary_right)
         {
             grab.ungrab(PopupUngrabStrategy::All);
             return;
@@ -525,6 +544,7 @@ impl XdgShellHandler for MyWm {
                 k.set_grab(state, PopupKeyboardGrab::new(&grab), serial);
             });
         self.active_popup_grab = Some(grab);
+        self.implicit_popup_press = None;
     }
 }
 

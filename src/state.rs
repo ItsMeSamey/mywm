@@ -335,6 +335,8 @@ pub struct MyWm {
     pub(crate) dictation_keys: crate::input::MicKeys,
     pub popups: PopupManager,
     pub(crate) active_popup_grab: Option<smithay::desktop::PopupGrab<MyWm>>,
+    pub(crate) implicit_popup_press: Option<crate::focus_policy::ImplicitPopupPress<
+        smithay::utils::Serial, smithay::reexports::wayland_server::backend::ObjectId>>,
 
     pub seat: Seat<Self>,
 }
@@ -1155,6 +1157,7 @@ impl MyWm {
             ime,dictation:None,dictation_key:0,dictating:None,dictation_keys:Default::default(),
             popups,
             active_popup_grab: None,
+            implicit_popup_press: None,
             seat,
         }
     }
