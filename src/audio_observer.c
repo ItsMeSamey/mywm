@@ -31,7 +31,7 @@ struct tracked {
     int32_t profile;
     char *name;
     bool subscribed, params_known, denied;
-    struct observer_route_serial route_serial;
+    struct observer_param_serial param_serial;
     struct pw_proxy *proxy;
     struct spa_hook listener;
 };
@@ -202,22 +202,32 @@ static int metadata_property(void *data,uint32_t subject,const char *key,const c
     reconcile(w); return 0;
 }
 static const struct pw_metadata_events metadata_events={PW_VERSION_METADATA_EVENTS,.property=metadata_property};
-static void sync_param_subscription(struct tracked *o,const struct spa_param_info *params,uint32_t n) {
+static bool sync_param_subscription(struct tracked *o,const struct spa_param_info *params,uint32_t n) {
     struct watch *w=o->watch;
-    if(o->denied||!observer_bind_allowed(PW_PERM_IS_R(o->permissions),PW_PERM_IS_X(o->permissions)))return;
+    if(o->denied||!observer_bind_allowed(PW_PERM_IS_R(o->permissions),PW_PERM_IS_X(o->permissions)))return false;
     o->params_known=true;
     uint32_t param=o->kind==NODE?SPA_PARAM_Props:SPA_PARAM_Route;
-    bool readable=false;
-    for(uint32_t i=0;i<n;++i) if(params[i].id==param&&(params[i].flags&SPA_PARAM_INFO_READ)) readable=true;
-    if(readable==o->subscribed) return;
+    bool readable=false,serial=false,serial_conflict=false;
+    for(uint32_t i=0;i<n;++i) if(params[i].id==param&&(params[i].flags&SPA_PARAM_INFO_READ)){
+        bool bit=(params[i].flags&SPA_PARAM_INFO_SERIAL)!=0;
+        if(readable&&serial!=bit) serial_conflict=true;
+        serial=bit;readable=true;
+    }
+    /* Preserve the existing subscription rule: any matching readable
+     * entry is sufficient. An ambiguous duplicate serial bit cannot earn
+     * an INFO receipt; reset only its serial baseline, never subscription.
+     * Both Props and Route use this single traversal and ACK guard. */
+    bool dirty=observer_param_serial_update(&o->param_serial,readable&&!serial_conflict,serial,o->subscribed&&acknowledged(o));
+    if(readable==o->subscribed) return dirty;
     /* Subscribe only to parameters the peer actually advertised as readable;
      * unconditional subscribe_params can cause server errors on unsupported
      * nodes. The new registration has its own barrier generation. */
     int result=o->kind==NODE?pw_node_subscribe_params((struct pw_node*)o->proxy,&param,readable?1:0)
                            :pw_device_subscribe_params((struct pw_device*)o->proxy,&param,readable?1:0);
-    if(result<0){if(observer_local_error(result))mark_denied(o);else fail(w);return;}
+    if(result<0){if(observer_local_error(result))mark_denied(o);else fail(w);return false;}
     o->subscribed=readable; o->generation=++w->ack.generation;
     request_binding_ack(w);
+    return false;
 }
 static void node_info(void *data,const struct pw_node_info *info) {
     struct tracked *o=data; struct watch *w=o->watch;
@@ -229,19 +239,18 @@ static void node_info(void *data,const struct pw_node_info *info) {
         o->profile=profile_id(spa_dict_lookup(info->props,"card.profile.device"));
         if (!replace_name(&o->name,spa_dict_lookup(info->props,PW_KEY_NODE_NAME))) fail(w);
     }
-    if(info->change_mask&PW_NODE_CHANGE_MASK_PARAMS) sync_param_subscription(o,info->params,info->n_params);
+    bool dirty=(info->change_mask&PW_NODE_CHANGE_MASK_PARAMS)&&sync_param_subscription(o,info->params,info->n_params);
     reconcile(w);
+    /* A Props value can change without changing endpoint identity or
+     * producing a subscribed param callback. Use the exact node identity;
+     * if both callbacks arrive, Rust merges their pending dirty read. */
+    if(dirty&&o->subscribed&&acknowledged(o))
+        emit_mask(w,observer_node_dirty(&w->presented,o->id,o->serial),SINK_CHANGED);
 }
 static void device_info(void *data,const struct pw_device_info *info) {
     struct tracked *o=data; struct watch *w=o->watch;
     if(!info||w->failed||o->denied||!(info->change_mask&PW_DEVICE_CHANGE_MASK_PARAMS))return;
-    bool readable=false,serial=false;
-    for(uint32_t i=0;i<info->n_params;++i) if(info->params[i].id==SPA_PARAM_Route){
-        readable=(info->params[i].flags&SPA_PARAM_INFO_READ)!=0;
-        serial=(info->params[i].flags&SPA_PARAM_INFO_SERIAL)!=0;break;
-    }
-    bool dirty=observer_route_serial_update(&o->route_serial,readable,serial,o->subscribed&&acknowledged(o));
-    sync_param_subscription(o,info->params,info->n_params);
+    bool dirty=sync_param_subscription(o,info->params,info->n_params);
     reconcile(w);
     /* An exported asynchronous device may deliver only this actual Route
      * serial event, not param callbacks. Info has no profile index; refresh
@@ -271,7 +280,7 @@ static void device_param(void *data,int seq,uint32_t id,uint32_t index,uint32_t 
 static const struct pw_device_events device_events={PW_VERSION_DEVICE_EVENTS,.info=device_info,.param=device_param};
 static void drop_proxy(struct tracked *o) {
     if(o->proxy){spa_hook_remove(&o->listener);pw_proxy_destroy(o->proxy);o->proxy=NULL;}
-    memset(&o->listener,0,sizeof(o->listener));o->subscribed=false;o->params_known=false;o->route_serial=(struct observer_route_serial){0};
+    memset(&o->listener,0,sizeof(o->listener));o->subscribed=false;o->params_known=false;o->param_serial=(struct observer_param_serial){0};
 }
 static void destroy_object(struct tracked *o) {drop_proxy(o);free(o->name);free(o);}
 static bool allowed(const struct tracked *o) {

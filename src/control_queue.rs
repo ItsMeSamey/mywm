@@ -487,6 +487,35 @@ mod tests {
         assert_eq!(q.recv(true).target,Some(53));
     }
     #[test]
+    fn paired_node_info_and_param_changes_share_one_deadline_behind_user_work(){
+        let q=Queue::new();
+        for kind in [Control::Volume,Control::Microphone] {
+            let j=index(kind)-2;
+            let epoch=q.audio_epoch(kind);
+            assert_eq!(q.external_audio_change(kind,false),(epoch,false));
+            let deadline=q.0.0.lock().unwrap().audio_refresh[j].unwrap();
+            // A second callback for the observed value does not postpone
+            // the first read, advance identity, or enqueue another job.
+            assert_eq!(q.external_audio_change(kind,false),(epoch,false));
+            {
+                let state=q.0.0.lock().unwrap();
+                assert_eq!(state.audio_refresh[j],Some(deadline));
+                assert!(state.audio_refresh[1-j].is_none());
+                assert!(state.audio.is_empty());
+            }
+            assert!(q.submit(kind,0,String::new(),false));
+            q.0.0.lock().unwrap().audio_refresh[j]=Some(Instant::now());
+            let write=q.recv(true);
+            assert_eq!(write.kind,kind);assert!(write.is_mute());
+            assert!(q.complete(write.kind,write.revision));
+            let read=q.recv(true);
+            assert!(read.read_only);assert_eq!(read.kind,kind);
+            assert_eq!(read.audio_epoch,epoch);
+            assert!(!q.complete(read.kind,read.revision));
+            assert!(q.0.0.lock().unwrap().audio_refresh.iter().all(Option::is_none));
+        }
+    }
+    #[test]
     fn external_audio_epochs_coalesce_behind_writes_and_reject_stale_receipts(){
         let q=Queue::new();
         assert!(q.submit(Control::Volume,0,String::new(),false));

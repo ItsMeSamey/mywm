@@ -37,15 +37,15 @@ static inline bool observer_unique_store(unsigned count,bool allowed) { return c
 static inline bool observer_local_error(int res) {
     return res==-EACCES||res==-EPERM||res==-ENOENT||res==-ESTALE||res==-ENOTSUP||res==-ENOSYS;
 }
-/* Route INFO's serial bit is a real invalidation even for exported SPA
- * devices whose asynchronous enum path does not deliver subscribed params.
+/* Parameter INFO's serial bit is a real invalidation even when the
+ * asynchronous enum path does not deliver subscribed params.
  * Only a previously readable, still readable, admitted subscription can
  * use a serial transition; initial info and readability/rebind use ACKs. */
-struct observer_route_serial { bool readable, serial; };
-static inline bool observer_route_serial_update(struct observer_route_serial *s,
+struct observer_param_serial { bool readable, serial; };
+static inline bool observer_param_serial_update(struct observer_param_serial *s,
                                                bool readable,bool serial,bool admitted) {
     bool dirty=s->readable&&readable&&admitted&&s->serial!=serial;
-    *s=(struct observer_route_serial){readable,serial};
+    *s=(struct observer_param_serial){readable,serial};
     return dirty;
 }
 /* Identity exists only when the corresponding native binding has crossed an

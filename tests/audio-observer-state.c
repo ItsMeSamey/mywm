@@ -39,23 +39,23 @@ int main(void) {
     assert(observer_device_dirty(&s,30,300,2)==2);
     assert(observer_device_dirty(&s,30,300,-1)==3);
     assert(observer_device_dirty(&s,30,301,-1)==0);
-    struct observer_route_serial route={0};
-    assert(!observer_route_serial_update(&route,true,false,false)); /* initial pre-ACK */
-    assert(!observer_route_serial_update(&route,true,true,false)); /* registration in flight */
-    assert(!observer_route_serial_update(&route,true,true,true)); /* same info after ACK */
-    assert(observer_route_serial_update(&route,true,false,true)); /* actual serial flip */
+    struct observer_param_serial route={0};
+    assert(!observer_param_serial_update(&route,true,false,false)); /* initial pre-ACK */
+    assert(!observer_param_serial_update(&route,true,true,false)); /* registration in flight */
+    assert(!observer_param_serial_update(&route,true,true,true)); /* same info after ACK */
+    assert(observer_param_serial_update(&route,true,false,true)); /* actual serial flip */
     unsigned info_mask=observer_device_dirty(&s,30,300,-1);
     assert(info_mask==3); /* no profile in info; same exact device only */
     assert(observer_device_dirty(&s,31,300,-1)==0);
     assert(observer_device_dirty(&s,30,301,-1)==0);
     unsigned param_mask=observer_device_dirty(&s,30,300,1);
     assert(param_mask==1&&(info_mask|param_mask)==3); /* duplicate dirty union, not locus expansion */
-    assert(!observer_route_serial_update(&route,true,false,true)); /* duplicate info */
-    assert(!observer_route_serial_update(&route,false,true,true)); /* lost readability, ACK path */
-    assert(!observer_route_serial_update(&route,true,false,true)); /* restored readability */
-    assert(observer_route_serial_update(&route,true,true,true)); /* next actual flip */
-    route=(struct observer_route_serial){0};
-    assert(!observer_route_serial_update(&route,true,true,true)); /* rebound first info */
+    assert(!observer_param_serial_update(&route,true,false,true)); /* duplicate info */
+    assert(!observer_param_serial_update(&route,false,true,true)); /* lost readability, ACK path */
+    assert(!observer_param_serial_update(&route,true,false,true)); /* restored readability */
+    assert(observer_param_serial_update(&route,true,true,true)); /* next actual flip */
+    route=(struct observer_param_serial){0};
+    assert(!observer_param_serial_update(&route,true,true,true)); /* rebound first info */
     /* Same id, new object serial, no stale old volume observation. */
     now[0].serial=102;
     assert(observer_reconcile(&s,true,now)==1);
