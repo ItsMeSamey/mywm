@@ -338,7 +338,7 @@ impl CompositorHandler for MyWm {
                     && self.drag.is_none()
                     // A background first-map is not an explicit request to
                     // dismiss the user's current menu or another grab.
-                    && !self.seat.get_keyboard().is_some_and(|k| k.is_grabbed())
+                    && !self.grab_owns_focus()
                 {
                     self.focus_client(&window, smithay::utils::SERIAL_COUNTER.next_serial(), true);
                 }

@@ -872,7 +872,7 @@ impl MyWm {
                     if primary
                         && may_raise
                         && !crate::render::drawer_open(self)
-                        && !self.seat.get_keyboard().unwrap().is_grabbed()
+                        && !self.grab_owns_focus()
                     {
                         self.space.raise_element(&w, true);
                         self.seat.get_keyboard().unwrap().set_focus(
@@ -1053,7 +1053,7 @@ impl MyWm {
             return;
         };
         if self.locked || !crate::transient::client_mapped(w)
-            || (k.is_grabbed() && self.current_popup_keyboard_root().is_none()) {
+            || (self.grab_owns_focus() && self.current_popup_keyboard_root().is_none()) {
             return;
         }
         if let Some(i) = self.minimized.iter().position(|(v, _, _)| v == w) {

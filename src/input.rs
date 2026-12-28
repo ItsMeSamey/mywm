@@ -1623,7 +1623,7 @@ impl MyWm {
                                 }
                             }
                         }
-                    } else if !keyboard.is_grabbed() {
+                    } else if !self.grab_owns_focus() {
                         keyboard.set_focus(self, Option::<WlSurface>::None, serial);
                         if blank_deactivation_admitted(keyboard.is_grabbed(), keyboard.current_focus().is_none()) {
                             self.space.elements().for_each(|window| {
@@ -2337,7 +2337,7 @@ impl MyWm {
             .toplevel()
             .filter(|t| t.alive())
             .map(|t| t.wl_surface().clone());
-        if focus.is_none() || keyboard.is_grabbed() || keyboard.current_focus() == focus {
+        if focus.is_none() || self.grab_owns_focus() || keyboard.current_focus() == focus {
             return;
         }
         self.focus_client(&window,SERIAL_COUNTER.next_serial(),false);

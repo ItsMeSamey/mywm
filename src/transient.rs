@@ -664,7 +664,7 @@ impl MyWm {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        if keyboard.is_grabbed() {
+        if self.grab_owns_focus() {
             return;
         }
         let focus = keyboard
@@ -699,7 +699,7 @@ impl MyWm {
         };
         let focus = t.wl_surface().clone();
         let Some(keyboard) = self.seat.get_keyboard() else { return false; };
-        let admission = focus_admission(keyboard.is_grabbed(),
+        let admission = focus_admission(self.grab_owns_focus(),
             self.current_popup_keyboard_root().as_ref(), &focus);
         let mut serial = serial;
         match admission {

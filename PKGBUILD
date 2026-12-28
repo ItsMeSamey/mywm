@@ -2,14 +2,16 @@ pkgname=itsmesamey.mywm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('mywm')
 pkgver=0.1.0
-pkgrel=71
+pkgrel=72
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 license=('MIT')
 options=(!debug !strip !lto)
 depends=('glibc' 'gcc-libs' 'kbd' 'ttf-dejavu' 'breeze-cursors' 'libinput' 'systemd' 'pipewire' 'libpipewire' 'libdrm' 'mesa' 'libglvnd' 'libxkbcommon' 'wayland' 'pam' 'fontconfig' 'dbus' 'wireplumber' 'networkmanager' 'bluez' 'glib2' 'librsvg' 'libcanberra' 'xdg-desktop-portal')
 optdepends=('xdg-desktop-portal-gtk: GTK file chooser' 'xdg-desktop-portal-kde: KDE file chooser' 'efibootmgr: UEFI boot selection' 'sudo: privileged UEFI boot selection' 'rtkit: best-effort normal compositor scheduling priority')
+depends+=('qt6-base')
 makedepends=('rust' 'pkgconf' 'gcc' 'curl' 'patch')
+_mykb=${MYKB_SRC:-"$startdir/../../kotlin/mykb"}
 prepare() {
   cd "$startdir"
   ./scripts/verify-shared-ui.sh
@@ -19,6 +21,7 @@ prepare() {
 build() {
   cd "$startdir"
   cargo build --release --locked
+  bash "$_mykb/desktop/provider-build"
 }
 check() {
   cd "$startdir"
@@ -45,6 +48,9 @@ check() {
 package() {
   cd "$startdir"
   install -Dm755 target/release/mywm "$pkgdir/usr/bin/mywm"
+  local ime="$pkgdir/usr/lib/mywm/mykb"
+  install -Dm755 "$_mykb/.tmp/provider/mykb-ime" "$ime/mykb-ime"
+  install -Dm644 -t "$ime/assets" "$_mykb"/app/src/main/assets/{chat.txt,counts.tsv,mixed.txt,spoken.txt,correct.net,gesture.net,swipe.tsv,NOTICE.txt}
   install -Dm644 packaging/mywm-display.service "$pkgdir/usr/lib/systemd/system/mywm-display.service"
   install -Dm644 /dev/stdin "$pkgdir/usr/share/wayland-sessions/mywm.desktop" <<'EOF'
 [Desktop Entry]

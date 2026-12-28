@@ -37,6 +37,13 @@ smithay::delegate_text_input_manager!(MyWm);
 smithay::delegate_input_method_manager!(MyWm);
 
 impl MyWm {
+    // An IME follows focus. Popup, lock and other exclusive grabs own it.
+    pub(crate) fn grab_owns_focus(&self) -> bool {
+        use smithay::wayland::input_method::InputMethodKeyboardGrab;
+        self.seat.get_keyboard().is_some_and(|k| k.is_grabbed()
+            && !k.with_grab(|_, g| g.downcast_ref::<InputMethodKeyboardGrab>().is_some()).unwrap_or(false))
+    }
+
     /// Exactly the modal/drawer predicates used by the normal keyboard
     /// interception path. No inference from visual overlap or hidden focus.
     pub(crate) fn compositor_text_input_owned(&self)->bool {
