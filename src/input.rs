@@ -1687,12 +1687,12 @@ impl MyWm {
                     return;
                 }
 
-                // Smithay's popup grab may directly deliver an outside
-                // press after unsetting itself, without a new implicit
-                // ClickGrab. Only a fresh right stream can hand off normally.
-                // When another button is held, route this physical press
-                // through the exact cancelled-popup drain instead; otherwise
-                // the peer could later receive its unmatched release.
+                // A fresh right press outside the actual popup tree must
+                // retire the old menu before normal implicit-grab dispatch,
+                // including clicks on the same client's root. Otherwise the
+                // old popup may consume the real press solely to close.
+                // Distinct-client input during a held stream still drains
+                // locally so another client cannot receive unmatched releases.
                 if button_state == ButtonState::Pressed {
                     use crate::focus_policy::OutsidePopupPress;
                     match self.route_outside_popup_press(&pointer, button) {

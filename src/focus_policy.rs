@@ -28,17 +28,24 @@ pub(crate) fn admit_popup<T>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OutsidePopupPress { Ignore, Handoff, Drain }
 
-/// An exact live pointer popup can dismiss on a real different-client hit.
-/// A prior held stream must finish locally before a new client can receive
-/// any button. Only a fresh right press uses normal handoff; preserve the
-/// ordinary unheld non-right behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PopupPressHit { InsideOrAbsent, SameClientOutside, DifferentClient }
+
+/// A real hit outside the exact popup tree may transfer a fresh right
+/// press, even on the same root. Dismiss before delivery so the client
+/// receives a normal implicit-grab press rather than a popup-dismissal
+/// event. A held stream cannot cross clients; same-client held input and
+/// events inside menus preserve the existing owner.
 pub(crate) fn outside_popup_press(
-    owns_popup: bool, held_buttons: bool, distinct_hit: bool, right: bool,
+    owns_popup: bool, held_buttons: bool, hit: PopupPressHit, right: bool,
 ) -> OutsidePopupPress {
-    if !owns_popup || !distinct_hit { OutsidePopupPress::Ignore }
-    else if held_buttons { OutsidePopupPress::Drain }
-    else if right { OutsidePopupPress::Handoff }
-    else { OutsidePopupPress::Ignore }
+    use PopupPressHit::*;
+    if !owns_popup { return OutsidePopupPress::Ignore; }
+    match (hit, held_buttons, right) {
+        (DifferentClient, true, _) => OutsidePopupPress::Drain,
+        (SameClientOutside | DifferentClient, false, true) => OutsidePopupPress::Handoff,
+        _ => OutsidePopupPress::Ignore,
+    }
 }
 
 /// A real first button press owns the implicit click grab. A later right
@@ -83,16 +90,17 @@ mod tests {
 
     #[test]
     fn outside_popup_press_handoff_or_drain_requires_exact_owner_and_hit() {
+        use PopupPressHit::*;
         for owns in [false, true] {
             for held in [false, true] {
-                for distinct in [false, true] {
+                for hit in [InsideOrAbsent, SameClientOutside, DifferentClient] {
                     for right in [false, true] {
-                        let expected = match (owns, held, distinct, right) {
-                            (true, true, true, _) => OutsidePopupPress::Drain,
-                            (true, false, true, true) => OutsidePopupPress::Handoff,
+                        let expected = match (owns, held, hit, right) {
+                            (true, true, DifferentClient, _) => OutsidePopupPress::Drain,
+                            (true, false, SameClientOutside | DifferentClient, true) => OutsidePopupPress::Handoff,
                             _ => OutsidePopupPress::Ignore,
                         };
-                        assert_eq!(outside_popup_press(owns, held, distinct, right), expected);
+                        assert_eq!(outside_popup_press(owns, held, hit, right), expected);
                     }
                 }
             }

@@ -700,14 +700,31 @@ impl MyWm {
     pub(crate) fn route_outside_popup_press(&mut self,
         pointer: &smithay::input::pointer::PointerHandle<MyWm>, button: u32)
         -> crate::focus_policy::OutsidePopupPress {
-        use crate::focus_policy::OutsidePopupPress;
+        use crate::focus_policy::{OutsidePopupPress, PopupPressHit};
         let Some(root) = self.current_popup_keyboard_root() else {return OutsidePopupPress::Ignore;};
         let owns_popup = self.active_popup_grab.as_ref()
             .is_some_and(|grab| grab.owns_pointer_grab(pointer));
-        let distinct_hit = self.surface_under(pointer.current_location())
-            .is_some_and(|(hit, _)| hit.is_alive() && !hit.id().same_client_as(&root.id()));
+        if !owns_popup { return OutsidePopupPress::Ignore; }
+        let hit = match self.surface_under(pointer.current_location()).filter(|(hit, _)| hit.is_alive()) {
+            None => PopupPressHit::InsideOrAbsent,
+            Some((hit, _)) if !hit.id().same_client_as(&root.id()) => PopupPressHit::DifferentClient,
+            Some((mut hit, _)) => {
+                // Subsurfaces inherit the containing popup's ownership.
+                // Every actual popup in this root's hierarchy, including
+                // a parent menu underneath a nested submenu, remains
+                // client-owned. A hit on the root's own content is outside.
+                while let Some(parent) = smithay::wayland::compositor::get_parent(&hit) {
+                    hit = parent;
+                }
+                if self.popups.find_popup(&hit)
+                    .and_then(|popup| find_popup_root_surface(&popup).ok())
+                    .as_ref() == Some(&root) {
+                    PopupPressHit::InsideOrAbsent
+                } else { PopupPressHit::SameClientOutside }
+            }
+        };
         let route = crate::focus_policy::outside_popup_press(
-            owns_popup, pointer.has_pressed_buttons(), distinct_hit, button == 273);
+            owns_popup, pointer.has_pressed_buttons(), hit, button == 273);
         if route == OutsidePopupPress::Ignore { return route; }
         if self.dismiss_tracked_popup_grab(Some(&root)).is_none() { return OutsidePopupPress::Ignore; }
         if route == OutsidePopupPress::Handoff {

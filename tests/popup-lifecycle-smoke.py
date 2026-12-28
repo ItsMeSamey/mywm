@@ -75,6 +75,121 @@ try:
         ipc("pointer",x=x+max(1,a//3),y=y+max(1,b//3));ipc("button",code=code,pressed=pressed)
     def release():ipc("button",code=272,pressed=False)
     a=client();b=client();aid=a[2];bid=b[2]
+    if os.environ.get("MYWM_POPUP_TEST_SAME_ROOT_REOPEN") == "1":
+        ipc("focus",id=aid)
+        before=command(a,"status");peer=command(b,"status")
+        click(aid,True,273)
+        wait(lambda:(v if (v:=command(a,"status"))[10]==before[10]+1 else None))
+        opened=command(a,"popup 1 0")
+        assert opened[0]==1 and opened[12]>0,opened
+        ipc("button",code=273,pressed=False)
+        old=command(a,"status")
+        assert old[10]==before[10]+1 and old[11]==before[11]+1 and old[0]==1,old
+        # Pointer stayed at the original root position, outside the actual
+        # popup input region. Do not move or dismiss between right presses.
+        assert old[1]==0,old
+        ipc("button",code=273,pressed=True)
+        second=wait(lambda:(v if (v:=command(a,"status"))[10]==old[10]+1 else None))
+        if baseline_negative:
+            assert second[5]==old[5] and second[13]==old[5] and second[0]==1,second
+            print("SAME_ROOT_BASELINE_SECOND_RIGHT_DELIVERED_WITH_OLD_POPUP_STILL_ACTIVE",second[4],flush=True)
+        else:
+            assert second[5]==old[5]+1 and second[13]==old[5]+1 and second[0]==0,second
+            print("SAME_ROOT_OLD_POPUP_DONE_PRECEDES_FRESH_RIGHT",second[4],flush=True)
+        # Real clients destroy dismissed popup roles before creating a new
+        # one. Use the exact physical second press serial, never replay it.
+        command(a,"clear")
+        menu=command(a,"popup 1 0")
+        assert menu[0]==1 and menu[12]>0,menu
+        ipc("button",code=273,pressed=False)
+        released=command(a,"status")
+        assert released[10]==old[10]+1 and released[11]==old[11]+1,released
+        assert command(b,"status")[8:12]==peer[8:12]
+        print("SAME_ROOT_SECOND_SERIAL_CAN_MAP_FRESH_ROLE",menu[4],flush=True)
+        # Right inside the actual popup remains the client's event; the
+        # compositor must not claim its own popup surface is outside.
+        x,y,w,h=windows()[aid]["rect"]
+        ipc("pointer",x=x+70,y=y+70)
+        inside=wait(lambda:(v if (v:=command(a,"status"))[1]==1 else None))
+        ipc("button",code=273,pressed=True)
+        inside_press=wait(lambda:(v if (v:=command(a,"status"))[10]==inside[10]+1 else None))
+        assert inside_press[5]==inside[5] and inside_press[0]==1,inside_press
+        ipc("button",code=273,pressed=False)
+        assert command(a,"status")[11]==inside[11]+1
+        print("SAME_ROOT_INSIDE_POPUP_RIGHT_PRESERVED",flush=True)
+        command(a,"child")
+        ipc("pointer",x=x+70,y=y+70)
+        child_hit=wait(lambda:(v if (v:=command(a,"status"))[1]==5 else None))
+        ipc("button",code=273,pressed=True)
+        child_press=wait(lambda:(v if (v:=command(a,"status"))[10]==child_hit[10]+1 else None))
+        assert child_press[5]==child_hit[5] and child_press[0]==1,child_press
+        ipc("button",code=273,pressed=False)
+        print("SAME_ROOT_POPUP_SUBSURFACE_RIGHT_PRESERVED",flush=True)
+        submenu=command(a,"popup 2 1");assert submenu[0]==2,submenu
+        for label,point,focus in (("parent",(x+110,y+70),1),("submenu",(x+120,y+120),2)):
+            ipc("pointer",x=point[0],y=point[1])
+            hit=wait(lambda:(v if (v:=command(a,"status"))[1]==focus else None))
+            ipc("button",code=273,pressed=True)
+            press=wait(lambda:(v if (v:=command(a,"status"))[10]==hit[10]+1 else None))
+            assert press[5]==hit[5] and press[0]==2,press
+            ipc("button",code=273,pressed=False)
+            print("SAME_ROOT_POPUP_TREE_RIGHT_PRESERVED",label,flush=True)
+        command(a,"clear")
+        # Same-client separate toplevel is outside this popup tree, not
+        # a reason to consume a fresh right press.
+        old_windows=set(windows());command(a,"second")
+        second_root,=wait(lambda:set(windows())-old_windows)
+        ipc("focus",id=aid);prior=command(a,"status");click(aid,True,273)
+        wait(lambda:(v if (v:=command(a,"status"))[10]==prior[10]+1 else None))
+        assert command(a,"popup 1 0")[12]>0
+        ipc("button",code=273,pressed=False)
+        old=command(a,"status");click(second_root,True,273)
+        second=wait(lambda:(v if (v:=command(a,"status"))[10]==old[10]+1 else None))
+        assert second[1]==4,second
+        if baseline_negative:
+            assert second[5]==old[5] and second[13]==old[5],second
+        else:
+            assert second[5]==old[5]+1 and second[13]==old[5]+1 and second[0]==4,second
+        ipc("button",code=273,pressed=False);command(a,"clear")
+        print("SAME_CLIENT_OTHER_TOPLEVEL_OUTSIDE_RIGHT_CONTROL",flush=True)
+        # A held same-client popup stream still belongs to its client.
+        ipc("focus",id=aid);prior=command(a,"status");click(aid,True)
+        wait(lambda:(v if (v:=command(a,"status"))[8]==prior[8]+1 else None))
+        assert command(a,"popup 1 0")[12]>0
+        held=command(a,"status")
+        ipc("button",code=273,pressed=True)
+        second=wait(lambda:(v if (v:=command(a,"status"))[10]==held[10]+1 else None))
+        assert second[5]==held[5] and second[0]==1,second
+        ipc("button",code=273,pressed=False);release()
+        done=command(a,"status");assert done[9]==prior[9]+1 and done[11]==held[11]+1,done
+        command(a,"clear")
+        print("SAME_CLIENT_HELD_OUTSIDE_PRESS_AND_RELEASES_PRESERVED",flush=True)
+        # Unheld left stays in the existing client popup behavior.
+        prior=command(a,"status");click(aid,True,273)
+        wait(lambda:(v if (v:=command(a,"status"))[10]==prior[10]+1 else None))
+        assert command(a,"popup 1 0")[12]>0
+        ipc("button",code=273,pressed=False)
+        old=command(a,"status");ipc("button",code=272,pressed=True)
+        left=wait(lambda:(v if (v:=command(a,"status"))[8]==old[8]+1 else None))
+        assert left[5]==old[5] and left[0]==1,left
+        release();command(a,"clear")
+        print("SAME_CLIENT_OUTSIDE_LEFT_PRESERVED",flush=True)
+        # Empty actual input region yields no recipient. Neither popup
+        # handoff nor a fresh client click can be manufactured.
+        prior=command(a,"status");click(aid,True,273)
+        wait(lambda:(v if (v:=command(a,"status"))[10]==prior[10]+1 else None))
+        assert command(a,"popup 1 0")[12]>0
+        ipc("button",code=273,pressed=False)
+        old=command(a,"status");command(a,"emptyinput")
+        x,y,w,h=windows()[aid]["rect"];ipc("pointer",x=x+max(1,w//3),y=y+max(1,h//3))
+        wait(lambda:command(a,"status")[1]==-1)
+        ipc("button",code=273,pressed=True);ipc("button",code=273,pressed=False)
+        absent=command(a,"status")
+        assert absent[10]==old[10] and absent[11]==old[11] and absent[5]==old[5]+1,absent
+        command(a,"clear");command(a,"normalinput")
+        print("POPUP_NO_ACTUAL_HIT_NO_CLIENT_PRESS",flush=True)
+        print("SAME_ROOT_REOPEN_NATIVE_PASS",flush=True)
+        sys.exit(0)
     if os.environ.get("MYWM_POPUP_TEST_EXPLICIT_MODAL_HELD") == "1":
         def chord():
             for code,pressed in ((125,True),(30,True),(30,False),(125,False)):

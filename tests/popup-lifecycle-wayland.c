@@ -12,17 +12,20 @@
 #include <string.h>
 static struct wl_display *d;
 static struct wl_compositor *compositor;
+static struct wl_subcompositor *subcompositor;
+static struct wl_subsurface *child;
 static struct wl_shm *shm;
 static struct wl_seat *seat;
 static struct wl_keyboard *keyboard;
 static struct wl_pointer *pointer;
 static struct xdg_wm_base *wm;
 struct window {struct wl_surface *surface;struct xdg_surface *xdg;struct xdg_toplevel *top;struct xdg_popup *popup;struct wl_buffer *buffer;int w,h,cw,ch,configured,dismissed;};
-static struct window w[5];
+static struct window w[6];
 static int kfocus=-1,pfocus=-1,buttons,keys,dismissals,motions,releases;
 static int left_presses,left_releases,right_presses,right_releases;
+static int dismissals_at_last_press;
 static uint32_t pressed_serial;
-static int id(struct wl_surface *s){for(int i=0;i<5;i++)if(w[i].surface==s)return i;return -1;}
+static int id(struct wl_surface *s){for(int i=0;i<6;i++)if(w[i].surface==s)return i;return -1;}
 static void ping(void *p,struct xdg_wm_base *b,uint32_t serial){xdg_wm_base_pong(b,serial);}
 static const struct xdg_wm_base_listener wm_l={.ping=ping};
 static void keymap(void*p,struct wl_keyboard*k,uint32_t format,int fd,uint32_t size){close(fd);}
@@ -35,7 +38,7 @@ static const struct wl_keyboard_listener k_l={.keymap=keymap,.enter=enter,.leave
 static void penter(void*p,struct wl_pointer*x,uint32_t serial,struct wl_surface*s,wl_fixed_t a,wl_fixed_t b){pfocus=id(s);}
 static void pleave(void*p,struct wl_pointer*x,uint32_t serial,struct wl_surface*s){if(pfocus==id(s))pfocus=-1;}
 static void motion(void*p,struct wl_pointer*x,uint32_t t,wl_fixed_t a,wl_fixed_t b){motions++;}
-static void button(void*p,struct wl_pointer*x,uint32_t serial,uint32_t t,uint32_t code,uint32_t state){if(state==WL_POINTER_BUTTON_STATE_PRESSED){pressed_serial=serial;buttons++;if(code==272)left_presses++;if(code==273)right_presses++;}else if(state==WL_POINTER_BUTTON_STATE_RELEASED){releases++;if(code==272)left_releases++;if(code==273)right_releases++;}}
+static void button(void*p,struct wl_pointer*x,uint32_t serial,uint32_t t,uint32_t code,uint32_t state){if(state==WL_POINTER_BUTTON_STATE_PRESSED){pressed_serial=serial;buttons++;dismissals_at_last_press=dismissals;if(code==272)left_presses++;if(code==273)right_presses++;}else if(state==WL_POINTER_BUTTON_STATE_RELEASED){releases++;if(code==272)left_releases++;if(code==273)right_releases++;}}
 static void axis(void*p,struct wl_pointer*x,uint32_t t,uint32_t a,wl_fixed_t v){}
 static void frame(void*p,struct wl_pointer*x){}
 static void axis_source(void*p,struct wl_pointer*x,uint32_t source){}
@@ -47,6 +50,7 @@ static void seat_name(void*p,struct wl_seat*s,const char*n){}
 static const struct wl_seat_listener seat_l={.capabilities=capabilities,.name=seat_name};
 static void global(void*p,struct wl_registry*r,uint32_t name,const char*type,uint32_t v){
  if(!strcmp(type,"wl_compositor"))compositor=wl_registry_bind(r,name,&wl_compositor_interface,v<4?v:4);
+ else if(!strcmp(type,"wl_subcompositor"))subcompositor=wl_registry_bind(r,name,&wl_subcompositor_interface,1);
  else if(!strcmp(type,"wl_shm"))shm=wl_registry_bind(r,name,&wl_shm_interface,1);
  else if(!strcmp(type,"wl_seat")){seat=wl_registry_bind(r,name,&wl_seat_interface,v<5?v:5);wl_seat_add_listener(seat,&seat_l,NULL);}
  else if(!strcmp(type,"xdg_wm_base")){wm=wl_registry_bind(r,name,&xdg_wm_base_interface,v<6?v:6);xdg_wm_base_add_listener(wm,&wm_l,NULL);}
@@ -76,7 +80,18 @@ static void make_root(int index){struct window*v=&w[index];if(v->surface)abort()
 static void make_popup(int index,int parent){int prior_dismissals=dismissals;if(!pressed_serial||!w[parent].xdg||w[index].surface)abort();struct window*v=&w[index];v->w=160;v->h=120;v->surface=wl_compositor_create_surface(compositor);v->xdg=xdg_wm_base_get_xdg_surface(wm,v->surface);xdg_surface_add_listener(v->xdg,&xdg_l,v);
  struct xdg_positioner*pos=xdg_wm_base_create_positioner(wm);xdg_positioner_set_size(pos,160,120);xdg_positioner_set_anchor_rect(pos,20,20,30,30);xdg_positioner_set_anchor(pos,XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT);xdg_positioner_set_gravity(pos,XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);xdg_positioner_set_constraint_adjustment(pos,XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X|XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y);
  v->popup=xdg_surface_get_popup(v->xdg,w[parent].xdg,pos);xdg_popup_add_listener(v->popup,&popup_l,v);xdg_positioner_destroy(pos);xdg_popup_grab(v->popup,seat,pressed_serial);wl_surface_commit(v->surface);sync_display();if(!v->configured&&dismissals==prior_dismissals)abort();}
+static void make_child(void){
+ if(child||!subcompositor||!w[1].surface)abort();struct window*v=&w[5];
+ v->surface=wl_compositor_create_surface(compositor);
+ child=wl_subcompositor_get_subsurface(subcompositor,v->surface,w[1].surface);
+ wl_subsurface_set_position(child,10,10);v->buffer=buffer(40,40);
+ wl_surface_attach(v->surface,v->buffer,0,0);wl_surface_damage(v->surface,0,0,40,40);
+ wl_surface_commit(v->surface);wl_surface_commit(w[1].surface);
+}
+static void clear_child(void){if(!child)return;wl_subsurface_destroy(child);child=NULL;struct window*v=&w[5];wl_surface_destroy(v->surface);wl_buffer_destroy(v->buffer);memset(v,0,sizeof(*v));}
+static void set_root_input(int empty){struct wl_region*r=empty?wl_compositor_create_region(compositor):NULL;wl_surface_set_input_region(w[0].surface,r);if(r)wl_region_destroy(r);wl_surface_commit(w[0].surface);}
 static void clear_popups(void){
+ clear_child();
  for(int i=3;i>=1;i--){struct window*v=&w[i];if(v->popup)xdg_popup_destroy(v->popup);if(v->xdg)xdg_surface_destroy(v->xdg);if(v->surface)wl_surface_destroy(v->surface);if(v->buffer)wl_buffer_destroy(v->buffer);memset(v,0,sizeof(*v));}
 }
 static void hide_root(void){struct window*v=&w[0];wl_surface_attach(v->surface,NULL,0,0);wl_surface_commit(v->surface);if(v->buffer)wl_buffer_destroy(v->buffer);v->buffer=NULL;v->configured=0;}
@@ -84,6 +99,6 @@ int main(void){d=wl_display_connect(NULL);if(!d)return 1;struct wl_registry*r=wl
  char line[96],cmd[32];int a,b;
  while(1){if(wl_display_dispatch_pending(d)<0||wl_display_flush(d)<0)return 4;struct pollfd p[2]={{wl_display_get_fd(d),POLLIN,0},{STDIN_FILENO,POLLIN,0}};if(poll(p,2,-1)<0)continue;if(p[0].revents&POLLIN)if(wl_display_dispatch(d)<0)return 4;
  if(p[1].revents&(POLLIN|POLLHUP)){if(!fgets(line,sizeof(line),stdin))break;a=b=-1;if(sscanf(line,"%31s %d %d",cmd,&a,&b)<1)return 5;if(!strcmp(cmd,"quit"))break;
- if(!strcmp(cmd,"popup")){if(a<1||a>3||b<0||b>=a)return 5;make_popup(a,b);}else if(!strcmp(cmd,"destroy")){if(a<1||a>3||!w[a].popup)return 6;xdg_popup_destroy(w[a].popup);w[a].popup=NULL;}else if(!strcmp(cmd,"clear"))clear_popups();else if(!strcmp(cmd,"unmap"))hide_root();else if(!strcmp(cmd,"second"))make_root(4);else if(!strcmp(cmd,"parent")){if(!w[0].top||!w[4].top)return 8;xdg_toplevel_set_parent(w[0].top,w[4].top);}else if(!strcmp(cmd,"destroyroot")){xdg_toplevel_destroy(w[0].top);w[0].top=NULL;}else if(strcmp(cmd,"status"))return 7;
- sync_display();printf("DONE %s %d %d %d %d %u %d %d %d %d %d %d %d %d\n",cmd,kfocus,pfocus,buttons,keys,pressed_serial,dismissals,motions,releases,left_presses,left_releases,right_presses,right_releases,w[1].configured);fflush(stdout);}}
+ if(!strcmp(cmd,"popup")){if(a<1||a>3||b<0||(b>=a&&b!=4))return 5;make_popup(a,b);}else if(!strcmp(cmd,"destroy")){if(a<1||a>3||!w[a].popup)return 6;xdg_popup_destroy(w[a].popup);w[a].popup=NULL;}else if(!strcmp(cmd,"clear"))clear_popups();else if(!strcmp(cmd,"child"))make_child();else if(!strcmp(cmd,"emptyinput"))set_root_input(1);else if(!strcmp(cmd,"normalinput"))set_root_input(0);else if(!strcmp(cmd,"unmap"))hide_root();else if(!strcmp(cmd,"second"))make_root(4);else if(!strcmp(cmd,"parent")){if(!w[0].top||!w[4].top)return 8;xdg_toplevel_set_parent(w[0].top,w[4].top);}else if(!strcmp(cmd,"destroyroot")){xdg_toplevel_destroy(w[0].top);w[0].top=NULL;}else if(strcmp(cmd,"status"))return 7;
+ sync_display();printf("DONE %s %d %d %d %d %u %d %d %d %d %d %d %d %d %d\n",cmd,kfocus,pfocus,buttons,keys,pressed_serial,dismissals,motions,releases,left_presses,left_releases,right_presses,right_releases,w[1].configured,dismissals_at_last_press);fflush(stdout);}}
  wl_display_disconnect(d);return 0;}
