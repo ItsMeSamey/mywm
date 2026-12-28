@@ -275,11 +275,19 @@ impl MyWm {
     fn reconcile_modal_client_click(&mut self) {
         if !self.modal_pointer_owner() { return; }
         let Some(pointer) = self.seat.get_pointer() else { return; };
-        // A modal can open between an ordinary client press and its physical
-        // release. Do not let its button routing swallow the release before
-        // Smithay retires the implicit grab/pressed-button state. Only an
-        // ordinary ClickGrab is ours to cancel here; DnD, resize and explicit
-        // popup grabs have their own lifetime/admission paths.
+        // A modal can open between a client press and its physical release.
+        // A live explicit popup with a held button must be dismissed through
+        // its exact tracked ownership path: modal routing cannot complete a
+        // click inside the covered popup. The dismissal drains that stream.
+        // An unheld popup remains alone; unrelated grabs retain their own
+        // cancellation paths.
+        if self.active_popup_grab.as_ref().is_some_and(|g| g.owns_pointer_grab(&pointer))
+            && pointer.has_pressed_buttons() {
+            self.implicit_popup_press = None;
+            self.dismiss_tracked_popup_grab(None);
+            return;
+        }
+        // Ordinary ClickGrab has the same release-accounting obligation.
         let start = pointer.with_grab(|_, grab| {
             grab.downcast_ref::<pt::ClickGrab<MyWm>>()
                 .map(|_| grab.start_data().clone())

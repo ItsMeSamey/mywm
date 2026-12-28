@@ -731,9 +731,22 @@ impl MyWm {
         if root_filter.is_some_and(|r|grab.keyboard_grab_start_data().focus.as_ref()!=Some(r)) {
             self.active_popup_grab=Some(grab);return None;
         }
+        // Compositor-driven dismissal can preempt a held popup click,
+        // e.g. the drawer opens before its physical release. Capture only
+        // this exact pointer grab and actual held-seat stream. Do not send
+        // its remaining release to a new window or let a modal swallow it.
+        let drain = self.seat.get_pointer()
+            .filter(|p| grab.owns_pointer_grab(p) && p.has_pressed_buttons())
+            .and_then(|p| p.grab_start_data().map(|start| (p, start)));
         grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
         self.popups.cleanup();
-        self.release_popup_grab(&grab,false)
+        let root = self.release_popup_grab(&grab,false);
+        if let Some((pointer, start)) = drain {
+            let time = self.start_time.elapsed().as_millis() as u32;
+            crate::drag::cancel_hidden_pointer_grab(self, &pointer, start,
+                smithay::utils::SERIAL_COUNTER.next_serial(), time);
+        }
+        root
     }
 }
 

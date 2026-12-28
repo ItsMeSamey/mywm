@@ -75,6 +75,93 @@ try:
         ipc("pointer",x=x+max(1,a//3),y=y+max(1,b//3));ipc("button",code=code,pressed=pressed)
     def release():ipc("button",code=272,pressed=False)
     a=client();b=client();aid=a[2];bid=b[2]
+    if os.environ.get("MYWM_POPUP_TEST_EXPLICIT_MODAL_HELD") == "1":
+        def chord():
+            for code,pressed in ((125,True),(30,True),(30,False),(125,False)):
+                ipc("key",code=code,pressed=pressed)
+            time.sleep(.15)
+        def open_menu(pair,code=273):
+            before=command(pair,"status")
+            click(pair[2],True,code)
+            idx=10 if code==273 else 8
+            wait(lambda:(v if (v:=command(pair,"status"))[idx]==before[idx]+1 else None))
+            opened=command(pair,"popup 1 0")
+            assert opened[0]==1 and opened[12]>0,opened
+            ipc("button",code=code,pressed=False)
+            after=command(pair,"status")
+            assert after[idx+1]==before[idx+1]+1,after
+            return after
+        # An unheld explicit popup is not cancelled merely because a
+        # compositor drawer temporarily owns input.
+        ipc("focus",id=aid)
+        unheld=open_menu(a)
+        chord();chord()
+        retained=command(a,"status")
+        assert retained[0]==1 and retained[5]==unheld[5] and retained[12]>0,retained
+        command(a,"clear")
+        print("EXPLICIT_MODAL_UNHELD_POPUP_PRESERVED",flush=True)
+        # A real left press is delivered to A's actual popup surface.
+        # The drawer opens before the matching physical release.
+        after=open_menu(a)
+        x,y,w,h=windows()[aid]["rect"]
+        ipc("pointer",x=x+70,y=y+70)
+        wait(lambda:(v if (v:=command(a,"status"))[1]==1 else None))
+        ipc("button",code=272,pressed=True)
+        held=wait(lambda:(v if (v:=command(a,"status"))[8]==after[8]+1 else None))
+        assert held[0]==1 and held[1]==1,held
+        peer_before=command(b,"status")
+        chord()
+        opened_drawer=command(a,"status")
+        if baseline_negative:
+            assert opened_drawer[0]==1 and opened_drawer[5]==held[5],opened_drawer
+        else:
+            # Compositor cancellation, not a release that could activate
+            # the covered popup. Only the exact old owner is retired.
+            assert opened_drawer[5]==held[5]+1 and opened_drawer[1]==-1,opened_drawer
+        ipc("button",code=272,pressed=False)
+        time.sleep(.15)
+        drawer_release=command(a,"status")
+        assert drawer_release[9]==held[9],(held,drawer_release)
+        assert command(b,"status")[8:12]==peer_before[8:12]
+        chord()
+        command(a,"clear")
+        # No recovery input. Same-client ordinary menu controls remain
+        # eligible even on the old compositor with stale seat state.
+        for k in range(3):
+            prior=command(a,"status")
+            menu=open_menu(a)
+            assert menu[10]==prior[10]+1 and menu[11]==prior[11]+1,menu
+            command(a,"clear")
+        # Both physical buttons are now up. A new popup is open, its
+        # opener released. The next physical right in B must hand off.
+        open_menu(a)
+        old_b=command(b,"status")
+        click(bid,True,273)
+        recv=wait(lambda:(v if (v:=command(b,"status"))[10]==old_b[10]+1 else None))
+        menu=command(b,"popup 1 0")
+        ipc("button",code=273,pressed=False)
+        released=command(b,"status")
+        assert released[10]==old_b[10]+1 and released[11]==old_b[11]+1
+        if baseline_negative:
+            assert menu[5]==old_b[5]+1 and menu[12]==0,menu
+            print("EXPLICIT_MODAL_BASELINE_SWALLOWED_RELEASE_CROSS_SERIAL_DENIED",recv[4],flush=True)
+            command(a,"clear");command(b,"clear")
+            # A physical left press/release is the old accidental recovery.
+            before=command(a,"status");click(aid,True);release()
+            recovered=command(a,"status")
+            assert recovered[8]==before[8]+1 and recovered[9]==before[9]+1,recovered
+            open_menu(a)
+            old_b=command(b,"status");click(bid,True,273)
+            wait(lambda:(v if (v:=command(b,"status"))[10]==old_b[10]+1 else None))
+            recovered=command(b,"popup 1 0")
+            ipc("button",code=273,pressed=False)
+            assert recovered[0]==1 and recovered[12]>0,recovered
+            print("EXPLICIT_MODAL_BASELINE_LEFT_RECOVERY_RESTORES_CROSS_RIGHT",flush=True)
+        else:
+            assert menu[0]==1 and menu[5]==old_b[5] and menu[12]>0,menu
+            print("EXPLICIT_MODAL_HELD_RELEASE_DRAIN_CROSS_RIGHT_CONFIGURED",recv[4],flush=True)
+        print("EXPLICIT_MODAL_HELD_WAYLAND_PASS",flush=True)
+        sys.exit(0)
     if outside_right_only:
         # Distinct, actual Wayland connections. A menu owns both grabs;
         # its opening right button has been fully released. The next
