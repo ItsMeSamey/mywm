@@ -7,6 +7,7 @@ socket ownership, native input, process lifetime, and evidence admission.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -68,6 +69,120 @@ def require_isolation(root: Path, parent_mnt: str, parent_pid: str) -> None:
                  "/dev/fuse", "/run/user", "/home"):
         if Path(name).exists():
             raise RuntimeError(f"fixture exposes forbidden host resource {name}")
+
+
+def _synthetic_run_identity(parent_run_device: str) -> tuple:
+    """Admit only a fresh, private writable tmpfs mounted exactly at /run."""
+    if not re.fullmatch(r"[0-9]+:[0-9]+", parent_run_device):
+        raise RuntimeError("explicit host /run device identity required")
+    run = Path("/run")
+    st = run.lstat()
+    if (run.resolve() != run or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid()
+            or stat.S_IMODE(st.st_mode) != 0o700):
+        raise RuntimeError("expected an owner-only synthetic /run")
+    device = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+    if device == parent_run_device:
+        raise RuntimeError("synthetic /run aliases the host device")
+    mount = []
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        left, right = line.split(" - ", 1)
+        fields, filesystem = left.split(), right.split()
+        if fields[4].startswith("/run/"):
+            raise RuntimeError("synthetic /run contains a subordinate mount")
+        if fields[4] == "/run":
+            mount.append((fields, filesystem))
+    if len(mount) != 1:
+        raise RuntimeError("expected exactly one synthetic /run mount")
+    fields, filesystem = mount[0]
+    options = set(fields[5].split(","))
+    superoptions = set(filesystem[2].split(","))
+    if (fields[2] != device or fields[3] != "/" or fields[6:]
+            or filesystem[:2] != ["tmpfs", "tmpfs"]
+            or not {"rw", "nosuid", "nodev"} <= options
+            or "rw" not in superoptions
+            or f"uid={os.getuid()}" not in superoptions
+            or f"gid={os.getgid()}" not in superoptions):
+        raise RuntimeError("untrusted synthetic /run mount identity")
+    return (fields[0], device, st.st_ino)
+
+
+@contextmanager
+def synthetic_user_runtime(root: Path, *, parent_mnt: str, parent_pid: str,
+                           parent_run_device: str, marker_name: str, marker: bytes):
+    """Explicit test-only runtime for a client with a fixed /run/user/euid path.
+
+    The outer bwrap must mount a fresh --tmpfs /run --chmod 0700 /run.
+    Initial and final ordinary isolation checks still reject /run/user.
+    The fixture owns only the two directories and exact bounded marker it
+    creates here; unknown files/sockets are never removed by this helper.
+    """
+    require_isolation(root, parent_mnt, parent_pid)
+    if (not _NAME.fullmatch(marker_name) or marker_name in (".", "..")
+            or not isinstance(marker, bytes) or not 1 <= len(marker) <= 4096):
+        raise ValueError("invalid bounded synthetic runtime marker")
+    run = Path("/run")
+    identity = _synthetic_run_identity(parent_run_device)
+    if list(run.iterdir()):
+        raise RuntimeError("synthetic /run was not empty")
+    namespace = (os.readlink("/proc/self/ns/mnt"), os.readlink("/proc/self/ns/pid"))
+    user = run / "user"
+    runtime = user / str(os.getuid())
+    path = runtime / marker_name
+    user.mkdir(mode=0o700)
+    runtime.mkdir(mode=0o700)
+
+    def directory_identity(directory: Path) -> tuple:
+        st = directory.lstat()
+        if (directory.resolve() != directory or not stat.S_ISDIR(st.st_mode)
+                or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700
+                or st.st_dev != run.lstat().st_dev):
+            raise RuntimeError("untrusted synthetic runtime directory")
+        return (st.st_dev, st.st_ino)
+
+    directories = (directory_identity(user), directory_identity(runtime))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(marker)
+    marker_stat = path.lstat()
+    if (not stat.S_ISREG(marker_stat.st_mode) or marker_stat.st_uid != os.getuid()
+            or stat.S_IMODE(marker_stat.st_mode) != 0o600 or marker_stat.st_nlink != 1
+            or marker_stat.st_dev != run.lstat().st_dev
+            or _synthetic_run_identity(parent_run_device) != identity
+            or (os.readlink("/proc/self/ns/mnt"), os.readlink("/proc/self/ns/pid")) != namespace):
+        raise RuntimeError("synthetic runtime creation identity changed")
+
+    def cleanup() -> None:
+        if ((os.readlink("/proc/self/ns/mnt"), os.readlink("/proc/self/ns/pid")) != namespace
+                or _synthetic_run_identity(parent_run_device) != identity
+                or (directory_identity(user), directory_identity(runtime)) != directories
+                or list(run.iterdir()) != [user] or list(user.iterdir()) != [runtime]
+                or list(runtime.iterdir()) != [path]):
+            raise RuntimeError("synthetic runtime changed or contains unretired fixture resources")
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                    or stat.S_IMODE(st.st_mode) != 0o600 or st.st_nlink != 1
+                    or (st.st_dev, st.st_ino) != (marker_stat.st_dev, marker_stat.st_ino)
+                    or stream.read(4097) != marker):
+                raise RuntimeError("synthetic runtime marker changed")
+        path.unlink()
+        runtime.rmdir()
+        user.rmdir()
+        require_isolation(root, parent_mnt, parent_pid)
+        if _synthetic_run_identity(parent_run_device) != identity or list(run.iterdir()):
+            raise RuntimeError("synthetic /run did not retire exactly")
+
+    try:
+        yield runtime
+    except BaseException as exc:
+        try:
+            cleanup()
+        except BaseException as removal:
+            exc.add_note(f"owned synthetic runtime cleanup also failed: {removal}")
+        raise
+    else:
+        cleanup()
 
 
 def safe_path(root: Path, path: Path) -> Path:

@@ -172,3 +172,43 @@ drag-and-drop through the document FileTransfer portal, browser/file-manager
 integration, drag-icon pixel appearance, native DRM/KMS or physical VRAM.
 The separate Qt fixture retains its own explicit portal prerequisites; this
 fixture does not bypass those checks.
+
+### Fixed-path synthetic local-service fixtures
+
+The normal isolation guard still rejects any existing `/run/user`. For a
+test client whose production local socket path is fixed there, the caller may
+explicitly mount a **fresh** `--tmpfs /run --chmod 0700 /run` in its private
+bubblewrap namespace (never bind the host runtime). Capture the host `/run`
+device identity as `major:minor` before entering the namespace, along with the
+parent mount and PID namespace identities. After starting the private MyWM
+session, use:
+
+```python
+with synthetic_user_runtime(root, parent_mnt=parent_mnt, parent_pid=parent_pid,
+        parent_run_device=parent_run_device, marker_name="owned-fixture",
+        marker=b"synthetic-only\n") as runtime:
+    # Launch an exact approved fixture; it may create only its own local socket.
+    # Wait for it to retire and remove its socket before leaving the context.
+    ...
+```
+
+The factory verifies that this is a distinct owner-only writable tmpfs with
+no subordinate mounts and no existing files or host runtime, then creates
+only `/run/user/<fixture uid>` and the supplied bounded marker. It checks
+mount, namespace, directory and marker identities on exit and removes only
+those exact owned entries. Any remaining fixture socket is a failure, not
+permission for broad cleanup. This does not change normal isolation
+admission or permit access to the host's runtime directory.
+
+The checked-in `private-user-runtime-negative.py` is a fixture assertion
+script, not a host command. Bind it and the helper read-only under
+`/inputs`, supply the same parent namespace and host-run-device environment
+variables, and invoke `python3 /inputs/private-user-runtime-negative.py normal`
+inside an otherwise empty private bwrap with `/work/run` owned mode 0700 and
+fresh private `/run`. It verifies host-device alias, bad mode, pre-existing
+marker/runtime and leftover socket rejection (including retaining the latter
+exactly). Run the separate `subordinate` argument in another fresh bwrap
+with an additional synthetic `--tmpfs /run/subordinate` to verify subordinate
+mount rejection. The negative units intentionally leave only their owned
+synthetic test artifacts in a disposable private namespace; never use the
+host runtime for these tests.
