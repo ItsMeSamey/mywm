@@ -32,3 +32,19 @@
 -                    || keyboard.has_grab(self.previous_serial.unwrap_or(self.serial)))
 -            {
 +            if self.owns_keyboard_grab(keyboard) {
+--- a/src/input/pointer/mod.rs
++++ b/src/input/pointer/mod.rs
+@@ -198,6 +198,13 @@
+         !matches!(guard.grab, GrabStatus::None)
+     }
+
++    /// Whether the seat still owns any delivered pointer button press.
++    /// A compositor must not transfer a fresh click to a different client
++    /// while another button stream has not finished.
++    pub fn has_pressed_buttons(&self) -> bool {
++        !self.inner.lock().unwrap().pressed_buttons.is_empty()
++    }
++
+     /// Returns the start data for the grab, if any.
+     pub fn grab_start_data(&self) -> Option<GrabStartData<D>> {
+         let guard = self.inner.lock().unwrap();

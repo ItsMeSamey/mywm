@@ -4,7 +4,9 @@ binary, root = map(pathlib.Path, sys.argv[1:3])
 single = os.environ.get("MYWM_POPUP_TEST_SINGLE") == "1"
 baseline_negative = os.environ.get("MYWM_POPUP_TEST_BASELINE_NEGATIVE") == "1"
 minimize_held_only = os.environ.get("MYWM_POPUP_TEST_MINIMIZE_HELD_ONLY") == "1"
+outside_right_only = os.environ.get("MYWM_POPUP_TEST_OUTSIDE_RIGHT_ONLY") == "1"
 runtime = root/"runtime"; home=root/"home"
+assert len(os.fsencode(runtime/"mywm-wayland-0.ctl")) < 108, "Use a shorter MYWM_TEST_ARTIFACT_ROOT for Unix sockets"
 for p in (runtime,home,root/"config",root/"data",root/"cache"):
     p.mkdir(mode=0o700,exist_ok=True)
 weston_prefix=os.environ.get("MYWM_TEST_WESTON_PREFIX")
@@ -68,11 +70,62 @@ try:
         return p,q,new.pop()
     def command(pair,action):
         p,q,_=pair;p.stdin.write(action+"\n");p.stdin.flush();values=get(q,"DONE "+action.split()[0],8);return list(map(int,values[2:]))
-    def click(w,pressed):
+    def click(w,pressed,code=272):
         x,y,a,b=windows()[w]["rect"]
-        ipc("pointer",x=x+max(1,a//3),y=y+max(1,b//3));ipc("button",code=272,pressed=pressed)
+        ipc("pointer",x=x+max(1,a//3),y=y+max(1,b//3));ipc("button",code=code,pressed=pressed)
     def release():ipc("button",code=272,pressed=False)
     a=client();b=client();aid=a[2];bid=b[2]
+    if outside_right_only:
+        # Distinct, actual Wayland connections. A menu owns both grabs;
+        # its opening right button has been fully released. The next
+        # physical press on B must dismiss A and deliver B a valid popup
+        # serial through the normal implicit click route, not just a raw
+        # button that B is unable to use. Compare actual wire counts and
+        # B's configured+attached buffer, not a widget-only observation.
+        ipc("focus",id=aid)
+        before=command(a,"status")
+        click(aid,True,273)
+        wait(lambda:(v if (v:=command(a,"status"))[0]==0 and v[10]==before[10]+1 else None))
+        opened=command(a,"popup 1 0")
+        assert opened[0]==1 and opened[12]>0,opened
+        ipc("button",code=273,pressed=False)
+        old_a=command(a,"status");old_b=command(b,"status")
+        assert old_a[10]==old_a[11] and old_a[0]==1,old_a
+        click(bid,True,273)
+        new_press=wait(lambda:(v if (v:=command(b,"status"))[10]==old_b[10]+1 else None))
+        assert new_press[10]==old_b[10]+1 and new_press[4]!=old_b[4],(old_b,new_press)
+        assert new_press[1]==0,new_press
+        owner=command(b,"popup 1 0")
+        retired=command(a,"status")
+        assert retired[5]==old_a[5]+1 and retired[8:12]==old_a[8:12],(old_a,retired)
+        if baseline_negative:
+            assert owner[5]==old_b[5]+1 and owner[12]==0 and owner[0]!=1,owner
+            print("OUTSIDE_RIGHT_BASELINE_DELIVERED_SERIAL_DENIED",new_press[4],flush=True)
+        else:
+            assert owner[0]==1 and owner[5]==old_b[5] and owner[12]>0,owner
+            print("OUTSIDE_RIGHT_REAL_PEER_POPUP_CONFIGURED",new_press[4],flush=True)
+        ipc("button",code=273,pressed=False)
+        released=command(b,"status")
+        assert released[10]==old_b[10]+1 and released[11]==old_b[11]+1,(old_b,released)
+        assert command(a,"status")[8:12]==old_a[8:12]
+        # A fresh ordinary click after the old popup resources retire is
+        # still admitted, including with the baseline. No recovery click.
+        command(a,"clear");command(b,"clear")
+        before=command(b,"status")
+        click(bid,True,273)
+        wait(lambda:(v if (v:=command(b,"status"))[10]==before[10]+1 else None))
+        control=command(b,"popup 1 0")
+        assert control[0]==1 and control[12]>0 and control[10]==before[10]+1,control
+        ipc("button",code=273,pressed=False)
+        after=command(b,"status")
+        assert after[11]==before[11]+1,after
+        command(b,"clear")
+        before=command(a,"status")
+        click(aid,True);release()
+        after=command(a,"status")
+        assert after[0]==0 and after[8]==before[8]+1 and after[9]==before[9]+1,after
+        print("OUTSIDE_RIGHT_RELEASE_ONCE_AND_ORDINARY_CONTROLS",flush=True)
+        sys.exit(0)
     if minimize_held_only:
         # First isolate an ordinary implicit click grab (not a popup grab).
         ipc("focus",id=aid)

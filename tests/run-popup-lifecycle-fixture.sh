@@ -4,8 +4,9 @@ cd "$(dirname "$0")/.."
 binary=$(realpath "${1:-target/debug/mywm}")
 test -x "$binary"
 repo=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
-mkdir -p "$repo/.tmp"
-work=$(mktemp -d "$repo/.tmp/pop.XXXXXX")
+artifacts=${MYWM_TEST_ARTIFACT_ROOT:-"$repo/.tmp"}
+mkdir -p "$artifacts"
+work=$(mktemp -d "$artifacts/pop.XXXXXX")
 protocols=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -path '*/wayland-protocols-0.32.13/protocols' -type d -print -quit)
 test -n "$protocols"
 wayland-scanner client-header "$protocols/stable/xdg-shell/xdg-shell.xml" "$work/xdg-shell.h"

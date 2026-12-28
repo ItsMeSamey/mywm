@@ -25,6 +25,14 @@ pub(crate) fn admit_popup<T>(
     handles
 }
 
+/// Only an exact live pointer popup, a fresh button stream and a real
+/// different-client hit can transfer an outside right press.
+pub(crate) fn outside_popup_right_handoff(
+    owns_popup: bool, held_buttons: bool, distinct_hit: bool,
+) -> bool {
+    owns_popup && !held_buttons && distinct_hit
+}
+
 /// A real first button press owns the implicit click grab. A later right
 /// press can supply its own popup serial without changing that grab's
 /// identity. Do not keep a receipt past either physical button release.
@@ -64,6 +72,18 @@ impl<S: Copy + Eq, O: Eq> ImplicitPopupPress<S, O> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outside_popup_right_handoff_requires_all_three_ownership_invariants() {
+        for owns in [false, true] {
+            for held in [false, true] {
+                for distinct in [false, true] {
+                    assert_eq!(outside_popup_right_handoff(owns, held, distinct),
+                        (owns, held, distinct) == (true, false, true));
+                }
+            }
+        }
+    }
 
     #[test]
     fn prefer_buffered_owner_then_highest_buffered_peer() {

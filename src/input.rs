@@ -1679,6 +1679,16 @@ impl MyWm {
                     return;
                 }
 
+                // Smithay's popup grab can deliver an outside press to a
+                // different client after unsetting itself, but that direct
+                // delivery has no new implicit ClickGrab. Retire the exact
+                // old popup before a fresh right press crosses clients so
+                // the normal route owns its real hit, focus and serial.
+                if button == 273 && button_state == ButtonState::Pressed
+                    && self.retire_popup_for_outside_right(&pointer) {
+                    serial = SERIAL_COUNTER.next_serial();
+                }
+
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
                     // An asynchronously closed modal may have left no
                     // client pointer focus, even if the hardware stayed
