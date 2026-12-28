@@ -2,7 +2,7 @@ pkgname=itsmesamey.mywm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('mywm')
 pkgver=0.1.0
-pkgrel=74
+pkgrel=75
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 license=('MIT')
@@ -50,7 +50,7 @@ package() {
   install -Dm755 target/release/mywm "$pkgdir/usr/bin/mywm"
   local ime="$pkgdir/usr/lib/mywm/mykb"
   install -Dm755 "$_mykb/.tmp/provider/mykb-ime" "$ime/mykb-ime"
-  install -Dm644 -t "$ime/assets" "$_mykb"/app/src/main/assets/{chat.txt,counts.tsv,mixed.txt,spoken.txt,correct.net,gesture.net,swipe.tsv,NOTICE.txt}
+  install -Dm644 -t "$ime/assets" "$_mykb"/app/src/main/assets/{chat.txt,counts.tsv,mixed.txt,spoken.txt,typos.txt,correct.net,gesture.net,swipe.tsv,NOTICE.txt}
   install -Dm644 packaging/mywm-display.service "$pkgdir/usr/lib/systemd/system/mywm-display.service"
   install -Dm644 /dev/stdin "$pkgdir/usr/share/wayland-sessions/mywm.desktop" <<'EOF'
 [Desktop Entry]
