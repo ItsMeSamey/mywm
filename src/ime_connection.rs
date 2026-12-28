@@ -1,6 +1,7 @@
 //! Explicit trusted IME connection. No provider or privileged global is enabled
 //! without a deliberately configured private inherited socket.
 use std::io;
+use std::os::unix::net::UnixDatagram;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::{fs::MetadataExt, net::UnixStream, process::CommandExt};
 use std::path::{Path, PathBuf};
@@ -40,12 +41,15 @@ fn trusted_program(path: &Path) -> io::Result<PathBuf> {
 /// data bit; ordinary listening-socket clients cannot acquire that bit.
 /// This function is not invoked automatically. The caller must register only
 /// this returned server end and retain/reap the child without restarting it.
-pub(crate) fn spawn_opt_in(program: &Path) -> io::Result<(UnixStream, Child)> {
+pub(crate) fn spawn_opt_in(program: &Path) -> io::Result<(UnixStream, Child, UnixDatagram)> {
     let program = trusted_program(program)?;
     let (server, client) = UnixStream::pair()?;
     let fd = client.as_raw_fd();
     let parent = unsafe { libc::getpid() };
     let mut command = Command::new(program);
+    let (control, endpoint) = UnixDatagram::pair()?;
+    control.set_nonblocking(true)?;
+    command.stdin(std::os::fd::OwnedFd::from(endpoint)).env("MYWM_DICTATION", "1");
     command
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("LD_PRELOAD")
@@ -79,7 +83,7 @@ pub(crate) fn spawn_opt_in(program: &Path) -> io::Result<(UnixStream, Child)> {
     }
     let child = command.spawn()?;
     drop(client);
-    Ok((server, child))
+    Ok((server, child, control))
 }
 
 /// The test-only inherited server socket is an explicit nested-fixture
@@ -142,7 +146,7 @@ fn inherited_test_socket(fd: i32) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
-pub(crate) fn configured_endpoint() -> io::Result<Option<(UnixStream, Option<Child>)>> {
+pub(crate) fn configured_endpoint() -> io::Result<Option<(UnixStream, Option<(Child,UnixDatagram)>)>> {
     if let Some(fd) = std::env::var_os("MYWM_PRIVATE_IME_SERVER_FD") {
         let nested = !std::env::args().any(|arg| arg == "--native")
             && std::env::args().any(|arg| arg == "--test-ime-private")
@@ -163,7 +167,7 @@ pub(crate) fn configured_endpoint() -> io::Result<Option<(UnixStream, Option<Chi
     let Some(path) = std::env::var_os("MYWM_IME_EXEC") else {
         return Ok(None);
     };
-    spawn_opt_in(Path::new(&path)).map(|(stream, child)| Some((stream, Some(child))))
+    spawn_opt_in(Path::new(&path)).map(|(stream, child, control)| Some((stream, Some((child,control)))))
 }
 
 #[cfg(test)]

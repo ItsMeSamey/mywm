@@ -307,6 +307,9 @@ impl MyWm {
         self.reconcile_compositor_drag();
         if let InputEvent::DeviceRemoved { device } = &event {
             let id=device.id();
+            if self.dictating.take().is_some(){
+                if let Some(control)=&self.dictation{let _=control.send(b"x");}
+            }
             if self.compositor_drag_buttons.remove_device(&id) {
                 self.cancel_compositor_drag();
                 self.refresh_workspace_pointer();
@@ -475,12 +478,24 @@ impl MyWm {
 
                 let mapped = mywm::remap::keycode(event.device().usb_id(), raw);
                 let keyboard = self.seat.get_keyboard().unwrap();
+                use smithay::wayland::text_input::TextInputSeat;
+                let mut editor=false;
+                if self.dictation_key!=0 {
+                    self.seat.text_input().with_active_text_input(|_,_|editor=true);
+                }
+                let pressed=event.state()==smithay::backend::input::KeyState::Pressed;
+                let allow_voice=!editor && !self.locked && self.visibility.is_output_active()
+                    && !self.compositor_text_input_owned() && !keyboard.is_grabbed();
                 let (decision, mods_changed) =
                     keyboard.input_intercept::<FilterResult<u32>, _>(
                         self,
                         mapped.into(),
                         event.state(),
                         |state, modifiers, key| {
+                            if !pressed && state.dictating.is_some() && (state.dictating==Some(mapped) || !modifiers.logo){
+                                state.dictating=None;
+                                if let Some(control)=&state.dictation{let _=control.send(b"u");}
+                            }
                             // A forwarded release also carries the current modifier mask.
                             // Keep modifier transitions paired even inside a drawer.
                             if key.raw_syms().iter().any(|k| {
@@ -501,6 +516,18 @@ impl MyWm {
                             } else {
                                 key.modified_sym().raw()
                             };
+                            if pressed && state.dictating==Some(mapped){return FilterResult::Intercept(0);}
+                            if pressed && allow_voice && modifiers.logo && !(modifiers.shift||modifiers.alt||modifiers.ctrl)
+                                && state.dictation_key!=0 && sym==state.dictation_key {
+                                if let Some(control)=&state.dictation{
+                                    let mut msg=[b'd';9];
+                                    msg[1..].copy_from_slice(&state.clipboard_lock_epoch.to_le_bytes());
+                                    if control.send(&msg).is_ok(){
+                                        state.dictating=Some(mapped);
+                                        return FilterResult::Intercept(0);
+                                    }
+                                }
+                            }
                             if mic_shortcut(sym,modifiers.logo||modifiers.ctrl||modifiers.alt||modifiers.shift){
                                 // Exact press ownership is recorded below; repeated
                                 // presses and the matching release stay consumed.
