@@ -13,7 +13,7 @@ use smithay::{
     input::pointer as pt,
     output::Output,
     reexports::wayland_server::{protocol::{wl_surface::WlSurface, wl_data_source::WlDataSource}, Resource},
-    utils::{Logical, Point, Rectangle, Serial, Transform},
+    utils::{Logical, Physical, Point, Rectangle, Serial, Transform},
     wayland::compositor::{with_states, SurfaceAttributes},
 };
 pub struct Icon {
@@ -22,11 +22,13 @@ pub struct Icon {
     offset: Point<i32, Logical>,
 }
 impl Icon {
-    pub fn new(surface: Option<WlSurface>, source: Option<WlDataSource>, hotspot: Point<i32, Logical>) -> Self {
+    pub fn new(surface: Option<WlSurface>, source: Option<WlDataSource>) -> Self {
         let mut icon = Self {
             surface: surface.clone(),
             source,
-            offset: (hotspot.x.saturating_neg(), hotspot.y.saturating_neg()).into(),
+            // wl_data_device.start_drag: initially place the icon origin at the
+            // pointer hotspot; only the icon surface offsets move that origin.
+            offset: Default::default(),
         };
         if let Some(s) = surface {
             icon.committed(&s);
@@ -42,11 +44,38 @@ impl Icon {
                 .buffer_delta
                 .take()
             {
-                self.offset.x = self.offset.x.saturating_add(delta.x);
-                self.offset.y = self.offset.y.saturating_add(delta.y);
+                self.apply_offset(delta);
             }
         });
     }
+
+    fn apply_offset(&mut self, delta: Point<i32, Logical>) {
+        self.offset.x = self.offset.x.saturating_add(delta.x);
+        self.offset.y = self.offset.y.saturating_add(delta.y);
+    }
+
+    fn physical_location(&self, pointer: Point<f64, Logical>, scale: f64) -> Point<i32, Physical> {
+        (pointer + self.offset.to_f64()).to_physical_precise_round::<f64, i32>(scale)
+    }
+}
+
+#[test]
+fn drag_icon_origin_tracks_only_its_own_offsets_and_output_scale() {
+    let mut icon = Icon::new(None, None);
+    // Pointer coordinates already denote the hotspot; a cursor image's
+    // independent hotspot is not an icon-placement input.
+    let pointer: Point<f64, Logical> = (100., 200.).into();
+    for cursor_hotspot in [Point::<i32, Logical>::from((7, 11)), (20, 3).into()] {
+        let cursor_origin = pointer - cursor_hotspot.to_f64();
+        assert_ne!(cursor_origin, pointer);
+        assert_eq!(icon.physical_location(pointer, 1.), Point::<i32, Physical>::from((100, 200)));
+    }
+    assert_eq!(icon.physical_location(pointer, 1.25), (125, 250).into());
+    icon.apply_offset((-4, -4).into()); // actual Qt MyFM protocol delta
+    assert_eq!(icon.physical_location(pointer, 1.25), (120, 245).into());
+    icon.apply_offset((2, 0).into());
+    let carried_pointer: Point<f64, Logical> = (200., 300.).into();
+    assert_eq!(icon.physical_location(carried_pointer, 1.5), (297, 444).into());
 }
 /// The pointer grab, not the optional icon, is the authoritative lifetime.
 pub(crate) fn pointer_grab_active(pointer: &smithay::input::pointer::PointerHandle<MyWm>) -> bool {
@@ -310,7 +339,7 @@ pub fn preview(state: &mut MyWm, renderer: &mut GlesRenderer, output: &Output) -
     let scale = output.current_scale().fractional_scale();
     let pos = state.pointer_seat().get_pointer().unwrap().current_location();
     if let Some(surface) = dnd.surface.as_ref().filter(|s| s.is_alive()) {
-        let loc = (pos + dnd.offset.to_f64()).to_physical_precise_round::<f64, i32>(scale);
+        let loc = dnd.physical_location(pos, scale);
         let icons: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
             render_elements_from_surface_tree(renderer, surface, loc, scale, 1., Kind::Unspecified);
         if !icons.is_empty() {

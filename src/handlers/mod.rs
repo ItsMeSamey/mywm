@@ -38,26 +38,11 @@ impl SeatHandler for MyWm {
         seat: &Seat<Self>,
         image: smithay::input::pointer::CursorImageStatus,
     ) {
-        use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
+        use smithay::input::pointer::CursorImageStatus;
         let Some(domain)=crate::domain_seats::DomainSeats::owner(seat) else {return;};
         if matches!(&image,CursorImageStatus::Surface(s) if crate::session_domain::object_id(s).is_none_or(|owner|owner.domain!=domain)){return;}
         if self.isolation_enabled(){self.domain_seats.set_cursor(domain,image.clone());}
         if domain!=self.domain_seats.pointer_domain(){return;}
-        if self.dnd.is_none() {
-            self.cursor_hotspot = match &image {
-                CursorImageStatus::Surface(s) => {
-                    smithay::wayland::compositor::with_states(&s, |states| {
-                        states
-                            .data_map
-                            .get::<CursorImageSurfaceData>()
-                            .and_then(|v| v.lock().ok())
-                            .map(|v| v.hotspot)
-                            .unwrap_or_default()
-                    })
-                }
-                _ => Default::default(),
-            };
-        }
         self.cursor_image=image;
     }
 
@@ -193,7 +178,7 @@ impl ClientDndGrabHandler for MyWm {
         seat: Seat<Self>,
     ) {
         if !self.locked&&crate::domain_seats::DomainSeats::owner(&seat)==Some(self.domain_seats.pointer_domain()) {
-            self.dnd = Some(crate::drag::Icon::new(icon, source, self.cursor_hotspot));
+            self.dnd = Some(crate::drag::Icon::new(icon, source));
             #[cfg(debug_assertions)]
             { self.stats.drags += 1; }
         }
