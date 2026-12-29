@@ -384,6 +384,24 @@ delegate_compositor!(MyWm);
 delegate_shm!(MyWm);
 
 impl MyWm {
+    /// Existing IME candidates need the new output density even without a
+    /// keystroke or a commit from the provider. This runs only on output changes.
+    pub(crate) fn update_mapped_surface_scales(&self) {
+        use smithay::desktop::{PopupKind, PopupManager};
+        for window in self.space.elements() {
+            let Some(top) = window.toplevel() else { continue; };
+            let root = top.wl_surface();
+            self.update_surface_scale(root);
+            for (kind, _) in PopupManager::popups_for_surface(root) {
+                if let PopupKind::InputMethod(popup) = kind {
+                    if self.position_ime_popup(&popup) {
+                        self.update_surface_scale(popup.wl_surface());
+                    }
+                }
+            }
+        }
+    }
+
     pub fn update_surface_scale(&self, surface: &WlSurface) {
         let scale = self
             .space

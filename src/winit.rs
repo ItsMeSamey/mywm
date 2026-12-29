@@ -89,11 +89,7 @@ pub fn init_winit(
                         None,
                     );
                     state.reconfigure_lock_surface(&output);
-                    for window in state.space.elements() {
-                        if let Some(toplevel) = window.toplevel() {
-                            state.update_surface_scale(toplevel.wl_surface());
-                        }
-                    }
+                    state.update_mapped_surface_scales();
                 }
                 WinitEvent::Input(event) => state.process_input_event(event),
                 WinitEvent::Redraw => {
@@ -110,11 +106,7 @@ pub fn init_winit(
                             state.reconfigure_lock_surface(&output);
                             state.frozen = None;
                             state.selecting = false;
-                            for w in state.space.elements() {
-                                if let Some(t) = w.toplevel() {
-                                    state.update_surface_scale(t.wl_surface());
-                                }
-                            }
+                            state.update_mapped_surface_scales();
                         }
                     }
 

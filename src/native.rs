@@ -1034,11 +1034,7 @@ impl Native {
                     state.frozen = None;
                     state.full_shots = 0;
                 }
-                for w in state.space.elements() {
-                    if let Some(t) = w.toplevel() {
-                        state.update_surface_scale(t.wl_surface());
-                    }
-                }
+                state.update_mapped_surface_scales();
             }
         }
 
