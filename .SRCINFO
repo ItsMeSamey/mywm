@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.mywm
 	pkgdesc = Minimal integrated Wayland compositor
 	pkgver = 0.1.0
-	pkgrel = 99
+	pkgrel = 100
 	arch = x86_64
 	license = MIT
 	makedepends = rust
@@ -24,6 +24,7 @@ pkgbase = itsmesamey.mywm
 	depends = libglvnd
 	depends = libxkbcommon
 	depends = wayland
+	depends = wl-clipboard
 	depends = pam
 	depends = fontconfig
 	depends = dbus
