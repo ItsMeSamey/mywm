@@ -53,6 +53,32 @@ fn placement_for_client(
         })
 }
 
+fn launch_float(
+    value: &[u8],
+    output: Rectangle<i32, smithay::utils::Logical>,
+) -> Option<Rectangle<i32, smithay::utils::Logical>> {
+    let (w, h) = std::str::from_utf8(value).ok()?.split_once('x')?;
+    let width = w.parse::<i32>().ok()?.min(output.size.w);
+    let height = h.parse::<i32>().ok()?.min(output.size.h);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let x = output.loc.x + (output.size.w - width) / 2;
+    let y = output.loc.y + (output.size.h - height) / 2;
+    Some(Rectangle::new((x, y).into(), (width, height).into()))
+}
+
+#[test]
+fn launch_float_is_centered_and_fits_the_output() {
+    let output = Rectangle::new((-200, 40).into(), (800, 600).into());
+    let rect = launch_float(b"440x320", output).unwrap();
+    assert_eq!(rect.loc, (-20, 180).into());
+    assert_eq!(rect.size, (440, 320).into());
+    assert_eq!(launch_float(b"900x800", output), Some(output));
+    assert!(launch_float(b"0x0", output).is_none());
+    assert!(launch_float(b"bad", output).is_none());
+}
+
 impl XdgShellHandler for MyWm {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg_shell_state
@@ -63,12 +89,18 @@ impl XdgShellHandler for MyWm {
         { self.stats.opened += 1; }
         // Surface role creation precedes set_parent and the first commit.
         // Capture placement intent but do not assign tile/group geometry yet.
+        let mut restore_float = None;
         let launch = surface
             .wl_surface()
             .client()
             .and_then(|c| c.get_credentials(&self.display_handle).ok())
             .and_then(|c| std::fs::read(format!("/proc/{}/environ", c.pid)).ok())
             .and_then(|env| {
+                restore_float = env.split(|b| *b == 0).find_map(|e| {
+                    let size = e.strip_prefix(b"MYWM_LAUNCH_FLOAT=")?;
+                    let output = self.space.outputs().next()?;
+                    launch_float(size, self.space.output_geometry(output)?)
+                });
                 env.split(|b| *b == 0).find_map(|e| {
                     std::str::from_utf8(e.strip_prefix(b"MYWM_LAUNCH_WORKSPACE=")?)
                         .ok()?
@@ -99,7 +131,7 @@ impl XdgShellHandler for MyWm {
                 window,
                 workspace,
                 group,
-                restore_float: None,
+                restore_float,
                 reclaim_imports: false,
             });
     }

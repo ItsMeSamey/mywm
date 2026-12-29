@@ -925,10 +925,11 @@ impl MyWm {
                                         || sym == 0x67
                                         || sym == 0x63
                                         || sym == 0x61
+                                        || (sym == 0x64 && !modifiers.alt && !modifiers.ctrl && !modifiers.shift)
                                         || sym == 0x6e
                                         || sym == 0x68
                                         || sym == 0x6c
-                                        || sym == 0x74
+                                        || (sym == 0x74 && !modifiers.alt && !modifiers.shift)
                                         || sym == 0x73
                                         || matches!(
                                             sym,
@@ -955,6 +956,8 @@ impl MyWm {
                                     && modifiers.ctrl
                                 {
                                     sym + 0x40000000
+                                } else if modifiers.logo && sym == 0x74 && modifiers.ctrl {
+                                    0x20000009
                                 } else if modifiers.logo && sym == 0x73 && modifiers.shift {
                                     0x20000004
                                 } else if modifiers.logo && sym == 0x73 {
@@ -1340,7 +1343,7 @@ impl MyWm {
                         return;
                     }
                     match shortcut {
-                        Some(0x74) => self.type_pending = true,
+                        Some(0x20000009) => self.type_pending = true,
                         Some(0x20000004) => {
                             if let Some(index) = self.workspace_selection.other_target(self.active_workspace) {
                                 self.move_workspace(index, false);
@@ -1361,9 +1364,11 @@ impl MyWm {
                                 self.toggle_group(&w);
                             }
                         }
-                        Some(key @ (0x71 | 0x62 | 0x65 | 0x76 | 0x6e)) => {
-                            if let Some(program) = mywm::launcher::shortcut_program(key) {
-                                self.launch_app(program);
+                        Some(key @ (0x71 | 0x62 | 0x64 | 0x74 | 0x65 | 0x76 | 0x6e)) => {
+                            if let Some(mut command) = mywm::launcher::shortcut_command(key, &self.socket_name) {
+                                if let Err(e) = self.spawn_application(&mut command) {
+                                    eprintln!("shortcut: {e}");
+                                }
                             }
                         }
                         Some(0x66) => self.toggle_fullscreen(),
@@ -2663,11 +2668,6 @@ impl MyWm {
         }
         self.menu = None;
         self.quick_panel = None;
-    }
-    fn launch_app(&mut self, program: &str) {
-        if let Err(e) = self.spawn_application(&mut mywm::launcher::client(program, &self.socket_name)) {
-            eprintln!("{program}: {e}");
-        }
     }
     fn focused_window(&self) -> Option<smithay::desktop::Window> {
         let focus = self.popup_keyboard_root().or_else(|| self.seat.get_keyboard()?.current_focus())?;

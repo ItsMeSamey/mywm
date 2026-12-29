@@ -50,8 +50,17 @@ pub fn shortcut_program(keysym: u32) -> Option<&'static str> {
         0x65 => Some("myfm"),
         0x76 => Some("myvid"),
         0x6e => Some("myted"),
+        0x64 | 0x74 => Some("/usr/bin/wikidict-gui"),
         _ => None,
     }
+}
+
+pub fn shortcut_command(keysym: u32, socket: &std::ffi::OsStr) -> Option<std::process::Command> {
+    let mut command = client(shortcut_program(keysym)?, socket);
+    if matches!(keysym, 0x64 | 0x74) {
+        command.arg("--quick").env("MYWM_LAUNCH_FLOAT", "440x320");
+    }
+    Some(command)
 }
 
 #[test]
@@ -63,10 +72,16 @@ fn native_application_shortcuts() {
         (b'n', "myted"),
         (b'b', "brave"),
     ] {
-        let program = shortcut_program(u32::from(key)).unwrap();
-        assert_eq!(program, expected);
-        let command = client(program, "wayland-test".as_ref());
+        let command = shortcut_command(u32::from(key), "wayland-test".as_ref()).unwrap();
         assert_eq!(command.get_program(), expected);
+        assert_eq!(command.get_args().count(), 0);
+    }
+    for key in [b't', b'd'] {
+        let quick = shortcut_command(u32::from(key), "wayland-test".as_ref()).unwrap();
+        assert_eq!(quick.get_program(), "/usr/bin/wikidict-gui");
+        assert!(quick.get_args().eq(["--quick"]));
+        assert!(quick.get_envs().any(|(key, value)|
+            key == "MYWM_LAUNCH_FLOAT" && value == Some("440x320".as_ref())));
     }
     assert_eq!(shortcut_program(u32::from(b'Q')), None);
     assert_eq!(shortcut_program(0x20), None);

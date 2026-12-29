@@ -321,7 +321,7 @@ fn protocol_layout_acceptance() {
         ] {
             data.state.process_input_event::<crate::ipc_input::Remote>(
                 smithay::backend::input::InputEvent::PointerButton {
-                    event: crate::ipc_input::Button(0, 272, state),
+                    event: crate::ipc_input::Button(0, 272, state, 0),
                 },
             );
         }
