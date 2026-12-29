@@ -2027,6 +2027,16 @@ impl MyWm {
                     return;
                 }
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
+                    let pos=pointer.current_location();
+                    // Candidate surface owns ordinary pointer input even
+                    // above an adjacent tile. Preserve the real text editor
+                    // keyboard focus; do not activate the window below it.
+                    let ime_hit=if keyboard.modifier_state().logo{None}else{self.ime_popup_hit(pos)};
+                    if let Some(hit)=ime_hit {
+                        if pointer.current_focus().as_ref()!=Some(&hit.0){
+                            pointer.motion(self,Some(hit),&MotionEvent{location:pos,serial,time:event.time_msec()});pointer.frame(self);serial=SERIAL_COUNTER.next_serial();
+                        }
+                    } else {
                     // An asynchronously closed modal may have left no
                     // client pointer focus, even if the hardware stayed
                     // stationary. Restore only the missing actual hit.
@@ -2096,6 +2106,7 @@ impl MyWm {
                                 window.toplevel().unwrap().send_pending_configure();
                             });
                         }
+                    }
                     }
                 };
 
@@ -2785,6 +2796,7 @@ impl MyWm {
         {
             return;
         }
+        if self.ime_popup_hit(pos).is_some(){return;}
         let Some(window) = self.space.element_under(pos).map(|(w, _)| w.clone()) else {
             return;
         };

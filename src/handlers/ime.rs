@@ -3,10 +3,10 @@
 //! private connection, never a public virtual input device.
 use crate::{state::ClientState, MyWm};
 use smithay::{
-    backend::input::KeyState,
+    backend::{input::KeyState, renderer::{element::{Element,Id,surface::WaylandSurfaceRenderElement},gles::GlesRenderer}},
     desktop::{
-        find_popup_root_surface, get_popup_toplevel_coords, utils::bbox_from_surface_tree,
-        PopupKind, PopupManager,
+        find_popup_root_surface, get_popup_toplevel_coords, utils::{bbox_from_surface_tree,under_from_surface_tree},
+        space::SpaceRenderElements, PopupKind, PopupManager, Window, WindowSurfaceType,
     },
     input::{Seat, SeatHandler},
     reexports::{
@@ -101,6 +101,68 @@ impl MyWm {
         })
     }
 
+    /// Only the current text focus in the mapped workspace owns a candidate.
+    /// A popup is never promoted merely because its surface still exists.
+    fn active_ime_owner(&self) -> Option<(&Window,WlSurface)> {
+        let focus=self.seat.text_input().focus()?;
+        if !self.ime_focus_allowed(&focus) {return None;}
+        let root=if let Some(kind)=self.popups.find_popup(&focus){find_popup_root_surface(&kind).ok()?}else{focus.clone()};
+        self.space.elements().find(|w|w.toplevel().is_some_and(|top|top.wl_surface()==&root)).map(|w|(w,focus))
+    }
+
+    /// Same top-first surface-tree order and global logical origin as the
+    /// actual render stack, including input regions and subsurfaces.
+    pub(crate) fn ime_popup_hit(&self,pos:Point<f64,Logical>)->Option<(WlSurface,Point<f64,Logical>)>{
+        let (window,focus)=self.active_ime_owner()?;
+        let location=self.space.element_location(window)?;
+        let root=window.toplevel()?.wl_surface();
+        for (kind,offset) in PopupManager::popups_for_surface(root){
+            let PopupKind::InputMethod(ref popup)=kind else{continue;};
+            if !popup.alive()||!popup.get_parent().is_some_and(|parent|parent.surface==focus){continue;}
+            // Space render_location = mapped location - window geometry;
+            // Window popup render offset adds window geometry back.
+            let origin=location+offset-kind.geometry().loc;
+            if let Some((surface,origin))=under_from_surface_tree(kind.wl_surface(),pos,origin,WindowSurfaceType::ALL){return Some((surface,origin.to_f64()));}
+        }
+        None
+    }
+
+    /// Promote only already collected elements of the active candidate tree.
+    /// No extra buffer, import, rendering, or full-window raise. The prefix
+    /// of upper layer-shell elements remains above ordinary window content.
+    pub(crate) fn promote_ime_scene(&self,scene:&mut [SpaceRenderElements<GlesRenderer,WaylandSurfaceRenderElement<GlesRenderer>>]){
+        let Some((window,focus))=self.active_ime_owner() else{return;};
+        let Some(top)=window.toplevel() else{return;};
+        let mut ids=smallvec::SmallVec::<[Id;4]>::new();
+        use smithay::wayland::compositor::{with_surface_tree_downward,TraversalAction};
+        for (kind,_) in PopupManager::popups_for_surface(top.wl_surface()){
+            let PopupKind::InputMethod(ref popup)=kind else{continue;};
+            if !popup.alive()||!popup.get_parent().is_some_and(|parent|parent.surface==focus){continue;}
+            with_surface_tree_downward(kind.wl_surface(),(),
+                |_,_,_|TraversalAction::DoChildren(()),
+                |surface,_,_|ids.push(Id::from_wayland_resource(surface)),|_,_,_|true);
+        }
+        if ids.is_empty(){return;}
+        let ordinary=scene.iter().position(|element|matches!(element,SpaceRenderElements::Element(_))).unwrap_or(scene.len());
+        promote_matching_runs(scene,ordinary,|element|matches!(element,SpaceRenderElements::Element(_))&&ids.contains(element.id()));
+    }
+
+    /// A mapped/repositioned/retired candidate may change the hit under a
+    /// stationary pointer. Reconcile only the actual old/new IME hit, never
+    /// an ordinary window commit or an implicit/explicit pointer grab.
+    pub(crate) fn refresh_ime_popup_pointer(&mut self,old:Option<&WlSurface>){
+        let Some(pointer)=self.seat.get_pointer() else{return;};
+        if pointer.is_grabbed(){return;}
+        let hit=self.ime_popup_hit(pointer.current_location());
+        let current=pointer.current_focus();
+        let was_ime=current.as_ref().is_some_and(|surface|old.is_some_and(|root|{
+            let mut child=surface.clone();
+            loop {if &child==root{break true;}
+                let Some(parent)=smithay::wayland::compositor::get_parent(&child) else{break false;};child=parent;}
+        })||!surface.alive());
+        if hit.is_some()||was_ime {self.refresh_workspace_pointer();}
+    }
+
     /// Position a candidate using its active parent, cursor rectangle and
     /// actual fitted output. Reuses Smithay popup tree/render ownership.
     pub(crate) fn position_ime_popup(&self, popup: &PopupSurface) -> bool {
@@ -127,13 +189,12 @@ impl MyWm {
         let Some(loc) = self.space.element_location(window) else {
             return false;
         };
-        let geometry = window.geometry();
         let parent_offset = get_popup_toplevel_coords(&kind);
-        // Match Smithay's render offset: location + window geometry +
-        // ancestor popup offset + candidate offset - candidate geometry.
-        let x0 = i64::from(loc.x) + i64::from(geometry.loc.x) + i64::from(parent_offset.x)
+        // Space's render origin subtracts window geometry; the popup render
+        // offset adds it back. The two cancel even with nonzero xdg geometry.
+        let x0 = i64::from(loc.x) + i64::from(parent_offset.x)
             - i64::from(kind.geometry().loc.x);
-        let y0 = i64::from(loc.y) + i64::from(geometry.loc.y) + i64::from(parent_offset.y)
+        let y0 = i64::from(loc.y) + i64::from(parent_offset.y)
             - i64::from(kind.geometry().loc.y);
         let cursor = popup.text_input_rectangle();
         let bbox = bbox_from_surface_tree(popup.wl_surface(), (0, 0));
@@ -176,6 +237,25 @@ impl MyWm {
         true
     }
 }
+// Keep both promoted and untouched elements in original top-first order.
+// Rotate contiguous runs in place; no additional scene allocation.
+fn promote_matching_runs<T>(scene:&mut [T],mut front:usize,matching:impl Fn(&T)->bool){
+    let mut i=front;
+    while i<scene.len(){
+        if !matching(&scene[i]){i+=1;continue;}
+        let start=i;i+=1;
+        while i<scene.len()&&matching(&scene[i]){i+=1;}
+        scene[front..i].rotate_right(i-start);front+=i-start;
+    }
+}
+#[test]
+fn ime_scene_promotion_keeps_upper_layers_and_stable_tree_order(){
+    let mut scene=["system","tile-a","ime-a","ime-child","tile-b","ime-b","background"];
+    promote_matching_runs(&mut scene,1,|e|e.starts_with("ime"));
+    assert_eq!(scene,["system","ime-a","ime-child","ime-b","tile-a","tile-b","background"]);
+    promote_matching_runs(&mut scene,1,|e|e.starts_with("ime"));
+    assert_eq!(scene,["system","ime-a","ime-child","ime-b","tile-a","tile-b","background"]);
+}
 fn bounded(value: i64) -> i32 {
     value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
@@ -193,11 +273,12 @@ impl InputMethodHandler for MyWm {
         }
         self.popups.cleanup();
         self.retired_buffers = true;
+        self.refresh_ime_popup_pointer(Some(kind.wl_surface()));
     }
     fn popup_repositioned(&mut self, popup: PopupSurface) {
         if !self.position_ime_popup(&popup) {
             self.dismiss_popup(popup);
-        }
+        } else { self.refresh_ime_popup_pointer(Some(popup.wl_surface())); }
     }
     fn parent_geometry(&self, parent: &WlSurface) -> Rectangle<i32, Logical> {
         if let Some(kind) = self.popups.find_popup(parent) {

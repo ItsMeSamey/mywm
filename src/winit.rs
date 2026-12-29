@@ -11,6 +11,11 @@ use smithay::{
 };
 
 use crate::{CalloopData, MyWm};
+smithay::backend::renderer::element::render_elements! {
+ NestedDesktopElement<=GlesRenderer>;
+ Overlay=crate::drag::Overlay,
+ Space=smithay::desktop::space::SpaceRenderElements<GlesRenderer,smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<GlesRenderer>>,
+}
 
 pub fn init_winit(
     event_loop: &mut EventLoop<CalloopData>,
@@ -217,23 +222,11 @@ pub fn init_winit(
                                     index..index,
                                     crate::drag::preview(state, renderer, &output),
                                 );
-                                smithay::desktop::space::render_output::<
-                                    _,
-                                    crate::drag::Overlay,
-                                    _,
-                                    _,
-                                >(
-                                    &output,
-                                    renderer,
-                                    &mut framebuffer,
-                                    1.0,
-                                    0,
-                                    [&state.space],
-                                    &overlays,
-                                    &mut damage_tracker,
-                                    mywm::theme::snapshot().background(),
-                                )
-                                .unwrap();
+                                let mut desktop=smithay::desktop::space::space_render_elements(renderer,[&state.space],&output,1.).unwrap();
+                                state.promote_ime_scene(&mut desktop);
+                                let mut elements:Vec<_>=overlays.into_iter().map(NestedDesktopElement::Overlay).collect();
+                                elements.extend(desktop.into_iter().map(NestedDesktopElement::Space));
+                                damage_tracker.render_output(renderer,&mut framebuffer,0,&elements,mywm::theme::snapshot().background()).unwrap();
                             }
                             crate::render::capture(
                                 state,

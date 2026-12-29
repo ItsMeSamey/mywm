@@ -1434,6 +1434,7 @@ impl MyWm {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if let Some(hit)=self.ime_popup_hit(pos){return Some(hit);}
         self.space
             .element_under(pos)
             .and_then(|(window, location)| {

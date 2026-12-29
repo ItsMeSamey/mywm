@@ -1277,15 +1277,9 @@ impl Native {
                 state.visibility.frozen_scene.live_fallback(state.frozen.is_some());
                 sampled_desktop=true;
                 self.prepare_desktop_shm(state);
-                let scene: Vec<_> = smithay::desktop::space::space_render_elements(
-                    &mut self.renderer,
-                    [&state.space],
-                    &self.output,
-                    1.,
-                )?
-                .into_iter()
-                .map(NativeElement::Space)
-                .collect();
+                let mut desktop=smithay::desktop::space::space_render_elements(&mut self.renderer,[&state.space],&self.output,1.)?;
+                state.promote_ime_scene(&mut desktop);
+                let scene:Vec<_>=desktop.into_iter().map(NativeElement::Space).collect();
                 if !regions.is_empty() {
                     let background = mywm::theme::snapshot().window;
                     let keys = || scene.iter().map(|e| VisibleElement::of(e, scale));
