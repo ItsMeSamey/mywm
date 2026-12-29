@@ -15,7 +15,7 @@ makedepends=('rust' 'pkgconf' 'gcc' 'curl' 'patch' 'git')
 _mykb=${MYKB_SRC:-"$startdir/../../kotlin/mykb"}
 # The bundled private provider is versioned independently of the compositor.
 # Keep its exact source and shared UI closure reproducible in normal builds.
-_mykb_commit=ee2b2a17581f646488ab52c030fd91ec72194032
+_mykb_commit=bf9c85d501308b0b39ad305b814dafeabe451cec
 _mykb_ui_commit=36b2593839458459b3c37a0177c08c5d3a94371f
 verify_mykb_source() {
   if [[ $(git -C "$_mykb" rev-parse HEAD) != "$_mykb_commit" ]] ||
