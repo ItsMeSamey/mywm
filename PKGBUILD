@@ -2,7 +2,7 @@ pkgname=itsmesamey.mywm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('mywm')
 pkgver=0.1.0
-pkgrel=98
+pkgrel=99
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 license=('MIT')
@@ -10,16 +10,33 @@ options=(!debug !strip !lto)
 depends=('glibc' 'gcc-libs' 'kbd' 'ttf-dejavu' 'breeze-cursors' 'libinput' 'systemd' 'pipewire' 'libpipewire' 'libdrm' 'mesa' 'libglvnd' 'libxkbcommon' 'wayland' 'pam' 'fontconfig' 'dbus' 'wireplumber' 'networkmanager' 'bluez' 'glib2' 'librsvg' 'libcanberra' 'xdg-desktop-portal')
 optdepends=('xdg-desktop-portal-gtk: GTK file chooser' 'xdg-desktop-portal-kde: KDE file chooser' 'efibootmgr: UEFI boot selection' 'sudo: privileged UEFI boot selection' 'rtkit: best-effort normal compositor scheduling priority')
 depends+=('qt6-base')
-makedepends=('rust' 'pkgconf' 'gcc' 'curl' 'patch')
+makedepends=('rust' 'pkgconf' 'gcc' 'curl' 'patch' 'git')
 _mykb=${MYKB_SRC:-"$startdir/../../kotlin/mykb"}
+# The bundled private provider is versioned independently of the compositor.
+# Keep its exact source and shared UI closure reproducible in normal builds.
+_mykb_commit=ea168746b29be4fc205e5d9686ec3237b2f64ef1
+_mykb_ui_commit=5dd1dfa7f3df8e1fdd8300d9bc44512f333243d6
+verify_mykb_source() {
+  if [[ $(git -C "$_mykb" rev-parse HEAD) != "$_mykb_commit" ]] ||
+     ! git -C "$_mykb" diff --quiet --ignore-submodules=none "$_mykb_commit" -- desktop app/src/main/assets ui; then
+    printf 'Use the clean MyKB provider source at %s (MYKB_SRC).\n' "$_mykb_commit" >&2
+    return 1
+  fi
+}
 prepare() {
   cd "$startdir"
+  verify_mykb_source
   ./scripts/verify-shared-ui.sh
   ./scripts/prepare-smithay.sh
   cargo fetch --locked
 }
 build() {
   cd "$startdir"
+  verify_mykb_source
+  if [[ $(git -C "$_mykb/ui" rev-parse HEAD) != "$_mykb_ui_commit" ]]; then
+    printf 'Initialize the pinned MyKB shared UI at %s.\n' "$_mykb_ui_commit" >&2
+    return 1
+  fi
   cargo build --release --locked
   bash "$_mykb/desktop/provider-build"
 }
@@ -47,6 +64,7 @@ check() {
 }
 package() {
   cd "$startdir"
+  verify_mykb_source
   install -Dm755 target/release/mywm "$pkgdir/usr/bin/mywm"
   local ime="$pkgdir/usr/lib/mywm/mykb"
   install -Dm755 "$_mykb/.tmp/provider/mykb-ime" "$ime/mykb-ime"
