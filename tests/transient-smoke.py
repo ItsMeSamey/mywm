@@ -115,6 +115,13 @@ try:
     natural(values,w,(360,190),main)
     before=row(pre)["rect"];cmd("clear-pre");w=row(pre)
     assert w["parent"] is None and w["floating"] and w["group"] is None and w["rect"]==before,w
+    # Detached dialogs are independent. Raising the tile underneath one
+    # must not bury the float or redirect clicks meant for it.
+    ipc("focus",id=main)
+    assert row(main)["focused"],windows()
+    ipc("input_sequence",events=[{"action":"pointer","x":x+40,"y":y+40},
+        {"action":"button","code":272,"pressed":True},{"action":"button","code":272,"pressed":False}])
+    assert row(pre)["focused"],windows()
     modal,values,w=create("modal");natural(values,w,(280,160),main,True)
     ipc("focus",id=main);assert row(modal)["focused"],windows()
     cmd("unset-modal");ipc("focus",id=main);assert row(main)["focused"] and not row(modal)["modal"],windows()

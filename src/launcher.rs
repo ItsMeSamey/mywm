@@ -55,10 +55,12 @@ pub fn shortcut_program(keysym: u32) -> Option<&'static str> {
     }
 }
 
+pub const QUICK_SIZE: &str = "440x320";
+
 pub fn shortcut_command(keysym: u32, socket: &std::ffi::OsStr) -> Option<std::process::Command> {
     let mut command = client(shortcut_program(keysym)?, socket);
     if keysym == 0x64 {
-        command.arg("--quick").env("MYWM_LAUNCH_FLOAT", "440x320");
+        command.arg("--quick").env("MYWM_LAUNCH_FLOAT", QUICK_SIZE);
     }
     Some(command)
 }

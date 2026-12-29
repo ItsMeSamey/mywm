@@ -221,11 +221,20 @@ impl crate::MyWm {
             .retain(|w| w.toplevel().is_some_and(|t| t.alive()));
         self.window_order
             .retain(|w| w.toplevel().is_some_and(|t| t.alive()));
-        // Keep fullscreen and maximized floating windows sized across output changes too.
+        use smithay::desktop::space::{RenderZindex, SpaceElement};
+        // Keep focus raises within a layer, including hit testing. Only a
+        // layer transition needs to re-sort an already mapped window.
+        let mut moved = false;
         for w in &self.window_order {
             let Some(loc) = self.space.element_location(w) else {
                 continue;
             };
+            let z = RenderZindex::Shell as u8 + u8::from(self.floating.contains(w));
+            if w.z_index() != z {
+                w.override_z_index(z);
+                self.space.raise_element(w, false);
+                moved = true;
+            }
             let Some(t) = w.toplevel() else { continue };
             if t.with_pending_state(|s| {
                 let expanded =
@@ -245,7 +254,6 @@ impl crate::MyWm {
         }
         retain_group_members(&mut self.groups, |w| self.window_order.contains(w));
         let slots = self.tiled_slots();
-        let mut moved = false;
         for (slot, r) in slots
             .iter()
             .zip(self.splits[self.active_workspace].tiles(area, slots.len()))
@@ -281,11 +289,6 @@ impl crate::MyWm {
                 if self.space.element_location(w) != Some(r.loc) {
                     moved = true;
                     self.space.map_element(w.clone(), r.loc, false);
-                    for f in &self.floating {
-                        if self.space.element_location(f).is_some() {
-                            self.space.raise_element(f, false);
-                        }
-                    }
                 }
             }
         }

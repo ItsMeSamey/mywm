@@ -25,6 +25,32 @@ pub(crate) struct PendingToplevel {
     pub reclaim_imports: bool,
 }
 
+pub(crate) fn launch_float(
+    value: &[u8],
+    output: Rectangle<i32, Logical>,
+) -> Option<Rectangle<i32, Logical>> {
+    let (w, h) = std::str::from_utf8(value).ok()?.split_once('x')?;
+    let width = w.parse::<i32>().ok()?.min(output.size.w);
+    let height = h.parse::<i32>().ok()?.min(output.size.h);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let x = output.loc.x + (output.size.w - width) / 2;
+    let y = output.loc.y + (output.size.h - height) / 2;
+    Some(Rectangle::new((x, y).into(), (width, height).into()))
+}
+
+#[test]
+fn launch_float_is_centered_and_fits_the_output() {
+    let output = Rectangle::new((-200, 40).into(), (800, 600).into());
+    let rect = launch_float(b"440x320", output).unwrap();
+    assert_eq!(rect.loc, (-20, 180).into());
+    assert_eq!(rect.size, (440, 320).into());
+    assert_eq!(launch_float(b"900x800", output), Some(output));
+    assert!(launch_float(b"0x0", output).is_none());
+    assert!(launch_float(b"bad", output).is_none());
+}
+
 fn protocol_parent(t: &ToplevelSurface) -> Option<WlSurface> {
     with_states(t.wl_surface(), |states| {
         states
@@ -225,7 +251,15 @@ impl MyWm {
             } else {
                 self.workspaces[ws].push((window.clone(), (0, 0).into()));
             }
-        } else if let Some(rect) = restore_float {
+        } else if let Some(rect) = restore_float.or_else(|| {
+            // A direct --quick launch has no shortcut environment. Wayland
+            // has no xdg_toplevel equivalent of Qt::WindowStaysOnTopHint.
+            with_states(surface, |states| {
+                let data = states.data_map.get::<XdgToplevelSurfaceData>()?.lock().ok()?;
+                (data.app_id.as_deref() == Some("org.smallthingz.wikidict.quick")).then_some(())
+            })?;
+            launch_float(mywm::launcher::QUICK_SIZE.as_bytes(), self.output_bounds()?)
+        }) {
             self.floating.push(window.clone());
             self.window_order.push(window.clone());
             t.with_pending_state(|s| {
