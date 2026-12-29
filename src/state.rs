@@ -957,6 +957,7 @@ impl MyWm {
                             let i=match kind{Control::Brightness=>0,Control::Contrast=>1,Control::Volume=>2,Control::Microphone=>unreachable!()};
                             state.panel_values[i]=Some(value);
                             if !read_only{
+                                #[cfg(debug_assertions)]
                                 if std::env::var_os("MY_WM_TRACE_LATENCY").is_some(){eprintln!("OSD hardware confirmed {:?}",std::time::SystemTime::now());}
                                 if let Some((shown,level,_))=&mut state.osd{if *shown==kind{*level=value;}}
                             }

@@ -1898,6 +1898,7 @@ impl MyWm {
                     let drawer = crate::panel::Drawer::new(g.size.w, g.size.h);
                     let px = p.x - g.loc.x as f64;
                     let py = p.y - g.loc.y as f64;
+                    #[cfg(debug_assertions)]
                     if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
                         eprintln!("Drawer click {px:.1} {py:.1}");
                     }
@@ -1933,6 +1934,7 @@ impl MyWm {
                         }
                         if px < 400. * drawer.fit {
                             let idx = (px / (130. * drawer.fit)) as usize;
+                            #[cfg(debug_assertions)]
                             if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
                                 eprintln!("Background item {idx} at {px:.0},{py:.0}");
                             }
@@ -3130,6 +3132,7 @@ impl MyWm {
             if value != 255 {
                 self.panel_values[i] = Some(value);
             }
+            #[cfg(debug_assertions)]
             if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
                 eprintln!("OSD input {:?}", std::time::SystemTime::now());
             }
@@ -3219,6 +3222,7 @@ impl MyWm {
         if !self.control_jobs.set(kind, output, target){return;}
         self.panel_values[i] = Some(target);
         crate::render::cancel_osd(self);
+        #[cfg(debug_assertions)]
         if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
             eprintln!("slider {kind:?} {target}");
         }

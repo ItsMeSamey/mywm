@@ -908,6 +908,7 @@ struct Native {
     output: Output,
     modes: Vec<smithay::reexports::drm::control::Mode>,
     composite_clients: bool,
+    #[cfg(debug_assertions)]
     direct: bool,
     frames: FrameSubmission,
     presentation_receipt: crate::protocol_feedback::PresentationReceipt,
@@ -1195,6 +1196,7 @@ impl Native {
             self.frost.clear();
             self.scene_key.clear();
         }
+        #[cfg(debug_assertions)]
         let opening = (drawer
             && self.backdrop.is_none()
             && std::env::var_os("MY_WM_TRACE_LATENCY").is_some())
@@ -1257,6 +1259,7 @@ impl Native {
                             }
                             Err(e) => eprintln!("lock background: {e}"),
                         }
+                        #[cfg(debug_assertions)]
                         if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
                             eprintln!("lock backdrop ready {}", self.lock_image.is_some());
                         }
@@ -1591,10 +1594,13 @@ impl Native {
                 if !kms_owns_primary_sync { primary.sync.wait()?; }
             }
         }
+        #[cfg(debug_assertions)]
         let direct = matches!(result.primary_element, PrimaryPlaneElement::Element(_));
         #[cfg(debug_assertions)]
         { state.stats.direct = direct; }
+        #[cfg(debug_assertions)]
         if direct != self.direct {
+            #[cfg(debug_assertions)]
             if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
                 eprintln!("Direct scanout: {direct}");
             }
@@ -1694,9 +1700,11 @@ impl Native {
             }
             #[cfg(debug_assertions)]
             { state.stats.queued += 1; }
+            #[cfg(debug_assertions)]
             if let Some(t) = opening {
                 eprintln!("drawer composition to queue {:?}", t.elapsed());
             }
+            #[cfg(debug_assertions)]
             if state.osd.is_some() && std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
                 eprintln!("OSD queued {:?}", std::time::SystemTime::now());
             }
@@ -1873,6 +1881,7 @@ pub fn init(
         output,
         modes: connector.modes().to_vec(),
         composite_clients: profile == "nvidia",
+        #[cfg(debug_assertions)]
         direct: false,
         frames: FrameSubmission::default(),
         presentation_receipt: Default::default(),
