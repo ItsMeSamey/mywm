@@ -165,6 +165,26 @@ impl MyWm {
 
     /// Position a candidate using its active parent, cursor rectangle and
     /// actual fitted output. Reuses Smithay popup tree/render ownership.
+    // The private provider reserves the upper left 34px of its full keyboard.
+    // Candidate strips have no grip and continue to track the editor.
+    pub(crate) fn begin_keyboard_drag(&mut self, surface:&WlSurface, offset:Point<f64,Logical>) {
+        if !(0.0..34.0).contains(&offset.x) || !(0.0..34.0).contains(&offset.y) { return; }
+        let Some(PopupKind::InputMethod(popup))=self.popups.find_popup(surface) else {return};
+        if bbox_from_surface_tree(surface,(0,0)).size.h>34 {
+            self.keyboard_drag=Some((popup,(offset.x,offset.y)));
+        }
+    }
+
+    pub(crate) fn move_keyboard(&mut self,pos:Point<f64,Logical>) {
+        let Some((popup,(x,y)))=self.keyboard_drag.clone() else {return};
+        let old=self.keyboard_origin;
+        self.keyboard_origin=Some(((pos.x-x).round() as i32,(pos.y-y).round() as i32));
+        if !self.position_ime_popup(&popup) {
+            self.keyboard_origin=old;
+            self.keyboard_drag=None;
+        }
+    }
+
     pub(crate) fn position_ime_popup(&self, popup: &PopupSurface) -> bool {
         let Some(parent) = popup.get_parent() else {
             return false;
@@ -202,11 +222,13 @@ impl MyWm {
             bounded(x0 + i64::from(cursor.loc.x)),
             bounded(y0 + i64::from(cursor.loc.y)),
         );
+        let floating=bbox.size.h>34;
+        let anchor=if floating {self.keyboard_origin.unwrap_or((loc.x,loc.y))} else {caret};
         let output = self
             .space
             .outputs()
             .filter_map(|o| self.space.output_geometry(o))
-            .find(|r| r.contains(Point::<i32, Logical>::from(caret)))
+            .find(|r| r.contains(Point::<i32, Logical>::from(anchor)))
             .or_else(|| {
                 self.space
                     .outputs()
@@ -220,6 +242,12 @@ impl MyWm {
         let y_min = i64::from(output.loc.y) - y0 - i64::from(bbox.loc.y);
         let x_max = (x_min + i64::from(output.size.w) - i64::from(bbox.size.w.max(0))).max(x_min);
         let y_max = (y_min + i64::from(output.size.h) - i64::from(bbox.size.h.max(0))).max(y_min);
+        if floating {
+            let (x,y)=self.keyboard_origin.map_or(((x_min+x_max)/2,y_max-24),
+                |(x,y)|(i64::from(x)-x0,i64::from(y)-y0));
+            popup.set_location((bounded(x.clamp(x_min,x_max)),bounded(y.clamp(y_min,y_max))).into());
+            return true;
+        }
         let below = i64::from(cursor.loc.y) + i64::from(cursor.size.h);
         let above = i64::from(cursor.loc.y) - i64::from(bbox.size.h.max(0));
         let y = if below > y_max && above >= y_min {
@@ -267,6 +295,7 @@ impl InputMethodHandler for MyWm {
         }
     }
     fn dismiss_popup(&mut self, popup: PopupSurface) {
+        self.keyboard_drag=None;
         let kind = PopupKind::InputMethod(popup);
         if let Ok(root) = find_popup_root_surface(&kind) {
             let _ = PopupManager::dismiss_popup(&root, &kind);

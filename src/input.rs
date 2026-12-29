@@ -719,7 +719,7 @@ impl MyWm {
                     if let Some(pointer) = self.seat.get_pointer() {
                         let pos = pointer.current_location();
                         self.finish_drag(pos);
-                        self.focus_hovered_window(pos);
+                        if self.keyboard_drag.is_none() { self.focus_hovered_window(pos); }
                         let under = self.surface_under(pos);
                         pointer.motion(self, under, &MotionEvent { location: pos,
                             serial: SERIAL_COUNTER.next_serial(), time: event.time_msec() });
@@ -1508,6 +1508,7 @@ impl MyWm {
                 if self.panel_drag.is_some() {
                     self.drag_panel_at(pos);
                 }
+                self.move_keyboard(pos);
                 self.move_drag(pos);
                 let under = if crate::drag::pointer_grab_active(&pointer) {
                     crate::drag::pointer_target(self,pos)
@@ -1525,7 +1526,7 @@ impl MyWm {
                 } else {
                     self.surface_under(pos)
                 };
-                self.focus_hovered_window(pos);
+                if self.keyboard_drag.is_none() { self.focus_hovered_window(pos); }
                 pointer.motion(
                     self,
                     under,
@@ -1558,6 +1559,7 @@ impl MyWm {
                 if self.panel_drag.is_some() {
                     self.drag_panel_at(pos);
                 }
+                self.move_keyboard(pos);
                 self.move_drag(pos);
                 let under = if crate::drag::pointer_grab_active(&pointer) {
                     crate::drag::pointer_target(self,pos)
@@ -1576,7 +1578,7 @@ impl MyWm {
                     self.surface_under(pos)
                 };
 
-                self.focus_hovered_window(pos);
+                if self.keyboard_drag.is_none() { self.focus_hovered_window(pos); }
                 pointer.motion(
                     self,
                     under,
@@ -1597,6 +1599,7 @@ impl MyWm {
                 let button = event.button_code();
 
                 let button_state = event.state();
+                if button==272 && button_state==ButtonState::Released {self.keyboard_drag=None;}
                 if crate::drag::pointer_grab_active(&pointer) || crate::drag::cancel_drain_active(&pointer) {
                     // The data-device grab and its cancellation drain own their button stream,
                     // even if a compositor prompt appeared after start_drag.
@@ -1758,7 +1761,7 @@ impl MyWm {
                             );
                         }
                         self.finish_drag(pos);
-                        self.focus_hovered_window(pos);
+                        if self.keyboard_drag.is_none() { self.focus_hovered_window(pos); }
                         let under = self.surface_under(pos);
                         pointer.motion(
                             self,
@@ -2038,6 +2041,7 @@ impl MyWm {
                     // keyboard focus; do not activate the window below it.
                     let ime_hit=if keyboard.modifier_state().logo{None}else{self.ime_popup_hit(pos)};
                     if let Some(hit)=ime_hit {
+                        if button==272 {self.begin_keyboard_drag(&hit.0,pos-hit.1);}
                         if pointer.current_focus().as_ref()!=Some(&hit.0){
                             pointer.motion(self,Some(hit),&MotionEvent{location:pos,serial,time:event.time_msec()});pointer.frame(self);serial=SERIAL_COUNTER.next_serial();
                         }

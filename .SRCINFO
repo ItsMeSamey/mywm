@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.mywm
 	pkgdesc = Minimal integrated Wayland compositor
 	pkgver = 0.1.0
-	pkgrel = 103
+	pkgrel = 104
 	arch = x86_64
 	license = MIT
 	makedepends = rust
@@ -36,6 +36,7 @@ pkgbase = itsmesamey.mywm
 	depends = libcanberra
 	depends = xdg-desktop-portal
 	depends = qt6-base
+	depends = sqlite
 	optdepends = xdg-desktop-portal-gtk: GTK file chooser
 	optdepends = xdg-desktop-portal-kde: KDE file chooser
 	optdepends = efibootmgr: UEFI boot selection

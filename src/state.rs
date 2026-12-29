@@ -330,6 +330,8 @@ pub struct MyWm {
     pub ext_data_control_state: smithay::wayland::selection::ext_data_control::DataControlState,
     pub(crate) clipboard_access: crate::clipboard_access::Gate,
     pub(crate) clipboard_lease_token: Option<smithay::reexports::calloop::RegistrationToken>,
+    pub(crate) keyboard_origin: Option<(i32,i32)>,
+    pub(crate) keyboard_drag: Option<(smithay::wayland::input_method::PopupSurface, (f64,f64))>,
     pub(crate) ime_input_blocked: bool,
     pub(crate) keyboard_delivery_pending: bool,
     #[cfg(debug_assertions)]
@@ -1172,7 +1174,7 @@ impl MyWm {
             ext_data_control_state,
             clipboard_access,
             clipboard_lease_token:None,
-            ime_input_blocked:false,keyboard_delivery_pending:false,
+            keyboard_origin:None,keyboard_drag:None,ime_input_blocked:false,keyboard_delivery_pending:false,
             #[cfg(debug_assertions)]
             keyboard_fixture:_keyboard_fixture,
             ime,dictation:None,dictation_key:0,dictating:None,dictation_keys:Default::default(),
