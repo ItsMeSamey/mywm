@@ -1,0 +1,329 @@
+--- a/src/wayland/selection/device.rs
++++ b/src/wayland/selection/device.rs
+@@ -36,6 +36,20 @@
+             Self::ExtDataControl(device)=>device.data::<ExtDataControlDeviceUserData>()?.scoped.as_ref(),
+             _=>None,
+         }
++    }
++    /// None is a non-GUI device. Some(active, previously_active) is a
++    /// GUI device; clear once on blur and never broadcast background updates.
++    pub(crate) fn gui_activity(&self, target:super::SelectionTarget)->Option<(bool,bool)>{
++        use std::sync::atomic::Ordering;
++        let (grant,clipboard,primary)=match self {
++            Self::WlrDataControl(d)=>{let u=d.data::<DataControlDeviceUserData>()?;(u.scoped.as_ref()?,&u.gui_clip_active,&u.gui_primary_active)},
++            Self::ExtDataControl(d)=>{let u=d.data::<ExtDataControlDeviceUserData>()?;(u.scoped.as_ref()?,&u.gui_clip_active,&u.gui_primary_active)},
++            _=>return None,
++        };
++        if !grant.is_gui(){return None;}
++        let active=grant.valid();
++        let tracked=match target{super::SelectionTarget::Clipboard=>clipboard,super::SelectionTarget::Primary=>primary};
++        Some((active,tracked.swap(active,Ordering::AcqRel)))
+     }
+     pub(crate) fn finish_scoped(&self){
+         use std::sync::atomic::Ordering;
+--- a/src/wayland/selection/ext_data_control/device.rs
++++ b/src/wayland/selection/ext_data_control/device.rs
+@@ -4,7 +4,7 @@
+     self, ExtDataControlDeviceV1,
+ };
+ use wayland_server::protocol::wl_seat::WlSeat;
+-use wayland_server::{Client, Dispatch, DisplayHandle};
++use wayland_server::{Client, Dispatch, DisplayHandle, Resource};
+ 
+ use crate::input::{Seat,SeatHandler};
+ use crate::wayland::selection::device::SelectionDevice;
+@@ -20,6 +20,8 @@
+ pub struct ExtDataControlDeviceUserData {
+     pub(crate) scoped: Option<super::ScopedGrant>,
+     pub(crate) scoped_finished: std::sync::atomic::AtomicBool,
++    pub(crate) gui_clip_active: std::sync::atomic::AtomicBool,
++    pub(crate) gui_primary_active: std::sync::atomic::AtomicBool,
+     pub(crate) primary: bool,
+     pub(crate) wl_seat: WlSeat,
+ }
+@@ -46,11 +48,35 @@
+ 
+         if data.scoped.as_ref().is_some_and(|grant|!grant.client_valid(client))
+             && !matches!(&request, ext_data_control_device_v1::Request::Destroy){
++            // A blurred GUI device remains usable after refocus. Cancel
++            // the denied source without replacing the seat selection.
++            match &request {
++                ext_data_control_device_v1::Request::SetSelection{source:Some(source),..} |
++                ext_data_control_device_v1::Request::SetPrimarySelection{source:Some(source),..} => source.cancelled(),
++                _=>(),
++            }
++            if !data.scoped.as_ref().is_some_and(|grant|grant.is_gui()) {
+             SelectionDevice::ExtDataControl(resource.clone()).finish_scoped();
++            }
+             if let Some(data)=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>(){
+                 data.borrow_mut().prune_scoped_data_control();
+             }
+             return;
++        }
++        if let Some(grant)=data.scoped.as_ref(){
++            // A source prepared before a focus/lease ABA must not mutate
++            // the new selection. An already-selected source remains able
++            // to send its bytes to a legitimate recipient after blur.
++            let source=match &request {
++                ext_data_control_device_v1::Request::SetSelection{source:Some(source),..} |
++                ext_data_control_device_v1::Request::SetPrimarySelection{source:Some(source),..} => Some(source),
++                _=>None,
++            };
++            if let Some(source)=source {
++                if !source.data::<super::ExtDataControlSourceUserData>().and_then(|u|u.scoped_epoch).is_some_and(|epoch|Some(epoch)==grant.active_epoch()) {
++                    source.cancelled();return;
++                }
++            }
+         }
+         match request {
+             ext_data_control_device_v1::Request::SetSelection { source, .. } => {
+--- a/src/wayland/selection/ext_data_control/mod.rs
++++ b/src/wayland/selection/ext_data_control/mod.rs
+@@ -208,7 +208,7 @@
+         ) {
+             match request {
+                 ext_data_control_manager_v1::Request::CreateDataSource { id } => {
+-                    let source=data_init.init(id, ExtDataControlSourceUserData::new());
++                    let source=data_init.init(id, ExtDataControlSourceUserData::new(data.scoped.as_ref().and_then(|grant|grant.active_epoch())));
+                     if data.scoped.as_ref().is_some_and(|grant|!grant.client_valid(client)){source.cancelled();}
+                 }
+                 ext_data_control_manager_v1::Request::GetDataDevice { id, seat: wl_seat } => {
+@@ -222,6 +222,8 @@
+                                 ExtDataControlDeviceUserData {
+                                     scoped: data.scoped.clone(),
+                                     scoped_finished: std::sync::atomic::AtomicBool::new(false),
++                                    gui_clip_active: std::sync::atomic::AtomicBool::new(false),
++                                    gui_primary_active: std::sync::atomic::AtomicBool::new(false),
+                                     wl_seat,
+                                     primary: data.primary,
+                                 },
+--- a/src/wayland/selection/ext_data_control/source.rs
++++ b/src/wayland/selection/ext_data_control/source.rs
+@@ -16,12 +16,13 @@
+ #[derive(Default, Debug)]
+ pub struct ExtDataControlSourceUserData {
+     pub(crate) inner: Mutex<SourceMetadata>,
++    pub(crate) scoped_epoch: Option<super::super::ScopedAccessEpoch>,
+     alive_tracker: AliveTracker,
+ }
+ 
+ impl ExtDataControlSourceUserData {
+-    pub(crate) fn new() -> Self {
+-        Self::default()
++    pub(crate) fn new(scoped_epoch:Option<super::super::ScopedAccessEpoch>) -> Self {
++        Self{ scoped_epoch, ..Self::default() }
+     }
+ }
+ 
+--- a/src/wayland/selection/mod.rs
++++ b/src/wayland/selection/mod.rs
+@@ -29,12 +29,14 @@
+ /// A live grant epoch tied to the actual client. Returning None denies
+ /// access. A different epoch revokes all devices and offers from the prior
+ /// grant, even if the same client becomes eligible again (focus ABA).
+-pub type ScopedDataControlAccess = std::sync::Arc<dyn Fn(&wayland_server::Client) -> Option<u64> + Send + Sync>;
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum ScopedAccessEpoch { Terminal(u64), Gui(u64) }
++pub type ScopedDataControlAccess = std::sync::Arc<dyn Fn(&wayland_server::Client) -> Option<ScopedAccessEpoch> + Send + Sync>;
+ #[derive(Clone)]
+ pub(crate) struct ScopedGrant {
+     client: wayland_server::Client,
+     access: ScopedDataControlAccess,
+-    epoch: Option<u64>,
++    epoch: Option<ScopedAccessEpoch>,
+     revoked:std::sync::Arc<std::sync::atomic::AtomicBool>,
+ }
+ impl std::fmt::Debug for ScopedGrant {
+@@ -46,17 +48,26 @@
+     pub(crate) fn bind(client:&wayland_server::Client,access:&ScopedDataControlAccess)->Self {
+         Self{client:client.clone(),access:access.clone(),epoch:access(client),revoked:std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))}
+     }
+-    pub(crate) fn valid(&self)->bool{
++    pub(crate) fn is_gui(&self)->bool{matches!(self.epoch,Some(ScopedAccessEpoch::Gui(_)))}
++    pub(crate) fn active_epoch(&self)->Option<ScopedAccessEpoch>{
+         use std::sync::atomic::Ordering;
+-        if self.revoked.load(Ordering::Acquire){return false;}
+-        if self.epoch.is_some()&&(self.access)(&self.client)==self.epoch{return true;}
+-        // Observed loss is permanent for this bound manager/device/offer,
+-        // including a foreground group ABA without a pane switch event.
++        if self.revoked.load(Ordering::Acquire){return None;}
++        let current=(self.access)(&self.client);
++        if self.is_gui(){
++            // A GUI process keeps its device but gets a fresh epoch only
++            // when its exact live focused process is authorized again.
++            return current.filter(|epoch|matches!(epoch,ScopedAccessEpoch::Gui(_)));
++        }
++        if self.epoch.is_some() && current == self.epoch{return current;}
+         self.revoked.store(true,Ordering::Release);
+-        false
++        None
+     }
++    pub(crate) fn valid(&self)->bool{self.active_epoch().is_some()}
+     pub(crate) fn client_valid(&self,client:&wayland_server::Client)->bool{self.client.id()==client.id()&&self.valid()}
+-    pub(crate) fn id_valid(&self,client:&wayland_server::backend::ClientId)->bool{&self.client.id()==client&&self.valid()}
++    pub(crate) fn offer_valid(&self,client:&wayland_server::backend::ClientId,epoch:Option<ScopedAccessEpoch>)->bool{
++        &self.client.id()==client && epoch.is_some() && self.active_epoch()==epoch
++    }
++
+ }
+ /// Finish and forget revoked scoped devices. Legacy privileged devices are
+ /// unaffected. Compositor calls this on its own grant lifecycle transitions.
+--- a/src/wayland/selection/offer.rs
++++ b/src/wayland/selection/offer.rs
+@@ -88,6 +88,7 @@
+         let scoped=device.scoped_grant().cloned();
+         let data = Arc::new(OfferReplyData {
+             target,
++            scoped_epoch:scoped.as_ref().and_then(|grant|grant.active_epoch()),
+             scoped:scoped.clone(),
+             device_kind,
+             seat: device.seat(),
+@@ -134,6 +135,7 @@
+     selection_epoch: u64,
+     target:super::SelectionTarget,
+     scoped:Option<super::ScopedGrant>,
++    scoped_epoch:Option<super::ScopedAccessEpoch>,
+ }
+ 
+ impl<D> ObjectData<D> for OfferReplyData<D::SelectionUserData>
+@@ -197,7 +199,7 @@
+         let core_source;
+         let scoped_source;
+         let source = if let Some(grant)=&self.scoped{
+-            if !grant.id_valid(&client_id){return None;}
++            if !grant.offer_valid(&client_id,self.scoped_epoch){return None;}
+             scoped_source=Seat::<D>::from_resource(&self.seat).and_then(|seat|{
+                 seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>()
+                     .and_then(|data|data.borrow().scoped_offer_source(self.target,self.selection_epoch))
+--- a/src/wayland/selection/seat_data.rs
++++ b/src/wayland/selection/seat_data.rs
+@@ -37,7 +37,7 @@
+ 
+     pub(crate) fn prune_scoped_data_control(&mut self){
+         self.known_devices.retain(|device|{
+-            if device.scoped_grant().is_some_and(|grant|!grant.valid()){
++            if device.scoped_grant().is_some_and(|grant|!grant.is_gui()&&!grant.valid()){
+                 device.finish_scoped();
+                 false
+             }else{true}
+@@ -284,11 +284,11 @@
+                 SelectionDevice::Primary(_) => ty == SelectionTarget::Primary,
+                 SelectionDevice::WlrDataControl(data_control) => {
+                     // Primary selection is available for data control only since v2.
+-                    update_data_control
++                    (update_data_control || device.scoped_grant().is_some_and(|grant|grant.is_gui()))
+                         && (data_control.version() >= EVT_PRIMARY_SELECTION_SINCE
+                             || ty != SelectionTarget::Primary)
+                 }
+-                SelectionDevice::ExtDataControl(_) => update_data_control,
++                SelectionDevice::ExtDataControl(_) => update_data_control || device.scoped_grant().is_some_and(|grant|grant.is_gui()),
+             })
+         {
+             // Data control doesn't require focus and should always get selection updates, unless
+@@ -304,6 +304,12 @@
+                 continue;
+             }
+ 
++            if let Some((false,previous))=device.gui_activity(ty){
++                if previous {
++                    match ty { SelectionTarget::Primary=>device.unset_primary_selection(), SelectionTarget::Clipboard=>device.unset_selection() }
++                }
++                continue;
++            }
+             match (&*selection, ty) {
+                 (None, SelectionTarget::Primary) => {
+                     device.unset_primary_selection();
+--- a/src/wayland/selection/wlr_data_control/device.rs
++++ b/src/wayland/selection/wlr_data_control/device.rs
+@@ -5,7 +5,7 @@
+     self, ZwlrDataControlDeviceV1,
+ };
+ use wayland_server::protocol::wl_seat::WlSeat;
+-use wayland_server::{Client, Dispatch, DisplayHandle};
++use wayland_server::{Client, Dispatch, DisplayHandle, Resource};
+ 
+ use crate::input::{Seat,SeatHandler};
+ use crate::wayland::selection::device::SelectionDevice;
+@@ -21,6 +21,8 @@
+ pub struct DataControlDeviceUserData {
+     pub(crate) scoped: Option<super::ScopedGrant>,
+     pub(crate) scoped_finished: std::sync::atomic::AtomicBool,
++    pub(crate) gui_clip_active: std::sync::atomic::AtomicBool,
++    pub(crate) gui_primary_active: std::sync::atomic::AtomicBool,
+     pub(crate) primary_selection_filter: Arc<Box<dyn for<'c> Fn(&'c Client) -> bool + Send + Sync>>,
+     pub(crate) wl_seat: WlSeat,
+ }
+@@ -47,11 +49,35 @@
+ 
+         if data.scoped.as_ref().is_some_and(|grant|!grant.client_valid(client))
+             && !matches!(&request, zwlr_data_control_device_v1::Request::Destroy){
++            // A blurred GUI device remains usable after refocus. Cancel
++            // the denied source without replacing the seat selection.
++            match &request {
++                zwlr_data_control_device_v1::Request::SetSelection{source:Some(source),..} |
++                zwlr_data_control_device_v1::Request::SetPrimarySelection{source:Some(source),..} => source.cancelled(),
++                _=>(),
++            }
++            if !data.scoped.as_ref().is_some_and(|grant|grant.is_gui()) {
+             SelectionDevice::WlrDataControl(resource.clone()).finish_scoped();
++            }
+             if let Some(data)=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>(){
+                 data.borrow_mut().prune_scoped_data_control();
+             }
+             return;
++        }
++        if let Some(grant)=data.scoped.as_ref(){
++            // A source prepared before a focus/lease ABA must not mutate
++            // the new selection. An already-selected source remains able
++            // to send its bytes to a legitimate recipient after blur.
++            let source=match &request {
++                zwlr_data_control_device_v1::Request::SetSelection{source:Some(source),..} |
++                zwlr_data_control_device_v1::Request::SetPrimarySelection{source:Some(source),..} => Some(source),
++                _=>None,
++            };
++            if let Some(source)=source {
++                if !source.data::<super::DataControlSourceUserData>().and_then(|u|u.scoped_epoch).is_some_and(|epoch|Some(epoch)==grant.active_epoch()) {
++                    source.cancelled();return;
++                }
++            }
+         }
+         match request {
+             zwlr_data_control_device_v1::Request::SetSelection { source, .. } => {
+--- a/src/wayland/selection/wlr_data_control/mod.rs
++++ b/src/wayland/selection/wlr_data_control/mod.rs
+@@ -215,7 +215,7 @@
+         ) {
+             match request {
+                 zwlr_data_control_manager_v1::Request::CreateDataSource { id } => {
+-                    let source=data_init.init(id, DataControlSourceUserData::new());
++                    let source=data_init.init(id, DataControlSourceUserData::new(data.scoped.as_ref().and_then(|grant|grant.active_epoch())));
+                     if data.scoped.as_ref().is_some_and(|grant|!grant.client_valid(client)){source.cancelled();}
+                 }
+                 zwlr_data_control_manager_v1::Request::GetDataDevice { id, seat: wl_seat } => {
+@@ -229,6 +229,8 @@
+                                 DataControlDeviceUserData {
+                                     scoped: data.scoped.clone(),
+                                     scoped_finished: std::sync::atomic::AtomicBool::new(false),
++                                    gui_clip_active: std::sync::atomic::AtomicBool::new(false),
++                                    gui_primary_active: std::sync::atomic::AtomicBool::new(false),
+                                     wl_seat,
+                                     primary_selection_filter: Arc::clone(&data.primary_selection_filter),
+                                 },
+--- a/src/wayland/selection/wlr_data_control/source.rs
++++ b/src/wayland/selection/wlr_data_control/source.rs
+@@ -15,12 +15,13 @@
+ #[derive(Default, Debug)]
+ pub struct DataControlSourceUserData {
+     pub(crate) inner: Mutex<SourceMetadata>,
++    pub(crate) scoped_epoch: Option<super::super::ScopedAccessEpoch>,
+     alive_tracker: AliveTracker,
+ }
+ 
+ impl DataControlSourceUserData {
+-    pub(crate) fn new() -> Self {
+-        Self::default()
++    pub(crate) fn new(scoped_epoch:Option<super::super::ScopedAccessEpoch>) -> Self {
++        Self{ scoped_epoch, ..Self::default() }
+     }
+ }
+ 

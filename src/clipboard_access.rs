@@ -169,6 +169,7 @@ struct Pane {
 }
 struct State {
     focus: Option<Focus>,
+    gui: Option<(Arc<Peer>, ProcStat)>,
     pane: Option<Pane>,
     epoch: u64,
 }
@@ -178,6 +179,7 @@ impl Gate {
     pub(crate) fn new() -> Self {
         Self(Arc::new(Mutex::new(State {
             focus: None,
+            gui: None,
             pane: None,
             epoch: 1,
         })))
@@ -207,6 +209,16 @@ impl Gate {
             last_seq: 0,
         });
         s.pane = None;
+        s.epoch = s.epoch.wrapping_add(1);
+        true
+    }
+    fn gui_focus(&self, next: Option<(Arc<Peer>, ProcStat)>) -> bool {
+        let mut s = self.lock();
+        let same = s.gui.as_ref().zip(next.as_ref()).is_some_and(|((old, a), (new, b))| {
+            Arc::ptr_eq(old,new) && a.pid == b.pid && a.start == b.start
+        }) || (s.gui.is_none() && next.is_none());
+        if same { return false; }
+        s.gui = next;
         s.epoch = s.epoch.wrapping_add(1);
         true
     }
@@ -264,7 +276,26 @@ impl Gate {
         s.epoch = s.epoch.wrapping_add(1);
         true
     }
-    pub(crate) fn access(&self, client: &Client) -> Option<u64> {
+    pub(crate) fn access(&self, client: &Client) -> Option<smithay::wayland::selection::ScopedAccessEpoch> {
+        use smithay::wayland::selection::ScopedAccessEpoch;
+        let peer = client.get_data::<ClientState>()?.qos_peer.as_ref()?;
+        let gui = {
+            let s = self.lock();
+            s.gui.as_ref().map(|(owner, stat)| (owner.clone(),stat.clone(),s.epoch))
+        };
+        if let Some((owner, stat, epoch)) = gui {
+            // Same live kernel process, not app-id, executable, or descendants.
+            let requester = live(peer)?;
+            if requester.pid != stat.pid || requester.start != stat.start || owner.pid_if_alive() != Some(stat.pid) {
+                return None;
+            }
+            let s = self.lock();
+            return (s.epoch == epoch && s.gui.as_ref().is_some_and(|(current, _)| Arc::ptr_eq(current,&owner)))
+                .then_some(ScopedAccessEpoch::Gui(epoch));
+        }
+        self.terminal_access(client).map(ScopedAccessEpoch::Terminal)
+    }
+    fn terminal_access(&self, client: &Client) -> Option<u64> {
         let peer = client.get_data::<ClientState>()?.qos_peer.as_ref()?;
         // Only a currently leased focused terminal instance. No lookup of
         // every process or polling; checks occur solely on protocol access.
@@ -322,7 +353,16 @@ impl MyWm {
     }
     pub(crate) fn clipboard_focus(&mut self, client: Option<&Client>) {
         let authenticated = client.and_then(authenticated_client);
-        if self.clipboard_access.focus(authenticated) {
+        let gui = if authenticated.is_none() {
+            client.and_then(|client| {
+                let peer = client.get_data::<ClientState>()?.qos_peer.as_ref()?.clone();
+                let stat = live(&peer)?;
+                Some((peer,stat))
+            })
+        } else { None };
+        let terminal_changed = self.clipboard_access.focus(authenticated);
+        let gui_changed = self.clipboard_access.gui_focus(gui);
+        if terminal_changed || gui_changed {
             self.finish_clipboard_lease();
         }
     }
