@@ -1,0 +1,299 @@
+--- a/src/wayland/selection/ext_data_control/device.rs
++++ b/src/wayland/selection/ext_data_control/device.rs
+@@ -52,11 +52,12 @@
+             // the denied source without replacing the seat selection.
+             match &request {
+                 ext_data_control_device_v1::Request::SetSelection{source:Some(source),..} |
+-                ext_data_control_device_v1::Request::SetPrimarySelection{source:Some(source),..} => source.cancelled(),
++                ext_data_control_device_v1::Request::SetPrimarySelection{source:Some(source),..} => {
++                    let current=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>()
++                        .is_some_and(|data|data.borrow().source_is_current(&source.id()));
++                    if !current {source.cancelled();}
++                },
+                 _=>(),
+-            }
+-            if !data.scoped.as_ref().is_some_and(|grant|grant.is_gui()) {
+-            SelectionDevice::ExtDataControl(resource.clone()).finish_scoped();
+             }
+             if let Some(data)=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>(){
+                 data.borrow_mut().prune_scoped_data_control();
+@@ -74,7 +75,10 @@
+             };
+             if let Some(source)=source {
+                 if !source.data::<super::ExtDataControlSourceUserData>().and_then(|u|u.scoped_epoch).is_some_and(|epoch|Some(epoch)==grant.active_epoch()) {
+-                    source.cancelled();return;
++                    let current=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>()
++                        .is_some_and(|data|data.borrow().source_is_current(&source.id()));
++                    if !current {source.cancelled();}
++                    return;
+                 }
+             }
+         }
+@@ -83,6 +87,11 @@
+                 seat.user_data()
+                     .insert_if_missing(|| RefCell::new(SeatData::<D::SelectionUserData>::new()));
+ 
++                if let Some(ref source)=source {
++                    if let Some(data)=source.data::<super::ExtDataControlSourceUserData>(){
++                        data.committed.store(true,std::sync::atomic::Ordering::Release);
++                    }
++                }
+                 let source = source.map(SelectionSourceProvider::ExtDataControl);
+ 
+                 handler.new_selection(
+@@ -106,6 +115,11 @@
+                 seat.user_data()
+                     .insert_if_missing(|| RefCell::new(SeatData::<D::SelectionUserData>::new()));
+ 
++                if let Some(ref source)=source {
++                    if let Some(data)=source.data::<super::ExtDataControlSourceUserData>(){
++                        data.committed.store(true,std::sync::atomic::Ordering::Release);
++                    }
++                }
+                 let source = source.map(SelectionSourceProvider::ExtDataControl);
+ 
+                 handler.new_selection(
+--- a/src/wayland/selection/ext_data_control/source.rs
++++ b/src/wayland/selection/ext_data_control/source.rs
+@@ -1,22 +1,26 @@
+ use std::sync::Mutex;
++use std::cell::RefCell;
+ 
+ use wayland_server::backend::ClientId;
+ use wayland_server::{Dispatch, DisplayHandle, Resource};
+ 
+ use crate::utils::alive_tracker::AliveTracker;
+ use crate::utils::IsAlive;
++use crate::input::SeatHandler;
+ 
+ use wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::{
+     self, ExtDataControlSourceV1,
+ };
+ 
+ use super::{DataControlHandler, DataControlState};
++use crate::wayland::selection::seat_data::SeatData;
+ 
+ #[doc(hidden)]
+ #[derive(Default, Debug)]
+ pub struct ExtDataControlSourceUserData {
+     pub(crate) inner: Mutex<SourceMetadata>,
+     pub(crate) scoped_epoch: Option<super::super::ScopedAccessEpoch>,
++    pub(crate) committed: std::sync::atomic::AtomicBool,
+     alive_tracker: AliveTracker,
+ }
+ 
+@@ -50,6 +54,9 @@
+     ) {
+         match request {
+             ext_data_control_source_v1::Request::Offer { mime_type } => {
++                // The advertised MIME list belongs to the committed
++                // selection; a revoked source owner cannot alter it.
++                if data.committed.load(std::sync::atomic::Ordering::Acquire){return;}
+                 let mut data = data.inner.lock().unwrap();
+                 data.mime_types.push(mime_type);
+             }
+@@ -59,12 +66,20 @@
+     }
+ 
+     fn destroyed(
+-        _state: &mut D,
++        state: &mut D,
+         _client: ClientId,
+-        _resource: &ExtDataControlSourceV1,
++        resource: &ExtDataControlSourceV1,
+         data: &ExtDataControlSourceUserData,
+     ) {
+         data.alive_tracker.destroy_notify();
++        if let Some(handle)=resource.handle().upgrade(){
++            let dh=DisplayHandle::from(handle);
++            for seat in &state.seat_state().seats {
++                if let Some(data)=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>() {
++                    data.borrow_mut().data_control_source_destroyed::<D>(&dh,&resource.id());
++                }
++            }
++        }
+     }
+ }
+ 
+--- a/src/wayland/selection/seat_data.rs
++++ b/src/wayland/selection/seat_data.rs
+@@ -36,12 +36,39 @@
+     }
+ 
+     pub(crate) fn prune_scoped_data_control(&mut self){
++        let clipboard=&self.clipboard_selection;
++        let primary=&self.primary_selection;
+         self.known_devices.retain(|device|{
+             if device.scoped_grant().is_some_and(|grant|!grant.is_gui()&&!grant.valid()){
++                let id=device.id();
++                // Losing the privilege to browse or change the seat does
++                // not retract a selection which this exact client already
++                // committed. wl-copy's daemon serves that source over the
++                // original socket after the credential owner has exited.
++                let owns_current=[clipboard,primary].into_iter().any(|selection| {
++                    matches!(selection,Some(OfferReplySource::Client(source)) if source.alive() && source.object_id().same_client_as(&id))
++                });
++                if owns_current {return true;}
+                 device.finish_scoped();
+                 false
+             }else{true}
+         });
++    }
++
++    pub(crate) fn source_is_current(&self,id:&wayland_server::backend::ObjectId)->bool{
++        [&self.clipboard_selection,&self.primary_selection].into_iter().any(|selection|{
++            matches!(selection,Some(OfferReplySource::Client(source)) if source.alive() && source.object_id()==*id)
++        })
++    }
++
++    pub(crate) fn data_control_source_destroyed<D>(&mut self,dh:&DisplayHandle,id:&wayland_server::backend::ObjectId)
++    where D:SelectionHandler<SelectionUserData=U>+'static {
++        let clipboard=matches!(&self.clipboard_selection,Some(OfferReplySource::Client(source)) if source.object_id()==*id);
++        let primary=matches!(&self.primary_selection,Some(OfferReplySource::Client(source)) if source.object_id()==*id);
++        if clipboard { self.clipboard_selection=None;self.clipboard_selection_epoch=self.clipboard_selection_epoch.wrapping_add(1); }
++        if primary { self.primary_selection=None;self.primary_selection_epoch=self.primary_selection_epoch.wrapping_add(1); }
++        if clipboard {self.send_selection::<D>(dh,SelectionTarget::Clipboard,None,true);}
++        if primary {self.send_selection::<D>(dh,SelectionTarget::Primary,None,true);}
+     }
+ 
+     /// An epoch-bound scoped offer can only refer to the currently
+@@ -304,6 +331,12 @@
+                 continue;
+             }
+ 
++            // Passive retired terminal source owners get no offers or
++            // change notifications, including when their own source is
++            // still the active selection. Only exact source.send survives.
++            if device.scoped_grant().is_some_and(|grant|!grant.is_gui()&&!grant.valid()) {
++                continue;
++            }
+             if let Some((false,previous))=device.gui_activity(ty){
+                 if previous {
+                     match ty { SelectionTarget::Primary=>device.unset_primary_selection(), SelectionTarget::Clipboard=>device.unset_selection() }
+--- a/src/wayland/selection/source.rs
++++ b/src/wayland/selection/source.rs
+@@ -42,6 +42,10 @@
+ }
+ 
+ impl SelectionSourceProvider {
++    pub(crate) fn object_id(&self) -> wayland_server::backend::ObjectId {
++        selection_dispatch!(self; Self(source) => source.id())
++    }
++
+     /// Mark selection source as no longer valid.
+     pub fn cancel(&self) {
+         selection_dispatch!(self; Self(source) => source.cancelled())
+--- a/src/wayland/selection/wlr_data_control/device.rs
++++ b/src/wayland/selection/wlr_data_control/device.rs
+@@ -53,11 +53,12 @@
+             // the denied source without replacing the seat selection.
+             match &request {
+                 zwlr_data_control_device_v1::Request::SetSelection{source:Some(source),..} |
+-                zwlr_data_control_device_v1::Request::SetPrimarySelection{source:Some(source),..} => source.cancelled(),
++                zwlr_data_control_device_v1::Request::SetPrimarySelection{source:Some(source),..} => {
++                    let current=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>()
++                        .is_some_and(|data|data.borrow().source_is_current(&source.id()));
++                    if !current {source.cancelled();}
++                },
+                 _=>(),
+-            }
+-            if !data.scoped.as_ref().is_some_and(|grant|grant.is_gui()) {
+-            SelectionDevice::WlrDataControl(resource.clone()).finish_scoped();
+             }
+             if let Some(data)=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>(){
+                 data.borrow_mut().prune_scoped_data_control();
+@@ -75,7 +76,10 @@
+             };
+             if let Some(source)=source {
+                 if !source.data::<super::DataControlSourceUserData>().and_then(|u|u.scoped_epoch).is_some_and(|epoch|Some(epoch)==grant.active_epoch()) {
+-                    source.cancelled();return;
++                    let current=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>()
++                        .is_some_and(|data|data.borrow().source_is_current(&source.id()));
++                    if !current {source.cancelled();}
++                    return;
+                 }
+             }
+         }
+@@ -84,6 +88,11 @@
+                 seat.user_data()
+                     .insert_if_missing(|| RefCell::new(SeatData::<D::SelectionUserData>::new()));
+ 
++                if let Some(ref source)=source {
++                    if let Some(data)=source.data::<super::DataControlSourceUserData>(){
++                        data.committed.store(true,std::sync::atomic::Ordering::Release);
++                    }
++                }
+                 let source = source.map(SelectionSourceProvider::WlrDataControl);
+ 
+                 handler.new_selection(
+@@ -107,6 +116,11 @@
+                 seat.user_data()
+                     .insert_if_missing(|| RefCell::new(SeatData::<D::SelectionUserData>::new()));
+ 
++                if let Some(ref source)=source {
++                    if let Some(data)=source.data::<super::DataControlSourceUserData>(){
++                        data.committed.store(true,std::sync::atomic::Ordering::Release);
++                    }
++                }
+                 let source = source.map(SelectionSourceProvider::WlrDataControl);
+ 
+                 handler.new_selection(
+--- a/src/wayland/selection/wlr_data_control/source.rs
++++ b/src/wayland/selection/wlr_data_control/source.rs
+@@ -1,4 +1,5 @@
+ use std::sync::Mutex;
++use std::cell::RefCell;
+ 
+ use wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_source_v1::{
+     self, ZwlrDataControlSourceV1,
+@@ -8,14 +9,17 @@
+ 
+ use crate::utils::alive_tracker::AliveTracker;
+ use crate::utils::IsAlive;
++use crate::input::SeatHandler;
+ 
+ use super::{DataControlHandler, DataControlState};
++use crate::wayland::selection::seat_data::SeatData;
+ 
+ #[doc(hidden)]
+ #[derive(Default, Debug)]
+ pub struct DataControlSourceUserData {
+     pub(crate) inner: Mutex<SourceMetadata>,
+     pub(crate) scoped_epoch: Option<super::super::ScopedAccessEpoch>,
++    pub(crate) committed: std::sync::atomic::AtomicBool,
+     alive_tracker: AliveTracker,
+ }
+ 
+@@ -49,6 +53,9 @@
+     ) {
+         match request {
+             zwlr_data_control_source_v1::Request::Offer { mime_type } => {
++                // The advertised MIME list belongs to the committed
++                // selection; a revoked source owner cannot alter it.
++                if data.committed.load(std::sync::atomic::Ordering::Acquire){return;}
+                 let mut data = data.inner.lock().unwrap();
+                 data.mime_types.push(mime_type);
+             }
+@@ -58,12 +65,20 @@
+     }
+ 
+     fn destroyed(
+-        _state: &mut D,
++        state: &mut D,
+         _client: ClientId,
+-        _resource: &ZwlrDataControlSourceV1,
++        resource: &ZwlrDataControlSourceV1,
+         data: &DataControlSourceUserData,
+     ) {
+         data.alive_tracker.destroy_notify();
++        if let Some(handle)=resource.handle().upgrade(){
++            let dh=DisplayHandle::from(handle);
++            for seat in &state.seat_state().seats {
++                if let Some(data)=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>() {
++                    data.borrow_mut().data_control_source_destroyed::<D>(&dh,&resource.id());
++                }
++            }
++        }
+     }
+ }
+ 
