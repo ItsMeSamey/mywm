@@ -729,6 +729,7 @@ impl MyWm {
             keyboard.set_focus(self, Some(focus.clone()), serial);
             if keyboard.current_focus().as_ref() != Some(&focus) { return false; }
         }
+        self.popup_handoff_focus(&focus);
         if raise {
             self.space.raise_element(&w, true);
         } else {

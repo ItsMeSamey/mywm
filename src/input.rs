@@ -330,6 +330,7 @@ impl MyWm {
     /// Retire every outstanding physical owner before input.suspend(); a
     /// missing later key-up must never leave the seat/client repeat armed.
     pub(crate) fn retire_suspended_keys(&mut self){
+        self.popup_handoff_suspend();
         let had_keys=!self.physical_keys.is_empty()
             || !self.dictation_keys.is_empty() || !self.consumed_mic_keys.is_empty();
         let time=self.start_time.elapsed().as_millis() as u32;
@@ -347,12 +348,13 @@ impl MyWm {
             self.cancel_compositor_drag();
         }
     }
-    fn modal_pointer_owner(&self) -> bool {
+    pub(crate) fn modal_pointer_owner(&self) -> bool {
         self.locked || self.selecting || self.share.prompt().is_some()
             || crate::render::drawer_open(self) || self.submenu_open()
     }
     fn reconcile_modal_client_click(&mut self) {
         if !self.modal_pointer_owner() { return; }
+        self.cancel_popup_handoff();
         let Some(pointer) = self.seat.get_pointer() else { return; };
         // A modal can open between a client press and its physical release.
         // A live explicit popup with a held button must be dismissed through
@@ -413,6 +415,37 @@ impl MyWm {
         // presentation callbacks still use their normal post-render flush.
         if keyboard_edge||ime_before||ime_after{self.keyboard_delivery_pending=true;}
         self.flush_keyboard_delivery();
+    }
+    pub(crate) fn dispatch_pointer_wire_button(&mut self,pointer:&pt::PointerHandle<MyWm>,button:u32,button_state:ButtonState,serial:Serial,time:u32) {
+        // Capture only ordinary wire dispatch, then revalidate the
+        // actual ClickGrab after button delivery. Explicit popup,
+        // DnD, cancellation and compositor-owned paths never mint
+        // this receipt. The first grab remains entirely unchanged.
+        let first = if button_state == ButtonState::Pressed && !pointer.is_grabbed() {
+            pointer.current_focus().filter(|s| s.is_alive())
+                .map(|s| ImplicitPress::new(serial, s.id(), button))
+        } else { None };
+        let second_right = button_state == ButtonState::Pressed && button == 273
+            && self.implicit_popup_press.as_ref().is_some_and(|press|
+                implicit_popup_owner(pointer, press).is_some());
+        pointer.button(
+            self,
+            &ButtonEvent {
+                button,
+                state: button_state,
+                serial,
+                time,
+            },
+        );
+        if let Some(press) = first.filter(|press| implicit_popup_owner(pointer, press).is_some()) {
+            self.implicit_popup_press = Some(press);
+        } else if second_right {
+            if let Some(press) = self.implicit_popup_press.as_mut()
+                .filter(|press| implicit_popup_owner(pointer, press).is_some()) {
+                press.delivered_right(serial);
+            }
+        }
+        pointer.frame(self);
     }
     fn process_input_event_inner<I: InputBackend>(&mut self, event: InputEvent<I>) {
         self.last_activity = std::time::Instant::now();
@@ -497,6 +530,7 @@ impl MyWm {
         if let InputEvent::DeviceRemoved { device } = &event {
             self.implicit_popup_press = None;
             let id=device.id();
+            self.popup_handoff_remove_device(&id);
             let dictation_retired=self.dictation_keys.remove_device(&id);
             if !dictation_retired.is_empty() && self.dictating.take().is_some(){
                 if let Some(control)=&self.dictation{let _=control.send(b"x");}
@@ -522,6 +556,7 @@ impl MyWm {
                 !press.observe_button(event.button_code())) {
                 self.implicit_popup_press = None;
             }
+            if self.popup_handoff_button(&event.device().id(),event.button_code(),event.state(),event.time_msec()) {return;}
             let active = self.compositor_drag_active();
             let owned = self.compositor_drag_buttons.route(event.device().id(),
                 event.button_code(), event.state() == ButtonState::Pressed, active);
@@ -1305,6 +1340,7 @@ impl MyWm {
                 }
                 let (constrained,locked)=self.constrain_pointer(&pointer,pos);
                 pos=constrained;
+                if !locked && self.popup_handoff_motion(&pointer,pos,event.time_msec()) {return;}
                 // Relative events target the previously entered surface;
                 // Smithay keeps wl_pointer focus until the motion below.
                 if let Some(focus)=self.protocol_focus(&pointer) {
@@ -1359,6 +1395,7 @@ impl MyWm {
                     return;
                 }
                 let (pos,locked)=self.constrain_pointer(&pointer,pos);
+                if !locked && self.popup_handoff_motion(&pointer,pos,event.time_msec()) {return;}
                 if locked {self.cancel_settings_drag();return;}
                 if self.panel_drag.is_some() {
                     self.drag_panel_at(pos);
@@ -1801,8 +1838,9 @@ impl MyWm {
                 // locally so another client cannot receive unmatched releases.
                 if button_state == ButtonState::Pressed {
                     use crate::focus_policy::OutsidePopupPress;
-                    match self.route_outside_popup_press(&pointer, button) {
+                    match self.route_outside_popup_press(&pointer, button,&event.device().id(),event.time_msec(),!keyboard.modifier_state().logo) {
                         OutsidePopupPress::Ignore => {},
+                        OutsidePopupPress::Deferred => return,
                         OutsidePopupPress::Handoff => { serial = SERIAL_COUNTER.next_serial(); },
                         OutsidePopupPress::Drain => {
                             serial = SERIAL_COUNTER.next_serial();
@@ -1814,6 +1852,11 @@ impl MyWm {
                     }
                 }
 
+                if button_state==ButtonState::Pressed && button==273
+                    && !keyboard.modifier_state().logo
+                    && self.retry_popup_handoff(&pointer,&event.device().id(),button,event.time_msec()) {
+                    return;
+                }
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
                     // An asynchronously closed modal may have left no
                     // client pointer focus, even if the hardware stayed
@@ -1884,35 +1927,7 @@ impl MyWm {
                     // Unowned releases from other devices keep ordinary routing.
                     return;
                 }
-                // Capture only ordinary wire dispatch, then revalidate the
-                // actual ClickGrab after button delivery. Explicit popup,
-                // DnD, cancellation and compositor-owned paths never mint
-                // this receipt. The first grab remains entirely unchanged.
-                let first = if button_state == ButtonState::Pressed && !pointer.is_grabbed() {
-                    pointer.current_focus().filter(|s| s.is_alive())
-                        .map(|s| ImplicitPress::new(serial, s.id(), button))
-                } else { None };
-                let second_right = button_state == ButtonState::Pressed && button == 273
-                    && self.implicit_popup_press.as_ref().is_some_and(|press|
-                        implicit_popup_owner(&pointer, press).is_some());
-                pointer.button(
-                    self,
-                    &ButtonEvent {
-                        button,
-                        state: button_state,
-                        serial,
-                        time: event.time_msec(),
-                    },
-                );
-                if let Some(press) = first.filter(|press| implicit_popup_owner(&pointer, press).is_some()) {
-                    self.implicit_popup_press = Some(press);
-                } else if second_right {
-                    if let Some(press) = self.implicit_popup_press.as_mut()
-                        .filter(|press| implicit_popup_owner(&pointer, press).is_some()) {
-                        press.delivered_right(serial);
-                    }
-                }
-                pointer.frame(self);
+                self.dispatch_pointer_wire_button(&pointer,button,button_state,serial,event.time_msec());
             }
             InputEvent::PointerAxis { event, .. } => {
                 if self.share.prompt().is_some() {

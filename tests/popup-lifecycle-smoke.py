@@ -75,6 +75,100 @@ try:
         ipc("pointer",x=x+max(1,a//3),y=y+max(1,b//3));ipc("button",code=code,pressed=pressed)
     def release():ipc("button",code=272,pressed=False)
     a=client();b=client();aid=a[2];bid=b[2]
+    if os.environ.get("MYWM_POPUP_TEST_RETIREMENT") == "1":
+        def open_menu(pair,nested=False):
+            ipc("focus",id=pair[2]);prior=command(pair,"status")
+            click(pair[2],True,273)
+            wait(lambda:(v if (v:=command(pair,"status"))[10]==prior[10]+1 else None))
+            popup=command(pair,"popup 1 0");assert popup[0]==1 and popup[12]>0,popup
+            ipc("button",code=273,pressed=False)
+            if nested:assert command(pair,"popup 2 1")[0]==2
+            return command(pair,"status")
+        # The raw client deliberately retains the old roles after popup_done.
+        # Both nested roles must retire; physical mixed down/up before receipt
+        # must remain ordered and balanced, and no duplicate button may appear.
+        old=open_menu(a,nested=True);peer=command(b,"status")
+        click(aid,True,273)
+        # Actual movement while held must not relocate the original press
+        # to the later cursor position, and paired times remain hardware times.
+        x,y,w,h=windows()[aid]["rect"]
+        ipc("pointer",x=x+max(1,w//3)+7,y=y+max(1,h//3)+5)
+        ipc("button",code=272,pressed=True)
+        time.sleep(.045)
+        ipc("button",code=273,pressed=False)
+        ipc("button",code=272,pressed=False)
+        delayed=wait(lambda:(v if (v:=command(a,"status"))[5]==old[5]+2 else None))
+        assert delayed[8:12]==old[8:12],(old,delayed)
+        command(a,"destroy 2")
+        partial=command(a,"status");assert partial[8:12]==old[8:12],partial
+        command(a,"destroy 1")
+        complete=wait(lambda:(v if (v:=command(a,"status"))[8:12]==[x+1 for x in old[8:12]] else None))
+        assert complete[13]==old[5]+2 and command(b,"status")[8:12]==peer[8:12],complete
+        assert complete[14:16]==old[14:16] and ((complete[17]-complete[16]) & 0xffffffff)>=40,(old,complete)
+        command(a,"clear")
+        print("POPUP_RETIREMENT_NESTED_DELAYED_MIXED_BALANCED",flush=True)
+        # The budget must never strand a withheld physical release, even
+        # if this noncooperative client never destroys its dismissed popup.
+        old=open_menu(a)
+        click(aid,True,273);ipc("button",code=273,pressed=False)
+        for _ in range(15):
+            ipc("button",code=273,pressed=True);ipc("button",code=273,pressed=False)
+        ipc("button",code=272,pressed=True) # actual edge 33 invalidates backlog
+        ipc("button",code=272,pressed=False)
+        exhausted=command(a,"status")
+        assert exhausted[8:12]==old[8:12] and exhausted[5]==old[5]+1,exhausted
+        # A new physical click after the old backlog was discarded is
+        # still subject to the live role retirement, not a new unsafe path.
+        click(aid,True,273);ipc("button",code=273,pressed=False)
+        later=command(a,"status");assert later[8:12]==old[8:12],later
+        command(a,"clear")
+        admitted=wait(lambda:(v if (v:=command(a,"status"))[10:12]==[old[10]+1,old[11]+1] else None))
+        fresh=open_menu(a);assert fresh[10:12]==[old[10]+2,old[11]+2],fresh
+        command(a,"clear")
+        print("POPUP_RETIREMENT_OVERFLOW_DRAIN_NO_STUCK_BUTTON",flush=True)
+        # An independent client is not held hostage by a non-retiring
+        # popup; the old completed click cannot later steal its focus.
+        old=open_menu(a);peer=command(b,"status")
+        click(aid,True,273);ipc("button",code=273,pressed=False)
+        click(bid,True,273);ipc("button",code=273,pressed=False)
+        recv=wait(lambda:(v if (v:=command(b,"status"))[10:12]==[peer[10]+1,peer[11]+1] else None))
+        assert command(a,"status")[8:12]==old[8:12],recv
+        command(a,"clear")
+        assert command(a,"status")[8:12]==old[8:12]
+        print("POPUP_RETIREMENT_UNRELATED_CLIENT_IMMEDIATE",flush=True)
+        # An actual workspace transition invalidates a withheld hold.
+        old=open_menu(a);click(aid,True,273)
+        waited=wait(lambda:(v if (v:=command(a,"status"))[5]==old[5]+1 else None))
+        assert waited[10:12]==old[10:12]
+        ipc("workspace",workspace=1);ipc("button",code=273,pressed=False)
+        command(a,"clear");ipc("workspace",workspace=0)
+        assert command(a,"status")[10:12]==old[10:12]
+        fresh=open_menu(a);assert fresh[10:12]==[old[10]+1,old[11]+1],fresh
+        command(a,"clear")
+        print("POPUP_RETIREMENT_WORKSPACE_CANCEL_PAIRED",flush=True)
+        # An actual target can become unmapped while its client and
+        # dismissed popup role remain live. No stale click or release may
+        # go to the now-visible peer.
+        target=client();tid=target[2]
+        old=open_menu(target);click(tid,True,273)
+        waited=wait(lambda:(v if (v:=command(target,"status"))[5]==old[5]+1 else None))
+        assert waited[10:12]==old[10:12]
+        peer=command(b,"status");command(target,"unmap")
+        ipc("button",code=273,pressed=False);command(target,"clear")
+        assert command(target,"status")[10:12]==old[10:12]
+        assert command(b,"status")[10:12]==peer[10:12]
+        target[0].terminate();target[0].wait(timeout=3)
+        print("POPUP_RETIREMENT_UNMAPPED_TARGET_NO_STALE_BUTTON",flush=True)
+        # The receiving surface can disappear before its popup acknowledges.
+        old=open_menu(a);click(aid,True,273)
+        waited=wait(lambda:(v if (v:=command(a,"status"))[5]==old[5]+1 else None))
+        assert waited[10:12]==old[10:12]
+        a[0].terminate();a[0].wait(timeout=3)
+        ipc("button",code=273,pressed=False)
+        peer=command(b,"status");click(bid,True,273);ipc("button",code=273,pressed=False)
+        recv=wait(lambda:(v if (v:=command(b,"status"))[10:12]==[peer[10]+1,peer[11]+1] else None))
+        print("POPUP_RETIREMENT_DEAD_CLIENT_NO_ORPHAN_RELEASE",flush=True)
+        sys.exit(0)
     if os.environ.get("MYWM_POPUP_TEST_SAME_ROOT_REOPEN") == "1":
         ipc("focus",id=aid)
         before=command(a,"status");peer=command(b,"status")
@@ -89,16 +183,20 @@ try:
         # popup input region. Do not move or dismiss between right presses.
         assert old[1]==0,old
         ipc("button",code=273,pressed=True)
-        second=wait(lambda:(v if (v:=command(a,"status"))[10]==old[10]+1 else None))
         if baseline_negative:
+            second=wait(lambda:(v if (v:=command(a,"status"))[10]==old[10]+1 else None))
             assert second[5]==old[5] and second[13]==old[5] and second[0]==1,second
             print("SAME_ROOT_BASELINE_SECOND_RIGHT_DELIVERED_WITH_OLD_POPUP_STILL_ACTIVE",second[4],flush=True)
+            command(a,"clear")
         else:
+            done=wait(lambda:(v if (v:=command(a,"status"))[5]==old[5]+1 else None))
+            assert done[10:12]==old[10:12],done
+            command(a,"clear")
+            second=wait(lambda:(v if (v:=command(a,"status"))[10]==old[10]+1 else None))
             assert second[5]==old[5]+1 and second[13]==old[5]+1 and second[0]==0,second
-            print("SAME_ROOT_OLD_POPUP_DONE_PRECEDES_FRESH_RIGHT",second[4],flush=True)
+            print("SAME_ROOT_OLD_POPUP_DESTROY_PRECEDES_FRESH_RIGHT",second[4],flush=True)
         # Real clients destroy dismissed popup roles before creating a new
         # one. Use the exact physical second press serial, never replay it.
-        command(a,"clear")
         menu=command(a,"popup 1 0")
         assert menu[0]==1 and menu[12]>0,menu
         ipc("button",code=273,pressed=False)
@@ -144,6 +242,10 @@ try:
         assert command(a,"popup 1 0")[12]>0
         ipc("button",code=273,pressed=False)
         old=command(a,"status");click(second_root,True,273)
+        if not baseline_negative:
+            done=wait(lambda:(v if (v:=command(a,"status"))[5]==old[5]+1 else None))
+            assert done[10:12]==old[10:12],done
+            command(a,"clear")
         second=wait(lambda:(v if (v:=command(a,"status"))[10]==old[10]+1 else None))
         assert second[1]==4,second
         if baseline_negative:

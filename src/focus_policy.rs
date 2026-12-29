@@ -26,7 +26,7 @@ pub(crate) fn admit_popup<T>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OutsidePopupPress { Ignore, Handoff, Drain }
+pub(crate) enum OutsidePopupPress { Ignore, Handoff, Deferred, Drain }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PopupPressHit { InsideOrAbsent, SameClientOutside, DifferentClient }

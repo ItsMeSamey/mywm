@@ -612,6 +612,7 @@ impl MyWm {
 
     fn refresh_popup_pointer(&mut self, allow_client: bool, serial: Serial) {
         let Some(pointer) = self.seat.get_pointer() else {return;};
+        if allow_client && self.popup_handoff.waiting() {return;}
         let pos = pointer.current_location();
         let focus = if allow_client && crate::drag::pointer_grab_active(&pointer) {
             // A geometry/workspace refresh must not issue a spurious leave
@@ -698,14 +699,17 @@ impl MyWm {
     /// The target is the actual input-region hit, not the keyboard focus
     /// or a guessed popup parent. Never steal an unrelated pointer grab.
     pub(crate) fn route_outside_popup_press(&mut self,
-        pointer: &smithay::input::pointer::PointerHandle<MyWm>, button: u32)
+        pointer: &smithay::input::pointer::PointerHandle<MyWm>, button: u32,
+        device:&str,time:u32,ordinary:bool)
         -> crate::focus_policy::OutsidePopupPress {
         use crate::focus_policy::{OutsidePopupPress, PopupPressHit};
         let Some(root) = self.current_popup_keyboard_root() else {return OutsidePopupPress::Ignore;};
         let owns_popup = self.active_popup_grab.as_ref()
             .is_some_and(|grab| grab.owns_pointer_grab(pointer));
         if !owns_popup { return OutsidePopupPress::Ignore; }
-        let hit = match self.surface_under(pointer.current_location()).filter(|(hit, _)| hit.is_alive()) {
+        let pos=pointer.current_location();
+        let actual_hit=self.surface_under(pos).filter(|(hit,_)|hit.is_alive());
+        let hit = match actual_hit.clone() {
             None => PopupPressHit::InsideOrAbsent,
             Some((hit, _)) if !hit.id().same_client_as(&root.id()) => PopupPressHit::DifferentClient,
             Some((mut hit, _)) => {
@@ -726,8 +730,37 @@ impl MyWm {
         let route = crate::focus_policy::outside_popup_press(
             owns_popup, pointer.has_pressed_buttons(), hit, button == 273);
         if route == OutsidePopupPress::Ignore { return route; }
+        // Snapshot only the actual dismissed XDG branch. A tooltip or
+        // unrelated popup on another toplevel of this client is not an
+        // authority to delay the genuine input.
+        let wait_roles=if route==OutsidePopupPress::Handoff && hit==PopupPressHit::SameClientOutside && ordinary {
+            self.active_popup_grab.as_ref().and_then(|g|g.current_grab())
+                .and_then(|mut current| {
+                    loop {
+                        let PopupKind::Xdg(p)=self.popups.find_popup(&current)? else{return None;};
+                        let parent=p.get_parent_surface()?;
+                        if parent==root {break;}
+                        current=parent;
+                    }
+                    Some(PopupManager::popups_for_surface(&root).filter_map(|(candidate,_)| {
+                        let PopupKind::Xdg(p)=candidate else{return None;};
+                        let mut surface=p.wl_surface().clone();
+                        loop {
+                            if surface==current {return Some(p);}
+                            let PopupKind::Xdg(ancestor)=self.popups.find_popup(&surface)? else{return None;};
+                            surface=ancestor.get_parent_surface()?;
+                            if surface==root {return None;}
+                        }
+                    }).collect::<Vec<_>>())
+                }).unwrap_or_default()
+        }else{Vec::new()};
         if self.dismiss_tracked_popup_grab(Some(&root)).is_none() { return OutsidePopupPress::Ignore; }
         if route == OutsidePopupPress::Handoff {
+            if let Some(actual)=actual_hit {
+                if self.begin_popup_handoff(root,wait_roles,actual,pos,device,button,time) {
+                    return OutsidePopupPress::Deferred;
+                }
+            }
             // Teardown may send a leave. Re-enter the actual current hit
             // before ordinary dispatch allocates its fresh serial.
             self.refresh_workspace_pointer();

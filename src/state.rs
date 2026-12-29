@@ -337,6 +337,7 @@ pub struct MyWm {
     pub(crate) dictating: Option<u32>,
     pub(crate) dictation_keys: crate::input::PhysicalKeys,
     pub popups: PopupManager,
+    pub(crate) popup_handoff: crate::popup_handoff::PopupHandoff,
     pub(crate) active_popup_grab: Option<smithay::desktop::PopupGrab<MyWm>>,
     pub(crate) implicit_popup_press: Option<crate::focus_policy::ImplicitPopupPress<
         smithay::utils::Serial, smithay::reexports::wayland_server::backend::ObjectId>>,
@@ -348,6 +349,7 @@ impl MyWm {
     /// Called exactly when entering either real lock mode, never on mere
     /// clipboard focus changes or on lock-owner recovery.
     pub(crate) fn fence_clipboard_lock(&mut self) {
+        self.cancel_popup_handoff();
         self.dictating=None;
         if let Some(control)=&self.dictation { let _=control.send(b"x"); }
         lock_clipboard_generations(&mut self.clipboard_generation,&mut self.clipboard_lock_epoch);
@@ -1160,6 +1162,7 @@ impl MyWm {
             ime_input_blocked:false,keyboard_delivery_pending:false,keyboard_fixture,
             ime,dictation:None,dictation_key:0,dictating:None,dictation_keys:Default::default(),
             popups,
+            popup_handoff: Default::default(),
             active_popup_grab: None,
             implicit_popup_press: None,
             seat,
@@ -1250,6 +1253,7 @@ impl MyWm {
                     // Flush after protocol dispatch returns (not recursively
                     // inside a request) and before potentially costly native
                     // or nested render work. Never add an idle flush timer.
+                    state.state.retire_popup_handoff_if_ready();
                     state.state.flush_keyboard_delivery();
                     // Source and origin resource destruction has completed.
                     crate::drag::retire_dead_client_pointer_dnd(&mut state.state);
@@ -1302,6 +1306,7 @@ impl MyWm {
             || mywm::policy::WorkspaceBank::of(index).is_none() {
             return;
         }
+        self.cancel_popup_handoff();
         // Select a single genuine user drag before changing workspace
         // membership. No ordinary click, server grab, resize, capture or
         // non-shortcut workspace change earns this exception.
