@@ -51,7 +51,9 @@ pub fn listen(ev: &EventLoop<CalloopData>, state: &MyWm) -> io::Result<()> {
         Value,
         std::sync::mpsc::SyncSender<Value>,
         Option<(std::sync::Arc<crate::foreground_qos::Peer>,crate::clipboard_access::Lease)>,
+        Option<crate::window_control::RequestAuth>,
     )>();
+    let window_generation=crate::window_control::generation();
     let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
     for _ in 0..4 {
         let rx = rx.clone();
@@ -73,10 +75,14 @@ pub fn listen(ev: &EventLoop<CalloopData>, state: &MyWm) -> io::Result<()> {
                     let peer=crate::foreground_qos::Peer::from_socket(&stream).ok_or("unauthenticated clipboard pane peer")?;
                     Some((peer,crate::clipboard_access::Lease::new(stream.try_clone()?)))
                 }else{None};
+                let management=if crate::window_control::is_action(&request){
+                    if !reader.buffer().is_empty(){return Err("extra bytes on window management request".into());}
+                    Some(crate::window_control::RequestAuth::admit(&stream).ok_or("unauthenticated window management peer")?)
+                }else{None};
                 drop(reader);
                 let (reply, result) = std::sync::mpsc::sync_channel(1);
                 requests
-                    .send((request, reply,lease))
+                    .send((request, reply,lease,management))
                     .map_err(|_| "compositor stopped")?;
                 Ok(result.recv_timeout(Duration::from_secs(25))?)
             })()
@@ -96,8 +102,18 @@ pub fn listen(ev: &EventLoop<CalloopData>, state: &MyWm) -> io::Result<()> {
         )
         .map_err(|e| io::Error::other(e.error))?;
     ev.handle()
-        .insert_source(incoming, |event, _, data| {
-            if let smithay::reexports::calloop::channel::Event::Msg((request, reply,lease)) = event {
+        .insert_source(incoming, move |event, _, data| {
+            if let smithay::reexports::calloop::channel::Event::Msg((request, reply,lease,management)) = event {
+                if crate::window_control::is_action(&request){
+                    let result=crate::window_control::dispatch(&data.state,&request,management.as_ref(),window_generation.as_deref());
+                    let _=reply.send(match result{
+                        Ok(value)=>json!({"ok":true,"result":value}),
+                        Err(error)=>json!({"ok":false,"error":error}),
+                    });
+                    // These actions never focus or feed input; do not run the
+                    // unrelated focus/modal handoff path even for a lookup.
+                    return;
+                }
                 if request["action"] == "subscribe" {
                     if data.state.locked || data.state.ipc_subscribers.len() >= 3 {
                         let _ =
@@ -723,6 +739,9 @@ Set WAYLAND_DISPLAY and XDG_RUNTIME_DIR to the target session.
 Run mywm cli restart-keyboard to restart the configured input method.
 Actions and JSON fields:
   status, windows, outputs, pointer_position, settings, screenshot, lock
+  window_identity: pid, [app_id (label or null)], [expected_exe (exact absolute path)]
+  close_verified: generation, id, mapping_epoch, pid, app_id (label or null), [expected_exe]
+    Only a verified exact mapped window; normal close request, not completion.
   workspace: workspace (stable absolute ID), or slot (one-based configured count) [bank: normal/special]
   move_workspace: id, workspace or slot [bank]
   launch: program, args (string array), workspace or slot [bank]

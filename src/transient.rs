@@ -462,6 +462,7 @@ impl MyWm {
         if root_mapped {
             return false;
         }
+        crate::window_control::retire_mapping(w);
         // A null root attachment is a terminal source transition, even if
         // an ordinary render cannot progress (e.g. a pending KMS receipt).
         self.retired_buffers |= self.share.retire_window_source(w);

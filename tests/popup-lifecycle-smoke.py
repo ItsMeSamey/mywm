@@ -62,10 +62,13 @@ try:
         return m.group(1) if m and (runtime/f"mywm-{m.group(1)}.ctl").is_socket() else None
     display=wait(ctl_ready,12);clientenv=dict(env,WAYLAND_DISPLAY=display)
     ctl=runtime/f"mywm-{display}.ctl"
-    def ipc(action,**args):
+    def ipc_reply(action,**args):
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
             s.settimeout(3);s.connect(str(ctl));s.sendall(json.dumps(dict(action=action,**args)).encode()+b"\n")
             reply=json.loads(s.makefile().readline())
+        return reply
+    def ipc(action,**args):
+        reply=ipc_reply(action,**args)
         assert reply["ok"],reply
         return reply["result"]
     def windows():return {w["id"]:w for w in ipc("windows")}
@@ -81,6 +84,77 @@ try:
         x,y,a,b=windows()[w]["rect"]
         ipc("pointer",x=x+max(1,a//3),y=y+max(1,b//3));ipc("button",code=code,pressed=pressed)
     def release():ipc("button",code=272,pressed=False)
+    if os.environ.get("MYWM_WINDOW_CONTROL_TEST")=="1":
+        assert ipc("status")["retain_workspace_focus"]
+        label="org.mywm.fixture.same-label"
+        a=client();b=client()
+        apid,bpid=a[0].pid,b[0].pid
+        assert apid!=bpid
+        def lookup(pid,**extra):
+            return ipc("window_identity",pid=pid,app_id=label,**extra)
+        def fields(result,row):
+            return dict(generation=result["generation"],id=row["id"],
+                        mapping_epoch=row["mapping_epoch"],pid=row["pid"],app_id=row["app_id"])
+        def rejected(action,**args):
+            assert ipc_reply(action,**args)["ok"] is False
+        def closes(pair):
+            command(pair,"closecount")
+            return tuple(map(int,get(pair[1],"CLOSE_WIRE")[1:]))
+        other=lookup(bpid)
+        # A generation and a legacy id are not a published mapping receipt.
+        # The close path must not initialise even a correct guessed epoch.
+        guessed=dict(generation=other["generation"],id=a[2],pid=apid,app_id=label,mapping_epoch=1)
+        rejected("close_verified",**guessed)
+        assert closes(a)==(0,0)
+        rejected("close_verified",**guessed)  # prior failure must not initialise
+        one=lookup(apid)
+        assert len(one["windows"])==len(other["windows"])==1
+        assert one["generation"]==other["generation"]
+        assert one["windows"][0]["id"]==a[2] and other["windows"][0]["id"]==b[2]
+        exe=os.readlink(f"/proc/{apid}/exe")
+        checked=lookup(apid,expected_exe=exe)
+        assert checked["windows"][0]["executable_verified"] is True
+        rejected("window_identity",pid=apid,app_id=label,expected_exe="/invalid/mywm-fixture")
+        assert ipc("window_identity",pid=apid,app_id="other")["windows"]==[]
+        command(a,"second")
+        two=wait(lambda:r if len((r:=lookup(apid))["windows"])==2 else None)
+        assert a[2] in {w["id"] for w in two["windows"]} and len({w["id"] for w in two["windows"]})==2
+        rejected("close_verified",generation=two["generation"],pid=apid,app_id=label)
+        old=fields(two,next(w for w in two["windows"] if w["id"]==a[2]))
+        rejected("close_verified",**(old|{"pid":bpid}))
+        rejected("close_verified",**(old|{"app_id":"other"}))
+        alternate=("0" if old["generation"][0]!="0" else "1")+old["generation"][1:]
+        rejected("close_verified",**(old|{"generation":alternate}))
+        rejected("close_verified",**old,expected_exe="/invalid/mywm-fixture")
+        assert closes(a)==(0,0) and closes(b)==(0,0)
+        ipc("focus",id=b[2]);before=command(b,"status")
+        ipc("move_workspace",id=a[2],workspace=1)
+        assert windows()[a[2]]["rect"] is None
+        hidden=lookup(apid);assert any(w["id"]==a[2] for w in hidden["windows"])
+        assert ipc("close_verified",**old,expected_exe=exe)["requested"] is True
+        assert closes(a)==(1,0) and closes(b)==(0,0)
+        assert a[2] in windows() # application deliberately declined the close
+        after=command(b,"status");assert after[:4]==before[:4],(before,after)
+        command(a,"unmap");wait(lambda:a[2] not in {w["id"] for w in lookup(apid)["windows"]})
+        rejected("close_verified",**old)
+        command(a,"remap")
+        def remapped_lookup():
+            r=lookup(apid)
+            return r if any(w["id"]==a[2] for w in r["windows"]) else None
+        remapped=wait(remapped_lookup)
+        current=fields(remapped,next(w for w in remapped["windows"] if w["id"]==a[2]))
+        assert current["mapping_epoch"]!=old["mapping_epoch"]
+        rejected("close_verified",**old)
+        assert closes(a)==(1,0)
+        command(a,"destroyroot")
+        wait(lambda:a[2] not in windows())
+        rejected("close_verified",**current)
+        ipc("lock");wait(lambda:ipc("status")["locked"])
+        rejected("window_identity",pid=bpid)
+        rejected("close_verified",**fields(other,other["windows"][0]))
+        assert closes(b)==(0,0)
+        print("VERIFIED_WINDOW_MANAGEMENT_EXACT_CLOSE_ONLY_PASS",flush=True)
+        sys.exit(0)
     if os.environ.get("MYWM_POPUP_TEST_DOMAINS")=="1":
         def super_s():
             ipc("input_sequence",events=[{"action":"key","code":125,"pressed":True},

@@ -29,6 +29,7 @@ mod input;
 mod pointer_protocol;
 mod ime_connection;
 mod ipc;
+mod window_control;
 mod ipc_input;
 mod layout;
 mod resize_limits;
