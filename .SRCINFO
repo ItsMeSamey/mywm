@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.mywm
 	pkgdesc = Minimal integrated Wayland compositor
 	pkgver = 0.1.0
-	pkgrel = 104
+	pkgrel = 105
 	arch = x86_64
 	license = MIT
 	makedepends = rust
@@ -42,7 +42,7 @@ pkgbase = itsmesamey.mywm
 	optdepends = efibootmgr: UEFI boot selection
 	optdepends = sudo: privileged UEFI boot selection
 	optdepends = rtkit: best-effort normal compositor scheduling priority
-	optdepends = smallthingz.wikidict: Super+T and Super+D quick definition
+	optdepends = smallthingz.wikidict: Super+D quick definition
 	conflicts = mywm
 	options = !debug
 	options = !strip
