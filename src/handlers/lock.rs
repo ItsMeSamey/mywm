@@ -281,6 +281,12 @@ impl MyWm {
         if let Some(keyboard)=self.seat.get_keyboard(){
             if keyboard.is_grabbed(){keyboard.unset_grab(self);}
             keyboard.set_focus(self,None,serial);
+            if self.locked{
+                // Leave already ends repetition on old clients. Do not
+                // advertise their still-held keys to a credential surface.
+                keyboard.forget_unfocused_client_keys();
+                self.forwarded_keys.clear();
+            }
         }
         self.retired_buffers=true;
     }
@@ -386,9 +392,13 @@ impl MyWm {
                     .is_some_and(|t| t.alive() && t.wl_surface() == s)
             })
         });
-        self.seat
-            .get_keyboard()
-            .unwrap()
-            .set_focus(self, focus, SERIAL_COUNTER.next_serial());
+        let keyboard=self.seat.get_keyboard().unwrap();
+        // An external lock can be genuinely focused. End its client
+        // stream before restoring the ordinary workspace; held auth keys
+        // remain physically tracked and their eventual release stays local.
+        keyboard.set_focus(self,None,SERIAL_COUNTER.next_serial());
+        keyboard.forget_unfocused_client_keys();
+        self.forwarded_keys.clear();
+        keyboard.set_focus(self,focus,SERIAL_COUNTER.next_serial());
     }
 }

@@ -232,6 +232,41 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
     if action == "status" {
         return Ok(json!({"locked":s.locked,"workspaces_per_bank":workspaces_per_bank(),"workspace":s.active_workspace,"bank":bank_name(s.active_workspace),"slot":WorkspaceBank::slot_of(s.active_workspace).map(|slot|slot+1).unwrap_or(0)}));
     }
+    // Only the already-admitted inherited nested private IME fixture can
+    // manufacture multiple input device identities or simulate backend
+    // retirement. Normal/native IPC never gains these actions, including
+    // when an unauthenticated caller supplies a claimed test flag.
+    if matches!(action,"fixture-key"|"fixture-keyboard-remove"|"fixture-keyboard-pause"){
+        if !s.keyboard_fixture {return Err("private keyboard fixture required".into());}
+        if action=="fixture-keyboard-pause" {
+            s.retire_suspended_keys();
+        } else {
+            let device=number(v,"device")?;
+            if !(1..=2).contains(&device){return Err("invalid fixture device".into());}
+            let device=device as u8;
+            if action=="fixture-keyboard-remove"{
+                s.process_input_event::<crate::ipc_input::Remote>(InputEvent::DeviceRemoved{
+                    device:crate::ipc_input::RemoteDevice(device),
+                });
+            } else {
+                let code=number(v,"code")?;
+                if !(1..=247).contains(&code){return Err("invalid key".into());}
+                let pressed=boolean(v,"pressed")?;
+                let count=s.seat.get_keyboard().unwrap().pressed_keys().len() as u32;
+                let time=match v.get("time_ms"){
+                    Some(value)=>value.as_u64().and_then(|n|u32::try_from(n).ok())
+                        .map(|ms|u64::from(ms)*1000).ok_or("invalid fixture timestamp")?,
+                    None=>s.start_time.elapsed().as_micros() as u64,
+                };
+                s.process_input_event::<crate::ipc_input::Remote>(InputEvent::Keyboard{
+                    event:crate::ipc_input::Key(time,code as u32,
+                        if pressed{KeyState::Pressed}else{KeyState::Released},
+                        if pressed{count+1}else{count.saturating_sub(1)},device),
+                });
+            }
+        }
+        return Ok(Value::Null);
+    }
     if s.locked {
         return Err("session locked".into());
     }
@@ -508,6 +543,7 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
                     } else {
                         count.saturating_sub(1)
                     },
+                    0,
                 ),
             });
         }

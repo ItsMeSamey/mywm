@@ -1987,8 +1987,7 @@ pub fn init(
                 Channel::Closed | Channel::Msg(Event::Removed) => data.state.loop_signal.stop(),
                 Channel::Msg(Event::Pause(ack)) => {
                     data.state.share.suspend();
-                    data.state.held_control = None;
-                    data.state.cancel_text_repeat();
+                    data.state.retire_suspended_keys();
                     data.state.drag = None;
                     data.state.cancel_panel_drag();
                     n.backdrop = None;

@@ -13,6 +13,10 @@ static struct wl_display *display;
 static struct wl_compositor *compositor;
 static struct wl_output *output;
 static struct wl_shm *shm;
+#ifdef MYWM_LOCK_KEYBOARD_PROBE
+static struct wl_seat *seat;
+static uint32_t mods,shift_up,a_down,a_up;
+#endif
 static struct ext_session_lock_manager_v1 *manager;
 static struct ext_session_lock_v1 *lock;
 static struct ext_session_lock_surface_v1 *role;
@@ -57,9 +61,23 @@ static void configure(void *p,struct ext_session_lock_surface_v1 *r,uint32_t ser
 #endif
 }
 static const struct ext_session_lock_surface_v1_listener surface_listener={.configure=configure};
+#ifdef MYWM_LOCK_KEYBOARD_PROBE
+static void keymap(void*p,struct wl_keyboard*k,uint32_t f,int fd,uint32_t size){close(fd);}
+static void enter(void*p,struct wl_keyboard*k,uint32_t s,struct wl_surface*x,struct wl_array*keys){}
+static void leave(void*p,struct wl_keyboard*k,uint32_t s,struct wl_surface*x){}
+static void key(void*p,struct wl_keyboard*k,uint32_t s,uint32_t time,uint32_t code,uint32_t state){
+    if(code==42&&state==0)shift_up++;
+    if(code==30){if(state==1)a_down++;else a_up++;}
+}
+static void modifiers(void*p,struct wl_keyboard*k,uint32_t s,uint32_t depressed,uint32_t l,uint32_t locked,uint32_t g){mods=depressed;}
+static const struct wl_keyboard_listener kbd_listener={.keymap=keymap,.enter=enter,.leave=leave,.key=key,.modifiers=modifiers};
+#endif
 static void global(void *p,struct wl_registry *registry,uint32_t name,const char *iface,uint32_t version){
     if(!strcmp(iface,"wl_compositor"))compositor=wl_registry_bind(registry,name,&wl_compositor_interface,version<4?version:4);
     else if(!strcmp(iface,"wl_output")&&!output){output=wl_registry_bind(registry,name,&wl_output_interface,1);wl_output_add_listener(output,&output_listener,NULL);}
+#ifdef MYWM_LOCK_KEYBOARD_PROBE
+    else if(!strcmp(iface,"wl_seat")&&!seat)seat=wl_registry_bind(registry,name,&wl_seat_interface,1);
+#endif
     else if(!strcmp(iface,"wl_shm")){shm=wl_registry_bind(registry,name,&wl_shm_interface,1);wl_shm_add_listener(shm,&shm_listener,NULL);}
     else if(!strcmp(iface,"ext_session_lock_manager_v1"))manager=wl_registry_bind(registry,name,&ext_session_lock_manager_v1_interface,1);
 }
@@ -83,6 +101,11 @@ int main(void){
     struct wl_registry *registry=wl_display_get_registry(display);
     wl_registry_add_listener(registry,&registry_listener,NULL);
     if(!sync_display()||!compositor||!manager||!output||!shm)return 4;
+#ifdef MYWM_LOCK_KEYBOARD_PROBE
+    if(!seat)return 4;
+    struct wl_keyboard*kbd=wl_seat_get_keyboard(seat);wl_keyboard_add_listener(kbd,&kbd_listener,NULL);
+    if(!sync_display())return 5;
+#endif
     puts("READY");fflush(stdout);
     char line[96];
     while(1){
@@ -122,6 +145,8 @@ int main(void){
             if(!sync_display())return 5;
             #ifdef MYWM_LOCK_RESIZE_PROBE
             printf("DONE %s %d %d %d %u %u\n",line,accepted,finished,configured,configured_width,configured_height);
+#elif defined(MYWM_LOCK_KEYBOARD_PROBE)
+            printf("DONE %s %d %d %d %d %d %d %u %u %u %u\n",line,accepted,finished,configured,bad_accepted,bad_finished,bad_configured,mods,shift_up,a_down,a_up);
 #else
             printf("DONE %s %d %d %d %d %d %d\n",line,accepted,finished,configured,bad_accepted,bad_finished,bad_configured);
 #endif

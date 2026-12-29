@@ -22,6 +22,14 @@ else
  editor=tests/ime-lifecycle-wayland.c
 fi
 cc -O2 -I"$work" $(pkg-config --cflags wayland-client) "$editor" "$work"/*-shell.c "$work"/*-v[123].c $(pkg-config --libs wayland-client) -o "$work/client"
+if [ "${MYWM_TEST_KEYBOARD_REPEAT:-}" = external-lock ]; then
+ wayland-scanner client-header "$protocols/staging/ext-session-lock/ext-session-lock-v1.xml" "$work/ext-session-lock.h"
+ wayland-scanner private-code "$protocols/staging/ext-session-lock/ext-session-lock-v1.xml" "$work/ext-session-lock.c"
+ cc -O2 -DMYWM_LOCK_KEYBOARD_PROBE -I"$work" $(pkg-config --cflags wayland-client) tests/session-lock-owner-wayland.c "$work/ext-session-lock.c" $(pkg-config --libs wayland-client) -o "$work/lock"
+fi
+if [ "${MYWM_TEST_KEYBOARD_REPEAT:-}" = qt ]; then
+ c++ -O2 -std=c++17 tests/keyboard-repeat-qt.cpp $(pkg-config --cflags --libs Qt6Widgets) -o "$work/qt-keys"
+fi
 if [ -z "${MYWM_TEST_XVFB:-}" ] && [ -z "${MYWM_TEST_WESTON_PREFIX:-}" ] && ! command -v weston >/dev/null; then
  repo=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
  export MYWM_TEST_WESTON_PREFIX="$(dirname "$repo")/myvid/.tmp/weston/usr"

@@ -99,12 +99,12 @@ fn click_activation_cannot_bypass_refused_keyboard_or_modal_focus() {
 // repeat or a second keyboard holding the same seat key cannot toggle
 // again or release the other keyboard's ownership.
 #[derive(Default)]
-pub(crate) struct MicKeys {
+pub(crate) struct PhysicalKeys {
     held: Vec<(String,u32,u32)>,
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 enum MicKeyRoute { Forward, Consume, Release(u32) }
-impl MicKeys {
+impl PhysicalKeys {
     fn is_empty(&self)->bool{self.held.is_empty()}
     fn begin(&mut self,device:String,raw:u32,mapped:u32)->bool{
         if self.held.iter().any(|(id,key,_)|id==&device&&*key==raw){return false;}
@@ -127,6 +127,30 @@ impl MicKeys {
         // An unrelated release has no claim on the aggregate.
         MicKeyRoute::Consume
     }
+    /// Only the first physical down and last physical up of a mapped seat
+    /// key reach XKB. A release must name an exact outstanding raw/device
+    /// owner, even if the device's mapping changed while held.
+    fn edge(&mut self,device:String,raw:u32,mapped:u32,press:bool)->Option<u32>{
+        if press {
+            if self.held.iter().any(|(id,key,_)|id==&device&&*key==raw){return None;}
+            let first=!self.held.iter().any(|(_,_,key)|*key==mapped);
+            self.held.push((device,raw,mapped));
+            return first.then_some(mapped);
+        }
+        let i=self.held.iter().position(|(id,key,_)|id==&device&&*key==raw)?;
+        let (_,_,owned)=self.held.swap_remove(i);
+        (!self.held.iter().any(|(_,_,key)|*key==owned)).then_some(owned)
+    }
+    // A special consumed press owns its own physical lifetime.
+    fn forget(&mut self,device:&str,raw:u32){
+        if let Some(i)=self.held.iter().position(|(id,key,_)|id==device&&*key==raw){
+            self.held.swap_remove(i);
+        }
+    }
+    fn drain(&mut self)->Vec<u32>{
+        let mut keys:Vec<_>=self.held.drain(..).map(|(_,_,key)|key).collect();
+        keys.sort_unstable();keys.dedup();keys
+    }
     fn remove_device(&mut self,device:&str)->Vec<u32>{
         let mut retired=Vec::new();
         self.held.retain(|(id,_,mapped)|{
@@ -139,7 +163,7 @@ impl MicKeys {
 #[test]
 fn mic_key_repeat_and_same_mapped_key_on_two_devices_keep_exact_ownership(){
     use MicKeyRoute::*;
-    let mut keys=MicKeys::default();
+    let mut keys=PhysicalKeys::default();
     assert!(keys.begin("keyboard-a".into(),41,75));
     assert!(!keys.begin("keyboard-a".into(),41,75));
     assert_eq!(keys.route("keyboard-a",41,75,true),Consume);
@@ -157,7 +181,7 @@ fn mic_key_repeat_and_same_mapped_key_on_two_devices_keep_exact_ownership(){
 #[test]
 fn mic_key_unplug_retires_only_last_physical_owner_and_no_stale_next_press(){
     use MicKeyRoute::*;
-    let mut keys=MicKeys::default();
+    let mut keys=PhysicalKeys::default();
     assert!(keys.begin("keyboard-a".into(),41,75));
     assert!(keys.begin("keyboard-a".into(),42,190));
     assert_eq!(keys.route("keyboard-b",61,75,true),Consume);
@@ -171,6 +195,28 @@ fn mic_key_unplug_retires_only_last_physical_owner_and_no_stale_next_press(){
     assert_eq!(keys.route("keyboard-b",61,75,true),Forward);
     assert!(keys.begin("keyboard-b".into(),61,75));
     assert_eq!(keys.route("keyboard-b",61,75,false),Release(75));
+}
+
+#[test]
+fn ordinary_device_edges_keep_one_mapped_seat_press(){
+    let mut keys=PhysicalKeys::default();
+    let a="a".to_owned();let b="b".to_owned();
+    assert_eq!(keys.edge(a.clone(),38,101,true),Some(101));
+    assert_eq!(keys.edge(a.clone(),38,101,true),None);
+    assert_eq!(keys.edge(b.clone(),55,101,true),None);
+    assert_eq!(keys.edge("foreign".into(),38,101,false),None);
+    assert_eq!(keys.edge(a.clone(),38,222,false),None);
+    assert_eq!(keys.edge(b.clone(),55,222,false),Some(101));
+    assert_eq!(keys.edge(b.clone(),55,101,false),None);
+    assert_eq!(keys.edge(a.clone(),38,101,true),Some(101));
+    assert_eq!(keys.edge(b.clone(),55,101,true),None);
+    assert_eq!(keys.edge(a.clone(),39,102,true),Some(102));
+    assert_eq!(keys.remove_device(&a),vec![102]);
+    assert_eq!(keys.remove_device(&b),vec![101]);
+    assert_eq!(keys.edge(a.clone(),38,101,true),Some(101));
+    assert_eq!(keys.edge(b,55,101,true),None);
+    assert_eq!(keys.drain(),vec![101]);
+    assert_eq!(keys.edge(a,38,101,false),None);
 }
 
 // A compositor-consumed press has never entered Smithay's physical
@@ -262,6 +308,35 @@ impl MyWm {
             keyboard.input_intercept(self,mapped.into(),smithay::backend::input::KeyState::Released,|_,_,_|());
         }
     }
+    fn retire_ordinary_seat_key(&mut self,mapped:u32,time:u32){
+        if self.held_control.is_some_and(|(key,_,_,_)|key==mapped){self.held_control=None;}
+        if self.text_repeat.as_ref().is_some_and(|(key,_)|*key==mapped){self.cancel_text_repeat();}
+        if self.consumed_dnd_keys.remove(&mapped){
+            self.release_mic_seat_key(mapped);return;
+        }
+        let keyboard=self.seat.get_keyboard().unwrap();
+        let state=smithay::backend::input::KeyState::Released;
+        let (_,mods)=keyboard.input_intercept(self,mapped.into(),state,|s,modifiers,_|{
+            if s.dictating.is_some() && (s.dictating==Some(mapped)||!modifiers.logo){
+                s.dictating=None;
+                if let Some(control)=&s.dictation{let _=control.send(b"x");}
+            }
+        });
+        if self.forwarded_keys.remove(&mapped)||mods{
+            keyboard.input_forward(self,mapped.into(),state,SERIAL_COUNTER.next_serial(),time,mods);
+        }
+    }
+    /// The backend stops receiving physical events during a logind pause.
+    /// Retire every outstanding physical owner before input.suspend(); a
+    /// missing later key-up must never leave the seat/client repeat armed.
+    pub(crate) fn retire_suspended_keys(&mut self){
+        let time=self.start_time.elapsed().as_millis() as u32;
+        self.held_control=None;self.cancel_text_repeat();
+        if self.dictating.take().is_some(){if let Some(control)=&self.dictation{let _=control.send(b"x");}}
+        for mapped in self.dictation_keys.drain(){self.release_mic_seat_key(mapped);}
+        for mapped in self.consumed_mic_keys.drain(){self.release_mic_seat_key(mapped);}
+        for mapped in self.physical_keys.drain(){self.retire_ordinary_seat_key(mapped,time);}
+    }
     fn reconcile_compositor_drag(&mut self) {
         if self.locked || self.selecting || self.share.prompt().is_some()
             || crate::render::drawer_open(self) || self.submenu_open() {
@@ -335,13 +410,50 @@ impl MyWm {
             self.cancel_settings_drag();
         }
         if self.menu.is_none()&&self.quick_panel.is_none(){self.workspace_page=None;}
+        // Keep an intercepted DnD Escape paired even if a session lock
+        // or new keyboard owner appears before its physical release.
+        let physical_key=if let InputEvent::Keyboard { event, .. } = &event {
+            let raw=event.key_code().raw();
+            let mapped = mywm::remap::keycode(event.device().usb_id(), raw);
+            let pressed=event.state()==smithay::backend::input::KeyState::Pressed;
+            // The WM owns repeats and key-up, even if Super or the editor was released first.
+            if !self.dictation_keys.is_empty(){
+                match self.dictation_keys.route(&event.device().id(),raw,mapped,event.state()==smithay::backend::input::KeyState::Pressed){
+                    MicKeyRoute::Forward=>{},
+                    MicKeyRoute::Consume=>return,
+                    MicKeyRoute::Release(key)=>{
+                        if self.dictating.take().is_some(){
+                            if let Some(control)=&self.dictation{let _=control.send(b"u");}
+                        }
+                        self.release_mic_seat_key(key);
+                        return;
+                    }
+                }
+            }
+            if !self.consumed_mic_keys.is_empty(){
+                match self.consumed_mic_keys.route(&event.device().id(),raw,mapped,event.state()==smithay::backend::input::KeyState::Pressed){
+                    MicKeyRoute::Forward=>{},
+                    MicKeyRoute::Consume=>return,
+                    MicKeyRoute::Release(key)=>{self.release_mic_seat_key(key);return;}
+                }
+            }
+            let Some(mapped)=self.physical_keys.edge(event.device().id(),raw,mapped,pressed) else{return;};
+            if self.consumed_dnd_keys.contains(&mapped) {
+                if !pressed {
+                    self.consumed_dnd_keys.remove(&mapped);
+                    self.release_mic_seat_key(mapped);
+                }
+                return;
+            }
+            Some(mapped)
+        } else {None};
         match &event {
             InputEvent::Keyboard { event, .. }
                 if event.state() == smithay::backend::input::KeyState::Pressed
                     || self
                         .text_repeat
                         .as_ref()
-                        .is_some_and(|(key, _)| *key == event.key_code().raw()) =>
+                        .is_some_and(|(key, _)| Some(*key) == physical_key) =>
             {
                 self.cancel_text_repeat()
             }
@@ -367,8 +479,14 @@ impl MyWm {
         if let InputEvent::DeviceRemoved { device } = &event {
             self.implicit_popup_press = None;
             let id=device.id();
-            if !self.dictation_keys.remove_device(&id).is_empty() && self.dictating.take().is_some(){
+            let dictation_retired=self.dictation_keys.remove_device(&id);
+            if !dictation_retired.is_empty() && self.dictating.take().is_some(){
                 if let Some(control)=&self.dictation{let _=control.send(b"x");}
+            }
+            for mapped in dictation_retired{self.release_mic_seat_key(mapped);}
+            let time=self.start_time.elapsed().as_millis() as u32;
+            for mapped in self.physical_keys.remove_device(&id){
+                self.retire_ordinary_seat_key(mapped,time);
             }
             if self.compositor_drag_buttons.remove_device(&id) {
                 self.cancel_compositor_drag();
@@ -404,45 +522,6 @@ impl MyWm {
                     } else { self.cancel_compositor_drag(); }
                     return;
                 }
-            }
-        }
-        // Keep an intercepted DnD Escape paired even if a session lock
-        // or new keyboard owner appears before its physical release.
-        if let InputEvent::Keyboard { event, .. } = &event {
-            let raw=event.key_code().raw();
-            let mapped = mywm::remap::keycode(event.device().usb_id(), raw);
-            // The WM owns repeats and key-up, even if Super or the editor was released first.
-            if !self.dictation_keys.is_empty(){
-                match self.dictation_keys.route(&event.device().id(),raw,mapped,event.state()==smithay::backend::input::KeyState::Pressed){
-                    MicKeyRoute::Forward=>{},
-                    MicKeyRoute::Consume=>return,
-                    MicKeyRoute::Release(key)=>{
-                        if self.dictating.take().is_some(){
-                            if let Some(control)=&self.dictation{let _=control.send(b"u");}
-                        }
-                        self.release_mic_seat_key(key);
-                        return;
-                    }
-                }
-            }
-            if !self.consumed_mic_keys.is_empty(){
-                match self.consumed_mic_keys.route(&event.device().id(),raw,mapped,event.state()==smithay::backend::input::KeyState::Pressed){
-                    MicKeyRoute::Forward=>{},
-                    MicKeyRoute::Consume=>return,
-                    MicKeyRoute::Release(key)=>{self.release_mic_seat_key(key);return;}
-                }
-            }
-            if self.consumed_dnd_keys.contains(&mapped) {
-                if event.state() == smithay::backend::input::KeyState::Released {
-                    self.consumed_dnd_keys.remove(&mapped);
-                }
-                if let Some(keyboard) = self.seat.get_keyboard() {
-                    keyboard.input::<(), _>(
-                        self, mapped.into(), event.state(), SERIAL_COUNTER.next_serial(),
-                        event.time_msec(), |_, _, _| FilterResult::Intercept(()),
-                    );
-                }
-                return;
             }
         }
         if self.locked {
@@ -487,20 +566,22 @@ impl MyWm {
             }
             if let InputEvent::Keyboard { event, .. } = event {
                 let keyboard = self.seat.get_keyboard().unwrap();
+                let mapped=physical_key.expect("normalized keyboard edge");
                 if self.internal_lock {
-                    let key = keyboard.input::<u32, _>(
-                        self,
-                        mywm::remap::keycode(event.device().usb_id(), event.key_code().raw())
-                            .into(),
-                        event.state(),
-                        SERIAL_COUNTER.next_serial(),
-                        event.time_msec(),
-                        |_, _, key| FilterResult::Intercept(key.modified_sym().raw()),
-                    );
+                    let (sym,mods)=keyboard.input_intercept(self,mapped.into(),event.state(),
+                        |_,_,key|key.modified_sym().raw());
+                    // An old ordinary press can outlive the lock boundary;
+                    // retire its client stream after focus has been cleared.
+                    if event.state()==smithay::backend::input::KeyState::Released
+                        && self.forwarded_keys.remove(&mapped){
+                        keyboard.input_forward(self,mapped.into(),event.state(),
+                            SERIAL_COUNTER.next_serial(),event.time_msec(),mods);
+                    }
+                    let key=Some(sym);
                     if event.state() == smithay::backend::input::KeyState::Pressed
                         && !self.auth_pending
                     {
-                        if self.text_input(event.key_code().raw(), key) {
+                        if self.text_input(mapped, key) {
                             return;
                         }
                         match key {
@@ -532,22 +613,23 @@ impl MyWm {
                     .filter(|s| s.alive())
                     .map(|s| s.wl_surface().clone());
                 keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
-                keyboard.input::<(), _>(
-                    self,
-                    mywm::remap::keycode(event.device().usb_id(), event.key_code().raw()).into(),
-                    event.state(),
-                    SERIAL_COUNTER.next_serial(),
-                    event.time_msec(),
-                    |_, _, _| FilterResult::Forward,
-                );
+                let (_,mods)=keyboard.input_intercept(self,mapped.into(),event.state(),|_,_,_|());
+                let forward=if event.state()==smithay::backend::input::KeyState::Pressed{
+                    self.forwarded_keys.insert(mapped)
+                }else{self.forwarded_keys.remove(&mapped)};
+                if forward||mods{
+                    keyboard.input_forward(self,mapped.into(),event.state(),SERIAL_COUNTER.next_serial(),
+                        event.time_msec(),mods);
+                }
             }
             return;
         }
         match event {
             InputEvent::Keyboard { event, .. } => {
                 let raw = event.key_code().raw();
+                let mapped=physical_key.expect("normalized keyboard edge");
                 if event.state() == smithay::backend::input::KeyState::Released
-                    && self.held_control.is_some_and(|(key, _, _, _)| key == raw)
+                    && self.held_control.is_some_and(|(key, _, _, _)| key == mapped)
                 {
                     // Stop the repeat timer, preserving the last requested value.
                     self.held_control = None;
@@ -555,7 +637,6 @@ impl MyWm {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time_msec(&event);
 
-                let mapped = mywm::remap::keycode(event.device().usb_id(), raw);
                 let keyboard = self.seat.get_keyboard().unwrap();
                 use smithay::wayland::text_input::TextInputSeat;
                 let mut editor=false;
@@ -601,7 +682,9 @@ impl MyWm {
                                 if let Some(control)=&state.dictation{
                                     let mut msg=[if editor {b'i'} else {b'd'};9];
                                     msg[1..].copy_from_slice(&state.clipboard_lock_epoch.to_le_bytes());
-                                    state.dictation_keys.begin(event.device().id(),raw,mapped);
+                                    let device=event.device().id();
+                                    state.dictation_keys.begin(device.clone(),raw,mapped);
+                                    state.physical_keys.forget(&device,raw);
                                     if control.send(&msg).is_ok(){state.dictating=Some(mapped);}
                                     return FilterResult::Intercept(0);
                                 }
@@ -694,7 +777,10 @@ impl MyWm {
                 // XKB sees every transition. A client must receive the matching release
                 // even when the press opened a drawer or a shortcut closed one.
                 let shortcut = if event.state() == smithay::backend::input::KeyState::Released {
-                    if self.forwarded_keys.remove(&mapped) {
+                    // A focus/auth boundary may have retired the key
+                    // stream while XKB retained the real modifier hold.
+                    // Forward the changed mask without an orphan key-up.
+                    if self.forwarded_keys.remove(&mapped) || mods_changed {
                         keyboard.input_forward(
                             self,
                             mapped.into(),
@@ -734,7 +820,9 @@ impl MyWm {
                     if shortcut==Some(0x20000008){
                         // A press already forwarded with modifiers cannot be
                         // converted to a toggle by a subsequent held repeat.
-                        if !self.forwarded_keys.contains(&mapped)&&self.consumed_mic_keys.begin(event.device().id(),raw,mapped){
+                        let device=event.device().id();
+                        if !self.forwarded_keys.contains(&mapped)&&self.consumed_mic_keys.begin(device.clone(),raw,mapped){
+                            self.physical_keys.forget(&device,raw);
                             self.adjust_control(mywm::ui::Control::Microphone,0,String::new());
                         }
                         return;
@@ -907,7 +995,7 @@ impl MyWm {
                         self.adjust_control(kind, delta as i32, output);
                         if delta != 0 && self.input_config.repeat_rate > 0 {
                             self.held_control = Some((
-                                raw,
+                                mapped,
                                 kind,
                                 delta,
                                 std::time::Instant::now()
@@ -918,7 +1006,7 @@ impl MyWm {
                         }
                         return;
                     }
-                    if self.text_input(raw, shortcut) {
+                    if self.text_input(mapped, shortcut) {
                         return;
                     }
                     if self.history_expanded {

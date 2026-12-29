@@ -1,0 +1,305 @@
+--- a/src/input/keyboard/mod.rs
++++ b/src/input/keyboard/mod.rs
+@@ -1020,14 +1020,7 @@
+         mods_changed: bool,
+     ) {
+         let mut guard = self.arc.internal.lock().unwrap();
+-        match state {
+-            KeyState::Pressed => {
+-                guard.forwarded_pressed_keys.insert(keycode);
+-            }
+-            KeyState::Released => {
+-                guard.forwarded_pressed_keys.remove(&keycode);
+-            }
+-        };
++
+ 
+         // forward to client if no keybinding is triggered
+         let seat = self.get_seat(data);
+@@ -1056,6 +1049,14 @@
+         guard.with_grab(data, &seat, |data, handle, grab| {
+             grab.set_focus(data, handle, focus, serial);
+         });
++    }
++
++    /// Discard the old client stream after its focus was explicitly left.
++    /// Used only at authentication boundaries; physical XKB ownership
++    /// remains until real release. A held key must not cross credentials.
++    pub fn forget_unfocused_client_keys(&self) {
++        let mut guard=self.arc.internal.lock().unwrap();
++        if guard.focus.is_none(){guard.forwarded_pressed_keys.clear();}
+     }
+ 
+     /// Return the key codes of the currently pressed keys.
+@@ -1261,6 +1262,11 @@
+         self.inner.mods_state
+     }
+ 
++    /// Has this seat key been admitted to the client stream?
++    pub(crate) fn client_key_pressed(&self, keycode: Keycode) -> bool {
++        self.inner.forwarded_pressed_keys.contains(&keycode)
++    }
++
+     /// Send the input to the focused keyboards
+     pub fn input(
+         &mut self,
+@@ -1271,6 +1277,13 @@
+         serial: Serial,
+         time: u32,
+     ) {
++        // This is the client stream, not the physical seat nor the current
++        // grab's offered stream. Never advertise intercepted presses or send
++        // a release to a client stream that did not have its press.
++        let transition = match key_state {
++            KeyState::Pressed => self.inner.forwarded_pressed_keys.insert(keycode),
++            KeyState::Released => self.inner.forwarded_pressed_keys.remove(&keycode),
++        };
+         let (focus, _) = match self.inner.focus.as_mut() {
+             Some(focus) => focus,
+             None => return,
+@@ -1291,7 +1304,9 @@
+             keycode,
+         };
+ 
+-        focus.key(self.seat, data, key, key_state, serial, time);
++        if transition {
++            focus.key(self.seat, data, key, key_state, serial, time);
++        }
+         if let Some(mods) = modifiers {
+             focus.modifiers(self.seat, data, mods, serial);
+         }
+--- a/src/wayland/seat/keyboard.rs
++++ b/src/wayland/seat/keyboard.rs
+@@ -76,7 +76,7 @@
+         if let Some((focused, serial)) = guard.focus.as_ref() {
+             if focused.same_client_as(&kbd.id()) {
+                 let serialized = guard.mods_state.serialized;
+-                let keys = serialize_pressed_keys(guard.pressed_keys.iter().copied());
++                let keys = serialize_pressed_keys(guard.forwarded_pressed_keys.iter().copied());
+                 kbd.enter((*serial).into(), &focused.wl_surface().unwrap(), keys);
+                 // Modifiers must be send after enter event.
+                 kbd.modifiers(
+--- a/src/wayland/input_method/input_method_keyboard_grab.rs
++++ b/src/wayland/input_method/input_method_keyboard_grab.rs
+@@ -39,6 +39,7 @@
+ pub(crate) struct ForwardedKey {
+     pub key: u32,
+     pub time: u32,
++    pub offered_time: u32,
+     pub state: KeyState,
+     pub serial: Serial,
+     pub mods: ModifiersState,
+@@ -52,7 +53,7 @@
+ ) -> Option<ForwardedKey> {
+     let at = queue
+         .iter()
+-        .position(|event| event.time == time && event.key == key && event.state == state)?;
++        .position(|event| event.offered_time == time && event.key == key && event.state == state)?;
+     // Earlier events were either consumed by the method or already late.
+     queue.drain(..at);
+     queue.pop_front()
+@@ -62,6 +63,7 @@
+ fn hardware_passthrough_is_exact_once_and_ordered() {
+     let event = |time, key, state| ForwardedKey {
+         time,
++        offered_time: time,
+         key,
+         state,
+         serial: Serial::from(time),
+@@ -79,10 +81,39 @@
+     assert!(take_forwarded(&mut q, 3, 31, KeyState::Pressed).is_some());
+ }
+ 
++// The virtual-keyboard return protocol has no serial, just time, key
++// and state. Two physical events can share the same millisecond. Give the
++// private method a unique, monotonically wrapping offered timestamp while
++// retaining the actual hardware time for wl_keyboard delivery. This state
++// lives across grab generations; an old receipt cannot match a new tap.
++fn offered_time(last:&mut Option<u32>,hardware:u32)->u32 {
++    let offered=match *last{
++        Some(previous) if !(1..(1u32<<31)).contains(&hardware.wrapping_sub(previous))
++            => previous.wrapping_add(1),
++        _=>hardware,
++    };
++    *last=Some(offered);offered
++}
++
++#[test]
++fn same_millisecond_receipts_and_wrap_do_not_alias(){
++    let mut last=None;
++    assert_eq!(offered_time(&mut last,100),100);
++    assert_eq!(offered_time(&mut last,100),101);
++    assert_eq!(offered_time(&mut last,100),102);
++    assert_eq!(offered_time(&mut last,101),103);
++    assert_eq!(offered_time(&mut last,105),105);
++    last=Some(u32::MAX-1);
++    assert_eq!(offered_time(&mut last,u32::MAX),u32::MAX);
++    assert_eq!(offered_time(&mut last,u32::MAX),0);
++    assert_eq!(offered_time(&mut last,0),1);
++}
++
+ #[derive(Default, Debug)]
+ pub(crate) struct InputMethodKeyboard {
+     pub grab: Option<GrabOwner>,
+     pub text_input_handle: TextInputHandle,
++    last_offered_time: Option<u32>,
+ }
+ 
+ /// Handle to an input method instance
+@@ -105,36 +136,61 @@
+         serial: Serial,
+         time: u32,
+     ) {
++        // A newly acquired IME grab cannot inherit ownership of a press
++        // already delivered to the client. A release must reach the client
++        // immediately, even if the provider is busy, consumes it or exits.
++        // The provider still observes the physical transition, but has no
++        // receipt that could replay this release.
++        let release_delivered = key_state == KeyState::Released
++            && handle.client_key_pressed(keycode);
++        // A new focus may know the held modifier mask even when it did
++        // not inherit the key press (e.g. after leaving authentication).
++        // Synchronize its release mask immediately without an orphan key.
++        let release_synced=release_delivered||
++            (key_state==KeyState::Released && modifiers.is_some());
++        if release_synced {
++            handle.input(data, keycode, key_state, modifiers, serial, time);
++        }
+         let mut inner = self.inner.lock().unwrap();
+         let generation = inner.text_input_handle.focus().as_ref()
+             .filter(|surface| data.text_input_allowed(surface))
+             .and_then(|_| inner.text_input_handle.active_generation());
+-        let Some(owner) = inner
+-            .grab
+-            .as_mut()
+-            .filter(|g| g.resource.is_alive() && generation == Some(g.generation))
+-        else {
++        if !inner.grab.as_ref().is_some_and(|g|g.resource.is_alive() && generation==Some(g.generation)) {
+             // A previous editor's grab must not consume keys from a new
+             // focus (particularly lock/authentication), even if its client
+             // has not yet processed deactivation or destroyed the resource.
+             drop(inner);
+             handle.unset_grab(self, data, serial, false);
+-            handle.input(data, keycode, key_state, modifiers, serial, time);
++            if !release_synced {
++                handle.input(data, keycode, key_state, modifiers, serial, time);
++            }
+             return;
+-        };
++        }
++        let offered_time=offered_time(&mut inner.last_offered_time,time);
++        let owner=inner.grab.as_mut().unwrap();
++        if release_delivered {
++            // The currently client-owned hold has ended. Any still pending
++            // same-key receipts belong to that already delivered hold, not
++            // a new physical press. No late duplicate may resurrect it.
++            // Other keys' ordered receipts remain available.
++            owner.forwarded.retain(|event|event.key!=keycode.raw()-8);
++        }
+         // Small bounded replay fence. Composition need not keep old keys.
+-        if owner.forwarded.len() >= 64 {
+-            owner.forwarded.pop_front();
+-        }
+-        owner.forwarded.push_back(ForwardedKey {
+-            key: keycode.raw() - 8,
+-            time,
+-            state: key_state,
+-            serial,
+-            mods: handle.modifier_state(),
+-        });
++        if !release_delivered {
++            if owner.forwarded.len() >= 64 {
++                owner.forwarded.pop_front();
++            }
++            owner.forwarded.push_back(ForwardedKey {
++                key: keycode.raw() - 8,
++                time,
++                offered_time,
++                state: key_state,
++                serial,
++                mods: handle.modifier_state(),
++            });
++        }
+         let keyboard = &owner.resource;
+-        keyboard.key(serial.0, time, keycode.raw() - 8, key_state.into());
++        keyboard.key(serial.0, offered_time, keycode.raw() - 8, key_state.into());
+         if let Some(serialized) = modifiers.map(|m| m.serialized) {
+             keyboard.modifiers(
+                 serial.0,
+--- a/src/wayland/input_method/input_method_handle.rs
++++ b/src/wayland/input_method/input_method_handle.rs
+@@ -180,7 +180,7 @@
+     where
+         <D as SeatHandler>::KeyboardFocus: WaylandFocus,
+     {
+-        let (event, surface, generation, handle) = {
++        let (event, release, surface, generation, handle) = {
+             let im = self.inner.lock().unwrap();
+             if !im
+                 .instance
+@@ -205,7 +205,17 @@
+             let Some(event) = take_forwarded(&mut owner.forwarded, time, key, key_state) else {
+                 return false;
+             };
+-            (event, surface, generation, handle)
++            // The provider may return a press only after its real release
++            // has already reached the compositor (e.g. while predictor work
++            // is running). Pair that exact recorded release now, otherwise
++            // a dropped or deferred return can arm client repeat forever.
++            // Do not drain intervening receipts for other keys.
++            let release = if event.state == KeyState::Pressed {
++                owner.forwarded.iter().position(|next| next.key == event.key)
++                    .filter(|&at| owner.forwarded[at].state == KeyState::Released)
++                    .and_then(|at| owner.forwarded.remove(at))
++            } else { None };
++            (event, release, surface, generation, handle)
+         };
+         if handle.active_generation() != Some(generation)
+             || !state.text_input_allowed(&surface)
+@@ -216,23 +226,31 @@
+             return false;
+         };
+         let mut internal = keyboard.arc.internal.lock().unwrap();
+-        let focus = internal.focus.as_mut().map(|(focus, _)| focus);
+-        if focus.as_ref().and_then(|f| f.wl_surface()).as_deref() != Some(&surface) {
++        if internal.focus.as_ref().and_then(|(focus, _)| focus.wl_surface()).as_deref() != Some(&surface) {
+             return false;
+         }
+-        // Original hardware keymap and modifiers only. A supplied virtual
+-        // keymap or modifier mask is never used to reconfigure the seat.
+-        let keymap = keyboard.arc.keymap.lock().unwrap();
+-        let keymap_changed = keyboard.send_keymap(state, &focus, &keymap, event.mods);
+-        drop(keymap);
+-        if !keymap_changed {
+-            if let Some(focus) = focus {
+-                focus.modifiers(seat, state, event.mods, event.serial);
+-            }
+-        }
+-        for_each_focused_kbds(seat, &surface, |kbd| {
+-            kbd.key(event.serial.0, event.time, event.key, event.state.into())
+-        });
++        for event in std::iter::once(event).chain(release) {
++            let code = (event.key + 8).into();
++            let transition = match event.state {
++                KeyState::Pressed => internal.forwarded_pressed_keys.insert(code),
++                KeyState::Released => internal.forwarded_pressed_keys.remove(&code),
++            };
++            if !transition { continue; }
++            let focus = internal.focus.as_mut().map(|(focus, _)| focus);
++            // Original hardware keymap and modifiers only. A supplied
++            // virtual keymap or modifier mask never reconfigures the seat.
++            let keymap = keyboard.arc.keymap.lock().unwrap();
++            let keymap_changed = keyboard.send_keymap(state, &focus, &keymap, event.mods);
++            drop(keymap);
++            if !keymap_changed {
++                if let Some(focus) = focus {
++                    focus.modifiers(seat, state, event.mods, event.serial);
++                }
++            }
++            for_each_focused_kbds(seat, &surface, |kbd| {
++                kbd.key(event.serial.0, event.time, event.key, event.state.into())
++            });
++        }
+         true
+     }
+ 

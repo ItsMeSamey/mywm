@@ -25,8 +25,8 @@ static struct zwp_input_method_manager_v2 *mm;
 static struct zwp_virtual_keyboard_manager_v1 *vkmanager;
 static struct zwp_virtual_keyboard_v1 *vk;
 static struct wl_keyboard *keyboard;
-static unsigned editor_keys;
-static uint32_t last_time,last_key,last_state;
+static unsigned editor_keys, down30, up30, shift_down, shift_up, mods_depressed, enter30, keyboard_leaves;
+static uint32_t last_time,last_key,last_state,press_time,press_key,prev_press_time,prev_press_key;
 static struct wl_surface *surface;
 static struct xdg_surface *xdg;
 static struct xdg_toplevel *top;
@@ -104,21 +104,21 @@ static void mi_done(void *p,struct zwp_input_method_v2 *m) {(void)p;mi_event(m);
 static void mi_unavailable(void *p,struct zwp_input_method_v2 *m) {(void)p;if(m==method)method_unavailable++;else if(m==duplicate)duplicate_unavailable++;}
 static const struct zwp_input_method_v2_listener method_listener={.activate=mi_activate,.deactivate=mi_deactivate,.surrounding_text=mi_surrounding,.text_change_cause=mi_cause,.content_type=mi_type,.done=mi_done,.unavailable=mi_unavailable};
 static void editor_keymap(void *p,struct wl_keyboard *k,uint32_t f,int fd,uint32_t z){(void)p;(void)k;(void)f;(void)z;close(fd);}
-static void editor_enter(void *p,struct wl_keyboard *k,uint32_t serial,struct wl_surface *s,struct wl_array *keys){(void)p;(void)k;(void)serial;(void)s;(void)keys;}
-static void editor_leave(void *p,struct wl_keyboard *k,uint32_t serial,struct wl_surface *s){(void)p;(void)k;(void)serial;(void)s;}
-static void editor_key(void *p,struct wl_keyboard *k,uint32_t serial,uint32_t time,uint32_t key,uint32_t state){(void)p;(void)k;(void)serial;(void)time;(void)key;(void)state;editor_keys++;}
-static void editor_mods(void *p,struct wl_keyboard *k,uint32_t serial,uint32_t a,uint32_t b,uint32_t c,uint32_t g){(void)p;(void)k;(void)serial;(void)a;(void)b;(void)c;(void)g;}
+static void editor_enter(void *p,struct wl_keyboard *k,uint32_t serial,struct wl_surface *s,struct wl_array *keys){(void)p;(void)k;(void)serial;(void)s;uint32_t *key;wl_array_for_each(key,keys){if(*key==30)enter30++;}}
+static void editor_leave(void *p,struct wl_keyboard *k,uint32_t serial,struct wl_surface *s){(void)p;(void)k;(void)serial;(void)s;keyboard_leaves++;}
+static void editor_key(void *p,struct wl_keyboard *k,uint32_t serial,uint32_t time,uint32_t key,uint32_t state){(void)p;(void)k;(void)serial;(void)time;if(key==30){if(state==1)down30++;else up30++;}if(key==42){if(state==1)shift_down++;else shift_up++;}editor_keys++;}
+static void editor_mods(void *p,struct wl_keyboard *k,uint32_t serial,uint32_t a,uint32_t b,uint32_t c,uint32_t g){(void)p;(void)k;(void)serial;mods_depressed=a;(void)b;(void)c;(void)g;}
 static const struct wl_keyboard_listener keyboard_listener={.keymap=editor_keymap,.enter=editor_enter,.leave=editor_leave,.key=editor_key,.modifiers=editor_mods};
 static void grab_keymap(void *p,struct zwp_input_method_keyboard_grab_v2 *g,uint32_t format,int fd,uint32_t size) {(void)p;(void)g;if(vk)zwp_virtual_keyboard_v1_keymap(vk,format,fd,size);close(fd);}
-static void grab_key(void *p,struct zwp_input_method_keyboard_grab_v2 *g,uint32_t serial,uint32_t time,uint32_t key,uint32_t state) {(void)p;(void)g;(void)serial;last_time=time;last_key=key;last_state=state;grab_keys++;}
+static void grab_key(void *p,struct zwp_input_method_keyboard_grab_v2 *g,uint32_t serial,uint32_t time,uint32_t key,uint32_t state) {(void)p;(void)g;(void)serial;last_time=time;last_key=key;last_state=state;if(state==1){prev_press_time=press_time;prev_press_key=press_key;press_time=time;press_key=key;}grab_keys++;}
 static void grab_mods(void *p,struct zwp_input_method_keyboard_grab_v2 *g,uint32_t serial,uint32_t a,uint32_t b,uint32_t c,uint32_t group) {(void)p;(void)g;(void)serial;(void)a;(void)b;(void)c;(void)group;}
 static void grab_repeat(void *p,struct zwp_input_method_keyboard_grab_v2 *g,int32_t rate,int32_t delay) {(void)p;(void)g;(void)rate;(void)delay;}
 static const struct zwp_input_method_keyboard_grab_v2_listener grab_listener={.keymap=grab_keymap,.key=grab_key,.modifiers=grab_mods,.repeat_info=grab_repeat};
 static void popup_rect(void *p,struct zwp_input_popup_surface_v2 *q,int32_t x,int32_t y,int32_t width,int32_t height) {(void)p;(void)q;rect_x=x;rect_y=y;rect_width=width;rect_height=height;rectangles++;}
 static const struct zwp_input_popup_surface_v2_listener popup_listener={.text_input_rectangle=popup_rect};
 static void report(void) {
-    if(provider)printf("METHOD %u %u %u %u %u %u %u %u %u %d %d %d %d\n",activations,deactivations,method_done,method_unavailable,duplicate_unavailable,duplicate_other_events,primary_method_events,grab_keys,rectangles,rect_x,rect_y,rect_width,rect_height);
-    else printf("EDITOR %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",enters[0],leaves[0],preedits[0],commits[0],deletes[0],dones[0],last_done[0],enters[1],leaves[1],preedits[1],commits[1],deletes[1],dones[1],last_done[1],editor_keys);
+    if(provider)printf("METHOD %u %u %u %u %u %u %u %u %u %d %d %d %d %u %u %u\n",activations,deactivations,method_done,method_unavailable,duplicate_unavailable,duplicate_other_events,primary_method_events,grab_keys,rectangles,rect_x,rect_y,rect_width,rect_height,last_time,press_time,prev_press_time);
+    else printf("EDITOR %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",enters[0],leaves[0],preedits[0],commits[0],deletes[0],dones[0],last_done[0],enters[1],leaves[1],preedits[1],commits[1],deletes[1],dones[1],last_done[1],editor_keys,down30,up30,shift_down,shift_up,mods_depressed,enter30,keyboard_leaves);
     fflush(stdout);
 }
 static void create_window(void) {
@@ -148,6 +148,8 @@ int main(int argc,char **argv) {
             else if(!strncmp(line,"stage",5)){zwp_input_method_v2_delete_surrounding_text(method,1,0);zwp_input_method_v2_commit_string(method,"synthetic-commit");zwp_input_method_v2_set_preedit_string(method,"pré",0,4);}
             else if(sscanf(line,"commit %u",&n)==1)zwp_input_method_v2_commit(method,n);
             else if(!strncmp(line,"grab",4)){if(grab)die("already grabbed");grab=zwp_input_method_v2_grab_keyboard(method);zwp_input_method_keyboard_grab_v2_add_listener(grab,&grab_listener,NULL);}
+            else if(!strncmp(line,"forward-prev",12)){if(!grab_keys)die("no hardware event");zwp_virtual_keyboard_v1_key(vk,prev_press_time,prev_press_key,1);}
+            else if(!strncmp(line,"forward-press",13)){if(!grab_keys)die("no hardware event");zwp_virtual_keyboard_v1_key(vk,press_time,press_key,1);}
             else if(!strncmp(line,"forward",7)){if(!grab_keys)die("no hardware event");zwp_virtual_keyboard_v1_key(vk,last_time,last_key,last_state);}
             else if(!strncmp(line,"forge",5)){if(!grab_keys)die("no hardware event");zwp_virtual_keyboard_v1_key(vk,last_time,last_key^1u,last_state);}
             else if(!strncmp(line,"release",7)){if(!grab)die("no grab");zwp_input_method_keyboard_grab_v2_release(grab);grab=NULL;}

@@ -59,9 +59,15 @@ try:
         wait(lambda:(runtime/"primary-parent").is_socket())
         outer=dict(env,WAYLAND_DISPLAY="primary-parent")
     supervised=os.getenv("MYWM_TEST_IME_RESTART")=="1"
+    keyboard_repeat=os.getenv("MYWM_TEST_KEYBOARD_REPEAT")
     if supervised:
         outer.pop("MYWM_PRIVATE_IME_SERVER_FD",None)
         outer["MYWM_IME_EXEC"]="/usr/lib/mywm/mykb/mykb-ime"
+        wm=launch([binary],outer,stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
+    elif keyboard_repeat=="denial":
+        outer.pop("MYWM_IME_EXEC",None)
+        outer.pop("MYWM_PRIVATE_IME_SERVER_FD",None)
+        outer.pop("MYWM_PRIVATE_IME_FIXTURE",None)
         wm=launch([binary],outer,stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
     else:
         server,provider_socket=socket.socketpair()
@@ -139,7 +145,92 @@ try:
             assert after[3]==n+1 and after[14]==before[14],(mode,before,after)
             print("IME_RESTART_PASS",mode,wm.pid,current,flush=True)
         sys.exit(0)
+    if keyboard_repeat=="denial":
+        for request in (
+            dict(action="fixture-key",device=1,code=30,pressed=True),
+            dict(action="fixture-keyboard-remove",device=1),
+            dict(action="fixture-keyboard-pause"),
+        ):
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+                s.settimeout(3);s.connect(str(ctl));s.sendall(json.dumps(request).encode()+b"\n")
+                result=json.loads(s.makefile().readline())
+            assert result=={"ok":False,"error":"private keyboard fixture required"},result
+        print("KEYBOARD_PRIVATE_ACTIONS_DENIED_NORMAL_SESSION",flush=True)
+        sys.exit(0)
     m=raw("METHOD");provider_socket.close()
+    if keyboard_repeat=="external-lock":
+        a,aid=editor();focus(a,aid)
+        def fk(code,down):
+            ipc("fixture-key",device=1,code=code,pressed=down)
+        fk(42,True);assert cmd(a,"round")[19]!=0
+        lock=launch([root/"lock"],dict(clientenv,MYWM_PRIVATE_LOCK_FIXTURE="1"),
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=open(root/"lock.err","w"),text=True,bufsize=1)
+        lq=lines(lock);get(lq,"READY")
+        def lc(action):
+            lock.stdin.write(action+"\n");lock.stdin.flush()
+            return list(map(int,get(lq,"DONE "+action).split()[2:]))
+        lc("lock");wait(lambda:lc("status")[0]==1);lc("surface")
+        fk(30,True);fk(30,False)
+        shifted=lc("status");assert shifted[6]!=0 and shifted[8:]==[1,1],shifted
+        fk(42,False);after=lc("status")
+        print("LOCK_MODIFIER_RELEASE_RECEIPT",shifted[6:],after[6:],flush=True)
+        # Lock never got a Shift down. It may receive a modifier mask update,
+        # but must not receive orphan Shift key-up and must not keep Shift.
+        assert after[6]==0 and after[7]==0,after
+        fk(30,True);fk(30,False);fresh=lc("status")
+        assert fresh[6]==0 and fresh[8:]==[2,2],fresh
+        # Hold a real modifier on the lock's client stream while its valid
+        # owner unlocks. Ordinary editor inherits the actual modifier mask,
+        # but not a credential key press. Release through a new IME grab.
+        fk(42,True);assert lc("status")[6]!=0
+        lc("unlock");wait(lambda:not ipc("status")["locked"])
+        before=cmd(a,"round");assert before[19]!=0,before
+        # External unlock is asynchronous; reconcile the actual private
+        # input owner before enabling its new text-input generation.
+        ipc("pointer",x=5,y=5)
+        activated=cmd(m,"round")[0]
+        cmd(a,"enable 0")
+        wait(lambda:cmd(m,"round")[0]>activated)
+        cmd(m,"grab")
+        g=cmd(m,"round")[7]
+        fk(42,False);wait(lambda:cmd(m,"round")[7]>g)
+        after=cmd(a,"round")
+        assert after[19]==0 and after[18]==before[18],(before,after)
+        cmd(m,"forward");assert cmd(a,"round")[18]==before[18]
+        g=cmd(m,"round")[7]
+        fk(30,True);wait(lambda:cmd(m,"round")[7]>g);cmd(m,"forward")
+        down=cmd(a,"round");assert down[15:17]==[after[15]+1,after[16]],down
+        fk(30,False)
+        fresh=cmd(a,"round");assert fresh[19]==0 and fresh[15:17]==[after[15]+1,after[16]+1],fresh
+        print("LOCK_MODIFIER_AND_FRESH_INPUT_PASS",flush=True)
+        sys.exit(0)
+    if keyboard_repeat=="qt":
+        old=windows()
+        qtenv=dict(clientenv,QT_QPA_PLATFORM="wayland")
+        qt=launch([root/"qt-keys"],qtenv,stdout=subprocess.PIPE,stderr=open(root/"qt.err","w"),text=True,bufsize=1)
+        q=lines(qt);id=newwin(old)
+        ipc("focus",id=id);wait(lambda:windows()[id]["focused"])
+        wait(lambda:cmd(m,"round")[0]>0)
+        # No provider grab at physical down, install it before physical up.
+        ipc("key",code=30,pressed=True)
+        got=[]
+        first=q.get(timeout=4);got.append(first);assert first=="A_DOWN 0",first
+        time.sleep(.65)
+        while not q.empty():got.append(q.get())
+        assert any(line=="A_DOWN 1" for line in got),got
+        cmd(m,"grab");g=cmd(m,"round")[7]
+        ipc("key",code=30,pressed=False);wait(lambda:cmd(m,"round")[7]>g)
+        # Drain already-delivered repeats from immediately before release.
+        time.sleep(.15)
+        while not q.empty():got.append(q.get())
+        deadline=time.monotonic()+2;after=[]
+        while time.monotonic()<deadline:
+            try:after.append(q.get(timeout=.1))
+            except queue.Empty:pass
+        count=sum(line=="A_DOWN 1" for line in after)
+        print("QT_NATIVE_REPEAT_POST_PHYSICAL_UP",count,"pre",sum(line=="A_DOWN 1" for line in got),"real_up",("A_UP 0" in got),flush=True)
+        assert count==0 and "A_UP 0" in got,"real Qt continued repeating after physical up"
+        sys.exit(0)
     a,aid=editor();a0=focus(a,aid);assert a0[0]>=1,a0
     a1=cmd(a,"late");assert a1[0]==a0[0] and a1[7]==1,a1
     cmd(a,"enable 0");m0=cmd(m,"round");assert m0[0]>=1 and m0[3]==0,m0
@@ -152,6 +243,123 @@ try:
     # Wrong serial from old state, no edit even if pending operations supplied.
     cmd(m,"stage");stale=cmd(m,"round")[2];cmd(a,"enable 0");current=cmd(m,"round")[2];assert current!=stale
     before=cmd(a,"round");cmd(m,f"commit {stale}");assert cmd(a,"round")[2:6]==before[2:6]
+    if keyboard_repeat=="1":
+        before=cmd(a,"round");assert len(before)==22,before
+        # Delivered directly while no IME grab. The same still-focused editor
+        # enables a grab during the physical hold (provider activation race).
+        ipc("key",code=30,pressed=True)
+        down=cmd(a,"round");assert down[15:17]==[before[15]+1,before[16]],(before,down)
+        cmd(m,"grab")
+        g=cmd(m,"round")[7]
+        ipc("key",code=30,pressed=False)
+        wait(lambda:cmd(m,"round")[7]>g)
+        after=cmd(a,"round")
+        # Provider consumes release without forwarding. A delivered press must
+        # have a paired release regardless of a newly-installed IME grab.
+        print("KEYBOARD_GRAB_RELEASE_RECEIPT",before[15:17],down[15:17],after[15:17],flush=True)
+        time.sleep(2)
+        later=cmd(a,"round")
+        print("KEYBOARD_GRAB_AFTER2S",later[15:17],flush=True)
+        assert later[15:17]==[before[15]+1,before[16]+1],"client repeat remains armed after physical release"
+
+        # Press through an already active IME, then provider returns the press.
+        before=cmd(a,"round");g=cmd(m,"round")[7]
+        ipc("key",code=30,pressed=True);wait(lambda:cmd(m,"round")[7]>g)
+        assert cmd(a,"round")[15:17]==before[15:17]
+        cmd(m,"forward");down=cmd(a,"round");assert down[15:17]==[before[15]+1,before[16]]
+        # Intentionally hold past negotiated repeat delay. No fake timeout-up.
+        time.sleep(.65);assert cmd(a,"round")[15:17]==down[15:17]
+        g=cmd(m,"round")[7];ipc("key",code=30,pressed=False);wait(lambda:cmd(m,"round")[7]>g)
+        assert cmd(a,"round")[15:17]==[before[15]+1,before[16]+1]
+        cmd(m,"forward");assert cmd(a,"round")[15:17]==[before[15]+1,before[16]+1]
+        print("KEYBOARD_IME_RELEASE_NO_DUPLICATE_PASS",flush=True)
+        # IME consumes the press. Destroy the grab before release; client must
+        # not see this orphan key-up and the next press must remain normal.
+        before=cmd(a,"round");g=cmd(m,"round")[7]
+        ipc("key",code=30,pressed=True);wait(lambda:cmd(m,"round")[7]>g)
+        cmd(m,"release");ipc("key",code=30,pressed=False)
+        assert cmd(a,"round")[15:17]==before[15:17]
+        ipc("key",code=30,pressed=True);ipc("key",code=30,pressed=False)
+        assert cmd(a,"round")[15:17]==[before[15]+1,before[16]+1]
+        print("KEYBOARD_IME_CONSUMED_NO_ORPHAN_PASS",flush=True)
+        # Both physical events are available before the provider returns down.
+        # Return only that exact down, never release: client gets a closed pair.
+        cmd(m,"grab");before=cmd(a,"round");g=cmd(m,"round")[7]
+        ipc("key",code=30,pressed=True);ipc("key",code=30,pressed=False)
+        wait(lambda:cmd(m,"round")[7]>=g+2)
+        assert cmd(a,"round")[15:17]==before[15:17]
+        cmd(m,"forward-press")
+        assert cmd(a,"round")[15:17]==[before[15]+1,before[16]+1]
+        cmd(m,"forward");cmd(m,"forward-press")
+        assert cmd(a,"round")[15:17]==[before[15]+1,before[16]+1]
+        print("KEYBOARD_IME_DELAYED_DOWN_PAIR_PASS",flush=True)
+
+        # Same-ms, immediate re-press: stale return from the already retired
+        # hold cannot match the new actual down. Duplicate physical down never
+        # reaches provider. Underlying client receives original event ordering.
+        before=cmd(a,"round");g=cmd(m,"round")[7]
+        def fk(code, down, dev=1, ms=123456):
+            ipc("fixture-key",device=dev,code=code,pressed=down,time_ms=ms)
+        fk(30,True);wait(lambda:cmd(m,"round")[7]>g);old=cmd(m,"round")[14]
+        cmd(m,"forward");assert cmd(a,"round")[15:17]==[before[15]+1,before[16]]
+        g=cmd(m,"round")[7];fk(30,True)
+        assert cmd(m,"round")[7]==g
+        fk(30,False);wait(lambda:cmd(m,"round")[7]>g)
+        assert cmd(a,"round")[15:17]==[before[15]+1,before[16]+1]
+        fk(30,True);new=cmd(m,"round");assert new[14]!=old and new[15]==old,(old,new)
+        cmd(m,"forward-prev");assert cmd(a,"round")[15:17]==[before[15]+1,before[16]+1]
+        cmd(m,"forward");assert cmd(a,"round")[15:17]==[before[15]+2,before[16]+1]
+        fk(30,False);assert cmd(a,"round")[15:17]==[before[15]+2,before[16]+2]
+        print("KEYBOARD_SAME_MS_REPRESS_STALE_DENIED",old,new[14],flush=True)
+
+        # Real hardware handling path with two independent synthetic devices.
+        cmd(m,"release");before=cmd(a,"round")
+        fk(30,False,2);assert cmd(a,"round")[15:17]==before[15:17]
+        fk(30,True,1);fk(30,True,2)
+        assert cmd(a,"round")[15:17]==[before[15]+1,before[16]]
+        ipc("fixture-keyboard-remove",device=1)
+        assert cmd(a,"round")[15:17]==[before[15]+1,before[16]]
+        ipc("fixture-keyboard-remove",device=2)
+        assert cmd(a,"round")[15:17]==[before[15]+1,before[16]+1]
+        fk(30,True,1);ipc("fixture-keyboard-pause")
+        assert cmd(a,"round")[15:17]==[before[15]+2,before[16]+2]
+        fk(30,False,1);assert cmd(a,"round")[15:17]==[before[15]+2,before[16]+2]
+        fk(30,True,1);fk(30,False,1)
+        assert cmd(a,"round")[15:17]==[before[15]+3,before[16]+3]
+        print("KEYBOARD_DEVICE_UNPLUG_PAUSE_PAIR_PASS",flush=True)
+
+        # Shift physically delivered before a grab remains paired. No false
+        # depressed state or unmatched up leaks across release ownership.
+        before=cmd(a,"round");fk(42,True)
+        shifted=cmd(a,"round");assert shifted[17:19]==[before[17]+1,before[18]] and shifted[19]!=0,shifted
+        cmd(m,"grab");fk(42,False)
+        shifted=cmd(a,"round");assert shifted[17:19]==[before[17]+1,before[18]+1] and shifted[19]==0,shifted
+        cmd(m,"forward");assert cmd(a,"round")[17:19]==shifted[17:19]
+        print("KEYBOARD_SHIFT_RELEASE_MODIFIER_PASS",flush=True)
+
+        # A consumed key must not appear in the enter key-array of a new focus.
+        before=cmd(a,"round");fk(30,True);assert cmd(a,"round")[15:17]==before[15:17]
+        b,bid=editor();b0=focus(b,bid)
+        assert b0[20]==0,b0
+        fk(30,False);assert cmd(b,"round")[15:17]==b0[15:17]
+        cmd(m,"release")
+        # Conversely a genuine client-admitted held key follows core focus and
+        # has a matching release in the new client's advertised pressed array.
+        focus(a,aid);before=cmd(a,"round");fk(30,True)
+        assert cmd(a,"round")[15:17]==[before[15]+1,before[16]]
+        b0=focus(b,bid);assert b0[20]>0,b0
+        fk(30,False);assert cmd(b,"round")[16]==b0[16]+1
+        print("KEYBOARD_FOCUS_CONSUMED_VS_ADMITTED_PASS",flush=True)
+
+        # The private internal lock legitimately removes core focus. Its
+        # synthetic physical release stays local; no key leaks to old editor.
+        before=cmd(b,"round");fk(30,True)
+        ipc("lock");wait(lambda:ipc("status")["locked"])
+        locked=cmd(b,"round");assert locked[21]>before[21],(before,locked)
+        fk(30,False)
+        assert cmd(b,"round")[15:17]==[before[15]+1,before[16]]
+        print("KEYBOARD_LOCK_RELEASE_STAYS_LOCAL_PASS",flush=True)
+        sys.exit(0)
     # Hardware press exactly once, forged and replay denied. Release the
     # actual queued press before issuing its real release to preserve order.
     cmd(m,"grab");before=cmd(a,"round")[14];g0=cmd(m,"round")[7]

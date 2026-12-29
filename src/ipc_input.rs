@@ -3,16 +3,16 @@ use std::path::PathBuf;
 
 pub struct Remote;
 #[derive(PartialEq, Eq, Hash)]
-pub struct RemoteDevice;
+pub struct RemoteDevice(pub u8);
 impl Device for RemoteDevice {
     fn id(&self) -> String {
-        "mywm-ipc".into()
+        match self.0{1=>"mywm-fixture-keyboard-a",2=>"mywm-fixture-keyboard-b",_=>"mywm-ipc"}.into()
     }
     fn name(&self) -> String {
         "mywm remote input".into()
     }
     fn has_capability(&self, c: DeviceCapability) -> bool {
-        matches!(c, DeviceCapability::Keyboard | DeviceCapability::Pointer)
+        c==DeviceCapability::Keyboard || (self.0==0 && c==DeviceCapability::Pointer)
     }
     fn usb_id(&self) -> Option<(u32, u32)> {
         None
@@ -21,15 +21,19 @@ impl Device for RemoteDevice {
         None
     }
 }
-pub struct Key(pub u64, pub u32, pub KeyState, pub u32);
+pub struct Key(pub u64, pub u32, pub KeyState, pub u32, pub u8);
 pub struct Button(pub u64, pub u32, pub ButtonState);
 pub struct Motion(pub u64, pub f64, pub f64);
 pub struct Scroll(pub u64, pub f64, pub f64);
 macro_rules! event {($($t:ty),*)=>{$(impl Event<Remote> for $t {
     fn time(&self)->u64{self.0}
-    fn device(&self)->RemoteDevice{RemoteDevice}
+    fn device(&self)->RemoteDevice{RemoteDevice(0)}
 })*}}
-event!(Key, Button, Motion, Scroll);
+event!(Button, Motion, Scroll);
+impl Event<Remote> for Key {
+    fn time(&self)->u64{self.0}
+    fn device(&self)->RemoteDevice{RemoteDevice(self.4)}
+}
 impl KeyboardKeyEvent<Remote> for Key {
     fn key_code(&self) -> Keycode {
         (self.1 + 8).into()

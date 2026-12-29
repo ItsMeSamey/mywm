@@ -158,7 +158,8 @@ pub struct MyWm {
     pub share: crate::cast::Share,
     pub forwarded_keys: std::collections::HashSet<u32>,
     pub(crate) consumed_dnd_keys: std::collections::HashSet<u32>,
-    pub(crate) consumed_mic_keys: crate::input::MicKeys,
+    pub(crate) consumed_mic_keys: crate::input::PhysicalKeys,
+    pub(crate) physical_keys: crate::input::PhysicalKeys,
     pub type_pending: bool,
     pub workspace_selection: mywm::policy::WorkspaceSelection,
     pub workspace_page: Option<usize>,
@@ -328,11 +329,12 @@ pub struct MyWm {
     pub(crate) clipboard_access: crate::clipboard_access::Gate,
     pub(crate) clipboard_lease_token: Option<smithay::reexports::calloop::RegistrationToken>,
     pub(crate) ime_input_blocked: bool,
+    pub(crate) keyboard_fixture: bool,
     ime: Option<ImeSupervisor>,
     pub(crate) dictation: Option<std::os::unix::net::UnixDatagram>,
     pub(crate) dictation_key: u32,
     pub(crate) dictating: Option<u32>,
-    pub(crate) dictation_keys: crate::input::MicKeys,
+    pub(crate) dictation_keys: crate::input::PhysicalKeys,
     pub popups: PopupManager,
     pub(crate) active_popup_grab: Option<smithay::desktop::PopupGrab<MyWm>>,
     pub(crate) implicit_popup_press: Option<crate::focus_policy::ImplicitPopupPress<
@@ -480,7 +482,7 @@ impl MyWm {
         // Outputs become views of a part of the Space and can be rendered via Space::render_output.
         let space = Space::default();
 
-        let (socket_name,ime) = Self::init_wayland_listener(display, event_loop);
+        let (socket_name,ime,keyboard_fixture) = Self::init_wayland_listener(display, event_loop);
 
         // Get the loop signal, used to stop the event loop
         let loop_signal = event_loop.get_signal();
@@ -993,6 +995,7 @@ impl MyWm {
             forwarded_keys: Default::default(),
             consumed_dnd_keys: Default::default(),
             consumed_mic_keys: Default::default(),
+            physical_keys: Default::default(),
             type_pending: false,
             share,
             workspace_selection: Default::default(),
@@ -1153,7 +1156,7 @@ impl MyWm {
             ext_data_control_state,
             clipboard_access,
             clipboard_lease_token:None,
-            ime_input_blocked:false,
+            ime_input_blocked:false,keyboard_fixture,
             ime,dictation:None,dictation_key:0,dictating:None,dictation_keys:Default::default(),
             popups,
             active_popup_grab: None,
@@ -1165,7 +1168,7 @@ impl MyWm {
     fn init_wayland_listener(
         display: Display<MyWm>,
         event_loop: &mut EventLoop<CalloopData>,
-    ) -> (OsString,Option<ImeSupervisor>) {
+    ) -> (OsString,Option<ImeSupervisor>,bool) {
         // Creates a new listening socket, automatically choosing the next available `wayland` socket name.
         let listening_socket = ListeningSocketSource::new_auto().unwrap();
 
@@ -1189,6 +1192,7 @@ impl MyWm {
         }).expect("Failed to init fence cancellation source");
 
         let mut ime = None;
+        let mut keyboard_fixture=false;
         if std::env::var_os("MYWM_PRIVATE_IME_SERVER_FD").is_some() ||
             std::env::var_os("MYWM_IME_EXEC").is_some() {
             let mut dh = display.handle();
@@ -1202,6 +1206,7 @@ impl MyWm {
                         let mut client = ClientState::new(fence_cancel_tx.clone());
                         client.trusted_ime = true;
                         dh.insert_client(stream, Arc::new(client)).expect("private test IME");
+                        keyboard_fixture=true;
                     }
                     Err(e) => eprintln!("private test IME unavailable: {e}"),
                 }
@@ -1250,7 +1255,7 @@ impl MyWm {
             )
             .unwrap();
 
-        (socket_name,ime)
+        (socket_name,ime,keyboard_fixture)
     }
 
     // A window may be mapped or stored in exactly one workspace. Ambiguous
