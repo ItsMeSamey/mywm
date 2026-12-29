@@ -2,7 +2,7 @@ pkgname=itsmesamey.mywm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('mywm')
 pkgver=0.1.0
-pkgrel=107
+pkgrel=108
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 license=('MIT')
@@ -15,8 +15,8 @@ makedepends=('rust' 'pkgconf' 'gcc' 'curl' 'patch' 'git')
 _mykb=${MYKB_SRC:-"$startdir/../../kotlin/mykb"}
 # The bundled private provider is versioned independently of the compositor.
 # Keep its exact source and shared UI closure reproducible in normal builds.
-_mykb_commit=2e61296e784325e7ff33203c1a23b652952d9583
-_mykb_ui_commit=ef7a515ce16ccc285e7799ecfc3e2417cb5abde5
+_mykb_commit=ef469fc68e007dc7797176ece1f7ae187465ca07
+_mykb_ui_commit=03d4022438b2b3731c3dec24911745af69831d1a
 verify_mykb_source() {
   if [[ $(git -C "$_mykb" rev-parse HEAD) != "$_mykb_commit" ]] ||
      ! git -C "$_mykb" diff --quiet --ignore-submodules=none "$_mykb_commit" -- desktop app/src/main/assets ui; then
