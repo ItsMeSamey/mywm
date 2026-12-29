@@ -194,3 +194,23 @@ system slices. Graceful shutdown restores the weights; an abrupt compositor
 kill can leave an elevated transient scope until that app exits. Set
 `MYWM_DISABLE_FOREGROUND_QOS=1` before launch to disable app scope management
 independently of the compositor's own scheduling preference.
+
+## Private local packages
+
+For personal use only, keep the private package output separate from
+distributable builds. Set an explicit durable notice store outside package
+and temporary build directories:
+
+```sh
+MY_LOCAL_PACKAGE=1 MY_LOCAL_NOTICE_DIR=/absolute/durable/notice-store \
+  PKGDEST=/absolute/private-package-output makepkg --force
+```
+
+The private profile omits the owner's original MIT license copy from the
+installed package. With an explicit notice store, exact dependency notice
+bytes are kept as content-addressed gzip objects and indexed JSON records
+under that store, instead of being copied into each private package. With
+no store configured, required dependency notices remain in the package.
+Python is required for the external-record option. Do not redistribute
+private-profile packages. Ordinary builds retain all license files and
+notices; source licenses and original attribution are unchanged.

@@ -12,6 +12,9 @@ optdepends=('xdg-desktop-portal-gtk: GTK file chooser' 'xdg-desktop-portal-kde: 
 optdepends+=('smallthingz.wikidict: Super+D quick definition')
 depends+=('qt6-base' 'sqlite')
 makedepends=('rust' 'pkgconf' 'gcc' 'curl' 'patch' 'git')
+if [[ "${MY_LOCAL_PACKAGE:-0}" == 1 && -n "${MY_LOCAL_NOTICE_DIR:-}" ]]; then
+  makedepends+=('python')
+fi
 _mykb=${MYKB_SRC:-"$startdir/../../kotlin/mykb"}
 # The bundled private provider is versioned independently of the compositor.
 # Keep its exact source and shared UI closure reproducible in normal builds.
@@ -105,5 +108,13 @@ org.freedesktop.impl.portal.Settings=mywm
 org.freedesktop.impl.portal.ScreenCast=mywm
 EOF
   install -Dm644 LICENSE-Smithay "$pkgdir/usr/share/licenses/$pkgname/LICENSE-Smithay"
-  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  if [[ "${MY_LOCAL_PACKAGE:-0}" != 1 ]]; then
+      install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+  if [[ "${MY_LOCAL_PACKAGE:-0}" == 1 && -n "${MY_LOCAL_NOTICE_DIR:-}" ]]; then
+      python3 packaging/local_notice_store.py \
+          --stage-root "$pkgdir" --notice-root "$pkgdir/usr/share/licenses/$pkgname" \
+          --external "$MY_LOCAL_NOTICE_DIR" --package "$pkgname" \
+          --exclude-root "$srcdir" --exclude-root "$HOME/.tmp" --exclude-root "$PWD/.tmp" || return 1
+  fi
 }
