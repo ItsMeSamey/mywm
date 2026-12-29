@@ -19,7 +19,7 @@ TTYReset=yes
 TTYVHangup=yes
 TTYVTDisallocate=yes
 Environment=XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=mywm XDG_SESSION_DESKTOP=mywm
-Environment=MYWM_IME_EXEC=/usr/lib/mywm/mykb/mykb-ime
+Environment=MYWM_IME_EXEC=/usr/bin/mykb
 ExecStart=/usr/bin/mywm --native
 Restart=on-failure
 RestartSec=2

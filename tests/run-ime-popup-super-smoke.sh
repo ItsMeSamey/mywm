@@ -2,7 +2,7 @@
 set -euo pipefail
 if (( $# != 5 )); then echo "Usage: $0 empty-owned-artifact-dir mywm myterm weston-prefix myfm-tests" >&2; exit 2; fi
 work=$(realpath "$1"); wm=$(realpath "$2"); term=$(realpath "$3"); weston=$(realpath "$4"); tests=$(realpath "$5"); driver=$(dirname "$(realpath "$0")")/ime-popup-super-smoke.py
-provider=/usr/lib/mywm/mykb/mykb-ime
+provider=/usr/bin/mykb
 [[ -d "$work" && $(stat -c %a "$work") == 700 && $(stat -c %u "$work") == "$(id -u)" && -z $(ls -A "$work") ]]
 for executable in "$wm" "$term" "$provider" "$weston/bin/weston"; do test -x "$executable"; done
 test -f "$tests/native_myfm_dnd.py"

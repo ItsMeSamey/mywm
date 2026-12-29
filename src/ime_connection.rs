@@ -38,6 +38,15 @@ fn trusted_program(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
+// Standalone provider role, not an alternate executable or shell command.
+// The same root-owned installed MyKB binary may also expose GUI/wake roles;
+// compositor always enters only the explicitly selected input-method role.
+fn provider_command(program: PathBuf) -> Command {
+    let mut command=Command::new(program);
+    command.arg("ime");
+    command
+}
+
 /// Private, never-public Wayland connection for one explicitly selected
 /// foreground provider. Its server end alone may receive a trusted client
 /// data bit; ordinary listening-socket clients cannot acquire that bit.
@@ -48,7 +57,7 @@ pub(crate) fn spawn_opt_in(program: &Path) -> io::Result<(UnixStream, Child, Uni
     let (server, client) = UnixStream::pair()?;
     let fd = client.as_raw_fd();
     let parent = unsafe { libc::getpid() };
-    let mut command = Command::new(program);
+    let mut command = provider_command(program);
     let (control, endpoint) = UnixDatagram::pair()?;
     control.set_nonblocking(true)?;
     command.stdin(std::os::fd::OwnedFd::from(endpoint)).env("MYWM_DICTATION", "1");
@@ -175,6 +184,13 @@ pub(crate) fn fixture_endpoint() -> io::Result<UnixStream> {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn standalone_provider_role_uses_exact_binary_and_argument() {
+        let command=provider_command(PathBuf::from("/usr/bin/mykb"));
+        assert_eq!(command.get_program(),std::ffi::OsStr::new("/usr/bin/mykb"));
+        assert_eq!(command.get_args().collect::<Vec<_>>(),vec![std::ffi::OsStr::new("ime")]);
+    }
 
     #[test]
     fn private_ime_socket_has_cloexec_and_no_public_listener() {

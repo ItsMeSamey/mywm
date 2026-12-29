@@ -1,0 +1,95 @@
+{
+  "drm-fourcc 2.2.0": {
+    "crate_vcs_commit": "7b9f80060ffd4b35cd236437e65a17fb517d163c",
+    "notices": [
+      {
+        "git_blob_sha1": "31aa79387f27e730e33d871925e152e35e428031",
+        "path": "LICENSE",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "source_commit": "bb1b81f184650e1418e1dce512e34071675206d7",
+        "stored": "drm-fourcc-LICENSE"
+      }
+    ],
+    "provenance": "Published pinned crate and its full source tree have no LICENSE body; exact Cargo.toml declares MIT and author Daniel Franklin. This is later official owner LICENSE added 2023-07-23, not asserted to be present at the pinned commit.",
+    "repository": "https://github.com/dzfranklin/drm-fourcc-rs"
+  },
+  "gbm-sys 0.4.0": {
+    "crate_vcs_commit": "2b4047f8e5ab4d050d4ed88f5ee2515069478fac",
+    "notices": [
+      {
+        "git_blob_sha1": "286a2a3ed5e0512de6b7d2ef8c6e0b341c175355",
+        "path": "LICENSE",
+        "sha256": "56ab09c42eb251646c1c00ba32f5db0e51e297cd379eccc5a1cb7808f2de4ce7",
+        "source_commit": "2b4047f8e5ab4d050d4ed88f5ee2515069478fac",
+        "stored": "gbm-sys-LICENSE"
+      }
+    ],
+    "repository": "https://github.com/Drakulix/gbm.rs"
+  },
+  "gl_generator 0.14.0": {
+    "crate_vcs_commit": "ea503e8d5fb6d73c6030e6191ce738cd3bf3433e",
+    "notices": [
+      {
+        "git_blob_sha1": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+        "path": "LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "source_commit": "ea503e8d5fb6d73c6030e6191ce738cd3bf3433e",
+        "stored": "gl-rs-LICENSE"
+      }
+    ],
+    "repository": "https://github.com/brendanzab/gl-rs"
+  },
+  "khronos_api 3.1.0": {
+    "crate_vcs_commit": "f150967b1c44ae888e6676f93f639ebc82771bdc",
+    "notices": [
+      {
+        "git_blob_sha1": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+        "path": "LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "source_commit": "f150967b1c44ae888e6676f93f639ebc82771bdc",
+        "stored": "gl-rs-LICENSE"
+      }
+    ],
+    "repository": "https://github.com/brendanzab/gl-rs"
+  },
+  "profiling 1.0.18": {
+    "crate_vcs_commit": "8271551172eb6fa4cba47369aedd93790c623df9",
+    "notices": [
+      {
+        "git_blob_sha1": "139dce95d473c201a8561ef17536314d8b8cda65",
+        "path": "LICENSE-APACHE",
+        "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+        "source_commit": "8271551172eb6fa4cba47369aedd93790c623df9",
+        "stored": "profiling-LICENSE-APACHE"
+      },
+      {
+        "git_blob_sha1": "6a84e059ad8b43e03c2b06bc2af4dc1d8442808d",
+        "path": "LICENSE-MIT",
+        "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
+        "source_commit": "8271551172eb6fa4cba47369aedd93790c623df9",
+        "stored": "profiling-LICENSE-MIT"
+      }
+    ],
+    "repository": "https://github.com/aclysma/profiling"
+  },
+  "profiling-procmacros 1.0.18": {
+    "crate_vcs_commit": "8271551172eb6fa4cba47369aedd93790c623df9",
+    "notices": [
+      {
+        "git_blob_sha1": "139dce95d473c201a8561ef17536314d8b8cda65",
+        "path": "LICENSE-APACHE",
+        "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+        "source_commit": "8271551172eb6fa4cba47369aedd93790c623df9",
+        "stored": "profiling-LICENSE-APACHE"
+      },
+      {
+        "git_blob_sha1": "6a84e059ad8b43e03c2b06bc2af4dc1d8442808d",
+        "path": "LICENSE-MIT",
+        "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
+        "source_commit": "8271551172eb6fa4cba47369aedd93790c623df9",
+        "stored": "profiling-LICENSE-MIT"
+      }
+    ],
+    "repository": "https://github.com/aclysma/profiling"
+  }
+}

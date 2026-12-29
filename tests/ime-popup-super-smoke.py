@@ -20,7 +20,7 @@ class ExactDesktop(Desktop):
    with (self.root/'mywm.log').open('wb') as log:proc=subprocess.Popen([*args,'--test-ime-private'],env=env,stdout=log,stderr=subprocess.STDOUT,pass_fds=(server.fileno(),))
    self.procs.append(proc);server.close()
    pe=dict(env,WAYLAND_SOCKET=str(provider.fileno()),MYWM_DICTATION='1');pe.pop('WAYLAND_DISPLAY',None);pe.pop('MYWM_PRIVATE_IME_SERVER_FD',None)
-   with (self.root/'provider.log').open('wb') as log:pp=subprocess.Popen(['/usr/lib/mywm/mykb/mykb-ime'],env=pe,stdin=endpoint,stdout=log,stderr=subprocess.STDOUT,pass_fds=(provider.fileno(),))
+   with (self.root/'provider.log').open('wb') as log:pp=subprocess.Popen(['/usr/bin/mykb','ime'],env=pe,stdin=endpoint,stdout=log,stderr=subprocess.STDOUT,pass_fds=(provider.fileno(),))
    self.procs.append(pp);provider.close();endpoint.close();self.control=control
    return proc
   return super().launch(args,env,tag)

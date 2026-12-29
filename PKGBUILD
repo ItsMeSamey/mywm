@@ -2,47 +2,27 @@ pkgname=itsmesamey.mywm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('mywm')
 pkgver=0.1.0
-pkgrel=113
+pkgrel=114
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
-license=('MIT')
+# First-party MIT plus exact selected Linux dependency grants.
+license=('(MIT OR Apache-2.0) AND Unicode-3.0' '0BSD OR MIT OR Apache-2.0' 'Apache-2.0' 'Apache-2.0 AND MIT' 'Apache-2.0 OR MIT' 'Apache-2.0 OR MIT OR Unlicense' 'Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT' 'BSD-2-Clause' 'BSD-2-Clause OR Apache-2.0 OR MIT' 'BSD-3-Clause' 'ISC' 'MIT' 'MIT OR Apache-2.0' 'MIT OR Apache-2.0 OR Zlib' 'MIT OR Zlib OR Apache-2.0' 'MIT/Apache-2.0' 'Unlicense OR MIT' 'Zlib' 'Zlib OR Apache-2.0 OR MIT')
 options=(!debug !strip !lto)
 depends=('glibc' 'gcc-libs' 'kbd' 'ttf-dejavu' 'breeze-cursors' 'libinput' 'systemd' 'pipewire' 'libpipewire' 'libdrm' 'mesa' 'libglvnd' 'libxkbcommon' 'wayland' 'wl-clipboard' 'pam' 'fontconfig' 'dbus' 'wireplumber' 'networkmanager' 'bluez' 'glib2' 'librsvg' 'libcanberra' 'xdg-desktop-portal')
 optdepends=('xdg-desktop-portal-gtk: GTK file chooser' 'xdg-desktop-portal-kde: KDE file chooser' 'efibootmgr: UEFI boot selection' 'sudo: privileged UEFI boot selection' 'rtkit: best-effort normal compositor scheduling priority')
 optdepends+=('smallthingz.wikidict: Super+D quick definition')
-depends+=('qt6-base' 'sqlite')
-makedepends=('rust' 'pkgconf' 'gcc' 'curl' 'patch' 'git')
-if [[ "${MY_LOCAL_PACKAGE:-0}" == 1 && -n "${MY_LOCAL_NOTICE_DIR:-}" ]]; then
-  makedepends+=('python')
-fi
-_mykb=${MYKB_SRC:-"$startdir/../../kotlin/mykb"}
-# The bundled private provider is versioned independently of the compositor.
-# Keep its exact source and shared UI closure reproducible in normal builds.
-_mykb_commit=84d95830540c0a8c43704733b2c9acac0084eb08
-_mykb_ui_commit=44116753347b707d81856825a5029cedd5c5fbe2
-verify_mykb_source() {
-  if [[ $(git -C "$_mykb" rev-parse HEAD) != "$_mykb_commit" ]] ||
-     ! git -C "$_mykb" diff --quiet --ignore-submodules=none "$_mykb_commit" -- desktop app/src/main/assets ui; then
-    printf 'Use the clean MyKB provider source at %s (MYKB_SRC).\n' "$_mykb_commit" >&2
-    return 1
-  fi
-}
+depends+=('itsmesamey.mykb')
+makedepends=('rust' 'pkgconf' 'gcc' 'curl' 'patch' 'git' 'python')
 prepare() {
   cd "$startdir"
-  verify_mykb_source
   ./scripts/verify-shared-ui.sh
   ./scripts/prepare-smithay.sh
   cargo fetch --locked
 }
 build() {
   cd "$startdir"
-  verify_mykb_source
-  if [[ $(git -C "$_mykb/ui" rev-parse HEAD) != "$_mykb_ui_commit" ]]; then
-    printf 'Initialize the pinned MyKB shared UI at %s.\n' "$_mykb_ui_commit" >&2
-    return 1
-  fi
-  cargo build --release --locked
-  bash "$_mykb/desktop/provider-build"
+  # Only the final x86_64 Linux executable needs packed relative relocations.
+  cargo rustc --release --locked --bin mywm -- -C link-arg=-Wl,-z,pack-relative-relocs
 }
 check() {
   cd "$startdir"
@@ -68,13 +48,7 @@ check() {
 }
 package() {
   cd "$startdir"
-  verify_mykb_source
   install -Dm755 target/release/mywm "$pkgdir/usr/bin/mywm"
-  local ime="$pkgdir/usr/lib/mywm/mykb"
-  install -Dm755 "$_mykb/.tmp/provider/mykb-ime" "$ime/mykb-ime"
-  # The provider is built separately from Cargo; strip only its package copy.
-  strip --strip-unneeded "$ime/mykb-ime"
-  install -Dm644 -t "$ime/assets" "$_mykb"/app/src/main/assets/{context.bin,letters.bin,trace.bin,words.bin,fusion.bin,NOTICE.txt}
   install -Dm644 packaging/mywm-display.service "$pkgdir/usr/lib/systemd/system/mywm-display.service"
   install -Dm644 packaging/mywm-keyboard.service "$pkgdir/usr/lib/systemd/user/mywm-keyboard.service"
   install -Dm644 packaging/focus.conf "$pkgdir/usr/share/mywm/focus.conf"
@@ -111,6 +85,7 @@ EOF
   if [[ "${MY_LOCAL_PACKAGE:-0}" != 1 ]]; then
       install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   fi
+  python3 packaging/collect-release-notices.py "$pkgdir/usr/share/licenses/$pkgname"
   if [[ "${MY_LOCAL_PACKAGE:-0}" == 1 && -n "${MY_LOCAL_NOTICE_DIR:-}" ]]; then
       python3 packaging/local_notice_store.py \
           --stage-root "$pkgdir" --notice-root "$pkgdir/usr/share/licenses/$pkgname" \

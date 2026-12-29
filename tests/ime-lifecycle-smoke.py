@@ -63,7 +63,14 @@ try:
     supervised=os.getenv("MYWM_TEST_IME_RESTART")=="1"
     if supervised:
         outer.pop("MYWM_PRIVATE_IME_SERVER_FD",None)
-        outer["MYWM_IME_EXEC"]="/usr/lib/mywm/mykb/mykb-ime"
+        outer["MYWM_IME_EXEC"]="/usr/bin/mykb"
+        # Prediction fixture uses only an explicitly supplied verified public
+        # cache generation, not host user data or packaged model bundles.
+        generation=pathlib.Path(os.environ["MYWM_TEST_MODEL_GENERATION"]).resolve(strict=True)
+        assert generation.name=="keyboard-model-v1" and (generation/"catalog.json").is_file()
+        private_generation=root/"data/mykb/keyboard-models/keyboard-model-v1"
+        private_generation.parent.mkdir(parents=True,exist_ok=True)
+        private_generation.symlink_to(generation,target_is_directory=True)
         wm=launch([binary],outer,stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
     elif keyboard_repeat=="denial":
         outer.pop("MYWM_IME_EXEC",None)
@@ -123,8 +130,14 @@ try:
         def provider(previous=None):
             assert wm.poll() is None
             children=pathlib.Path(f"/proc/{wm.pid}/task/{wm.pid}/children")
-            pids=[int(pid) for pid in children.read_text().split()
-                  if pathlib.Path(f"/proc/{pid}/comm").read_text().strip()=="mykb-ime"]
+            pids=[]
+            for child in children.read_text().split():
+                pid=int(child)
+                try:
+                    if (pathlib.Path(f"/proc/{pid}/exe").resolve(strict=True)==pathlib.Path("/usr/bin/mykb").resolve(strict=True)
+                        and pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]==[b"/usr/bin/mykb",b"ime"]):
+                        pids.append(pid)
+                except FileNotFoundError:pass
             assert len(pids)<=1,pids
             return pids[0] if pids and pids[0]!=previous else None
         current=wait(provider)

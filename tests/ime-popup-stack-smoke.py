@@ -1,7 +1,13 @@
 import os,pathlib,re,struct,stat,subprocess,sys,time,math
 sys.path.insert(0,'/code/tests')
 from native_myfm_dnd import Desktop,wait
-root=pathlib.Path('/f');assert not any(root.iterdir()) and stat.S_IMODE(root.stat().st_mode)==0o700 and root.stat().st_uid==os.getuid()
+root=pathlib.Path('/f')
+# Exactly one read-only verified public model generation is mounted from
+# the owned independent fixture; no model weights from the app package.
+assert stat.S_IMODE(root.stat().st_mode)==0o700 and root.stat().st_uid==os.getuid()
+for directory,expected in [(root,{'data'}),(root/'data',{'mykb'}),(root/'data/mykb',{'keyboard-models'}),(root/'data/mykb/keyboard-models',{'keyboard-model-v1'})]:
+ assert {p.name for p in directory.iterdir()}==expected
+assert (root/'data/mykb/keyboard-models/keyboard-model-v1/catalog.json').is_file()
 for k in ('pid','mnt','net'):assert os.readlink('/proc/self/ns/'+k)!=os.environ['PARENT_'+k.upper()]
 assert not any(pathlib.Path(p).exists() for p in ('/dev/dri','/dev/nvidiactl','/dev/snd','/dev/bus/usb'))
 scale=float(os.environ['TEST_SCALE']); parent_scale=int(scale) if scale.is_integer() else 1; mode=os.environ['MODE']; os.environ['MYFM_PRIVATE_IME']='1'; geom=int(os.environ.get('GEOMETRY_ORIGIN','0'));width=int(os.environ.get('TEST_WIDTH','1600'))
