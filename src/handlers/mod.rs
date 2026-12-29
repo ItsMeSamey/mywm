@@ -57,6 +57,9 @@ impl SeatHandler for MyWm {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        // Core leave stops the old client's independently running repeat
+        // timer. Promptly flush genuine focus ownership changes as well.
+        self.keyboard_delivery_pending=true;
         self.qos_changed();
         if !self.locked {
             if let Some(w)=focused.and_then(|f|self.space.elements().find(|w|w.toplevel().is_some_and(|t|t.wl_surface()==f)).cloned()){

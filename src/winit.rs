@@ -121,6 +121,7 @@ pub fn init_winit(
                     state.space.refresh();
                     state.retile();
                     state.check_idle();
+                    state.flush_keyboard_delivery();
                     state.set_output_active(!state.screen_off_due());
                     for (buffer, notifier) in state.dmabuf_imports.drain() {
                         if backend.renderer().validate_dmabuf(&buffer).is_ok() {

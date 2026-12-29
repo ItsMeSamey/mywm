@@ -330,12 +330,16 @@ impl MyWm {
     /// Retire every outstanding physical owner before input.suspend(); a
     /// missing later key-up must never leave the seat/client repeat armed.
     pub(crate) fn retire_suspended_keys(&mut self){
+        let had_keys=!self.physical_keys.is_empty()
+            || !self.dictation_keys.is_empty() || !self.consumed_mic_keys.is_empty();
         let time=self.start_time.elapsed().as_millis() as u32;
         self.held_control=None;self.cancel_text_repeat();
         if self.dictating.take().is_some(){if let Some(control)=&self.dictation{let _=control.send(b"x");}}
         for mapped in self.dictation_keys.drain(){self.release_mic_seat_key(mapped);}
         for mapped in self.consumed_mic_keys.drain(){self.release_mic_seat_key(mapped);}
         for mapped in self.physical_keys.drain(){self.retire_ordinary_seat_key(mapped,time);}
+        if had_keys { self.keyboard_delivery_pending=true; }
+        self.flush_keyboard_delivery();
     }
     fn reconcile_compositor_drag(&mut self) {
         if self.locked || self.selecting || self.share.prompt().is_some()
@@ -374,7 +378,16 @@ impl MyWm {
                 SERIAL_COUNTER.next_serial(), time);
         }
     }
+    /// Flush only genuine keyboard stream changes, outside protocol
+    /// dispatch locks and before expensive work. The normal render flush
+    /// remains responsible for frame/presentation/configure events.
+    pub(crate) fn flush_keyboard_delivery(&mut self) {
+        if std::mem::take(&mut self.keyboard_delivery_pending) {
+            let _=self.display_handle.flush_clients();
+        }
+    }
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        let keyboard_edge=matches!(&event,InputEvent::Keyboard{..}|InputEvent::DeviceRemoved{..});
         let modal_before = self.modal_pointer_owner();
         self.reconcile_modal_client_click();
         let ime_before=self.sync_ime_input_owner();
@@ -394,7 +407,12 @@ impl MyWm {
         }
         self.refresh_pointer_protocol();
         let ime_after=self.sync_ime_input_owner();
-        if ime_before||ime_after{let _=self.display_handle.flush_clients();}
+        // A client runs its key-repeat timer independently of our renderer.
+        // Once a physical release has been processed, deliver it before any
+        // potentially expensive frame/import/fence work. Ordinary frame and
+        // presentation callbacks still use their normal post-render flush.
+        if keyboard_edge||ime_before||ime_after{self.keyboard_delivery_pending=true;}
+        self.flush_keyboard_delivery();
     }
     fn process_input_event_inner<I: InputBackend>(&mut self, event: InputEvent<I>) {
         self.last_activity = std::time::Instant::now();

@@ -38,6 +38,8 @@ def get(q,prefix,timeout=6):
     assert line and line.startswith(prefix),(prefix,line)
     return line
 try:
+    keyboard_repeat=os.getenv("MYWM_TEST_KEYBOARD_REPEAT")
+    render_latency=keyboard_repeat in ("latency","focus-latency")
     we=dict(env)
     if private_xvfb:
         # Separate X server with no device/audio access. XTest is used only
@@ -55,11 +57,10 @@ try:
         outer=dict(env,DISPLAY=parent_display)
     else:
         if prefix:we.update(LD_LIBRARY_PATH=f"{base}/lib:{base}/lib/weston",WESTON_MODULE_MAP=f"headless-backend.so={backend};pixman-renderer.so={modules}/pixman-renderer.so;kiosk-shell.so={base}/lib/weston/kiosk-shell.so")
-        weston=launch([weston_bin,"--backend=headless","--renderer=pixman","--shell=kiosk","--socket=primary-parent","--width=1280","--height=720","--no-config","--idle-time=0",f"--log={root}/weston.log"],we,stdout=open(root/"weston-start.log","w"),stderr=subprocess.STDOUT)
+        weston=launch([weston_bin,"--backend=headless","--renderer=pixman","--shell=kiosk","--socket=primary-parent","--width=2560" if render_latency else "--width=1280","--height=1600" if render_latency else "--height=720","--no-config","--idle-time=0",f"--log={root}/weston.log"],we,stdout=open(root/"weston-start.log","w"),stderr=subprocess.STDOUT)
         wait(lambda:(runtime/"primary-parent").is_socket())
         outer=dict(env,WAYLAND_DISPLAY="primary-parent")
     supervised=os.getenv("MYWM_TEST_IME_RESTART")=="1"
-    keyboard_repeat=os.getenv("MYWM_TEST_KEYBOARD_REPEAT")
     if supervised:
         outer.pop("MYWM_PRIVATE_IME_SERVER_FD",None)
         outer["MYWM_IME_EXEC"]="/usr/lib/mywm/mykb/mykb-ime"
@@ -158,6 +159,104 @@ try:
         print("KEYBOARD_PRIVATE_ACTIONS_DENIED_NORMAL_SESSION",flush=True)
         sys.exit(0)
     m=raw("METHOD");provider_socket.close()
+    if render_latency:
+        old=windows()
+        qtenv=dict(clientenv,QT_QPA_PLATFORM="wayland")
+        qt=launch([root/"qt-keys"],qtenv,stdout=subprocess.PIPE,stderr=open(root/"qt.err","w"),text=True,bufsize=1)
+        q=lines(qt);id=newwin(old)
+        n=3
+        load=[]
+        stop_load=threading.Event()
+        renders=[]
+        for k in range(n):
+            old=windows()
+            proc=launch([root/"render-load"],clientenv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=open(root/f"render-{k}.err","w"),text=True,bufsize=1)
+            rq=lines(proc);get(rq,"READY")
+            proc.stdin.write("make\n");proc.stdin.flush();get(rq,"DONE make",8)
+            target=newwin(old);load.append((proc,rq))
+        ipc("focus",id=id);wait(lambda:windows()[id]["focused"])
+        def churn(proc,rq):
+            count=0
+            while not stop_load.is_set() and proc.poll() is None:
+                try:
+                    proc.stdin.write("replace\n");proc.stdin.flush()
+                    get(rq,"DONE replace",6);count+=1
+                except Exception as e:
+                    print("LOAD_STOP",str(e),flush=True);break
+            renders.append(count)
+            print("RENDER_COMMITS",count,flush=True)
+        workers=[threading.Thread(target=churn,args=x,daemon=True) for x in load]
+        for th in workers:th.start()
+        time.sleep(.3)
+        started=time.monotonic()
+        out=[]
+        if keyboard_repeat=="focus-latency":
+            for i in range(8):
+                ipc("focus",id=id);wait(lambda:windows()[id]["focused"])
+                time.sleep(.1)
+                while not q.empty():q.get()
+                ipc("key",code=30,pressed=True)
+                while True:
+                    row=q.get(timeout=6);assert row,row
+                    bits=row.split()
+                    if bits[:2]==["A_DOWN","0"]:break
+                down=int(bits[2]);time.sleep(.15)
+                send=time.monotonic_ns()//1000
+                ipc("focus",id=target)
+                ack=time.monotonic_ns()//1000
+                repeats=[]
+                while True:
+                    row=q.get(timeout=6);assert row,row
+                    bits=row.split()
+                    if bits[0]=="FOCUS_OUT":leave=int(bits[1]);break
+                    if bits[:2]==["A_DOWN","1"]:repeats.append(int(bits[2]))
+                # The physical key was deliberately still held until old core focus
+                # left; its release belongs to the new active keyboard stream.
+                ipc("key",code=30,pressed=False)
+                out.append(dict(trial=i,down=down,focus_send=send,focus_ack=ack,leave=leave,
+                    repeats_after_ack=sum(x>=ack for x in repeats),repeat_timestamps=repeats))
+                print("FOCUS_TRIAL",json.dumps(out[-1]),flush=True)
+        else:
+            for i in range(14):
+                while not q.empty():q.get()
+                before=time.monotonic_ns()//1000
+                ipc("key",code=30,pressed=True)
+                downack=time.monotonic_ns()//1000
+                while True:
+                    row=q.get(timeout=6);assert row,row
+                    bits=row.split()
+                    if bits[:2]==["A_DOWN","0"]:break
+                down=int(bits[2])
+                # Deliberate physical hold shorter than 190ms negotiated repeat.
+                time.sleep(0.15)
+                upsend=time.monotonic_ns()//1000
+                ipc("key",code=30,pressed=False)
+                upack=time.monotonic_ns()//1000
+                repeats=[]
+                while True:
+                    row=q.get(timeout=6);assert row,row
+                    bits=row.split()
+                    if bits[:2]==["A_UP","0"]:
+                        up=int(bits[2]);break
+                    if bits[:2]==["A_DOWN","1"]:repeats.append(int(bits[2]))
+                out.append(dict(trial=i,down_send=before,down_ack=downack,down=down,up_send=upsend,up_ack=upack,up=up,
+                    after_send=sum(x>=upsend for x in repeats),after_ack=sum(x>=upack for x in repeats),repeat_timestamps=repeats))
+                print("TRIAL",json.dumps(out[-1]),flush=True)
+                time.sleep(.05)
+
+        stop_load.set()
+        for th in workers:th.join(timeout=7)
+        elapsed=time.monotonic()-started
+        assert len(renders)==n and min(renders)>1,renders
+        if keyboard_repeat=="focus-latency":
+            repeats=sum(x["repeats_after_ack"] for x in out)
+            lag=max(x["leave"]-x["focus_ack"] for x in out)/1000
+        else:
+            repeats=sum(x["after_ack"] for x in out)
+            lag=max(x["up"]-x["up_ack"] for x in out)/1000
+        print("KEYBOARD_RENDER_LATENCY",keyboard_repeat,"elapsed",elapsed,"max_queued_ms",lag,"post_ack_repeats",repeats,flush=True)
+        assert repeats==0,(keyboard_repeat,repeats,lag)
+        sys.exit(0)
     if keyboard_repeat=="external-lock":
         a,aid=editor();focus(a,aid)
         def fk(code,down):

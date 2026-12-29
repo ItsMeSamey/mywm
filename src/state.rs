@@ -329,6 +329,7 @@ pub struct MyWm {
     pub(crate) clipboard_access: crate::clipboard_access::Gate,
     pub(crate) clipboard_lease_token: Option<smithay::reexports::calloop::RegistrationToken>,
     pub(crate) ime_input_blocked: bool,
+    pub(crate) keyboard_delivery_pending: bool,
     pub(crate) keyboard_fixture: bool,
     ime: Option<ImeSupervisor>,
     pub(crate) dictation: Option<std::os::unix::net::UnixDatagram>,
@@ -1156,7 +1157,7 @@ impl MyWm {
             ext_data_control_state,
             clipboard_access,
             clipboard_lease_token:None,
-            ime_input_blocked:false,keyboard_fixture,
+            ime_input_blocked:false,keyboard_delivery_pending:false,keyboard_fixture,
             ime,dictation:None,dictation_key:0,dictating:None,dictation_keys:Default::default(),
             popups,
             active_popup_grab: None,
@@ -1245,6 +1246,11 @@ impl MyWm {
                             .dispatch_clients(&mut state.state)
                             .unwrap();
                     }
+                    // A trusted method returned an exact hardware key.
+                    // Flush after protocol dispatch returns (not recursively
+                    // inside a request) and before potentially costly native
+                    // or nested render work. Never add an idle flush timer.
+                    state.state.flush_keyboard_delivery();
                     // Source and origin resource destruction has completed.
                     crate::drag::retire_dead_client_pointer_dnd(&mut state.state);
                     // The backend has now removed disconnected clients. Do

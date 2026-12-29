@@ -119,6 +119,9 @@ pub fn listen(ev: &EventLoop<CalloopData>, state: &MyWm) -> io::Result<()> {
                         _=>Err("invalid clipboard pane lease".into()),
                     }
                 }else{dispatch(&mut data.state,&request)};
+                // A control action (e.g. focus/workspace) can end the
+                // keyboard owner's repeat even without a physical key.
+                data.state.flush_keyboard_delivery();
                 let _ = reply.send(match result {
                     Ok(value) => json!({"ok":true,"result":value}),
                     Err(error) => json!({"ok":false,"error":error}),

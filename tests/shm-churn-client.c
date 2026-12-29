@@ -19,7 +19,12 @@ static struct xdg_surface *xdg;
 static struct xdg_toplevel *top;
 struct buffer { struct wl_buffer *wl; void* map; size_t len; int done; };
 static struct buffer buffers[64];
-static int count, current=-1, width=640,height=360,configs, frames, suspended;
+#ifdef MYWM_REPEAT_RENDER_LOAD
+static int width=1600,height=900;
+#else
+static int width=640,height=360;
+#endif
+static int count, current=-1, configs, frames, suspended;
 static struct wl_callback *frame;
 static void released(void*p,struct wl_buffer*w){((struct buffer*)p)->done=1;}
 static const struct wl_buffer_listener buffer_l={.release=released};

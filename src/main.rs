@@ -342,6 +342,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let retired_capture = data.state.share.retire_closed();
         data.state.retired_buffers |= retired_capture;
         let configured = data.state.sync_visibility();
+        data.state.flush_keyboard_delivery();
         let native = data.state.native_wakeup.is_some();
         if let Some(mut wake) = data.state.native_wakeup.take() {
             wake(data);

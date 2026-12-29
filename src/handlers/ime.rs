@@ -60,6 +60,7 @@ impl MyWm {
         let blocked=self.ime_input_blocked_now();
         if blocked==self.ime_input_blocked{return false;}
         self.ime_input_blocked=blocked;
+        self.keyboard_delivery_pending=true;
         let seat=self.seat.clone();
         let text=seat.text_input().clone();
         if blocked {
@@ -319,8 +320,9 @@ impl Dispatch<ZwpVirtualKeyboardV1, PassthroughKeyboard> for MyWm {
                     _ => return,
                 };
                 let handle = seat.input_method().clone();
-                let _ =
-                    handle.forward_hardware_key(state, seat, &resource.id(), time, key, key_state);
+                if handle.forward_hardware_key(state, seat, &resource.id(), time, key, key_state) {
+                    state.keyboard_delivery_pending=true;
+                }
             }
             zwp_virtual_keyboard_v1::Request::Modifiers { .. } => {} // original hardware mods are sent with admitted event
             zwp_virtual_keyboard_v1::Request::Destroy => {}

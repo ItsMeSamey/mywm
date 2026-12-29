@@ -1050,6 +1050,7 @@ impl Native {
             state.retired_buffers = true;
         }
         state.check_idle();
+        state.flush_keyboard_delivery();
         if state.screen_off_due() {
             // Stop portal admission before an optional KMS clear/GL cleanup
             // can fail. An unavailable output cannot retain a producer.
