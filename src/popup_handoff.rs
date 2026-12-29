@@ -107,6 +107,14 @@ impl MyWm {
         // physical press against its own current exact target and live roles.
         self.begin_popup_handoff(hit.0.clone(),Vec::new(),hit,pos,device,button,time)
     }
+    pub(crate) fn remember_popup_retirement(&mut self, roles: Vec<PopupSurface>) {
+        self.popup_handoff.retiring.retain(PopupSurface::alive);
+        for role in roles.into_iter().filter(PopupSurface::alive) {
+            if !self.popup_handoff.retiring.iter().any(|old| old.wl_surface() == role.wl_surface()) {
+                self.popup_handoff.retiring.push(role);
+            }
+        }
+    }
     pub(crate) fn cancel_popup_handoff(&mut self) {
         self.popup_handoff.cancel();
     }

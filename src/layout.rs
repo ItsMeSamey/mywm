@@ -765,7 +765,41 @@ impl crate::MyWm {
             .filter_map(|w| Some((w.clone(), self.space.element_location(w)?)))
             .collect()
     }
+    /// A local move of an expanded window restores its existing normal
+    /// size/placement only after an actual movement. A workspace shortcut
+    /// before movement can instead carry the expanded mode intact.
+    fn restore_expanded_move(&mut self, pos: Point<f64, Logical>) {
+        let Some(d) = self.drag.as_ref().filter(|d| !d.client_drag && !d.resize
+            && !d.moved && !d.workspace_transferred) else { return; };
+        let delta = (pos - d.start).to_i32_round::<i32>();
+        if delta.x.abs().max(delta.y.abs()) < 4 { return; }
+        let (window, old, start) = (d.window.clone(), d.rect, d.start);
+        let Some(top) = window.toplevel().cloned() else { return; };
+        let (fullscreen, maximized) = top.with_pending_state(|s| (
+            s.states.contains(State::Fullscreen), s.states.contains(State::Maximized)));
+        if !fullscreen && !maximized { return; }
+        if fullscreen { self.set_window_mode(&top, State::Fullscreen, false); }
+        if maximized { self.set_window_mode(&top, State::Maximized, false); }
+        let Some(restored_location) = self.space.element_location(&window) else { return; };
+        let size = top.with_pending_state(|s| s.size).unwrap_or_else(||window.geometry().size);
+        if old.size.w <= 0 || old.size.h <= 0 || size.w <= 0 || size.h <= 0 { return; }
+        // Keep the original fractional point under the held cursor. The
+        // client's smaller configure may not have committed yet, so use
+        // the established restored pending size rather than its old buffer.
+        let rx = ((start.x - old.loc.x as f64) / old.size.w as f64).clamp(0.0, 1.0);
+        let ry = ((start.y - old.loc.y as f64) / old.size.h as f64).clamp(0.0, 1.0);
+        let origin = Point::<f64, Logical>::from((start.x - rx * size.w as f64,
+            start.y - ry * size.h as f64)).to_i32_round::<i32>();
+        let shift = origin - restored_location;
+        let members = self.drag_members(&window).into_iter().map(|(w, p)| (w, p + shift)).collect();
+        if let Some(d) = self.drag.as_mut() {
+            d.rect = Rectangle::new(origin, size);
+            d.members = members;
+        }
+    }
+
     pub fn move_drag(&mut self, pos: Point<f64, Logical>) {
+        self.restore_expanded_move(pos);
         let Some(d) = &mut self.drag else { return };
         let delta = (pos - d.start).to_i32_round::<i32>();
         if !d.moved && delta.x.abs().max(delta.y.abs()) < 4 {

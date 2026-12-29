@@ -695,6 +695,51 @@ impl MyWm {
         (current.alive() && keyboard.current_focus().as_ref() == Some(&current)).then_some(root)
     }
 
+    fn tracked_popup_branch_roles(&self, root: &WlSurface) -> Vec<PopupSurface> {
+        self.active_popup_grab.as_ref().and_then(|g| g.current_grab())
+            .and_then(|mut current| {
+                loop {
+                    let PopupKind::Xdg(p) = self.popups.find_popup(&current)? else { return None; };
+                    let parent = p.get_parent_surface()?;
+                    if &parent == root { break; }
+                    current = parent;
+                }
+                Some(PopupManager::popups_for_surface(root).filter_map(|(candidate, _)| {
+                    let PopupKind::Xdg(p) = candidate else { return None; };
+                    let mut surface = p.wl_surface().clone();
+                    loop {
+                        if surface == current { return Some(p); }
+                        let PopupKind::Xdg(ancestor) = self.popups.find_popup(&surface)? else { return None; };
+                        surface = ancestor.get_parent_surface()?;
+                        if &surface == root { return None; }
+                    }
+                }).collect())
+            }).unwrap_or_default()
+    }
+
+    /// A genuine, fresh Super button is a compositor gesture, not a click
+    /// destined for the active menu. Retire only its verified popup grab;
+    /// an unrelated or still-held pointer stream keeps its normal owner.
+    pub(crate) fn dismiss_popup_for_compositor_drag(&mut self,
+        pointer: &smithay::input::pointer::PointerHandle<MyWm>) -> bool {
+        let Some(root) = self.current_popup_keyboard_root() else { return false; };
+        if pointer.has_pressed_buttons() || !self.active_popup_grab.as_ref()
+            .is_some_and(|grab| grab.owns_pointer_grab(pointer)) {
+            return false;
+        }
+        let Some(window) = self.space.element_under(pointer.current_location()).map(|(w, _)| w.clone()) else {
+            return false;
+        };
+        if self.modal_focus(&window) != window { return false; }
+        let roles = self.tracked_popup_branch_roles(&root);
+        if self.dismiss_tracked_popup_grab(Some(&root)).is_none() { return false; }
+        // No initiating client button is sent, so the compositor can start
+        // while the old role acknowledges popup_done. Keep its exact receipt
+        // for any later ordinary same-client right press.
+        self.remember_popup_retirement(roles);
+        true
+    }
+
     /// Transfer a fresh outside right press or drain a still-held stream.
     /// The target is the actual input-region hit, not the keyboard focus
     /// or a guessed popup parent. Never steal an unrelated pointer grab.
@@ -734,25 +779,7 @@ impl MyWm {
         // unrelated popup on another toplevel of this client is not an
         // authority to delay the genuine input.
         let wait_roles=if route==OutsidePopupPress::Handoff && hit==PopupPressHit::SameClientOutside && ordinary {
-            self.active_popup_grab.as_ref().and_then(|g|g.current_grab())
-                .and_then(|mut current| {
-                    loop {
-                        let PopupKind::Xdg(p)=self.popups.find_popup(&current)? else{return None;};
-                        let parent=p.get_parent_surface()?;
-                        if parent==root {break;}
-                        current=parent;
-                    }
-                    Some(PopupManager::popups_for_surface(&root).filter_map(|(candidate,_)| {
-                        let PopupKind::Xdg(p)=candidate else{return None;};
-                        let mut surface=p.wl_surface().clone();
-                        loop {
-                            if surface==current {return Some(p);}
-                            let PopupKind::Xdg(ancestor)=self.popups.find_popup(&surface)? else{return None;};
-                            surface=ancestor.get_parent_surface()?;
-                            if surface==root {return None;}
-                        }
-                    }).collect::<Vec<_>>())
-                }).unwrap_or_default()
+            self.tracked_popup_branch_roles(&root)
         }else{Vec::new()};
         if self.dismiss_tracked_popup_grab(Some(&root)).is_none() { return OutsidePopupPress::Ignore; }
         if route == OutsidePopupPress::Handoff {

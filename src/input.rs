@@ -1830,6 +1830,20 @@ impl MyWm {
                     return;
                 }
 
+                // Super's fresh window gesture has no client click. Release
+                // only a verified unheld popup grab before drag admission;
+                // regular data-device/client grabs were handled above.
+                let popup_compositor_press = button_state == ButtonState::Pressed
+                    && matches!(button, 272 | 273) && keyboard.modifier_state().logo
+                    && self.dismiss_popup_for_compositor_drag(&pointer);
+                if popup_compositor_press {
+                    // Once our exact popup is dismissed for this gesture,
+                    // the initiating edge stays owned even if the target
+                    // disappears or focus admission fails before drag start.
+                    self.compositor_drag_buttons.begin(event.device().id(), button);
+                    serial = SERIAL_COUNTER.next_serial();
+                }
+
                 // A fresh right press outside the actual popup tree must
                 // retire the old menu before normal implicit-grab dispatch,
                 // including clicks on the same client's root. Otherwise the
@@ -1889,20 +1903,26 @@ impl MyWm {
                         if click_drag_admitted(accepted, keyboard.is_grabbed(), self.modal_focus(&window) == window) {
                             let mods = keyboard.modifier_state();
                             use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
-                            let fullscreen = window.toplevel().is_none_or(|t| t.with_pending_state(|s| {
+                            let expanded = window.toplevel().is_none_or(|t| t.with_pending_state(|s| {
                                 s.states.contains(State::Fullscreen)
                                     || s.states.contains(State::Maximized)
                             }));
-                            if mods.logo && matches!(button, 272 | 273) && !fullscreen {
+                            if mods.logo && matches!(button, 272 | 273) {
                                 if let Some(rect) = self.space.element_geometry(&window) {
-                                    self.compositor_drag_buttons.begin(event.device().id(), button);
+                                    if !popup_compositor_press {
+                                        self.compositor_drag_buttons.begin(event.device().id(), button);
+                                    }
+                                    let resize = button == 273 || mods.shift;
+                                    // Expanded windows may move or cross workspaces; resizing
+                                    // them is deliberately a compositor-owned no-op.
+                                    if expanded && resize { return; }
                                     self.drag = Some(crate::layout::Drag {
                                         client_drag: false,
                                         members: self.drag_members(&window),
                                         window: window.clone(),
                                         rect,
                                         button,
-                                        resize: button == 273 || mods.shift,
+                                        resize,
                                         initial_splits: self.splits[self.active_workspace].clone(),
                                         start: pointer.current_location(),
                                         moved: false,
@@ -1922,7 +1942,7 @@ impl MyWm {
                     }
                 };
 
-                if self.drag.is_some() && button_state == ButtonState::Pressed {
+                if popup_compositor_press || (self.drag.is_some() && button_state == ButtonState::Pressed) {
                     // The just-admitted compositor press is recorded above.
                     // Unowned releases from other devices keep ordinary routing.
                     return;
