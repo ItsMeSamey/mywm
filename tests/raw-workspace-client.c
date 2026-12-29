@@ -32,7 +32,7 @@ static struct wl_data_source *source;
 static const char *mime="text/uri-list";
 static const char *path,*destination;
 static char uri[256];
-static int sender,armed,under,activated,suspended;
+static int sender,armed,under,activated,suspended,drag_frame_fixture;
 static unsigned configs,attaches,frames,icon_frames,started,press_serial,sent,finished,cancelled,source_action;
 static unsigned enters,leaves,drops,received,last_enter,last_leave,last_drop,last_finish;
 static unsigned generation,live_generation,live_action;
@@ -48,7 +48,23 @@ static struct wl_buffer *paint(int w,int h,uint32_t pixel) {
     const size_t n=(size_t)w*h*4;
     int fd=memfd_create("mywm-private-workspace",MFD_CLOEXEC); CHECK(fd>=0&&ftruncate(fd,n)==0);
     void *p=mmap(NULL,n,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0); CHECK(p!=MAP_FAILED);
-    for(size_t i=0;i<n/4;i++)((uint32_t*)p)[i]=pixel;
+    if(!drag_frame_fixture){for(size_t i=0;i<n/4;i++)((uint32_t*)p)[i]=pixel;}else {
+    for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+        uint32_t color=pixel;
+        if(w==320&&h==220){
+            if(x>=16&&x<40&&y>=16&&y<40)color=0xffd04020u;
+            if(x>=280&&x<304&&y>=16&&y<40)color=0xff20a0d0u;
+            if(x>=16&&x<40&&y>=180&&y<204)color=0xff50c030u;
+            if(x>=280&&x<304&&y>=180&&y<204)color=0xffb070e0u;
+        } else if(w==64&&h==64){
+            color=0; /* Transparent margin and fourth block. */
+            if(x>=30&&x<42&&y>=30&&y<42)color=0xffe02040u;
+            if(x>=44&&x<56&&y>=30&&y<42)color=0x80008000u; /* premultiplied green, alpha128 */
+            if(x>=30&&x<42&&y>=44&&y<56)color=0xff2060e0u;
+        }
+        ((uint32_t*)p)[y*w+x]=color;
+    }
+    }
     struct wl_shm_pool *pool=wl_shm_create_pool(shm,fd,n);
     struct wl_buffer *b=wl_shm_pool_create_buffer(pool,0,w,h,w*4,WL_SHM_FORMAT_ARGB8888);
     wl_shm_pool_destroy(pool); CHECK(close(fd)==0); CHECK(munmap(p,n)==0); return b;
@@ -111,9 +127,10 @@ static void pointer_button(void*p,struct wl_pointer*w,uint32_t serial,uint32_t t
     CHECK(under&&surface&&device&&!started&&!source&&serial);armed=0;press_serial=serial;
     source=wl_data_device_manager_create_data_source(manager);wl_data_source_add_listener(source,&source_listener,NULL);
     wl_data_source_offer(source,mime);wl_data_source_set_actions(source,WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
-    icon=wl_compositor_create_surface(comp);icon_buffer=paint(24,24,0xff0055ffu);
+    icon=wl_compositor_create_surface(comp);icon_buffer=drag_frame_fixture?paint(64,64,0):paint(24,24,0xff0055ffu);
     wl_data_device_start_drag(device,source,surface,icon,serial);started++;
-    wl_surface_attach(icon,icon_buffer,0,0);wl_surface_damage(icon,0,0,24,24);
+    wl_surface_attach(icon,icon_buffer,0,0);wl_surface_damage(icon,0,0,drag_frame_fixture?64:24,drag_frame_fixture?64:24);
+    if(drag_frame_fixture)wl_surface_offset(icon,0,0);
     icon_frame=wl_surface_frame(icon);wl_callback_add_listener(icon_frame,&frame_listener,NULL);wl_surface_commit(icon);
 }
 static const struct wl_pointer_listener pointer_listener={.enter=pointer_enter,.leave=pointer_leave,.motion=pointer_motion,.button=pointer_button,.axis=pointer_axis};
@@ -122,7 +139,7 @@ static void seat_caps(void*p,struct wl_seat*s,uint32_t caps){
 }
 static const struct wl_seat_listener seat_listener={.capabilities=seat_caps};
 static void global(void*p,struct wl_registry*r,uint32_t id,const char *iface,uint32_t version){
-    if(!strcmp(iface,"wl_compositor")){CHECK(version>=4);comp=wl_registry_bind(r,id,&wl_compositor_interface,4);}
+    if(!strcmp(iface,"wl_compositor")){CHECK(version>=(drag_frame_fixture?5:4));comp=wl_registry_bind(r,id,&wl_compositor_interface,drag_frame_fixture?5:4);}
     else if(!strcmp(iface,"wl_shm"))shm=wl_registry_bind(r,id,&wl_shm_interface,1);
     else if(!strcmp(iface,"xdg_wm_base")){CHECK(version>=6);wm=wl_registry_bind(r,id,&xdg_wm_base_interface,6);xdg_wm_base_add_listener(wm,&wm_listener,NULL);}
     /* v1 seat produces no pointer.frame or seat.name events. v3 data-device
@@ -188,7 +205,7 @@ static void report(const char *cmd){
     printf("DONE %s %d %d %u %u %u %d %d %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",cmd,activated,suspended,configs,attaches,frames,frame!=NULL,under,started,press_serial,sent,finished,cancelled,source_action,enters,leaves,drops,received,last_enter,last_leave,last_drop,last_finish,live_generation,live_action,icon_frames);fflush(stdout);
 }
 int main(int argc,char **argv){
-    CHECK(argc==4);sender=!strcmp(argv[1],"source");CHECK(sender||!strcmp(argv[1],"target"));path=argv[2];destination=argv[3];
+    CHECK(argc==4);drag_frame_fixture=getenv("MYWM_PRIVATE_DRAG_FRAME")&& !strcmp(getenv("MYWM_PRIVATE_DRAG_FRAME"),"1");sender=!strcmp(argv[1],"source");CHECK(sender||!strcmp(argv[1],"target"));path=argv[2];destination=argv[3];
     CHECK(private_path(path)&&private_path(destination));int len=snprintf(uri,sizeof(uri),"file://%s\r\n",path);CHECK(len>0&&(size_t)len<sizeof(uri));
     display=wl_display_connect(NULL);CHECK(display);struct wl_registry*r=wl_display_get_registry(display);wl_registry_add_listener(r,&reg_listener,NULL);rounds();
     CHECK(comp&&shm&&wm&&seat&&pointer&&manager);device=wl_data_device_manager_get_data_device(manager,seat);wl_data_device_add_listener(device,&device_listener,NULL);rounds();puts("READY");fflush(stdout);
@@ -204,7 +221,11 @@ int main(int argc,char **argv){
             if(!fgets(cmd,sizeof(cmd),stdin))break;cmd[strcspn(cmd,"\r\n")]=0;if(!strcmp(cmd,"quit"))break;
             if(!strcmp(cmd,"make"))make_window();else if(!strcmp(cmd,"frame"))request_frame();
             else if(!strcmp(cmd,"arm")){CHECK(sender&&!started&&!armed);armed=1;}
-            else CHECK(!strcmp(cmd,"status"));rounds();report(cmd);
+            else if(!strcmp(cmd,"offset")){
+                CHECK(drag_frame_fixture&&sender&&started==1&&source&&icon&&icon_buffer&&!icon_frame);
+                wl_surface_attach(icon,icon_buffer,0,0);wl_surface_offset(icon,-4,-4);wl_surface_damage(icon,0,0,64,64);
+                icon_frame=wl_surface_frame(icon);wl_callback_add_listener(icon_frame,&frame_listener,NULL);wl_surface_commit(icon);
+            }else CHECK(!strcmp(cmd,"status"));rounds();report(cmd);
         }
     }
     CHECK(read_fd<0);wl_display_disconnect(display);return 0;

@@ -283,7 +283,10 @@ class PrivateHeadlessSession:
     def __init__(self, root: Path, weston_prefix: Path, mywm: Path,
                  *, parent_mnt: str, parent_pid: str,
                  executables: Iterable[Path] = (), size=(1600, 900),
-                 private_capture: bool = False, bus: bool = True, isolated_domains: bool = False, focus_config: bool | None = None):
+                 private_capture: bool = False, bus: bool = True, isolated_domains: bool = False, focus_config: bool | None = None, drag_frame_fd: int | None = None):
+        self.drag_frame_fd=drag_frame_fd
+        if drag_frame_fd is not None and (drag_frame_fd<3 or private_capture or isolated_domains):
+            raise ValueError("invalid explicit drag-frame fixture descriptor")
         self.root = owned_root(root)
         require_isolation(self.root, parent_mnt, parent_pid)
         self.width, self.height = size
@@ -332,6 +335,13 @@ class PrivateHeadlessSession:
         self.display = None
 
     def _spawn(self, args, env, tag, *, command_pipe=False):
+        pass_fds=()
+        if tag=="wm" and self.drag_frame_fd is not None:
+            args=[*args,"--test-drag-frame"]
+            env=dict(env,MYWM_TEST_DRAG_FRAME_FD=str(self.drag_frame_fd),
+                     MYWM_TEST_PARENT_MNT_NS=os.environ["MYWM_TEST_PARENT_MNT_NS"],
+                     MYWM_TEST_PARENT_PID_NS=os.environ["MYWM_TEST_PARENT_PID_NS"])
+            pass_fds=(self.drag_frame_fd,)
         if self.closed or not _NAME.fullmatch(tag):
             raise ValueError("invalid fixture process tag")
         exe = Path(args[0]).resolve(strict=True)
@@ -345,7 +355,7 @@ class PrivateHeadlessSession:
         try:
             p = subprocess.Popen([str(exe), *map(str, args[1:])], env=env,
                                  stdin=subprocess.PIPE if command_pipe else None,
-                                 stdout=fd, stderr=subprocess.STDOUT)
+                                 stdout=fd, stderr=subprocess.STDOUT, pass_fds=pass_fds)
         finally:
             os.close(fd)
         self.processes.append((tag, p))

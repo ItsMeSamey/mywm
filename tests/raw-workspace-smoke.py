@@ -31,7 +31,7 @@ class Client:
         self.tag, self.session = tag, session
         self.log = session.root / (tag + ".log")
         self.p = session.launch_client([exe, "source" if source else "target", path, destination], tag,
-                                       {"WAYLAND_DEBUG": "client"}, command_pipe=True)
+                                       dict({"WAYLAND_DEBUG": "client"}, **({"MYWM_PRIVATE_DRAG_FRAME":"1"} if getattr(session,"drag_frame_fd",None) is not None else {})), command_pipe=True)
         evidence.append(self.log)
         self.fd = os.open(self.log, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         require(stat.S_ISREG(os.fstat(self.fd).st_mode), "client log not regular")
@@ -70,7 +70,7 @@ class Client:
         raise TimeoutError(self.tag + " " + prefix)
 
     def command(self, cmd):
-        require(cmd in ("make", "frame", "arm", "status"), cmd)
+        require(cmd in ("make", "frame", "arm", "status", "offset"), cmd)
         fd = self.p.stdin.fileno()
         os.set_blocking(fd, False)
         data = (cmd + "\n").encode("ascii")

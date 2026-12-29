@@ -54,6 +54,8 @@ mod domain_dnd;
 mod domain_selection;
 #[cfg(debug_assertions)]
 mod debug_render_harness;
+#[cfg(debug_assertions)]
+mod debug_drag_frame;
 mod typing;
 mod transient;
 mod visibility;
@@ -92,6 +94,8 @@ fn startup_mode(args: impl Iterator<Item=String>) -> Result<StartupMode, String>
     let args:Vec<_>=args.collect();
     #[cfg(debug_assertions)]
     let native=args.iter().any(|a|a=="--native");
+    #[cfg(debug_assertions)]
+    let ordinary_services=args.iter().any(|a|a=="--with-portal"||a=="--with-notifications");
     let mut args = args.into_iter().filter(|a| a != "--with-notifications" && a != "--native" && a != "--with-portal");
     let Some(flag) = args.next() else { return Ok(StartupMode::Normal); };
     Ok(match flag.as_str() {
@@ -108,6 +112,14 @@ fn startup_mode(args: impl Iterator<Item=String>) -> Result<StartupMode, String>
         "--preview-capture" | "--test-capture" => StartupMode::PreviewCapture,
         #[cfg(debug_assertions)]
         "--test-data-control" | "--test-cursor" => StartupMode::Fixture,
+        #[cfg(debug_assertions)]
+        "--test-drag-frame" => {
+            if native||ordinary_services||std::env::var_os("MYWM_TEST_DRAG_FRAME_FD").is_none()||args.next().is_some(){
+                return Err("private drag frame fixture requires inherited socket and no native session".into());
+            }
+            crate::debug_drag_frame::private_environment().map_err(|e|e.to_string())?;
+            StartupMode::Fixture
+        }
         #[cfg(debug_assertions)]
         "--test-render-node" => {
             if native||std::env::var_os("MYWM_TEST_RENDER_NODE").is_none()||args.next().is_some(){return Err("private render-node fixture requires explicit render node and no native session".into());}
@@ -151,6 +163,9 @@ fn startup_parser_keeps_normal_modes_and_gates_developer_options() {
     }
     assert!(parse(&["--native","--test-isolated-domains"]).is_err());
     assert!(parse(&["--native","--test-render-node"]).is_err());
+    assert!(parse(&["--native","--test-drag-frame"]).is_err());
+    #[cfg(not(debug_assertions))]
+    assert!(parse(&["--test-drag-frame"]).is_err());
     assert!(parse(&["--test-isolated-domains","--unknown"]).is_err());
     assert!(parse(&["--test-isolated-domains","--test-isolated-domains"]).is_err());
 }

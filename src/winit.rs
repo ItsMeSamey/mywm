@@ -24,6 +24,8 @@ pub fn init_winit(
     let display_handle = &mut data.display_handle;
     let state = &mut data.state;
 
+    #[cfg(debug_assertions)]
+    let mut drag_frame_probe=crate::debug_drag_frame::Probe::admit_if_requested()?;
     let (mut backend, winit) = winit::init::<GlesRenderer>()?;
     backend.window().set_cursor_visible(false);
 
@@ -226,15 +228,31 @@ pub fn init_winit(
                                 let index=crate::drag::below_cursor(&overlays)+client_cursor.len();
                                 let mut overlays:Vec<_>=client_cursor.into_iter().map(crate::drag::Overlay::Surface)
                                     .chain(overlays.into_iter().map(crate::drag::Overlay::Memory)).collect();
-                                overlays.splice(
-                                    index..index,
-                                    crate::drag::preview(state, renderer, &output),
-                                );
+                                let preview=crate::drag::preview(state, renderer, &output);
+                                #[cfg(debug_assertions)]
+                                let real_drag_elements=preview.iter().filter(|e|matches!(e,crate::drag::Overlay::Surface(_))).count();
+                                overlays.splice(index..index,preview);
                                 let mut desktop=smithay::desktop::space::space_render_elements(renderer,[&state.space],&output,1.).unwrap();
                                 state.promote_ime_scene(&mut desktop);
                                 let mut elements:Vec<_>=overlays.into_iter().map(NestedDesktopElement::Overlay).collect();
                                 elements.extend(desktop.into_iter().map(NestedDesktopElement::Space));
-                                damage_tracker.render_output(renderer,&mut framebuffer,0,&elements,mywm::theme::snapshot().background()).unwrap();
+                                let _composed=damage_tracker.render_output(renderer,&mut framebuffer,0,&elements,mywm::theme::snapshot().background()).unwrap();
+                                // Private debug oracle reads the actual normal render target,
+                                // after the real overlay and scene are composed. Do not set
+                                // screenshot/selecting or draw a second substitute scene.
+                                #[cfg(debug_assertions)]
+                                if let Some(probe)=drag_frame_probe.as_mut() {
+                                    let sample=(||->Result<(),Box<dyn std::error::Error>>{
+                                        if let Some(request)=probe.next_request()?{
+                                            _composed.sync.wait()?;
+                                            probe.reply(request,state,real_drag_elements,renderer,&framebuffer,size)?;
+                                        }
+                                        Ok(())
+                                    })();
+                                    if let Err(e)=sample{
+                                        eprintln!("private drag frame fixture: {e}");state.loop_signal.stop();return;
+                                    }
+                                }
                             }
                             crate::render::capture(
                                 state,
