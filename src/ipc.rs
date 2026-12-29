@@ -240,6 +240,28 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
     // manufacture multiple input device identities or simulate backend
     // retirement. Normal/native IPC never gains these actions, including
     // when an unauthenticated caller supplies a claimed test flag.
+    if action=="fixture-pointer-remove" {
+        if !s.keyboard_fixture {return Err("private keyboard fixture required".into());}
+        let device=number(v,"device")?;
+        if !(1..=2).contains(&device){return Err("invalid fixture pointer device".into());}
+        s.process_input_event::<crate::ipc_input::Remote>(InputEvent::DeviceRemoved{
+            device:crate::ipc_input::RemoteDevice((device+2) as u8),
+        });
+        return Ok(Value::Null);
+    }
+    if action=="fixture-button" {
+        if !s.keyboard_fixture {return Err("private keyboard fixture required".into());}
+        let device=number(v,"device")?;
+        if !(1..=2).contains(&device){return Err("invalid fixture pointer device".into());}
+        let code=number(v,"code")?;
+        if !(272..=279).contains(&code){return Err("invalid button".into());}
+        let state=if boolean(v,"pressed")?{ButtonState::Pressed}else{ButtonState::Released};
+        let time=s.start_time.elapsed().as_micros() as u64;
+        s.process_input_event::<crate::ipc_input::Remote>(InputEvent::PointerButton{
+            event:crate::ipc_input::Button(time,code as u32,state,(device+2) as u8),
+        });
+        return Ok(Value::Null);
+    }
     if matches!(action,"fixture-key"|"fixture-keyboard-remove"|"fixture-keyboard-pause"){
         if !s.keyboard_fixture {return Err("private keyboard fixture required".into());}
         if action=="fixture-keyboard-pause" {
@@ -522,7 +544,7 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
                 ButtonState::Released
             };
             s.process_input_event::<crate::ipc_input::Remote>(InputEvent::PointerButton {
-                event: crate::ipc_input::Button(time, code as u32, state),
+                event: crate::ipc_input::Button(time, code as u32, state, 0),
             });
         }
         "key" => {

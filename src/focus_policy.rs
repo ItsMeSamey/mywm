@@ -50,7 +50,10 @@ pub(crate) fn outside_popup_press(
 
 /// A real first button press owns the implicit click grab. A later right
 /// press can supply its own popup serial without changing that grab's
-/// identity. Do not keep a receipt past either physical button release.
+/// identity. Keep an actually delivered secondary press serial through
+/// its release while the original ordinary ClickGrab still owns the
+/// first held button. A new right press retires that receipt before
+/// dispatch; only genuine wire delivery can mint the new serial.
 pub(crate) struct ImplicitPopupPress<S, O> {
     grab_serial: S,
     owner: O,
@@ -66,9 +69,9 @@ impl<S: Copy + Eq, O: Eq> ImplicitPopupPress<S, O> {
     }
     /// Called before routing every physical button event, including one
     /// consumed by a modal. False retires the original click authority.
-    pub(crate) fn observe_button(&mut self, button: u32) -> bool {
+    pub(crate) fn observe_button(&mut self, button: u32, pressed: bool) -> bool {
         if button == self.first_button { return false; }
-        if button == 273 { self.right_serial = None; }
+        if button == 273 && pressed { self.right_serial = None; }
         true
     }
     /// Only called after a second actual right press was delivered through
@@ -121,12 +124,12 @@ mod tests {
     }
 
     #[test]
-    fn second_right_popup_serial_is_exact_and_retires_with_buttons() {
+    fn second_right_popup_serial_is_exact_while_original_grab_owns_focus() {
         // Numeric owner tokens model distinct protocol surfaces/clients.
         let mut press = ImplicitPopupPress::new(45u32, 1u32, 272);
         assert!(press.owns_click(45, &1, 272));
         assert!(!press.has_right(65));
-        assert!(press.observe_button(273));
+        assert!(press.observe_button(273, true));
         press.delivered_right(65);
         assert!(press.has_right(65));
         assert!(!press.has_right(45));
@@ -135,16 +138,22 @@ mod tests {
         assert!(!press.owns_click(45, &2, 272));
         assert!(!press.owns_click(45, &1, 274));
         // An additional unrelated held button cannot replace the receipt.
-        assert!(press.observe_button(274));
+        assert!(press.observe_button(274, true));
         assert!(press.has_right(65));
-        // Right release invalidates its serial even if left is still held.
-        assert!(press.observe_button(273));
+        // The actual client may submit xdg_popup.grab after receiving the
+        // right release; the original left grab still owns this stream.
+        assert!(press.observe_button(273, false));
+        assert!(press.has_right(65));
+        // A newer right press invalidates the old receipt before routing,
+        // even if compositor/modal ownership prevents new wire delivery.
+        assert!(press.observe_button(273, true));
         assert!(!press.has_right(65));
         press.delivered_right(67);
         assert!(press.has_right(67));
         // Original release (or ambiguous repeated press) retires the whole
         // authority, even if the compositor swallowed the client delivery.
-        assert!(!press.observe_button(272));
+        assert!(!press.observe_button(272, false));
+        assert!(!press.observe_button(272, true));
         // A default one-button right popup never uses this exception.
         let mut ordinary = ImplicitPopupPress::new(70u32, 1u32, 273);
         ordinary.delivered_right(70);

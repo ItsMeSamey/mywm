@@ -6,13 +6,13 @@ pub struct Remote;
 pub struct RemoteDevice(pub u8);
 impl Device for RemoteDevice {
     fn id(&self) -> String {
-        match self.0{1=>"mywm-fixture-keyboard-a",2=>"mywm-fixture-keyboard-b",_=>"mywm-ipc"}.into()
+        match self.0{1=>"mywm-fixture-keyboard-a",2=>"mywm-fixture-keyboard-b",3=>"mywm-fixture-pointer-a",4=>"mywm-fixture-pointer-b",_=>"mywm-ipc"}.into()
     }
     fn name(&self) -> String {
         "mywm remote input".into()
     }
     fn has_capability(&self, c: DeviceCapability) -> bool {
-        c==DeviceCapability::Keyboard || (self.0==0 && c==DeviceCapability::Pointer)
+        ((self.0<=2) && c==DeviceCapability::Keyboard) || (matches!(self.0,0|3|4) && c==DeviceCapability::Pointer)
     }
     fn usb_id(&self) -> Option<(u32, u32)> {
         None
@@ -22,14 +22,18 @@ impl Device for RemoteDevice {
     }
 }
 pub struct Key(pub u64, pub u32, pub KeyState, pub u32, pub u8);
-pub struct Button(pub u64, pub u32, pub ButtonState);
+pub struct Button(pub u64, pub u32, pub ButtonState, pub u8);
 pub struct Motion(pub u64, pub f64, pub f64);
 pub struct Scroll(pub u64, pub f64, pub f64);
 macro_rules! event {($($t:ty),*)=>{$(impl Event<Remote> for $t {
     fn time(&self)->u64{self.0}
     fn device(&self)->RemoteDevice{RemoteDevice(0)}
 })*}}
-event!(Button, Motion, Scroll);
+event!(Motion, Scroll);
+impl Event<Remote> for Button {
+    fn time(&self)->u64 { self.0 }
+    fn device(&self)->RemoteDevice { RemoteDevice(self.3) }
+}
 impl Event<Remote> for Key {
     fn time(&self)->u64{self.0}
     fn device(&self)->RemoteDevice{RemoteDevice(self.4)}

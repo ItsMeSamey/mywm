@@ -219,6 +219,91 @@ fn ordinary_device_edges_keep_one_mapped_seat_press(){
     assert_eq!(keys.edge(a,38,101,false),None);
 }
 
+// Physical button identity only for raw edges actually delivered to Smithay.
+// The seat has one logical pressed state per button code. Do not change
+// compositor-gesture initiating device or deferred popup ownership.
+#[derive(Default)]
+pub(crate) struct WirePointerButtons { held: Vec<(String,u32)> }
+impl WirePointerButtons {
+    // Consume additional same-code owners locally, forwarding only the last
+    // exact held owner's release through the current real pointer/grab.
+    fn consume_existing(&mut self, device:&str, button:u32, pressed:bool)->bool {
+        if !self.held.iter().any(|(_,b)|*b==button) {return false;}
+        let exact=self.held.iter().position(|(d,b)|d==device&&*b==button);
+        if pressed {
+            if exact.is_none(){self.held.push((device.to_owned(),button));}
+            return true;
+        }
+        let Some(index)=exact else{return true;};
+        self.held.swap_remove(index);
+        self.held.iter().any(|(_,b)|*b==button)
+    }
+    fn owns(&self,button:u32)->bool { self.held.iter().any(|(_,b)|*b==button) }
+    fn remove_device(&mut self,device:&str)->Vec<u32> {
+        let mut retired=Vec::new();
+        self.held.retain(|(d,b)|if d==device {retired.push(*b);false}else{true});
+        retired.sort_unstable();retired.dedup();
+        retired.retain(|b|!self.owns(*b));
+        retired
+    }
+    fn drain(&mut self)->Vec<u32> {
+        let mut retired=std::mem::take(&mut self.held).into_iter().map(|(_,b)|b).collect::<Vec<_>>();
+        retired.sort_unstable();retired.dedup();retired
+    }
+    fn record_forwarded(&mut self,device:String,button:u32,state:ButtonState) {
+        if state==ButtonState::Pressed {
+            debug_assert!(self.held.iter().all(|(_,b)|*b!=button));
+            if self.held.iter().all(|(d,b)|*b!=button||d!=&device) {
+                self.held.push((device,button));
+            }
+        }
+    }
+}
+#[test]
+fn actual_wire_button_retains_other_physical_owner_until_last_release() {
+    for button in [272,273] {
+        for first in ["a","b"] {
+            let last=if first=="a"{"b"}else{"a"};
+            let mut owners=WirePointerButtons::default();
+            assert!(!owners.consume_existing("a",button,true));
+            // A withheld or compositor-local edge never acquires wire ownership.
+            assert!(!owners.consume_existing("a",button,false));
+            assert!(!owners.consume_existing("a",button,true));
+            owners.record_forwarded("a".into(),button,ButtonState::Pressed);
+            assert!(owners.consume_existing("a",button,true));
+            assert!(owners.consume_existing("b",button,true));
+            assert!(owners.consume_existing("unrelated",button,false));
+            assert!(!owners.consume_existing("unrelated",button+7,false));
+            assert!(owners.consume_existing(first,button,false));
+            assert!(owners.consume_existing(first,button,false));
+            assert!(!owners.consume_existing(last,button,false));
+            assert!(owners.held.is_empty());
+            assert!(!owners.consume_existing("a",button,true));
+        }
+    }
+}
+
+#[test]
+fn removed_wire_owner_retires_only_its_last_logical_button() {
+    for first in ["a","b"] {
+        let last=if first=="a"{"b"}else{"a"};
+        let mut owners=WirePointerButtons::default();
+        owners.record_forwarded("a".into(),272,ButtonState::Pressed);
+        assert!(owners.consume_existing("b",272,true));
+        owners.record_forwarded("a".into(),273,ButtonState::Pressed);
+        let removed=owners.remove_device(first);
+        assert_eq!(removed,if first=="a"{vec![273]}else{vec![]});
+        assert!(owners.owns(272));
+        assert_eq!(owners.remove_device(last),if first=="a"{vec![272]}else{vec![272,273]});
+        assert!(owners.drain().is_empty());
+    }
+    let mut owners=WirePointerButtons::default();
+    owners.record_forwarded("a".into(),272,ButtonState::Pressed);
+    assert!(owners.consume_existing("b",272,true));
+    owners.record_forwarded("b".into(),273,ButtonState::Pressed);
+    assert_eq!(owners.drain(),vec![272,273]);
+}
+
 // A compositor-consumed press has never entered Smithay's physical
 // pressed set. Its exact device/button release must stay local, even if
 // workspace, lock, owner or modal transitions retire the visual Drag.
@@ -326,6 +411,67 @@ impl MyWm {
             keyboard.input_forward(self,mapped.into(),state,SERIAL_COUNTER.next_serial(),time,mods);
         }
     }
+    /// A removed device or suspended seat cannot produce another real
+    /// release. Retire only the lost logical button codes, not every held
+    /// button. A disappearing origin must never complete an accepted DnD
+    /// drop, and cancellation must not forward an orphan release to a peer.
+    pub(crate) fn retire_lost_wire_buttons(&mut self,buttons:Vec<u32>,time:u32) {
+        if buttons.is_empty(){return;}
+        let Some(pointer)=self.seat.get_pointer() else{return;};
+        self.implicit_popup_press=None;
+        let serial=SERIAL_COUNTER.next_serial();
+        let dnd=crate::drag::pointer_grab_active(&pointer);
+        // A different logical button may disappear while the actual DnD
+        // initiating button remains held. Only preserve this grab if we
+        // still have its exact previously delivered physical ownership.
+        let surviving_origin = pointer.grab_start_data().is_some_and(|start|
+            !buttons.contains(&start.button) && (self.wire_pointer_buttons.owns(start.button)
+                || self.popup_handoff.delivered_button_owned(start.button)));
+        let preserve_dnd=dnd && surviving_origin;
+        // Exact ordinary implicit grabs retain the original live focused
+        // surface. A lost secondary cannot cancel the surviving gesture.
+        // Explicit popup, modal and unrecognized grabs are not equivalent.
+        let current_focus=pointer.current_focus();
+        let preserve_click=surviving_origin && !self.modal_pointer_owner()
+            && pointer.with_grab(|_,grab| {
+                grab.downcast_ref::<pt::ClickGrab<MyWm>>()?;
+                let (owner,_)=grab.start_data().focus.as_ref()?;
+                (owner.is_alive() && current_focus.as_ref()==Some(owner)).then_some(())
+            }).flatten().is_some();
+        let preserve_grab=preserve_dnd || preserve_click;
+        if !preserve_grab {
+            if dnd {
+                // Leave the actual accepted offer BEFORE changing its
+                // grab or releasing the pressed bit; the unset hook can
+                // otherwise commit a drop.
+                if !crate::drag::cancel_pointer_dnd(self,&pointer,serial,time){return;}
+            } else if self.active_popup_grab.as_ref().is_some_and(|g|g.owns_pointer_grab(&pointer)) {
+                self.dismiss_tracked_popup_grab(None);
+            } else if let Some(start)=pointer.grab_start_data() {
+                crate::drag::cancel_hidden_pointer_grab(self,&pointer,start,serial,time);
+            } else {
+                // No exact current input owner: no fabricated release may
+                // reach whichever client happens to be under the cursor.
+                pointer.motion(self,None,&MotionEvent{location:pointer.current_location(),serial,time});
+            }
+        }
+        for button in buttons {
+            // The active DnD grab (only with a surviving known origin) or
+            // existing cancellation drain owns these local seat releases.
+            pointer.button(self,&ButtonEvent{button,state:ButtonState::Released,
+                serial:SERIAL_COUNTER.next_serial(),time});
+        }
+        pointer.frame(self);
+        if !preserve_grab && self.drag.as_ref().is_some_and(|d|d.client_drag) {
+            // Do not run the ordinary client-drag drop/join policy on
+            // device loss. Reproject the established tiled layout.
+            self.drag=None;
+            self.retile_with_hover_focus(false);
+        }
+        if !pointer.is_grabbed(){self.refresh_workspace_pointer();}
+        self.keyboard_delivery_pending=true;
+    }
+
     /// The backend stops receiving physical events during a logind pause.
     /// Retire every outstanding physical owner before input.suspend(); a
     /// missing later key-up must never leave the seat/client repeat armed.
@@ -334,6 +480,8 @@ impl MyWm {
         let had_keys=!self.physical_keys.is_empty()
             || !self.dictation_keys.is_empty() || !self.consumed_mic_keys.is_empty();
         let time=self.start_time.elapsed().as_millis() as u32;
+        let buttons=self.wire_pointer_buttons.drain();
+        self.retire_lost_wire_buttons(buttons,time);
         self.held_control=None;self.cancel_text_repeat();
         if self.dictating.take().is_some(){if let Some(control)=&self.dictation{let _=control.send(b"x");}}
         for mapped in self.dictation_keys.drain(){self.release_mic_seat_key(mapped);}
@@ -537,6 +685,8 @@ impl MyWm {
             }
             for mapped in dictation_retired{self.release_mic_seat_key(mapped);}
             let time=self.start_time.elapsed().as_millis() as u32;
+            let buttons=self.wire_pointer_buttons.remove_device(&id);
+            self.retire_lost_wire_buttons(buttons,time);
             for mapped in self.physical_keys.remove_device(&id){
                 self.retire_ordinary_seat_key(mapped,time);
             }
@@ -551,9 +701,11 @@ impl MyWm {
         // This precedes lock, selection, prompt and data-device routing:
         // Smithay must not see a release for a press it never received.
         if let InputEvent::PointerButton { event, .. } = &event {
+            if self.wire_pointer_buttons.consume_existing(&event.device().id(),event.button_code(),
+                event.state()==ButtonState::Pressed) {return;}
             // Invalidate receipts even when the compositor owns this event.
             if self.implicit_popup_press.as_mut().is_some_and(|press|
-                !press.observe_button(event.button_code())) {
+                !press.observe_button(event.button_code(),event.state()==ButtonState::Pressed)) {
                 self.implicit_popup_press = None;
             }
             if self.popup_handoff_button(&event.device().id(),event.button_code(),event.state(),event.time_msec()) {return;}
@@ -586,6 +738,7 @@ impl MyWm {
                     let time = event.time_msec();
                     let location = pointer.current_location();
                     pointer.motion(self, None, &MotionEvent { location, serial, time });
+                    self.wire_pointer_buttons.record_forwarded(event.device().id(),event.button_code(),event.state());
                     pointer.button(self, &ButtonEvent {
                         button: event.button_code(), state: event.state(), serial, time,
                     });
@@ -1449,6 +1602,7 @@ impl MyWm {
                     let target=crate::drag::pointer_target(self,pos);
                     let time=event.time_msec();
                     pointer.motion(self,target,&MotionEvent{location:pos,serial,time});
+                    self.wire_pointer_buttons.record_forwarded(event.device().id(),button,button_state);
                     pointer.button(self,&ButtonEvent{button,state:button_state,serial,time});
                     pointer.frame(self);
                     return;
@@ -1858,6 +2012,7 @@ impl MyWm {
                         OutsidePopupPress::Handoff => { serial = SERIAL_COUNTER.next_serial(); },
                         OutsidePopupPress::Drain => {
                             serial = SERIAL_COUNTER.next_serial();
+                            self.wire_pointer_buttons.record_forwarded(event.device().id(),button,button_state);
                             pointer.button(self, &ButtonEvent { button, state: button_state,
                                 serial, time: event.time_msec() });
                             pointer.frame(self);
@@ -1949,6 +2104,7 @@ impl MyWm {
                     // Unowned releases from other devices keep ordinary routing.
                     return;
                 }
+                self.wire_pointer_buttons.record_forwarded(event.device().id(),button,button_state);
                 self.dispatch_pointer_wire_button(&pointer,button,button_state,serial,event.time_msec());
             }
             InputEvent::PointerAxis { event, .. } => {

@@ -60,6 +60,9 @@ fn update_owners(owners: &mut Vec<Owner>, device: &str, button: u32, down: bool)
 }
 impl PopupHandoff {
     pub(crate) fn waiting(&self) -> bool { self.pending.is_some() }
+    pub(crate) fn delivered_button_owned(&self,button:u32)->bool {
+        self.delivered.iter().any(|(_,b)|*b==button)
+    }
     fn cancel(&mut self) {
         if let Some(old) = self.pending.take() {
             self.drain.extend(old.held);
@@ -185,25 +188,16 @@ impl MyWm {
         });
         retired.sort_unstable();retired.dedup();
         let time=self.start_time.elapsed().as_millis() as u32;
-        if let Some(pointer)=self.seat.get_pointer() {
-            for button in retired {
-                if !self.popup_handoff.delivered.iter().any(|(_,b)|*b==button) {
-                    self.dispatch_pointer_wire_button(&pointer,button,ButtonState::Released,SERIAL_COUNTER.next_serial(),time);
-                }
-            }
-        }
+        retired.retain(|b|!self.popup_handoff.delivered_button_owned(*b));
+        self.retire_lost_wire_buttons(retired,time);
     }
     pub(crate) fn popup_handoff_suspend(&mut self) {
         self.cancel_popup_handoff();
         let owners=std::mem::take(&mut self.popup_handoff.delivered);
         let mut buttons=owners.into_iter().map(|(_,b)|b).collect::<Vec<_>>();
         buttons.sort_unstable();buttons.dedup();
-        if let Some(pointer)=self.seat.get_pointer() {
-            let time=self.start_time.elapsed().as_millis() as u32;
-            for button in buttons {
-                self.dispatch_pointer_wire_button(&pointer,button,ButtonState::Released,SERIAL_COUNTER.next_serial(),time);
-            }
-        }
+        let time=self.start_time.elapsed().as_millis() as u32;
+        self.retire_lost_wire_buttons(buttons,time);
         self.popup_handoff.drain.clear();
     }
 
@@ -246,7 +240,7 @@ impl MyWm {
                 pointer.frame(self);
                 last_pos=Some(edge.pos);
             }
-            if self.implicit_popup_press.as_mut().is_some_and(|press| !press.observe_button(edge.button)) {
+            if self.implicit_popup_press.as_mut().is_some_and(|press| !press.observe_button(edge.button,edge.state==ButtonState::Pressed)) {
                 self.implicit_popup_press=None;
             }
             self.dispatch_pointer_wire_button(&pointer,edge.button,edge.state,SERIAL_COUNTER.next_serial(),edge.time);
