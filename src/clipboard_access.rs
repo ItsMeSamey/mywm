@@ -20,6 +20,7 @@ struct ProcStat {
     pid: u32,
     parent: u32,
     group: i32,
+    session: i32,
     tty: i32,
     foreground: i32,
     start: u64,
@@ -31,7 +32,7 @@ fn parse_stat(pid: u32, line: &str) -> Option<ProcStat> {
     let _state = fields.next()?;
     let parent = fields.next()?.parse().ok()?;
     let group = fields.next()?.parse().ok()?;
-    let _session = fields.next()?;
+    let session = fields.next()?.parse().ok()?;
     let tty = fields.next()?.parse().ok()?;
     let foreground = fields.next()?.parse().ok()?;
     let start = fields.nth(13)?.parse().ok()?; // field 22 after field 8
@@ -39,6 +40,7 @@ fn parse_stat(pid: u32, line: &str) -> Option<ProcStat> {
         pid,
         parent,
         group,
+        session,
         tty,
         foreground,
         start,
@@ -82,6 +84,49 @@ fn descendant(mut child: ProcStat, ancestor: &ProcStat) -> bool {
         child = parent;
     }
     false
+}
+/// A clipboard helper launched by a foreground TUI may be its own
+/// session leader (e.g. Neovim's libuv process spawn). It has no controlling
+/// tty itself, so the exact immediate live foreground parent delegates the
+/// capability. No daemon/reparented or same-session background job inherits it.
+fn foreground_in_pane(stat: &ProcStat, shell: &ProcStat) -> bool {
+    stat.tty != 0 && stat.tty == shell.tty && stat.session == shell.session
+        && stat.group > 0 && stat.group == stat.foreground && descendant(stat.clone(), shell)
+}
+fn detached_session_leader(stat: &ProcStat) -> bool {
+    stat.tty == 0 && stat.foreground == -1 && stat.group > 0
+        && stat.group as u32 == stat.pid && stat.session == stat.group
+}
+#[derive(Clone)]
+pub(crate) struct DetachedClipboardParent {
+    peer: Arc<Peer>,
+    stat: ProcStat,
+}
+fn delegated_foreground_parent(client: &ClientState, child: &ProcStat, shell: &ProcStat) -> Option<DetachedClipboardParent> {
+    if !detached_session_leader(child) || child.parent == 0 || child.parent == child.pid {
+        return None;
+    }
+    if let Some(parent) = client.clipboard_detached_parent.get() {
+        // Never rebind a detached client's authority to a different parent,
+        // even if the new parent is itself a foreground subreaper.
+        if child.parent != parent.stat.pid { return None; }
+        let stat=live(&parent.peer)?;
+        if stat.start != parent.stat.start || stat.session != parent.stat.session
+            || stat.tty != parent.stat.tty || stat.group != parent.stat.group
+            || !foreground_in_pane(&stat,shell) { return None; }
+        return Some(parent.clone());
+    }
+    let before = process(child.parent)?;
+    // Pin before using this parent as an authority; never let PID reuse or
+    // a detached process with a detached/reparented parent satisfy the grant.
+    let peer = Peer::pin_pid(before.pid)?;
+    let stat = live(&peer)?;
+    if before.start != stat.start || stat.start > child.start || !foreground_in_pane(&stat, shell) {
+        return None;
+    }
+    let parent=DetachedClipboardParent{peer,stat};
+    if client.clipboard_detached_parent.set(parent.clone()).is_err(){return None;}
+    Some(parent)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ExeIdentity {
@@ -296,7 +341,8 @@ impl Gate {
         self.terminal_access(client).map(ScopedAccessEpoch::Terminal)
     }
     fn terminal_access(&self, client: &Client) -> Option<u64> {
-        let peer = client.get_data::<ClientState>()?.qos_peer.as_ref()?;
+        let client=client.get_data::<ClientState>()?;
+        let peer = client.qos_peer.as_ref()?;
         // Only a currently leased focused terminal instance. No lookup of
         // every process or polling; checks occur solely on protocol access.
         let (epoch, pane, terminal, terminal_stat, terminal_exe) = {
@@ -317,11 +363,7 @@ impl Gate {
         let child = live(peer)?;
         if shell.start != pane.stat.start
             || shell.tty != pane.stat.tty
-            || child.tty == 0
-            || child.tty != shell.tty
-            || child.group <= 0
-            || child.group != child.foreground
-            || !descendant(child.clone(), &shell)
+            || shell.session != pane.stat.session
             || !descendant(shell.clone(), &terminal_stat)
             || peer.pid_if_alive() != Some(child.pid)
             || pane.shell.pid_if_alive() != Some(shell.pid)
@@ -330,18 +372,30 @@ impl Gate {
         {
             return None;
         }
-        // Validate foreground group again after ancestry checks, preventing
-        // a foreground/background transition during the checks.
+        let delegated = if foreground_in_pane(&child, &shell) { None }
+            else { Some(delegated_foreground_parent(client,&child, &shell)?) };
+        // Recheck the requesting pidfd, process identity, and foreground
+        // authority after ancestry walks. A detached child never inherits a
+        // lease from a parent that exited, changed tty/group or lost focus.
         let current = live(peer)?;
         if current.start != child.start
             || current.parent != child.parent
             || current.tty != child.tty
+            || current.session != child.session
             || current.group != child.group
-            || current.foreground != child.group
         {
             return None;
         }
-        (self.lock().epoch == epoch).then_some(epoch)
+        if let Some(DetachedClipboardParent{peer:parent_peer,stat:parent}) = delegated {
+            if !detached_session_leader(&current) || current.parent != parent.pid { return None; }
+            let now=live(&parent_peer)?;
+            if now.start != parent.start || now.parent != parent.parent
+                || now.tty != parent.tty || now.session != parent.session || now.group != parent.group
+                || now.group != now.foreground || !foreground_in_pane(&now,&shell)
+                || peer.pid_if_alive()!=Some(current.pid) || parent_peer.pid_if_alive()!=Some(now.pid)
+            { return None; }
+        } else if current.foreground != current.group { return None; }
+        (self.lock().epoch == epoch && pane.lease.alive()).then_some(epoch)
     }
 }
 impl MyWm {
@@ -470,8 +524,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            (s.pid, s.parent, s.group, s.tty, s.foreground, s.start),
-            (42, 1, 42, 34818, 42, 1234)
+            (s.pid, s.parent, s.group, s.session, s.tty, s.foreground, s.start),
+            (42, 1, 42, 42, 34818, 42, 1234)
         );
         let (server, client) = UnixStream::pair().unwrap();
         let lease = Lease::new(server);
