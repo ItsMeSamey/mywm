@@ -533,6 +533,29 @@ fn pixels(pix: tiny_skia::Pixmap, raster: u32) -> MemoryRenderBuffer {
         None,
     )
 }
+// The cached raster already owns its exact title/rows. A warm clipboard
+// menu can compare the borrowed query and immutable matching revision before
+// recreating any of those strings. Thumbnail readiness remains independent.
+fn clipboard_menu_key_matches(key: &MenuKey, query: &str, selected: usize,
+    raster: u32, revision: u64, ready: u16) -> bool {
+    key.0.strip_prefix("Clipboard history: ") == Some(query)
+        && (key.2, key.3, key.4, key.5) == (selected, raster, revision, ready)
+}
+#[test]
+fn clipboard_menu_raster_key_hit_allocates_no_text() {
+    let key = ("Clipboard history: MiXeD".to_owned(), vec!["a".to_owned()], 2, 1, 7, 1);
+    let count = crate::render::cache_tests::count_allocations(|| {
+        for _ in 0..100 {
+            assert!(clipboard_menu_key_matches(&key, "MiXeD", 2, 1, 7, 1));
+            assert!(!clipboard_menu_key_matches(&key, "mixed", 2, 1, 7, 1));
+            assert!(!clipboard_menu_key_matches(&key, "MiXeD", 3, 1, 7, 1));
+            assert!(!clipboard_menu_key_matches(&key, "MiXeD", 2, 2, 7, 1));
+            assert!(!clipboard_menu_key_matches(&key, "MiXeD", 2, 1, 8, 1));
+            assert!(!clipboard_menu_key_matches(&key, "MiXeD", 2, 1, 7, 0));
+        }
+    });
+    assert_eq!(count, [0; 3]);
+}
 fn menu_buffer(
     key: MenuKey,
     font: &fontdue::Font,
@@ -581,6 +604,9 @@ pub fn overlays(
     LOCK_CACHE.with(|c| *c.borrow_mut() = None);
     // Keep each texture only while its surface is visible.
     let closed = state.locked || !drawer_open(state);
+    if closed || state.clipboard_menu.is_none() {
+        state.clipboard_menu_cache.clear();
+    }
     if closed || !state.submenu_open() {
         SUBMENU.with(|c| *c.borrow_mut() = None);
     }
@@ -1224,24 +1250,28 @@ pub fn overlays(
             }
         }
         if let (Some(selected), Some(font)) = (state.clipboard_menu, &font) {
-            let mut rows=Vec::with_capacity(10);
+            let matches=state.clipboard_menu_cache.matches(&state.clipboard,state.clipboard_generation,&state.history_query);
+            let revision=matches.revision();
+            let indices:smallvec::SmallVec<[usize;10]>=matches.window(selected.saturating_sub(9),10).collect();
             let mut slots:smallvec::SmallVec<[Option<Preview>;10]>=smallvec::SmallVec::new();
             let mut ready=0u16;
-            for i in state.clipboard.matching(&state.history_query).into_iter().skip(selected.saturating_sub(9)).take(10){
-                let b=&state.clipboard.history[i];
-                let icon=if state.clipboard.is_image(i){
-                    rows.push(format!("Image • {} KB",b.len()/1024));
-                    clipboard_preview(b,26*raster)
-                }else{
-                    rows.push(b.with_hot(|bytes|String::from_utf8_lossy(bytes).chars().take(80).map(|c|if c.is_control(){' '}else{c}).collect()).unwrap_or_default());
-                    None
-                };
+            for &i in &indices {
+                let icon=state.clipboard.is_image(i).then(||clipboard_preview(&state.clipboard.history[i],26*raster)).flatten();
                 if icon.is_some(){ready|=1<<slots.len();}
                 slots.push(icon);
             }
-            let buffer=menu_buffer((format!("Clipboard history: {}",state.history_query),rows,selected,raster,state.clipboard_generation,ready),font,|pix|{
-                let icons:smallvec::SmallVec<[Option<&tiny_skia::Pixmap>;10]>=slots.iter().map(|slot|slot.as_ref()?.get()?.as_ref()).collect();
-                mywm::ui::menu_icons(pix,&icons,raster);
+            let cached=SUBMENU.with(|cell|cell.borrow().as_ref().and_then(|(key,buffer)|
+                clipboard_menu_key_matches(key,&state.history_query,selected,raster,revision,ready).then(||buffer.clone())));
+            let buffer=cached.unwrap_or_else(|| {
+                let rows=indices.iter().map(|&i|{
+                    let b=&state.clipboard.history[i];
+                    if state.clipboard.is_image(i){format!("Image • {} KB",b.len()/1024)}
+                    else{b.with_hot(|bytes|String::from_utf8_lossy(bytes).chars().take(80).map(|c|if c.is_control(){' '}else{c}).collect()).unwrap_or_default()}
+                }).collect();
+                menu_buffer((format!("Clipboard history: {}",state.history_query),rows,selected,raster,revision,ready),font,|pix|{
+                    let icons:smallvec::SmallVec<[Option<&tiny_skia::Pixmap>;10]>=slots.iter().map(|slot|slot.as_ref()?.get()?.as_ref()).collect();
+                    mywm::ui::menu_icons(pix,&icons,raster);
+                })
             });
             if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,

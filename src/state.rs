@@ -275,6 +275,7 @@ pub struct MyWm {
     pub radio_pending: [bool; 2],
     radio_completed: [Option<std::time::Instant>; 2],
     pub history_cache: [Option<crate::panel::HistoryLayout>; 2],
+    pub(crate) clipboard_menu_cache: crate::panel::ClipboardMenuCache,
     pub history_notifications: bool,
     pub running_offset: usize,
     pub background_items: Vec<crate::background::Item>,
@@ -484,6 +485,7 @@ impl MyWm {
         self.dictating=None;
         if let Some(control)=&self.dictation { let _=control.send(b"x"); }
         lock_clipboard_generations(&mut self.clipboard_generation,&mut self.clipboard_lock_epoch);
+        self.clipboard_menu_cache.clear();
         self.selection_writes.cancel();
         self.pending_clipboard=None;
     }
@@ -1113,6 +1115,7 @@ impl MyWm {
             radio_pending: [false; 2],
             radio_completed: [None; 2],
             history_cache: Default::default(),
+            clipboard_menu_cache: Default::default(),
             history_notifications: false,
             running_offset: 0,
             background_items: Vec::new(),

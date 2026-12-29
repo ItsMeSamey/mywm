@@ -438,6 +438,149 @@ pub fn submenu_geometry(w: i32, h: i32) -> (f64, f64, f64) {
     )
 }
 
+/// Only the active clipboard submenu retains a filtered index. Empty queries
+/// are identity ranges, so opening history never allocates an all-index vector.
+#[derive(Default)]
+pub(crate) struct ClipboardMenuCache {
+    key: Option<(u64, usize, String)>,
+    indices: Option<Vec<usize>>,
+    revision: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ClipboardMenuMatches<'a> {
+    indices: Option<&'a [usize]>,
+    history_len: usize,
+    revision: u64,
+}
+impl<'a> ClipboardMenuMatches<'a> {
+    pub fn len(self) -> usize {
+        self.indices.map_or(self.history_len, <[usize]>::len)
+    }
+    pub fn get(self, index: usize) -> Option<usize> {
+        match self.indices {
+            Some(indices) => indices.get(index).copied(),
+            None => (index < self.history_len).then_some(index),
+        }
+    }
+    pub fn revision(self) -> u64 { self.revision }
+    pub fn window(self, start: usize, count: usize) -> impl Iterator<Item = usize> + 'a {
+        (start..start.saturating_add(count).min(self.len())).filter_map(move |i| self.get(i))
+    }
+}
+impl ClipboardMenuCache {
+    pub fn clear(&mut self) {
+        self.key = None;
+        self.indices = None;
+        // Do not recycle the raster revision when the submenu is reopened.
+    }
+    pub fn matches<'a>(&'a mut self, clipboard: &mywm::policy::Clipboard,
+        generation: u64, query: &str) -> ClipboardMenuMatches<'a> {
+        let history_len = clipboard.history.len();
+        // Generation binds all admitted/reordered history mutations. The length
+        // also handles history-limit pruning, which intentionally does not
+        // invalidate the pending clipboard owner generation.
+        if self.key.as_ref().is_none_or(|(g, n, q)|
+            (*g, *n, q.as_str()) != (generation, history_len, query)) {
+            self.indices = (!query.is_empty()).then(|| clipboard.matching(query));
+            self.key = Some((generation, history_len, query.to_owned()));
+            self.revision = self.revision.wrapping_add(1);
+        }
+        ClipboardMenuMatches { indices: self.indices.as_deref(), history_len, revision: self.revision }
+    }
+}
+
+#[cfg(test)]
+mod clipboard_menu_cache_tests {
+    use super::*;
+    use mywm::{clipboard_blob::ClipboardBlob, policy::Clipboard};
+    use std::sync::Arc;
+
+    #[test]
+    fn stable_large_history_uses_identity_or_cached_matches_without_allocations() {
+        let mut clipboard = Clipboard::default();
+        for i in 0..mywm::policy::HISTORY_COUNT {
+            clipboard.history.push_back(ClipboardBlob::owned(Arc::new(format!("MiXeD {i}").into_bytes())));
+            clipboard.images.push_back(false);
+        }
+        let mut cache = ClipboardMenuCache::default();
+        let empty = crate::render::cache_tests::count_allocations(|| {
+            for i in 0..100 {
+                let view = cache.matches(&clipboard, 1, "");
+                assert_eq!(view.len(), 10_000);
+                assert_eq!(view.get(i), Some(i));
+                assert_eq!(view.window(i, 10).count(), 10);
+                std::hint::black_box(view);
+            }
+        });
+        assert_eq!(empty, [0; 3]);
+        let warm = cache.matches(&clipboard, 1, "MIXED").revision();
+        let cached = crate::render::cache_tests::count_allocations(|| {
+            for i in 0..100 {
+                let view = cache.matches(&clipboard, 1, "MIXED");
+                assert_eq!(view.revision(), warm);
+                assert_eq!(view.get(i), Some(i));
+                assert_eq!(view.window(i, 10).count(), 10);
+                std::hint::black_box(view);
+            }
+        });
+        assert_eq!(cached, [0; 3]);
+        let baseline = crate::render::cache_tests::count_allocations(|| {
+            drop(std::hint::black_box(clipboard.matching("MIXED")));
+        });
+        assert!(baseline[0] >= 10_000, "{baseline:?}");
+        assert_eq!(cache.matches(&clipboard, 1, "MIXED").window(9997, 10).collect::<Vec<_>>(),
+            vec![9997, 9998, 9999]);
+        eprintln!("clipboard menu identity={empty:?}, filtered hit={cached:?}, one old scan={baseline:?}");
+    }
+
+    #[test]
+    fn filtered_matches_preserve_unicode_order_prune_and_reopen() {
+        let mut clipboard = Clipboard::default();
+        clipboard.copy("Café".as_bytes().to_vec());
+        clipboard.copy("Other".as_bytes().to_vec());
+        clipboard.copy("CAFÉ second".as_bytes().to_vec());
+        let mut cache = ClipboardMenuCache::default();
+        let first = cache.matches(&clipboard, 7, "CAFÉ");
+        assert_eq!(first.window(0, 10).collect::<Vec<_>>(), clipboard.matching("CAFÉ"));
+        assert_eq!(first.get(1), Some(2));
+        let revision = first.revision();
+        // Actual selection reorders the same length; the caller advances its
+        // existing clipboard generation exactly as before.
+        clipboard.select_history(2).unwrap();
+        let reordered = cache.matches(&clipboard, 8, "CAFÉ");
+        assert_ne!(reordered.revision(), revision);
+        assert_eq!(reordered.window(0, 10).collect::<Vec<_>>(), clipboard.matching("CAFÉ"));
+        assert_eq!(reordered.get(1), Some(1));
+        let revision = reordered.revision();
+        // History-limit pruning must not cancel an admitted clipboard copy.
+        clipboard.limit = Some(1);
+        clipboard.prune();
+        let pruned = cache.matches(&clipboard, 8, "CAFÉ");
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned.get(1), None);
+        assert_ne!(pruned.revision(), revision);
+        let revision = pruned.revision();
+        assert_eq!(cache.matches(&clipboard, 8, "other").len(), 0);
+        cache.clear();
+        assert_ne!(cache.matches(&clipboard, 8, "CAFÉ").revision(), revision);
+    }
+
+    #[test]
+    fn cold_image_metadata_matches_without_loading_its_missing_file() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("index.json"), "[[1,false],[2,true]]").unwrap();
+        std::fs::write(root.path().join("1.blob"), b"text").unwrap();
+        let (clipboard, _writer) = mywm::storage::ClipboardWriter::open(root.path().to_owned()).unwrap();
+        assert!(clipboard.history[1].hot().is_none());
+        let mut cache = ClipboardMenuCache::default();
+        let image = cache.matches(&clipboard, 0, "PNG");
+        assert_eq!(image.window(0, 10).collect::<Vec<_>>(), vec![1]);
+        assert!(clipboard.history[1].hot().is_none());
+        assert_eq!(cache.matches(&clipboard, 0, "text").get(0), Some(0));
+    }
+}
+
 pub struct HistoryLayout {
     key: (bool, bool, u64, String),
     pub rows: Vec<(u64, String, String, bool)>,

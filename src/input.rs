@@ -2376,18 +2376,16 @@ impl MyWm {
                 Some(0xff52) => *selected = selected.saturating_sub(1),
                 Some(0xff54) => {
                     *selected = (*selected + 1).min(
-                        self.clipboard
-                            .matching(&self.history_query)
+                        self.clipboard_menu_cache
+                            .matches(&self.clipboard, self.clipboard_generation, &self.history_query)
                             .len()
                             .saturating_sub(1),
                     )
                 }
                 Some(0xff0d) => {
-                    if let Some(index) = self
-                        .clipboard
-                        .matching(&self.history_query)
+                    if let Some(index) = self.clipboard_menu_cache
+                        .matches(&self.clipboard, self.clipboard_generation, &self.history_query)
                         .get(*selected)
-                        .copied()
                     {
                         if let Some(blob)=self.clipboard.history.get(index).cloned(){
                             self.clipboard_generation=self.clipboard_generation.wrapping_add(1);
@@ -2680,7 +2678,7 @@ impl MyWm {
         let row = ((y - 67.) / 35.) as usize;
         if let Some(selected) = self.clipboard_menu.as_mut() {
             let i = selected.saturating_sub(9) + row;
-            if i >= self.clipboard.matching(&self.history_query).len() {
+            if i >= self.clipboard_menu_cache.matches(&self.clipboard, self.clipboard_generation, &self.history_query).len() {
                 return;
             }
             *selected = i;
@@ -3031,6 +3029,7 @@ impl MyWm {
         if i == 16 {
             self.clipboard.limit = Some(self.input_config.clipboard_history_limit);
             self.history_cache = Default::default();
+            self.clipboard_menu_cache.clear();
             self.clipboard.prune();
             if let Some(w) = &self.clipboard_writer {
                 w.submit(&self.clipboard);
