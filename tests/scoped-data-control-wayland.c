@@ -24,8 +24,12 @@ static struct ext_data_control_device_v1 *ed;
 static struct zwlr_data_control_offer_v1 *wo[2],*wsaved[2];
 static struct ext_data_control_offer_v1 *eo[2],*esaved[2];
 static int core,primary,wfinished,efinished;
+#ifdef MYWM_GUI_SCOPE_FIXTURE
+static struct zwlr_data_control_source_v1 *wprepared;
+static struct ext_data_control_source_v1 *eprepared;
+#endif
 static pid_t job_pid;
-static int is_job;
+static int is_job,is_detached;
 static const char raw_mime[]="application/x-mywm-private-clipboard-fixture";
 static const char text_mime[]="text/plain;charset=utf-8";
 struct payload { char value[96]; struct payload *next; };
@@ -140,6 +144,12 @@ static void spawn_job(int fd){
     }
     job_pid=pid;dprintf(fd,"JOB %ld\n",(long)pid);
 }
+static void spawn_detached(int fd){
+    if(!is_job||!isatty(STDIN_FILENO)){dprintf(fd,"DETACHED ERROR\n");return;}
+    pid_t pid=fork();if(pid<0){dprintf(fd,"DETACHED ERROR\n");return;}
+    if(pid==0){if(setsid()<0)_exit(20);char *const argv[]={(char*)"scoped-data-control-wayland",(char*)"--detached",NULL};execv("/proc/self/exe",argv);_exit(21);}
+    dprintf(fd,"DETACHED %ld\n",(long)pid);
+}
 static void focus_group(int fd,pid_t group){
     if(group<=0||tcsetpgrp(STDIN_FILENO,group)<0||tcgetpgrp(STDIN_FILENO)!=group){
         dprintf(fd,"GROUP ERROR\n");return;
@@ -155,6 +165,18 @@ static void reap_job(int fd){
     }
     job_pid=0;dprintf(fd,"REAPED\n");
 }
+#ifdef MYWM_GUI_SCOPE_FIXTURE
+static void prepared(int fd,char protocol,int target,const char *value,int publish){
+    if(protocol=='w'&&wd){
+        if(!publish){wprepared=zwlr_data_control_manager_v1_create_data_source(wm);zwlr_data_control_source_v1_add_listener(wprepared,&wsl,payload(value));zwlr_data_control_source_v1_offer(wprepared,raw_mime);}
+        else if(wprepared){if(target)zwlr_data_control_device_v1_set_primary_selection(wd,wprepared);else zwlr_data_control_device_v1_set_selection(wd,wprepared);}
+    }else if(protocol=='e'&&ed){
+        if(!publish){eprepared=ext_data_control_manager_v1_create_data_source(em);ext_data_control_source_v1_add_listener(eprepared,&esl,payload(value));ext_data_control_source_v1_offer(eprepared,raw_mime);}
+        else if(eprepared){if(target)ext_data_control_device_v1_set_primary_selection(ed,eprepared);else ext_data_control_device_v1_set_selection(ed,eprepared);}
+    }else{dprintf(fd,"NO DEVICE\n");return;}
+    rounds();dprintf(fd,"SET\n");
+}
+#endif
 static int command(int fd){
     char buffer[256]={0};ssize_t n=read(fd,buffer,sizeof buffer-1);
     if(n<=0)return 1;
@@ -162,11 +184,23 @@ static int command(int fd){
     if(sscanf(buffer,"%23s",op)!=1)return 1;
     if(!strcmp(op,"connect")){connect_display();globals(fd);}
     else if(!strcmp(op,"spawn-job"))spawn_job(fd);
+    else if(!strcmp(op,"spawn-detached"))spawn_detached(fd);
     else if(!strcmp(op,"foreground-job"))focus_group(fd,job_pid);
     else if(!strcmp(op,"foreground-root"))focus_group(fd,getpgrp());
     else if(!strcmp(op,"reap-job"))reap_job(fd);
+#ifdef MYWM_GUI_SCOPE_FIXTURE
+    else if(!strcmp(op,"status")){rounds();dprintf(fd,"FINISHED %d %d OFFERS %d %d %d %d\n",wfinished,efinished,!!wo[0],!!eo[0],!!wo[1],!!eo[1]);}
+    else if(!strcmp(op,"prepare")&&sscanf(buffer,"%*s %c %c %95s",&proto,&target,value)==3)prepared(fd,proto,target=='p',value,0);
+    else if(!strcmp(op,"publish")&&sscanf(buffer,"%*s %c %c",&proto,&target)==2)prepared(fd,proto,target=='p',"",1);
+#else
     else if(!strcmp(op,"status")){rounds();dprintf(fd,"FINISHED %d %d\n",wfinished,efinished);}
+#endif
     else if(!strcmp(op,"save")){memcpy(wsaved,wo,sizeof wo);memcpy(esaved,eo,sizeof eo);dprintf(fd,"SAVED\n");}
+    else if(!strcmp(op,"clear")&&sscanf(buffer,"%*s %c %c",&proto,&target)==2){
+        if(proto=='w'&&wd){if(target=='p')zwlr_data_control_device_v1_set_primary_selection(wd,NULL);else zwlr_data_control_device_v1_set_selection(wd,NULL);}
+        else if(proto=='e'&&ed){if(target=='p')ext_data_control_device_v1_set_primary_selection(ed,NULL);else ext_data_control_device_v1_set_selection(ed,NULL);}
+        rounds();dprintf(fd,"SET\n");
+    }
     else if(!strcmp(op,"set")&&sscanf(buffer,"%*s %c %c %23s %95s",&proto,&target,mode,value)==4)
         set_value(fd,proto,target=='p',value,!strcmp(mode,"text")?text_mime:raw_mime);
     else if(!strcmp(op,"read")&&sscanf(buffer,"%*s %c %c %23s %95s",&proto,&target,mode,value)==4)
@@ -175,18 +209,30 @@ static int command(int fd){
     else dprintf(fd,"BAD COMMAND\n");
     return 1;
 }
+#ifdef MYWM_GUI_SCOPE_FIXTURE
+// Keep the independent data-control connection in the exact GUI process.
+int gui_fd(void){return display?wl_display_get_fd(display):-1;}
+void gui_dispatch(void){if(display&&wl_display_dispatch(display)<0)disconnect();}
+void gui_command(const char *text){
+    int pair[2];if(socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair))abort();
+    if(write(pair[0],text,strlen(text))!=(ssize_t)strlen(text))abort();
+    command(pair[1]);close(pair[1]);char out[256]={0};ssize_t n=read(pair[0],out,sizeof out-1);close(pair[0]);
+    if(n<=0)abort();printf("GUI %s",out);fflush(stdout);
+}
+#else
 int main(int argc,char**argv){
     signal(SIGPIPE,SIG_IGN);
     // The shell is temporarily a background group while it controls its
     // child. Do not let tcsetpgrp suspend this synthetic command surface.
     signal(SIGTTOU,SIG_IGN);
     is_job=argc==2&&!strcmp(argv[1],"--job");
+    is_detached=argc==2&&!strcmp(argv[1],"--detached");
     if(argc==2&&!strcmp(argv[1],"--denied")){
         connect_display();globals(1);int ok=!wm&&!em&&core&&primary;disconnect();return ok?0:17;
     }
     const char *root=getenv("MYWM_SCOPED_TEST_ROOT");if(!root)return 2;
     struct sockaddr_un addr={.sun_family=AF_UNIX};
-    if(snprintf(addr.sun_path,sizeof addr.sun_path,"%s/%s-%ld.sock",root,is_job?"job":"pane",(long)getpid())>=(int)sizeof addr.sun_path)return 3;
+    if(snprintf(addr.sun_path,sizeof addr.sun_path,"%s/%s-%ld.sock",root,is_detached?"detached":is_job?"job":"pane",(long)getpid())>=(int)sizeof addr.sun_path)return 3;
     int listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
     if(listener<0||bind(listener,(struct sockaddr*)&addr,sizeof addr)||listen(listener,4))return 4;
     // Source events are dispatched even when the test controller is idle.
@@ -206,3 +252,4 @@ int main(int argc,char**argv){
     }
     return 0;
 }
+#endif

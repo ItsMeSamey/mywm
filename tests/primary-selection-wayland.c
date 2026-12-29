@@ -196,6 +196,11 @@ static void receive(const char*cmd,int primary,int old,int raw){
     out[len]=0;printf("DONE %s %s\n",cmd,len?out:"-");
 }
 static void status(const char*cmd){printf("DONE %.*s %d %d %d %d %d %d %d %d %d\n",(int)strcspn(cmd," "),cmd,focused,poffer!=NULL,coffer!=NULL,pnull,cnull,psends,csends,pcancel,ccancel);}
+#ifdef MYWM_GUI_SCOPE_FIXTURE
+int gui_fd(void);
+void gui_dispatch(void);
+void gui_command(const char *text);
+#endif
 int main(void){
     d=wl_display_connect(NULL);if(!d)return 1;
     struct wl_registry*r=wl_display_get_registry(d);wl_registry_add_listener(r,&rl,NULL);rounds();
@@ -204,12 +209,21 @@ int main(void){
     char cmd[256];
     while(1){
         if(wl_display_dispatch_pending(d)<0||wl_display_flush(d)<0)return 4;
+#ifdef MYWM_GUI_SCOPE_FIXTURE
+        struct pollfd p[3]={{wl_display_get_fd(d),POLLIN,0},{STDIN_FILENO,POLLIN,0},{gui_fd(),POLLIN,0}};
+        if(poll(p,3,-1)<0)continue;
+        if(p[2].revents&POLLIN)gui_dispatch();
+#else
         struct pollfd p[2]={{wl_display_get_fd(d),POLLIN,0},{STDIN_FILENO,POLLIN,0}};
         if(poll(p,2,-1)<0)continue;
+#endif
         if(p[0].revents&POLLIN)if(wl_display_dispatch(d)<0)return 4;
         if(p[1].revents&(POLLIN|POLLHUP)){
             if(!fgets(cmd,sizeof(cmd),stdin))break;cmd[strcspn(cmd,"\r\n")]=0;
             if(!strcmp(cmd,"quit"))break;
+#ifdef MYWM_GUI_SCOPE_FIXTURE
+            if(!strncmp(cmd,"gui ",4)){gui_command(cmd+4);continue;}
+#endif
             if(!strcmp(cmd,"make"))make(0);
             else if(!strcmp(cmd,"make-latec"))make(1);
             else if(!strcmp(cmd,"bindc"))bindc();

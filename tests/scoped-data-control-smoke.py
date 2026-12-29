@@ -113,22 +113,71 @@ try:
     assert child[0]==shell_pid and shell[2]==child[2]==shell_pid and shell[3]!=0 and child[3]==shell[3],(shell,child)
     assert shell[1]==shell[4]==shell_pid and child[1]==job_pid and child[4]==shell_pid,(shell,child)
     denied(job)
+    detached=reply(job,"spawn-detached").split()
+    assert detached[0]=="DETACHED",detached
+    detached_pid=int(detached[1]);dp=root/f"detached-{detached_pid}.sock";wait(dp.is_socket)
+    stat=proc_group(detached_pid)
+    assert stat[0]==job_pid and stat[1]==stat[2]==detached_pid and stat[3]==0 and stat[4]==-1,stat
+    denied(dp)
     assert reply(first,"foreground-job")==f"GROUP {job_pid}"
     assert proc_group(job_pid)[4]==job_pid
     wait(lambda:connected(job))
     denied(first)
+    wait(lambda:connected(dp))
+    write(dp,"w","c","detached_clip")
+    read(job,"e","c","VALUE detached_clip")
+    write(dp,"e","p","detached_primary")
+    read(job,"w","p","VALUE detached_primary")
+    assert reply(dp,"save")=="SAVED"
     write(job,"w","c","foreground_child")
     read(job,"e","c","VALUE foreground_child")
     write(job,"e","p","foreground_child_primary")
     read(job,"w","p","VALUE foreground_child_primary")
     assert reply(job,"save")=="SAVED"
+    # The detached peer owns both exact current sources at revocation.
+    write(dp,"w","c","detached_committed_clip")
+    write(dp,"e","p","detached_committed_primary")
+    assert reply(dp,"save")=="SAVED"
     assert reply(first,"foreground-root")==f"GROUP {shell_pid}"
     assert proc_group(job_pid)[4]==shell_pid
     # Existing offers from the previously authorized foreground subprocess
     # must fail before reconnecting, even though its pane lease is unchanged.
     read(job,"w","c","EOF",saved=True);read(job,"e","p","EOF",saved=True)
     denied(job)
+    read(dp,"w","c","EOF",saved=True);read(dp,"e","p","EOF",saved=True)
+    wait(lambda:connected(first))
+    read(first,"e","c","VALUE detached_committed_clip")
+    read(first,"w","p","VALUE detached_committed_primary")
+    write(dp,"e","c","forbidden_passive_set")
+    assert reply(dp,"clear w p")=="SET"
+    read(first,"e","c","VALUE detached_committed_clip")
+    read(first,"w","p","VALUE detached_committed_primary")
+    denied(dp)
+    assert reply(first,"foreground-job")==f"GROUP {job_pid}"
+    wait(lambda:connected(dp))
+    write(dp,"e","c","detach_refocused")
+    assert reply(dp,"save")=="SAVED"
+    ipc("workspace",workspace=5)
+    read(dp,"e","c","EOF",saved=True)
+    denied(dp)
+    ipc("workspace",workspace=0);focus(tid);wait(lambda:connected(dp))
+    write(dp,"e","c","detach_after_blur")
+    assert reply(dp,"save")=="SAVED"
+    # The detached process remains alive after the real foreground parent
+    # exits/reparents, but its old grant must not survive the parent pidfd.
     assert reply(job,"quit")=="BYE"
+    wait(lambda:proc_group(detached_pid)[0]!=job_pid)
+    read(dp,"e","c","EOF",saved=True)
+    assert reply(first,"foreground-root")==f"GROUP {shell_pid}"
+    wait(lambda:connected(first))
+    read(first,"w","c","VALUE detach_after_blur")
+    assert reply(dp,"clear e c")=="SET"
+    write(dp,"w","c","forbidden_after_parent_exit")
+    read(first,"w","c","VALUE detach_after_blur")
+    # Exact current source is retired on client exit, no dangling data.
+    assert reply(dp,"quit")=="BYE"
+    wait(lambda:reply(first,"read w c current raw") in ("NONE","EOF"))
+    print("DETACHED_FOREGROUND_DELEGATION_PASS actual session leader, background denied, foreground granted, passive owned source served with old read/set/clear denied, parent exit/reparent and source destruction handled",flush=True)
     def reaped():
         result=reply(first,"reap-job")
         assert result in ("RUNNING","REAPED"),result
