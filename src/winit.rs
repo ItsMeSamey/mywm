@@ -139,13 +139,17 @@ pub fn init_winit(
                     {
                         let (renderer, mut framebuffer) = backend.bind().unwrap();
                         match renderer.expire_validation_imports(std::time::Instant::now()) {
-                            Ok(count) => state.stats.validation_import_evictions += count,
+                            Ok(_count) => {
+                                #[cfg(debug_assertions)]
+                                { state.stats.validation_import_evictions += _count; }
+                            },
                             Err(e) => eprintln!("validation import cleanup: {e}"),
                         }
                         let desktop_needed=state.visibility.is_output_active()&&!state.locked&&state.frozen.is_none();
                         if let Err(e) = hidden_imports.reclaim(state, renderer, false, desktop_needed) {
                             eprintln!("hidden import cleanup: {e}");
                         }
+                        #[cfg(debug_assertions)]
                         if std::env::args().any(|a|a=="--test-cursor"){
                             if let Err(e)=crate::cursor::verify_gpu(state,renderer,&mut framebuffer,&output,size){
                                 eprintln!("CURSOR_GPU_TEST FAIL {e}");std::process::exit(1);
@@ -251,15 +255,19 @@ pub fn init_winit(
                         state.loop_signal.stop();
                         return;
                     }
-                    state.stats.validation_pending_imports = backend.renderer().validation_pending_count();
-                    let (pending, evictions, misses, grace) = backend.renderer().idle_import_stats();
-                    state.stats.idle_import_pending = pending;
-                    state.stats.idle_import_evictions = evictions;
-                    state.stats.idle_import_misses = misses;
-                    state.stats.idle_import_grace_seconds = grace;
+                    #[cfg(debug_assertions)]
+                    {
+                        state.stats.validation_pending_imports = backend.renderer().validation_pending_count();
+                        let (pending, evictions, misses, grace) = backend.renderer().idle_import_stats();
+                        state.stats.idle_import_pending = pending;
+                        state.stats.idle_import_evictions = evictions;
+                        state.stats.idle_import_misses = misses;
+                        state.stats.idle_import_grace_seconds = grace;
+                    }
                     hidden_imports.queued(state,sampled_desktop);
                     hidden_imports.presented();
                     state.visibility.frozen_scene.presented(sampled_frozen);
+                    #[cfg(debug_assertions)]
                     if std::env::args().any(|a| a == "--test-capture")
                         && state.selecting
                         && state.frozen.is_some()

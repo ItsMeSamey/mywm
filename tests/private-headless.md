@@ -93,7 +93,7 @@ receipt or an authorization for real desktop/FUSE/portal access.
 Use `shm-client-lifecycle.py` for bounded SHM resource-retirement regression.
 The outer runner builds only `shm-churn-client.c` with the pinned xdg-shell
 client header and protocol C from wayland-scanner (stock Wayland client
-libraries). It reuses the normal MyWM product executable and official signed
+libraries). The accounting fixture requires a debug MyWM executable and official signed
 Weston headless/pixman runtime; verify the runtime archive contents and linked
 ABI before execution. Inside the isolated runner, invoke:
 
@@ -212,3 +212,15 @@ with an additional synthetic `--tmpfs /run/subordinate` to verify subordinate
 mount rejection. The negative units intentionally leave only their owned
 synthetic test artifacts in a disposable private namespace; never use the
 host runtime for these tests.
+
+## Release instrumentation boundary
+
+Run `raw-workspace-smoke.py` in the same private runner with its existing
+root/Weston/MyWM/raw-client/pins arguments and a final `release` or `debug`
+profile argument (default `debug`). The release profile asserts absence of the
+diagnostics socket, debug-only binary markers and fixture IPC/CLI admission,
+while preserving runtime dynamic symbols, unwind metadata and the build ID.
+Both variants exercise actual client frame delivery, cross-bank URI drag/drop,
+cancel/disconnect and multi-hop physical window movement. Release assertions
+use actual client protocol receipts rather than private instrumentation.
+Debug retains the additional internal counter/lifetime observations.

@@ -2,7 +2,7 @@ pkgname=itsmesamey.mywm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('mywm')
 pkgver=0.1.0
-pkgrel=101
+pkgrel=102
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 license=('MIT')
@@ -68,6 +68,8 @@ package() {
   install -Dm755 target/release/mywm "$pkgdir/usr/bin/mywm"
   local ime="$pkgdir/usr/lib/mywm/mykb"
   install -Dm755 "$_mykb/.tmp/provider/mykb-ime" "$ime/mykb-ime"
+  # The provider is built separately from Cargo; strip only its package copy.
+  strip --strip-unneeded "$ime/mykb-ime"
   install -Dm644 -t "$ime/assets" "$_mykb"/app/src/main/assets/{context.bin,letters.bin,trace.bin,words.bin,fusion.bin,NOTICE.txt}
   install -Dm644 packaging/mywm-display.service "$pkgdir/usr/lib/systemd/system/mywm-display.service"
   install -Dm644 packaging/mywm-keyboard.service "$pkgdir/usr/lib/systemd/user/mywm-keyboard.service"

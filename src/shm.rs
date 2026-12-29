@@ -78,6 +78,7 @@ impl Linear {
         }
         // The DMA-BUF Arc, not this CPU mapping, owns the copied snapshot.
         // A future retained early-release snapshot keeps its capacity counted.
+        #[cfg(debug_assertions)]
         buffer.mark_owned_copy_capacity(mapping.length() as u64);
         let texture = renderer.import_dmabuf(&buffer, None).ok()?;
         Some(Self {
@@ -88,6 +89,7 @@ impl Linear {
     }
 }
 
+#[cfg(debug_assertions)]
 pub fn mapped_bytes(surface: &WlSurface) -> usize {
     with_states(surface, |s| {
         s.data_map
@@ -103,13 +105,20 @@ pub fn release(surface: &WlSurface) -> bool {
     })
 }
 
+pub(crate) struct HiddenEviction {
+    pub changed: bool,
+    pub unreimportable: bool,
+    #[cfg(debug_assertions)]
+    pub bytes: usize,
+}
+
 /// Reclaim only compositor-owned imports. The retained Wayland buffer
 /// remains attached, so a later show can reimport it without a client commit.
 pub fn evict_hidden(
     renderer: &mut GlesRenderer,
     states: &SurfaceData,
     keep_dma: &impl Fn(&smithay::backend::allocator::dmabuf::WeakDmabuf) -> bool,
-) -> (bool, usize, bool) {
+) -> HiddenEviction {
     use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
     let (keep, unreimportable) = states.data_map.get::<RendererSurfaceStateUserData>()
         .and_then(|data| {
@@ -119,18 +128,20 @@ pub fn evict_hidden(
                 .is_some_and(|dma| keep_dma(&dma.weak())), !buffer.is_alive()))
         }).unwrap_or((false, false));
     let Some(mut changed) = renderer.evict_surface_import(states, keep) else {
-        return (false, 0, unreimportable);
+        return HiddenEviction { changed: false, unreimportable, #[cfg(debug_assertions)] bytes: 0 };
     };
     let linear = states.data_map.get::<Cached>().and_then(|cache| cache.take());
-    let bytes = if let Some(linear) = linear {
-        let bytes = linear.mapping.length();
+    #[cfg(debug_assertions)]
+    let mut bytes = 0;
+    if let Some(linear) = linear {
+        #[cfg(debug_assertions)]
+        { bytes = linear.mapping.length(); }
         let buffer = linear.buffer.clone();
         drop(linear);
         renderer.evict_unused_dmabuf_import(&buffer);
         changed = true;
-        bytes
-    } else { 0 };
-    (changed, bytes, unreimportable)
+    }
+    HiddenEviction { changed, unreimportable, #[cfg(debug_assertions)] bytes }
 }
 
 pub fn prepare(renderer: &mut GlesRenderer, device: &Device, surface: &WlSurface) {

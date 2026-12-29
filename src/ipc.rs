@@ -145,6 +145,8 @@ pub fn request(request: &Value) -> Result<Value, Box<dyn std::error::Error>> {
 pub fn cli(raw: &str) -> Result<(), Box<dyn std::error::Error>> {
     if matches!(raw, "--help" | "-h" | "help") {
         println!("{}", CLI_HELP);
+        #[cfg(debug_assertions)]
+        println!("Debug-only: resources (aggregate compositor resources)");
         return Ok(());
     }
     let value = if raw == "restart-keyboard" {
@@ -240,6 +242,7 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
     // manufacture multiple input device identities or simulate backend
     // retirement. Normal/native IPC never gains these actions, including
     // when an unauthenticated caller supplies a claimed test flag.
+    #[cfg(debug_assertions)]
     if action=="fixture-pointer-remove" {
         if !s.keyboard_fixture {return Err("private keyboard fixture required".into());}
         let device=number(v,"device")?;
@@ -249,6 +252,7 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
         });
         return Ok(Value::Null);
     }
+    #[cfg(debug_assertions)]
     if action=="fixture-button" {
         if !s.keyboard_fixture {return Err("private keyboard fixture required".into());}
         let device=number(v,"device")?;
@@ -262,6 +266,7 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
         });
         return Ok(Value::Null);
     }
+    #[cfg(debug_assertions)]
     if matches!(action,"fixture-key"|"fixture-keyboard-remove"|"fixture-keyboard-pause"){
         if !s.keyboard_fixture {return Err("private keyboard fixture required".into());}
         if action=="fixture-keyboard-pause" {
@@ -296,6 +301,7 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
     if s.locked {
         return Err("session locked".into());
     }
+    #[cfg(debug_assertions)]
     if action == "resources" {
         return Ok(crate::diagnostics::resource_summary(s));
     }
@@ -715,8 +721,7 @@ const CLI_HELP: &str = r#"Usage: mywm cli '<JSON request>' (ctl is an alias)
 Set WAYLAND_DISPLAY and XDG_RUNTIME_DIR to the target session.
 Run mywm cli restart-keyboard to restart the configured input method.
 Actions and JSON fields:
-  status, resources, windows, outputs, pointer_position, settings, screenshot, lock
-  resources: on-demand aggregate known compositor resources (no driver or host mapping queries)
+  status, windows, outputs, pointer_position, settings, screenshot, lock
   workspace: workspace (stable absolute ID), or slot (one-based configured count) [bank: normal/special]
   move_workspace: id, workspace or slot [bank]
   launch: program, args (string array), workspace or slot [bank]

@@ -459,6 +459,7 @@ fn reset_damage_ages_keeps_held_scanout_storage() {
         fn format(&self) -> Format {
             self.format
         }
+        #[cfg(debug_assertions)]
         fn capacity_hint_bytes(&self)->Option<u64>{
             Some(self.size.w as u64*self.size.h as u64*4)
         }
@@ -502,12 +503,15 @@ fn reset_damage_ages_keeps_held_scanout_storage() {
     assert_eq!(front.age(), 1);
     let spare = chain.acquire().unwrap().unwrap();
     assert_eq!(spare.serial, 2);
-    let accounting=chain.diagnostic_slots();
-    assert_eq!((accounting.slots,accounting.held),(2,2));
-    assert_eq!(accounting.known_capacity_bytes,2*3840*2160*4);
-    assert_eq!(accounting.held_known_capacity_bytes,accounting.known_capacity_bytes);
-    assert_eq!(accounting.unknown_capacity_slots,0);
-    assert_eq!(accounting.format,Fourcc::Argb8888);
+    #[cfg(debug_assertions)]
+    {
+        let accounting=chain.diagnostic_slots();
+        assert_eq!((accounting.slots,accounting.held),(2,2));
+        assert_eq!(accounting.known_capacity_bytes,2*3840*2160*4);
+        assert_eq!(accounting.held_known_capacity_bytes,accounting.known_capacity_bytes);
+        assert_eq!(accounting.unknown_capacity_slots,0);
+        assert_eq!(accounting.format,Fourcc::Argb8888);
+    }
     chain.reset_buffer_ages();
     assert_eq!(front.age(), 0);
     chain.submitted(&spare);
@@ -919,15 +923,18 @@ impl Native {
         // claim a presentation. Discard rather than fabricate a timestamp
         // from a no-damage, off-screen, failed or cached-render path.
         if !self.frames.pending(){data.state.presentation_feedback.discard();}
-        data.state.stats.validation_pending_imports = self.renderer.validation_pending_count();
-        let scanout = self.surface.diagnostic_slots();
-        let (dmabuf,fbo)=self.renderer.diagnostic_cache_counts();
-        data.state.stats.native_cache_sample=Some(crate::diagnostics::NativeCacheSample{scanout,dmabuf,fbo});
-        let (pending, evictions, misses, grace) = self.renderer.idle_import_stats();
-        data.state.stats.idle_import_pending = pending;
-        data.state.stats.idle_import_evictions = evictions;
-        data.state.stats.idle_import_misses = misses;
-        data.state.stats.idle_import_grace_seconds = grace;
+        #[cfg(debug_assertions)]
+        {
+            data.state.stats.validation_pending_imports = self.renderer.validation_pending_count();
+            let scanout = self.surface.diagnostic_slots();
+            let (dmabuf,fbo)=self.renderer.diagnostic_cache_counts();
+            data.state.stats.native_cache_sample=Some(crate::diagnostics::NativeCacheSample{scanout,dmabuf,fbo});
+            let (pending, evictions, misses, grace) = self.renderer.idle_import_stats();
+            data.state.stats.idle_import_pending = pending;
+            data.state.stats.idle_import_evictions = evictions;
+            data.state.stats.idle_import_misses = misses;
+            data.state.stats.idle_import_grace_seconds = grace;
+        }
         // Only an actual failed draw owns this extra wake. The ordinary
         // render path still runs on every real event; no new gate delays
         // input, no fake callback or presentation receipt is manufactured.
@@ -953,7 +960,8 @@ impl Native {
         let result = self.display_cleanup.drain(|| Self::cleanup_retired_cache(renderer));
         match result {
             Ok(true) => {
-                state.stats.display_cleanup_runs += 1;
+                #[cfg(debug_assertions)]
+                { state.stats.display_cleanup_runs += 1; }
                 // Cleanup is independent of an allocation/scanout incident.
                 // Success clears only its own deadline, without forcing a flip.
                 Ok(())
@@ -966,7 +974,8 @@ impl Native {
         }
     }
     fn defer_display_cleanup(&mut self, state: &mut MyWm) {
-        state.stats.display_cleanup_failures += 1;
+        #[cfg(debug_assertions)]
+        { state.stats.display_cleanup_failures += 1; }
         self.display_cleanup.failed(std::time::Instant::now());
     }
     fn prepare_desktop_shm(&mut self,state:&mut MyWm){
@@ -985,10 +994,12 @@ impl Native {
         state.share.tick_parked();
         if self.frames.pending() {
             let now = std::time::Instant::now();
-            state.stats.pending_flip_ms = self.frames.pending_age(now)
-                .map_or(0, |age| age.as_millis().min(u128::from(u64::MAX)) as u64);
+            #[cfg(debug_assertions)]
+            { state.stats.pending_flip_ms = self.frames.pending_age(now)
+                .map_or(0, |age| age.as_millis().min(u128::from(u64::MAX)) as u64); }
             if let Some(age) = self.frames.stall_once(now) {
-                state.stats.flip_stalls += 1;
+                #[cfg(debug_assertions)]
+                { state.stats.flip_stalls += 1; }
                 eprintln!("DRM receipt still pending after {} ms; retaining scanout storage", age.as_millis());
                 self.presentation_receipt.discard();
                 state.presentation_feedback.discard();
@@ -997,9 +1008,11 @@ impl Native {
             // receipt completed. Retain ownership and keep dispatching input.
             return Ok(());
         }
-        state.stats.pending_flip_ms = 0;
+        #[cfg(debug_assertions)]
+        { state.stats.pending_flip_ms = 0; }
         if self.allocation_recovery.waiting(std::time::Instant::now()) {
-            state.stats.allocation_retry_skips += 1;
+            #[cfg(debug_assertions)]
+            { state.stats.allocation_retry_skips += 1; }
             return Ok(());
         }
         state.check_display_timeout();
@@ -1096,7 +1109,10 @@ impl Native {
         let now = std::time::Instant::now();
         if !self.display_cleanup.waiting(now) {
             match self.renderer.expire_validation_imports(now) {
-                Ok(retired) => state.stats.validation_import_evictions += retired,
+                Ok(_retired) => {
+                    #[cfg(debug_assertions)]
+                    { state.stats.validation_import_evictions += _retired; }
+                },
                 Err(err) => {
                     self.defer_display_cleanup(state);
                     return Err(err.into());
@@ -1386,7 +1402,8 @@ impl Native {
         } else {
             self.ui_scene.is_empty()
         };
-        state.stats.frost = self.frost.len();
+        #[cfg(debug_assertions)]
+        { state.stats.frost = self.frost.len(); }
         let retired = std::mem::take(&mut state.retired_buffers);
         if retired || (ui_empty && !self.ui_scene.is_empty()) {
             if !self.display_cleanup.pending() {
@@ -1405,7 +1422,8 @@ impl Native {
             self.ui_scene.clear();
             self.ui_scene.extend(ui_keys());
         }
-        state.stats.ui = self.ui_scene.len();
+        #[cfg(debug_assertions)]
+        { state.stats.ui = self.ui_scene.len(); }
         // Stable notifications and OSDs are cacheable too. Their rendered
         // element IDs/commits change when actual visible pixels change.
         if state.share.take_fresh_needed(){
@@ -1426,7 +1444,8 @@ impl Native {
             && self.composite_clients;
         let visible = || elements.iter().map(|e| VisibleElement::of(e, scale));
         if cacheable && self.last_desktop_valid && visible().eq(self.last_desktop.iter().cloned()) {
-            state.stats.skipped += 1;
+            #[cfg(debug_assertions)]
+            { state.stats.skipped += 1; }
             // Retain an essential front/back pair: reclaiming the back
             // buffer here can make the next input event depend on a new GPU
             // allocation, which can fail under unrelated client pressure.
@@ -1437,7 +1456,8 @@ impl Native {
                     .last_render
                     .is_some_and(|t| t.elapsed() >= self.trim_delay)
             {
-                state.stats.trims += 1;
+                #[cfg(debug_assertions)]
+                { state.stats.trims += 1; }
                 self.last_render = None;
                 self.surface.trim_spare_buffers();
                 let cleanup = Self::cleanup_retired_cache(&mut self.renderer);
@@ -1464,7 +1484,8 @@ impl Native {
         if cacheable {
             self.last_desktop.extend(visible());
         }
-        state.stats.renders += 1;
+        #[cfg(debug_assertions)]
+        { state.stats.renders += 1; }
         let window_cast = state.share.window().is_some();
         let flags = if state.share.display_active()
             || state.screenshot
@@ -1489,12 +1510,14 @@ impl Native {
                 // Drop references into the optional cached scene before
                 // reclaiming it. Preserve the last displayed scanout.
                 drop(elements);
-                state.stats.allocation_failures += 1;
+                #[cfg(debug_assertions)]
+                { state.stats.allocation_failures += 1; }
                 let allocator_rejected = matches!(&e, RenderFrameError::PrepareFrame(FrameError::Allocator(_)));
                 self.allocation_recovery.failure(std::time::Instant::now(), allocator_rejected);
                 eprintln!("DRM allocation recovery, attempt {}: {e}", self.allocation_recovery.failures);
                 if self.allocation_recovery.failures == 1 {
-                    state.stats.pressure_trims += 1;
+                    #[cfg(debug_assertions)]
+                    { state.stats.pressure_trims += 1; }
                     self.surface.trim_spare_buffers();
                     self.backdrop = None;
                     self.frost.clear();
@@ -1520,7 +1543,8 @@ impl Native {
                         smaller_scanout_mode(current, self.modes.iter().copied().map(Mode::from))) {
                         eprintln!("DRM allocation fallback: temporary {}x{}",mode.size.w,mode.size.h);
                         state.display_request = Some(mode);
-                        state.stats.allocation_fallbacks += 1;
+                        #[cfg(debug_assertions)]
+                        { state.stats.allocation_fallbacks += 1; }
                     }
                 }
                 return Ok(());
@@ -1567,7 +1591,8 @@ impl Native {
             }
         }
         let direct = matches!(result.primary_element, PrimaryPlaneElement::Element(_));
-        state.stats.direct = direct;
+        #[cfg(debug_assertions)]
+        { state.stats.direct = direct; }
         if direct != self.direct {
             if std::env::var_os("MY_WM_TRACE_LATENCY").is_some() {
                 eprintln!("Direct scanout: {direct}");
@@ -1666,7 +1691,8 @@ impl Native {
             if let Some(trimmed) = self.last_trim.take() {
                 self.trim_delay = next_trim_delay(self.trim_delay, trimmed.elapsed());
             }
-            state.stats.queued += 1;
+            #[cfg(debug_assertions)]
+            { state.stats.queued += 1; }
             if let Some(t) = opening {
                 eprintln!("drawer composition to queue {:?}", t.elapsed());
             }
@@ -1868,14 +1894,18 @@ pub fn init(
                     n.presentation_receipt.presented(receipt.serial,&output,metadata.as_ref().copied());
                     n.hidden_imports.presented();
                     data.state.visibility.frozen_scene.completed(receipt.serial);
-                    data.state.stats.pending_flip_ms = 0;
+                    #[cfg(debug_assertions)]
+                    { data.state.stats.pending_flip_ms = 0; }
                     if was_stalled {
-                        data.state.stats.late_flips += 1;
+                        #[cfg(debug_assertions)]
+                        { data.state.stats.late_flips += 1; }
                         eprintln!("DRM delayed receipt completed");
                     }
-                    data.state.stats.presented += 1;
+                    #[cfg(debug_assertions)]
+                    { data.state.stats.presented += 1; }
                     if let Some(failures) = n.allocation_recovery.completed_flip() {
-                        data.state.stats.allocation_recoveries += 1;
+                        #[cfg(debug_assertions)]
+                        { data.state.stats.allocation_recoveries += 1; }
                         eprintln!("DRM allocation recovered after {failures} failures and completed flip");
                     }
                     if receipt.protected {
@@ -1910,7 +1940,8 @@ pub fn init(
                     if n.frames.cancel() { n.allocation_recovery.defer(std::time::Instant::now()); }
                     n.presentation_receipt.discard();
                     data.state.visibility.frozen_scene.cancel_pending();
-                    data.state.stats.pending_flip_ms = 0;
+                    #[cfg(debug_assertions)]
+                    { data.state.stats.pending_flip_ms = 0; }
                     if let Err(e) = completion {
                         // Completing an older flip can fail to submit the
                         // desktop queued behind it. Force a full retry while
@@ -1988,7 +2019,8 @@ pub fn init(
                     n.frames.cancel();
                     n.presentation_receipt.reset();
                     data.state.presentation_feedback.discard();
-                    data.state.stats.pending_flip_ms = 0;
+                    #[cfg(debug_assertions)]
+                    { data.state.stats.pending_flip_ms = 0; }
                     n.allocation_recovery.defer(std::time::Instant::now());
                     input.suspend();
                     n.drm.pause();
@@ -2076,6 +2108,7 @@ impl WakePlan{
 impl Native{
     fn next_deadline(&self,state:&MyWm,housekeeping:std::time::Instant,now:std::time::Instant)->std::time::Instant{
         let mut plan=WakePlan::new(now);
+        #[cfg(debug_assertions)]
         if let Some(at)=crate::diagnostics::next_deadline(state){plan.required(at);}
         if state.has_polled_children(){plan.required(housekeeping+Duration::from_millis(500));}
         for (start,_,_) in &state.ipc_subscribers{plan.required(*start+Duration::from_secs(20));}
@@ -2308,6 +2341,7 @@ fn maintain_native(data:&mut CalloopData,housekeeping:&mut std::time::Instant){
     if housekeeping.elapsed()>=Duration::from_millis(500){
         data.state.reap();*housekeeping=std::time::Instant::now();
     }
+    #[cfg(debug_assertions)]
     crate::diagnostics::tick(&mut data.state);
     data.state.repeat_control();
     if visible_drawer(&data.state)&&data.state.radio_checked.elapsed()>=Duration::from_secs(4){

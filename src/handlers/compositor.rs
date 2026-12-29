@@ -129,7 +129,8 @@ impl CompositorHandler for MyWm {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
-        self.stats.destroyed += 1;
+        #[cfg(debug_assertions)]
+        { self.stats.destroyed += 1; }
         self.forget_protocol_surface(surface);
         self.lock_surface_retired(surface);
         if let Some(icon) = self.dnd.as_mut().filter(|d| d.surface.as_ref() == Some(surface)) {
@@ -147,7 +148,8 @@ impl CompositorHandler for MyWm {
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
-        self.stats.created += 1;
+        #[cfg(debug_assertions)]
+        { self.stats.created += 1; }
         smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(surface, wait_for_buffer);
     }
 
@@ -162,7 +164,8 @@ impl CompositorHandler for MyWm {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
-        self.stats.commits += 1;
+        #[cfg(debug_assertions)]
+        { self.stats.commits += 1; }
         self.presentation_feedback.committed(surface);
         let observe_idle_attachment=self.begin_idle_inhibition_commit(surface);
         self.update_surface_scale(surface);
@@ -369,7 +372,8 @@ impl CompositorHandler for MyWm {
 
 impl BufferHandler for MyWm {
     fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {
-        self.stats.buffers_destroyed += 1;
+        #[cfg(debug_assertions)]
+        { self.stats.buffers_destroyed += 1; }
         self.retired_buffers = true;
     }
 }
@@ -443,7 +447,8 @@ impl smithay::wayland::dmabuf::DmabufHandler for MyWm {
         notifier: smithay::wayland::dmabuf::ImportNotifier,
     ) {
         if !self.dmabuf_imports.admit(buffer,notifier) {
-            self.stats.dmabuf_import_rejected=self.stats.dmabuf_import_rejected.saturating_add(1);
+            #[cfg(debug_assertions)]
+            { self.stats.dmabuf_import_rejected=self.stats.dmabuf_import_rejected.saturating_add(1); }
         }
     }
 }

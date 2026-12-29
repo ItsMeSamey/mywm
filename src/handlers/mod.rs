@@ -178,7 +178,8 @@ impl ClientDndGrabHandler for MyWm {
     ) {
         if !self.locked {
             self.dnd = Some(crate::drag::Icon::new(icon, source, self.cursor_hotspot));
-            self.stats.drags += 1;
+            #[cfg(debug_assertions)]
+            { self.stats.drags += 1; }
         }
     }
     fn pointer_grab_started(&mut self, seat: Seat<Self>) {

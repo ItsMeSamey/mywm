@@ -4,8 +4,8 @@ use smithay::{
         allocator::Fourcc,
         egl::{ffi::egl, native::EGLSurfacelessDisplay, EGLContext, EGLDisplay},
         renderer::{
-            gles::{ffi, GlesError, GlesMapping, GlesRenderer, GlesTexture},
-            Bind, ExportMem, Frame, Offscreen, Renderer,
+            gles::{ffi, GlesError, GlesMapping, GlesRenderer, GlesTexture, Capability, UniformName, UniformType},
+            Bind, DebugFlags, ExportMem, Frame, Offscreen, Renderer,
         },
     },
     utils::{Rectangle, Transform},
@@ -28,6 +28,8 @@ unsafe extern "system" fn hooked_resolver(name: *const c_char) -> EglProcReturn 
         match unsafe { CStr::from_ptr(name) }.to_bytes() {
             b"glGenBuffers" => return gen_buffers as *const c_void as EglProcReturn,
             b"glReadPixels" => return read_pixels as *const c_void as EglProcReturn,
+            b"glCreateProgram" => return create_program as *const c_void as EglProcReturn,
+            b"glEnable" => return enable as *const c_void as EglProcReturn,
             _ => {}
         }
     }
@@ -57,8 +59,32 @@ impl Trace {
         Self { armed, mode, generated: 0, name: 0, bound: 0, bytes: 0, reads: 0 }
     }
 }
+#[derive(Clone, Copy, Debug, Default)]
+struct ProfileCalls { programs: u32, debug_output: u32, synchronous_debug: u32 }
 thread_local! {
     static TRACE: Cell<Trace> = const { Cell::new(Trace::empty(Mode::Ok, false)) };
+    static PROFILE_CALLS: Cell<ProfileCalls> = const { Cell::new(ProfileCalls { programs: 0, debug_output: 0, synchronous_debug: 0 }) };
+}
+fn take_profile_calls() -> ProfileCalls {
+    PROFILE_CALLS.with(|state| state.replace(ProfileCalls::default()))
+}
+unsafe extern "system" fn create_program() -> GLuint {
+    let real: unsafe extern "system" fn() -> GLuint = unsafe { transmute(real_address(c"glCreateProgram")) };
+    let program = unsafe { real() };
+    if program != 0 {
+        PROFILE_CALLS.with(|state| { let mut calls=state.get(); calls.programs+=1; state.set(calls); });
+    }
+    program
+}
+unsafe extern "system" fn enable(cap: GLenum) {
+    let real: unsafe extern "system" fn(GLenum) = unsafe { transmute(real_address(c"glEnable")) };
+    unsafe { real(cap); }
+    PROFILE_CALLS.with(|state| {
+        let mut calls=state.get();
+        if cap==ffi::DEBUG_OUTPUT { calls.debug_output+=1; }
+        if cap==ffi::DEBUG_OUTPUT_SYNCHRONOUS { calls.synchronous_debug+=1; }
+        state.set(calls);
+    });
 }
 fn arm(mode: Mode) {
     TRACE.with(|trace| trace.set(Trace::empty(mode, true)));
@@ -147,7 +173,7 @@ fn readback_pbo_error_paths_retire_real_gl_buffer() -> Result<(), Box<dyn std::e
     unsafe { context.make_current()?; }
     let real = unsafe { *egl::LIB.get::<EglProc>(b"eglGetProcAddress\0")? };
     assert!(REAL_PROC.set(real).is_ok());
-    for name in [c"glGenBuffers", c"glReadPixels", c"glGetIntegerv", c"glGetBufferParameteriv", c"glGetString"] {
+    for name in [c"glGenBuffers", c"glReadPixels", c"glGetIntegerv", c"glGetBufferParameteriv", c"glGetString", c"glCreateProgram", c"glEnable"] {
         assert!(!real_address(name).is_null());
     }
     let get_string: unsafe extern "system" fn(GLenum) -> *const u8 =
@@ -161,6 +187,35 @@ fn readback_pbo_error_paths_retire_real_gl_buffer() -> Result<(), Box<dyn std::e
     let result = unsafe { GlesRenderer::new(context) };
     drop(restore);
     let mut renderer = result?;
+    let calls = take_profile_calls();
+    assert_eq!(calls.programs, if cfg!(debug_assertions) { 7 } else { 4 }, "built-in program count {calls:?}");
+    // Mesa llvmpipe supports KHR_debug: prove actual driver enable paths and
+    // state, not merely the absence of a log message.
+    renderer.with_context(|gl| {
+        let extensions = unsafe { gl.GetString(ffi::EXTENSIONS) };
+        assert!(!extensions.is_null());
+        let extensions = unsafe { CStr::from_ptr(extensions.cast()) }.to_string_lossy();
+        assert!(extensions.split_whitespace().any(|ext| ext=="GL_KHR_debug"), "test requires real KHR_debug dispatch");
+        let expected = if cfg!(debug_assertions) { ffi::TRUE } else { ffi::FALSE };
+        assert_eq!(unsafe { gl.IsEnabled(ffi::DEBUG_OUTPUT) }, expected);
+        assert_eq!(unsafe { gl.IsEnabled(ffi::DEBUG_OUTPUT_SYNCHRONOUS) }, expected);
+    })?;
+    assert_eq!(calls.debug_output, u32::from(cfg!(debug_assertions)));
+    assert_eq!(calls.synchronous_debug, u32::from(cfg!(debug_assertions)));
+    assert_eq!(unsafe { GlesRenderer::supported_capabilities(renderer.egl_context()) }?.contains(&Capability::Debug), cfg!(debug_assertions));
+    // EGL debug registration precedes the GLES hook. Ask the real EGL client
+    // extension for its callback pointer rather than inferring from logs.
+    let egl_extensions = unsafe { egl::QueryString(egl::NO_DISPLAY, egl::EXTENSIONS as i32) };
+    assert!(!egl_extensions.is_null());
+    let egl_extensions = unsafe { CStr::from_ptr(egl_extensions.cast()) }.to_string_lossy();
+    assert!(egl_extensions.split_whitespace().any(|ext| ext=="EGL_KHR_debug"), "test requires real EGL_KHR_debug");
+    let query = real_address(c"eglQueryDebugKHR");
+    assert!(!query.is_null());
+    let query_debug: unsafe extern "system" fn(i32, *mut isize) -> u32 = unsafe { transmute(query) };
+    let mut callback = 0isize;
+    assert_eq!(unsafe { query_debug(0x33b8, &mut callback) }, egl::TRUE);
+    assert_eq!(callback != 0, cfg!(debug_assertions), "EGL debug callback admission");
+    eprintln!("RENDER_PROFILE_CONTEXT_PASS debug={} programs={} debug_output={} synchronous={} egl_callback={}", cfg!(debug_assertions),calls.programs,calls.debug_output,calls.synchronous_debug,callback!=0);
     renderer.with_context(|gl| {
         let name = unsafe { gl.GetString(ffi::RENDERER) };
         assert!(!name.is_null());
@@ -171,7 +226,51 @@ fn readback_pbo_error_paths_retire_real_gl_buffer() -> Result<(), Box<dyn std::e
         assert_eq!(unsafe { smithay::backend::egl::get_proc_address("glGenBuffers") }, real_address(c"glGenBuffers"));
         assert_eq!(unsafe { smithay::backend::egl::get_proc_address("glReadPixels") }, real_address(c"glReadPixels"));
     })?;
+    // Real production texture shader construction: exactly three formats,
+    // with a second tint variant only in the debug build.
+    let custom_texture=renderer.compile_custom_texture_shader(include_str!("../backdrop_horizontal.frag"),
+        &[UniformName::new("step_uv",UniformType::_2f)])?;
+    let texture_calls=take_profile_calls();
+    assert_eq!(texture_calls.programs,if cfg!(debug_assertions){6}else{3},"custom texture program count {texture_calls:?}");
+    let pixel=renderer.compile_custom_pixel_shader(r#"
+precision mediump float;
+uniform float alpha;
+#ifdef DEBUG_FLAGS
+uniform float tint;
+#endif
+void main() {
+    vec4 color=vec4(0.2,0.4,0.6,1.0);
+#ifdef DEBUG_FLAGS
+    if (tint>0.5) color=vec4(1.0,0.0,0.0,1.0);
+#endif
+    gl_FragColor=color*alpha;
+}
+"#, &[])?;
+    let pixel_calls=take_profile_calls();
+    assert_eq!(pixel_calls.programs,if cfg!(debug_assertions){2}else{1},"custom pixel program count {pixel_calls:?}");
     let mut texture = renderer.create_buffer(Fourcc::Abgr8888, (8, 8).into())?;
+    for request in [DebugFlags::empty(),DebugFlags::TINT] {
+        renderer.set_debug_flags(request);
+        let active=if cfg!(debug_assertions){request}else{DebugFlags::empty()};
+        assert_eq!(renderer.debug_flags(),active);
+        {
+            let mut target=renderer.bind(&mut texture)?;
+            let mut frame=renderer.render(&mut target,(8,8).into(),Transform::Normal)?;
+            frame.clear([0.,0.,0.,1.].into(),&[Rectangle::from_size((8,8).into())])?;
+            frame.render_pixel_shader_to(&pixel,Rectangle::from_size((8.,8.).into()),
+                Rectangle::from_size((8,8).into()),(8,8).into(),None,1.,&[])?;
+            frame.finish()?.wait()?;
+        }
+        let mapping=renderer.copy_texture(&texture,Rectangle::from_size((8,8).into()),Fourcc::Abgr8888)?;
+        let data=renderer.map_texture(&mapping)?;
+        let expected=if active.contains(DebugFlags::TINT){[255,0,0,255]}else{[51,102,153,255]};
+        assert_eq!(data.len(),256);
+        assert!(data.chunks_exact(4).all(|p|p==expected),"pixel shader profile/tint mismatch {active:?}");
+        drop(mapping);
+    }
+    renderer.set_debug_flags(DebugFlags::empty());
+    drop(pixel);drop(custom_texture);renderer.cleanup_texture_cache()?;
+    eprintln!("RENDER_PROFILE_SHADER_PASS debug={} custom_texture={} custom_pixel={}",cfg!(debug_assertions),texture_calls.programs,pixel_calls.programs);
     {
         let mut target = renderer.bind(&mut texture)?;
         let mut frame = renderer.render(&mut target, (8, 8).into(), Transform::Normal)?;

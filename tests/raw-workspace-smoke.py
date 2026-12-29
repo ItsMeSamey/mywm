@@ -5,10 +5,12 @@ production compositor or real file access. Only a parent-guarded runner may invo
 """
 from pathlib import Path
 import json
+import mmap
 import os
 import re
 import signal
 import stat
+import subprocess
 import sys
 import time
 from private_headless import PrivateHeadlessSession, result_receipt, wait_for
@@ -225,7 +227,7 @@ def no_output(path):
     return not path.exists() and not path.is_symlink()
 
 
-def drag_case(s, exe, label, sbank, sslot, dbank, dslot, terminal, evidence):
+def drag_case(s, exe, label, sbank, sslot, dbank, dslot, terminal, evidence, *, instrumented=True):
     path, content=create_payload(s.root,label,evidence)
     old_out=s.root/(label+"-old");new_out=s.root/(label+"-new")
     setup(s,sbank,sslot)
@@ -238,16 +240,19 @@ def drag_case(s, exe, label, sbank, sslot, dbank, dslot, terminal, evidence):
     setup(s,sbank,sslot)
     specs=((source.id,sbank,sslot,True),(old.id,sbank,sslot,True),(target.id,dbank,dslot,False))
     require(members(s,specs),"seeded wrong membership")
-    before=s.stats();held=False
+    before=s.stats() if instrumented else None;held=False
     try:
         s.move(*center(s,source));wait_for(lambda:source.command("status")["under"],"source real pointer enter")
         source.command("arm");s.button(BTN_LEFT,True);held=True
         start=wait_for(lambda:v if (v:=source.command("status"))["started"]==1 else None,"native source start")
-        wait_for(lambda:s.stats()["drag_active"] and s.stats()["drags"]==before["drags"]+1,"one compositor drag")
+        if instrumented:
+            wait_for(lambda:s.stats()["drag_active"] and s.stats()["drags"]==before["drags"]+1,"one compositor drag")
         source_receipt=wire_start(source,start["serial"])
         # Actual icon callback and compositor real icon element admission;
         # this is not a screenshot or proof of visual aesthetics.
-        wait_for(lambda:source.command("status")["icon_frames"]>0 and s.stats()["drag_icon_frames"]>before["drag_icon_frames"],"actual drag icon callback and render element")
+        wait_for(lambda:source.command("status")["icon_frames"]>0,"actual drag icon callback")
+        if instrumented:
+            wait_for(lambda:s.stats()["drag_icon_frames"]>before["drag_icon_frames"],"compositor render element")
         s.move(*center(s,old))
         old_live=wait_for(lambda:v if (v:=old.command("status"))["live_generation"] and v["live_action"]==1 else None,"old target accepted")
         old_wire=wire_target(old)
@@ -256,12 +261,16 @@ def drag_case(s, exe, label, sbank, sslot, dbank, dslot, terminal, evidence):
         wait_for(lambda:active(s,dbank,dslot),"real cross-bank shortcut")
         wait_for(lambda:members(s,((source.id,sbank,sslot,False),(old.id,sbank,sslot,False),(target.id,dbank,dslot,True))),"cross-bank membership")
         old_left=wait_for(lambda:v if (v:=old.command("status"))["last_leave"]==old_live["live_generation"] and not v["live_generation"] else None,"old exact offer leave")
-        require(old_left["drops"]==0 and no_output(old_out) and source.p.poll() is None and s.stats()["drag_active"],"wrong old-target or drag ownership")
+        require(old_left["drops"]==0 and no_output(old_out) and source.p.poll() is None,"wrong old-target or drag ownership")
+        if instrumented:
+            require(s.stats()["drag_active"],"lost internal drag owner")
         require(re.search(r'wl_data_device[#@]\d+\.leave\(\)',old.raw()[old_wire[1]:]),"old wire offer lacks leave")
         s.move(*center(s,target))
         live=wait_for(lambda:v if (v:=target.command("status"))["live_generation"] and v["live_action"]==1 else None,"destination exact accepted offer")
         receipt=wire_target(target)
-        require(wire_start(source,start["serial"])==source_receipt and s.stats()["drags"]==before["drags"]+1 and no_output(new_out),"source changed or early output")
+        require(wire_start(source,start["serial"])==source_receipt and no_output(new_out),"source changed or early output")
+        if instrumented:
+            require(s.stats()["drags"]==before["drags"]+1,"duplicate internal drag")
         if terminal=="drop":
             s.button(BTN_LEFT,False);held=False
             delivered=wait_for(lambda:v if (v:=target.command("status"))["received"]==1 else None,"actual destination URI transfer")
@@ -277,10 +286,17 @@ def drag_case(s, exe, label, sbank, sslot, dbank, dslot, terminal, evidence):
             require(done["finished"]==0 and done["sent"]==0,done)
         else:
             require(terminal=="disconnect",terminal);source.stop(abrupt=True)
-            wait_for(lambda:not s.stats()["drag_active"],"dead source grab retirement")
+            if instrumented:
+                wait_for(lambda:not s.stats()["drag_active"],"dead source grab retirement")
+            else:
+                # Release qualification observes the actual target offer and
+                # protocol retirement instead of an instrumentation counter.
+                wait_for(lambda:not target.command("status")["live_generation"],"dead source offer retirement")
             s.button(BTN_LEFT,False);held=False
-        wait_for(lambda:not s.stats()["drag_active"],"drag retirement")
-        require(no_output(old_out) and path.read_bytes()==content and s.stats()["drags"]==before["drags"]+1,"old output, changed source, duplicate drag")
+        if instrumented:
+            wait_for(lambda:not s.stats()["drag_active"],"drag retirement")
+            require(s.stats()["drags"]==before["drags"]+1,"duplicate internal drag")
+        require(no_output(old_out) and path.read_bytes()==content,"old output or changed source")
         require(not re.search(r'wl_data_device[#@]\d+\.drop\(\)',old.raw()),"old target got drop")
         if terminal!="drop":
             time.sleep(.2);require(no_output(new_out) and target.command("status")["drops"]==0,"cancelled operation dropped")
@@ -293,14 +309,14 @@ def drag_case(s, exe, label, sbank, sslot, dbank, dslot, terminal, evidence):
             c.stop()
 
 
-def window_case(s,exe,evidence):
+def window_case(s,exe,evidence,*,instrumented=True):
     path,_=create_payload(s.root,"window-payload",evidence)
     def make(tag):return Client(s,exe,tag,False,path,s.root/(tag+"-unexpected"),evidence)
     setup(s,"normal",2);m=make("window-mover");u=make("window-unrelated");place(s,m,90,100);place(s,u,500,100)
     setup(s,"special",2);b=make("window-special2");place(s,b,500,100)
     setup(s,"special",1);a=make("window-special1");place(s,a,500,100)
     setup(s,"normal",2);s.ipc("focus",id=m.id);start=windows(s)[m.id]["rect"]
-    srcx,srcy=center(s,m);dx,dy=36,22;before=s.stats()["drags"];held=super_held=False
+    srcx,srcy=center(s,m);dx,dy=36,22;before=s.stats()["drags"] if instrumented else None;held=super_held=False
     def expected():return [start[0]+dx,start[1]+dy,*start[2:]]
     try:
         s.move(srcx,srcy);s.key(KEY_SUPER,True);super_held=True;s.button(BTN_LEFT,True);held=True
@@ -308,11 +324,17 @@ def window_case(s,exe,evidence):
         for bank,slot,code in (("special",1,KEY_S),("special",2,KEY_2),("normal",2,KEY_S)):
             shortcut(s,code,held=True);wait_for(lambda:active(s,bank,slot),"window drag workspace")
             rows=wait_for(lambda:members(s,((m.id,bank,slot,True),(u.id,"normal",2,bank=="normal"),(a.id,"special",1,bank=="special" and slot==1),(b.id,"special",2,bank=="special" and slot==2))),"window drag exact membership")
-            require(rows[m.id]["rect"]==expected() and rows[m.id]["floating"],rows[m.id]);require(not s.stats()["drag_active"] and s.stats()["drags"]==before,"unexpected data-device drag")
+            require(rows[m.id]["rect"]==expected() and rows[m.id]["floating"],rows[m.id])
+            if instrumented:
+                require(not s.stats()["drag_active"] and s.stats()["drags"]==before,"unexpected data-device drag")
             dx+=12;dy+=8;s.move(srcx+dx,srcy+dy);wait_for(lambda:windows(s)[m.id]["rect"]==expected(),"continued same window move")
         s.button(BTN_LEFT,False);held=False;s.key(KEY_SUPER,False);super_held=False
         s.move(srcx+dx+12,srcy+dy+8);time.sleep(.2)
-        require(windows(s)[m.id]["rect"]==expected() and active(s,"normal",2) and s.stats()["drags"]==before,"window release not retired")
+        require(windows(s)[m.id]["rect"]==expected() and active(s,"normal",2),"window release not retired")
+        if instrumented:
+            require(s.stats()["drags"]==before,"unexpected internal drag")
+        for c in (m,u,a,b):
+            require(not re.search(r"wl_data_device[#@]\d+\.(?:start_drag|enter|drop)\(",c.raw()),"unexpected native data-device drag")
         print("RAW_WORKSPACE_WINDOW_MULTIHOP_PASS",flush=True)
     finally:
         if held:s.button(BTN_LEFT,False)
@@ -320,18 +342,71 @@ def window_case(s,exe,evidence):
         for c in (m,u,a,b):c.stop()
 
 
+def instrumentation_case(s, wm, instrumented):
+    """Determine the *actual executable* profile and reject fixture leakage."""
+    markers = (b"MYWM_LOG_STATS", b"gpu_resource_accounting", b"gl_storage_requests",
+               b"peak_known_bytes", b"--diagnostics", b"private keyboard fixture required",
+               b"--test-data-control", b"--test-ime-private", b"--status-notifier-test-host",
+               b"MYWM_PRIVATE_IME_SERVER_FD", b"MYWM_PRIVATE_IME_FIXTURE")
+    with wm.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as elf:
+        for marker in markers:
+            require((elf.find(marker) >= 0) == instrumented, ("incorrect profile marker", marker))
+    help_result = subprocess.run([wm,"--help"],env=s.client_env(),capture_output=True,timeout=5)
+    require(help_result.returncode==0 and (b"--diagnostics" in help_result.stdout)==instrumented,help_result.stdout)
+    require(s.stat_socket.exists()==instrumented,"unexpected diagnostics socket profile")
+    # Actual public control socket is serviced in both profiles.
+    require(not s.ipc("status")["locked"],"unexpected locked nested session")
+    if instrumented:
+        snap = s.stats()
+        require("gpu_resource_accounting" in snap and "allocations" in snap["gpu_resource_accounting"]["classes"]["gl_shm_upload"],"missing debug accounting")
+        require("gpu_resource_accounting" in s.ipc("resources"),"missing debug resources endpoint")
+    else:
+        sections = subprocess.check_output(["/usr/bin/readelf","-SW",wm],text=True,timeout=5)
+        require(not re.search(r"\s\.(?:symtab|strtab|debug_\S*)\s",sections),"release contains non-runtime symbols/debug sections")
+        require(".dynsym" in sections and ".eh_frame" in sections and ".note.gnu.build-id" in sections,"missing runtime symbols/unwind/build ID")
+        # Rejected before starting a second compositor/socket, even with a
+        # valid private nested display and claimed fixture environment.
+        original=set(s.runtime.iterdir())
+        env=dict(s.client_env(),MYWM_PRIVATE_IME_FIXTURE="1",MYWM_PRIVATE_IME_SERVER_FD="99")
+        for arg in ("--diagnostics","--test-data-control","--test-ime-private","--test-cursor",
+                    "--test-capture","--preview-ui","--preview-lock","--status-notifier-test-host"):
+            result=subprocess.run([wm,arg],env=env,capture_output=True,timeout=5)
+            require(result.returncode!=0 and b"unsupported startup option" in result.stderr and arg.encode() in result.stderr,(arg,result.returncode,result.stderr))
+        require(set(s.runtime.iterdir())==original,"disabled flags started another socket")
+        for action,fields in (("resources",{}),("fixture-key",{"device":1,"code":30,"pressed":True}),
+                              ("fixture-button",{"device":1,"code":272,"pressed":True}),
+                              ("fixture-pointer-remove",{"device":1}),("fixture-keyboard-pause",{})):
+            try:
+                s.ipc(action,**fields)
+            except RuntimeError as exc:
+                require("unknown action" in str(exc),(action,exc))
+            else:
+                raise AssertionError("debug IPC action admitted by release: "+action)
+        require(not s.stat_socket.exists(),"release created stats listener")
+        require(not s.ipc("status")["locked"],"rejected debug requests altered normal IPC")
+    print("MYWM_INSTRUMENTATION_PROFILE_PASS", "debug" if instrumented else "release",flush=True)
+
+
 def main():
-    root,weston,wm,exe,pins=map(Path,sys.argv[1:]);artifacts=json.loads(pins.read_text())
-    checks={"visible-callback":False,"normal-to-special":False,"special-to-normal":False,"cancel":False,"disconnect":False,"window-multihop":False}
+    root,weston,wm,exe,pins=map(Path,sys.argv[1:6]);artifacts=json.loads(pins.read_text())
+    profile=sys.argv[6] if len(sys.argv)==7 else "debug"
+    require(len(sys.argv) in (6,7) and profile in ("debug","release"),"invalid profile")
+    instrumented=profile=="debug"
+    checks={"instrumentation-profile":False,"visible-callback":False,"normal-to-special":False,"special-to-normal":False,"cancel":False,"disconnect":False,"window-multihop":False}
     evidence=[]
     with PrivateHeadlessSession(root,weston,wm,parent_mnt=os.environ["MYWM_TEST_PARENT_MNT_NS"],parent_pid=os.environ["MYWM_TEST_PARENT_PID_NS"],executables=[exe],size=(1280,720)) as s:
+        instrumentation_case(s,wm,instrumented);checks["instrumentation-profile"]=True
         frame_case(s,exe,evidence);checks["visible-callback"]=True
         for label,sbank,sslot,dbank,dslot,terminal in (("normal-to-special","normal",2,"special",1,"drop"),("special-to-normal","special",1,"normal",2,"drop"),("cancel","normal",2,"special",1,"cancel"),("disconnect","special",1,"normal",2,"disconnect")):
-            drag_case(s,exe,label,sbank,sslot,dbank,dslot,terminal,evidence);checks[label]=True
-        window_case(s,exe,evidence);checks["window-multihop"]=True
-        require(not windows(s) and not s.stats()["drag_active"],"retained roots or active drag")
+            drag_case(s,exe,label,sbank,sslot,dbank,dslot,terminal,evidence,instrumented=instrumented);checks[label]=True
+        window_case(s,exe,evidence,instrumented=instrumented);checks["window-multihop"]=True
+        require(not windows(s),"retained roots")
+        if instrumented:
+            require(not s.stats()["drag_active"],"retained internal drag")
+        else:
+            require(not s.stat_socket.exists(),"release created stats listener during actual rendering")
     evidence.extend(root/x for x in ("wm.log","weston.log","weston-render.log"))
-    result_receipt(root,"raw-workspace",checks,artifacts,evidence)
-    print("RAW_WORKSPACE_COMPOSITOR_QUALIFICATION_PASS",flush=True)
+    result_receipt(root,"raw-workspace" if instrumented else "raw-workspace-release",checks,artifacts,evidence)
+    print("RAW_WORKSPACE_COMPOSITOR_QUALIFICATION_PASS",profile,flush=True)
 
 if __name__=="__main__":main()

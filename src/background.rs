@@ -699,6 +699,7 @@ pub fn start(notify: impl Fn(Vec<Item>) + Send + 'static) -> async_channel::Send
     tx
 }
 /// Isolated integration host; never admitted on the user's session bus.
+#[cfg(debug_assertions)]
 pub fn fixture_host() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::var("MYWM_SNI_FIXTURE_DIR")?;
     let root = std::path::Path::new(&dir);

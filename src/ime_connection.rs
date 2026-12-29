@@ -2,7 +2,9 @@
 //! without a deliberately configured private inherited socket.
 use std::io;
 use std::os::unix::net::UnixDatagram;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
+#[cfg(debug_assertions)]
+use std::os::fd::FromRawFd;
 use std::os::unix::{fs::MetadataExt, net::UnixStream, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -88,6 +90,7 @@ pub(crate) fn spawn_opt_in(program: &Path) -> io::Result<(UnixStream, Child, Uni
 
 /// The test-only inherited server socket is an explicit nested-fixture
 /// capability, never accepted from a public client or in native mode.
+#[cfg(debug_assertions)]
 fn inherited_test_socket(fd: i32) -> io::Result<UnixStream> {
     if fd <= 2 {
         return Err(io::Error::new(
@@ -146,6 +149,7 @@ fn inherited_test_socket(fd: i32) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
+#[cfg(debug_assertions)]
 pub(crate) fn fixture_endpoint() -> io::Result<UnixStream> {
     if let Some(fd) = std::env::var_os("MYWM_PRIVATE_IME_SERVER_FD") {
         let nested = !std::env::args().any(|arg| arg == "--native")

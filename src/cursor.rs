@@ -122,6 +122,7 @@ pub fn client_elements(state:&MyWm,renderer:&mut GlesRenderer,output:&Output)->V
 // Isolated nested renderer oracle. Real theme frames are imported into GL,
 // repeatedly reuse a stable buffer, and different icons produce different
 // pixels. This diagnostic is never run by normal desktop sessions.
+#[cfg(debug_assertions)]
 pub fn verify_gpu(state:&mut MyWm,renderer:&mut GlesRenderer,framebuffer:&mut smithay::backend::renderer::gles::GlesTarget<'_>,output:&Output,size:Size<i32,smithay::utils::Physical>)->Result<(),Box<dyn std::error::Error>>{
     use smithay::backend::renderer::{damage::OutputDamageTracker,element::Element};
     let scale=output.current_scale().fractional_scale();

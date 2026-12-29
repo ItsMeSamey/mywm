@@ -64,6 +64,7 @@ impl Backoff {
 struct Retired {
     surfaces: u64,
     history: u64,
+    #[cfg(debug_assertions)]
     gbm_bytes: u64,
 }
 impl Retired {
@@ -305,7 +306,9 @@ impl HiddenImports {
         let pending_unmapped = || state.pending_toplevels.iter()
             .filter(|p| p.reclaim_imports && p.window.toplevel().is_some_and(|top| top.alive()))
             .map(|p| &p.window);
-        let (mut count, mut bytes, mut dma_count) = (0u64, 0u64, 0u64);
+        let (mut count, mut dma_count) = (0u64, 0u64);
+        #[cfg(debug_assertions)]
+        let mut bytes = 0u64;
         let mut restore_mapped_shm=false;
         let deadline = &mut self.deadline;
         // Resolve a candidate only as part of its existing live-membership
@@ -322,7 +325,8 @@ impl HiddenImports {
                 return;
             }
             state.hidden_import_dirty.remove(window);
-            state.stats.hidden_import_scans += 1;
+            #[cfg(debug_assertions)]
+            { state.stats.hidden_import_scans += 1; }
             let mut retired = Retired::default();
             let keep_dma = |key: &WeakDmabuf| {
                 state.dma_history.iter().any(|(id, history)| id != &c.owner
@@ -330,10 +334,11 @@ impl HiddenImports {
             };
             let mut has_unreimportable = false;
             window.with_surfaces(|_, states| {
-                let (changed, freed, unreimportable) = crate::shm::evict_hidden(renderer, states, &keep_dma);
-                has_unreimportable |= unreimportable;
-                retired.surfaces += u64::from(changed);
-                retired.gbm_bytes = retired.gbm_bytes.saturating_add(freed as u64);
+                let eviction = crate::shm::evict_hidden(renderer, states, &keep_dma);
+                has_unreimportable |= eviction.unreimportable;
+                retired.surfaces += u64::from(eviction.changed);
+                #[cfg(debug_assertions)]
+                { retired.gbm_bytes = retired.gbm_bytes.saturating_add(eviction.bytes as u64); }
             });
             // A hidden client may replace A with B before the first deadline.
             // A's GL import is now cache-only, but the client still owns A.
@@ -362,8 +367,10 @@ impl HiddenImports {
                 && space.element_location(window).is_some();
             count += retired.surfaces;
             dma_count += retired.history;
-            bytes = bytes.saturating_add(retired.gbm_bytes);
+            #[cfg(debug_assertions)]
+            { bytes = bytes.saturating_add(retired.gbm_bytes); }
         };
+        #[cfg(debug_assertions)]
         let mut misses = 0u64;
         self.hidden.retain_mut(|c| {
             let managed = live_order.iter().find(|w| dma_owner(w).as_ref() == Some(&c.owner));
@@ -373,7 +380,8 @@ impl HiddenImports {
             if protected(window) {
                 if c.evicted && (space.element_location(window).is_some()
                     || captured(window, false)) {
-                    misses += 1;
+                    #[cfg(debug_assertions)]
+                    { misses += 1; }
                     // Only learn from misses that a larger grace could have
                     // prevented. A window hidden for minutes should still
                     // release promptly next time.
@@ -404,20 +412,24 @@ impl HiddenImports {
             }
         }
         drop(scan_candidate);
-        state.stats.hidden_import_misses += misses;
+        #[cfg(debug_assertions)]
+        { state.stats.hidden_import_misses += misses; }
         // Clear stale dirty entries for windows that became visible or died
         // while reclaim was guarded. Keep weak histories only for live
         // windows or a still-presented/pending frame.
         state.hidden_import_dirty.clear();
         dma_count += retire_unowned_histories(&mut state.dma_history, &live_dma,
             &protected_dma, |buffer| renderer.evict_unused_dmabuf_import(buffer));
-        state.stats.hidden_dma_history_evictions += dma_count;
+        #[cfg(debug_assertions)]
+        { state.stats.hidden_dma_history_evictions += dma_count; }
         state.shm_dirty |= restore_mapped_shm;
         count += dma_count;
         if count != 0 {
-            state.stats.hidden_import_evictions += count;
-            state.stats.hidden_gbm_reclaimed_bytes =
-                state.stats.hidden_gbm_reclaimed_bytes.saturating_add(bytes);
+            #[cfg(debug_assertions)]
+            { state.stats.hidden_import_evictions += count; }
+            #[cfg(debug_assertions)]
+            { state.stats.hidden_gbm_reclaimed_bytes =
+                state.stats.hidden_gbm_reclaimed_bytes.saturating_add(bytes); }
             renderer.cleanup_texture_cache()?;
             renderer.with_context(|gl| unsafe { gl.Flush() })?;
         }

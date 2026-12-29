@@ -59,7 +59,8 @@ impl XdgShellHandler for MyWm {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        self.stats.opened += 1;
+        #[cfg(debug_assertions)]
+        { self.stats.opened += 1; }
         // Surface role creation precedes set_parent and the first commit.
         // Capture placement intent but do not assign tile/group geometry yet.
         let launch = surface
@@ -127,7 +128,8 @@ impl XdgShellHandler for MyWm {
                 let pending = self.pending_toplevels.remove(i);
                 self.retired_buffers |= self.share.retire_window_source(&pending.window);
                 self.ipc_ids.retain(|(v, _)| v != &pending.window);
-                self.stats.closed += 1;
+                #[cfg(debug_assertions)]
+                { self.stats.closed += 1; }
             }
             return;
         };
@@ -136,7 +138,8 @@ impl XdgShellHandler for MyWm {
         let parent = self.parent_window(&w);
         self.cancel_window_grabs(&w);
         self.reparent_children(&surface);
-        self.stats.closed += 1;
+        #[cfg(debug_assertions)]
+        { self.stats.closed += 1; }
         self.ipc_ids.retain(|(v, _)| v != &w);
         if self.drag.as_ref().is_some_and(|d| d.window == w) {
             self.drag = None;
@@ -1080,10 +1083,13 @@ impl MyWm {
             // Source windows may close after launching an app. Retain the
             // accepted transferable token until its real TTL, not until the
             // source surface dies, then release all its protocol references.
+            #[cfg(debug_assertions)]
             let before = state.activation.tokens().count();
             state.activation.retain_tokens(|_, t| activation_expires(t.timestamp) > now);
-            state.stats.activation_expired += (before - state.activation.tokens().count()) as u64;
-            state.stats.activation_expiry_wakes += 1;
+            #[cfg(debug_assertions)]
+            { state.stats.activation_expired += (before - state.activation.tokens().count()) as u64; }
+            #[cfg(debug_assertions)]
+            { state.stats.activation_expiry_wakes += 1; }
             match state.activation.tokens().map(|(_, t)| activation_expires(t.timestamp)).min() {
                 Some(next) => TimeoutAction::ToInstant(next),
                 None => {
@@ -1115,9 +1121,11 @@ impl MyWm {
         self.cancel_activation_expiry();
     }
     fn prune_activation_tokens(&mut self, now: std::time::Instant) {
+        #[cfg(debug_assertions)]
         let before = self.activation.tokens().count();
         self.activation.retain_tokens(|_, t| activation_expires(t.timestamp) > now);
-        self.stats.activation_expired += (before - self.activation.tokens().count()) as u64;
+        #[cfg(debug_assertions)]
+        { self.stats.activation_expired += (before - self.activation.tokens().count()) as u64; }
         if self.activation.tokens().next().is_none() { self.cancel_activation_expiry(); }
     }
 }

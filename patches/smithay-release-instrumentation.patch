@@ -1,0 +1,856 @@
+--- a/src/backend/mod.rs
++++ b/src/backend/mod.rs
+@@ -80,6 +80,7 @@
+ //!
+
+ pub mod allocator;
++#[cfg(debug_assertions)]
+ pub mod resource_stats;
+ pub mod input;
+ pub mod renderer;
+--- a/src/backend/allocator/dmabuf.rs
++++ b/src/backend/allocator/dmabuf.rs
+@@ -25,7 +25,10 @@
+ use std::sync::atomic::{AtomicBool, Ordering};
+ #[cfg(feature = "backend_drm")]
+ use std::sync::Mutex;
+-use std::sync::{Arc, Weak, OnceLock};
++use std::sync::{Arc, Weak};
++#[cfg(debug_assertions)]
++use std::sync::OnceLock;
++#[cfg(debug_assertions)]
+ use crate::backend::resource_stats::{Class,Ticket};
+ use std::{error, fmt};
+
+@@ -46,6 +49,7 @@
+     ///
+     /// This is a bitflag, to be compared with the `Flags` enum re-exported by this module.
+     pub flags: DmabufFlags,
++    #[cfg(debug_assertions)]
+     owned_copy: OnceLock<Ticket>,
+     /// Presumably compatible device for buffer import
+     ///
+@@ -222,6 +226,7 @@
+                 format,
+                 modifier,
+                 flags,
++                #[cfg(debug_assertions)]
+                 owned_copy:OnceLock::new(),
+                 #[cfg(feature = "backend_drm")]
+                 node: Mutex::new(None),
+@@ -232,6 +237,7 @@
+     /// Mark a compositor-created copied-SHM DMA-BUF with its measured
+     /// capacity. Idempotent; lifetime follows all strong DMA-BUF clones,
+     /// including retained early-release snapshots after CPU unmapping.
++    #[cfg(debug_assertions)]
+     pub fn mark_owned_copy_capacity(&self,bytes:u64){
+         self.0.owned_copy.get_or_init(||Ticket::new(Class::OwnedCopy,Some(bytes)));
+     }
+@@ -332,7 +338,9 @@
+             )
+         }
+         .map_err(std::io::Error::from)?;
+-        Ok(DmabufMapping { len, ptr,_accounting:Ticket::new(Class::DmaMapping,Some(len as u64)) })
++        Ok(DmabufMapping { len, ptr,
++            #[cfg(debug_assertions)]
++            _accounting:Ticket::new(Class::DmaMapping,Some(len as u64)) })
+     }
+
+     /// Synchronize access for the plane at the specified index
+@@ -430,6 +438,7 @@
+ pub struct DmabufMapping {
+     ptr: *mut std::ffi::c_void,
+     len: usize,
++    #[cfg(debug_assertions)]
+     _accounting:Ticket,
+ }
+
+--- a/src/backend/allocator/gbm.rs
++++ b/src/backend/allocator/gbm.rs
+@@ -9,6 +9,7 @@
+     Allocator, Buffer, Format, Fourcc, Modifier,
+ };
+ use crate::backend::drm::DrmNode;
++#[cfg(debug_assertions)]
+ use crate::backend::resource_stats::{Class,Ticket};
+ use crate::utils::{Buffer as BufferCoords, Size};
+ use drm::buffer::PlanarBuffer;
+@@ -24,6 +25,7 @@
+     bo: BufferObject<()>,
+     size: Size<i32, BufferCoords>,
+     format: Format,
++    #[cfg(debug_assertions)]
+     _accounting: Ticket,
+ }
+
+@@ -112,9 +114,11 @@
+         Self::from_bo_accounted(bo,implicit,drm_node,true)
+     }
+
+-    fn from_bo_accounted(bo:BufferObject<()>,implicit:bool,drm_node:Option<DrmNode>,owned:bool)->Self {
+-        let capacity=if owned&&bo.plane_count()==1{Some(u64::from(bo.stride())*u64::from(bo.height()))}else{None};
+-        let accounting=Ticket::new(if owned{Class::GbmOwned}else{Class::GbmExternal},capacity);
++    fn from_bo_accounted(bo:BufferObject<()>,implicit:bool,drm_node:Option<DrmNode>,_owned:bool)->Self {
++        #[cfg(debug_assertions)]
++        let capacity=if _owned&&bo.plane_count()==1{Some(u64::from(bo.stride())*u64::from(bo.height()))}else{None};
++        #[cfg(debug_assertions)]
++        let accounting=Ticket::new(if _owned{Class::GbmOwned}else{Class::GbmExternal},capacity);
+         let size = (bo.width() as i32, bo.height() as i32).into();
+         let format = Format {
+             code: bo.format(),
+@@ -129,6 +133,7 @@
+             bo,
+             size,
+             format,
++            #[cfg(debug_assertions)]
+             _accounting:accounting,
+         }
+     }
+@@ -272,6 +277,8 @@
+     fn format(&self) -> Format {
+         self.format
+     }
++
++    #[cfg(debug_assertions)]
+
+     fn capacity_hint_bytes(&self) -> Option<u64> {
+         self._accounting.known_bytes()
+--- a/src/backend/allocator/mod.rs
++++ b/src/backend/allocator/mod.rs
+@@ -32,7 +32,9 @@
+ };
+
+ use crate::utils::{Buffer as BufferCoords, Size};
+-pub use swapchain::{Slot, Swapchain, SwapchainDiagnostic};
++pub use swapchain::{Slot, Swapchain};
++#[cfg(debug_assertions)]
++pub use swapchain::SwapchainDiagnostic;
+
+ pub use drm_fourcc::{
+     DrmFormat as Format, DrmFourcc as Fourcc, DrmModifier as Modifier, DrmVendor as Vendor,
+@@ -55,6 +57,7 @@
+     fn format(&self) -> Format;
+     /// Cached capacity/format estimate for diagnostics, not residency.
+     /// Unknown by default; implementations must not query the driver here.
++    #[cfg(debug_assertions)]
+     fn capacity_hint_bytes(&self) -> Option<u64> { None }
+ }
+
+--- a/src/backend/allocator/swapchain.rs
++++ b/src/backend/allocator/swapchain.rs
+@@ -68,6 +68,7 @@
+
+ /// Current generation primary swapchain accounting. Capacities are cached
+ /// pitch/format estimates where available, not actual physical residency.
++#[cfg(debug_assertions)]
+ #[derive(Debug,Clone,Copy)]
+ #[allow(missing_docs)]
+ pub struct SwapchainDiagnostic {
+@@ -262,6 +263,7 @@
+     /// Allocated current-generation slots and held slots (including externally
+     /// referenced scanout/pending slots). Old-size held BOs remain counted
+     /// by the allocator lifetime metrics even when absent from these slots.
++    #[cfg(debug_assertions)]
+     pub fn diagnostic_slots(&self)->SwapchainDiagnostic{
+         let mut report=SwapchainDiagnostic{
+             width:self.width,height:self.height,format:self.fourcc,slots:0,held:0,
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -2654,6 +2654,7 @@
+     }
+
+     /// Current primary scanout swapchain slots (allocated, held).
++    #[cfg(debug_assertions)]
+     pub fn diagnostic_slots(&self)->crate::backend::allocator::SwapchainDiagnostic{self.swapchain.diagnostic_slots()}
+
+     /// Trim surplus idle scanout buffers without discarding the reusable pair.
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -34,6 +34,7 @@
+
+ pub use error::*;
+ use format::*;
++#[cfg(debug_assertions)]
+ use crate::backend::resource_stats::{self,Class,Ticket,logical_bytes};
+ pub use shaders::*;
+ pub use texture::*;
+@@ -105,6 +106,7 @@
+
+ #[derive(Debug)]
+ struct GlesRenderbufferInternal {
++    #[cfg(debug_assertions)]
+     _accounting:Ticket,
+     rbo: ffi::types::GLuint,
+     format: ffi::types::GLenum,
+@@ -456,15 +458,18 @@
+     }
+
+     /// (pending cache-only imports, retired imports, subsequent reimports, grace seconds).
++    #[cfg(debug_assertions)]
+     pub fn idle_import_stats(&self) -> (usize, u64, u64, u64) {
+         self.idle_imports.stats(Instant::now())
+     }
+
+     /// Current DMA texture and DMA framebuffer cache entries (wrappers, not
+     /// additional backing bytes). Snapshot at caller's frame boundary.
++    #[cfg(debug_assertions)]
+     pub fn diagnostic_cache_counts(&self)->(usize,usize){(self.dmabuf_cache.len(),self.buffers.len())}
+
+     /// Count only imports that have not been claimed by real rendering.
++    #[cfg(debug_assertions)]
+     pub fn validation_pending_count(&self) -> usize {
+         self.validation_leases.len()
+     }
+@@ -499,9 +504,9 @@
+         if retired != 0 || idle_due {
+             // Context is already current. No fallible operation between
+             // committing the removal and draining the destruction queue.
+-            let before = self.idle_imports.stats(now).1;
++            let before = self.idle_imports.evictions();
+             self.cleanup_at(now);
+-            if retired != 0 || self.idle_imports.stats(now).1 != before {
++            if retired != 0 || self.idle_imports.evictions() != before {
+                 unsafe { self.gl.Flush(); }
+             }
+         }
+@@ -902,6 +907,7 @@
+             match resource {
+                 CleanupResource::Texture(texture) => unsafe {
+                     self.gl.DeleteTextures(1, &texture);
++                    #[cfg(debug_assertions)]
+                     resource_stats::note_texture_delete();
+                 },
+                 CleanupResource::EGLImage(image) => unsafe {
+@@ -1014,6 +1020,7 @@
+                         upload_full = true;
+                         let new = Arc::new(GlesTextureInternal {
+                             texture: tex,
++                            #[cfg(debug_assertions)]
+                             _accounting:Ticket::new(Class::ShmTexture,texture::texture_bytes((width,height).into(),Some(internal_format))),
+                             sync: RwLock::default(),
+                             format: Some(internal_format),
+@@ -1044,6 +1051,7 @@
+
+                 if upload_full || damage.is_empty() {
+                     trace!("Uploading shm texture");
++                    #[cfg(debug_assertions)]
+                     resource_stats::note_storage_request(0);
+                     self.gl.TexImage2D(
+                         ffi::TEXTURE_2D,
+@@ -1159,6 +1167,7 @@
+                     .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
+                 self.gl
+                     .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::CLAMP_TO_EDGE as i32);
++                #[cfg(debug_assertions)]
+                 resource_stats::note_storage_request(1);
+                 self.gl.TexImage2D(
+                     ffi::TEXTURE_2D,
+@@ -1186,6 +1195,7 @@
+             // new texture, upload in full
+             GlesTextureInternal {
+                 texture: tex,
++                #[cfg(debug_assertions)]
+                 _accounting:Ticket::new(Class::MemoryTexture,texture::texture_bytes(size,Some(internal))),
+                 sync,
+                 format: Some(internal),
+@@ -1328,6 +1338,7 @@
+
+         let texture = GlesTexture(Arc::new(GlesTextureInternal {
+             texture: tex,
++            #[cfg(debug_assertions)]
+             _accounting:Ticket::new(Class::ImportTexture,None),
+             sync: RwLock::default(),
+             format: match egl.format {
+@@ -1407,6 +1418,7 @@
+             let has_alpha = has_alpha(buffer.format().code);
+             let texture = GlesTexture(Arc::new(GlesTextureInternal {
+                 texture: tex,
++                #[cfg(debug_assertions)]
+                 _accounting:Ticket::new(Class::ImportTexture,None),
+                 sync: RwLock::default(),
+                 format: Some(format),
+@@ -1504,6 +1516,7 @@
+             self.gl.GenBuffers(1, &mut pbo);
+             self.gl.BindBuffer(ffi::PIXEL_PACK_BUFFER, pbo);
+             let size = (region.size.w * region.size.h * bpp as i32) as isize;
++            #[cfg(debug_assertions)]
+             resource_stats::note_storage_request(4);
+             self.gl
+                 .BufferData(ffi::PIXEL_PACK_BUFFER, size, ptr::null(), ffi::STREAM_READ);
+@@ -1529,6 +1542,7 @@
+
+         match err {
+             ffi::NO_ERROR => Ok(GlesMapping {
++                #[cfg(debug_assertions)]
+                 _accounting:Ticket::new(Class::Readback,gl_bpp(format,layout).and_then(|b|logical_bytes(region.size.w,region.size.h,b/8))),
+                 pbo,
+                 format,
+@@ -1573,6 +1587,7 @@
+             self.gl.GetError(); // clear errors
+             self.gl.GenBuffers(1, &mut pbo);
+             self.gl.BindBuffer(ffi::PIXEL_PACK_BUFFER, pbo);
++            #[cfg(debug_assertions)]
+             resource_stats::note_storage_request(4);
+             self.gl.BufferData(
+                 ffi::PIXEL_PACK_BUFFER,
+@@ -1597,6 +1612,7 @@
+
+         match err {
+             ffi::NO_ERROR => Ok(GlesMapping {
++                #[cfg(debug_assertions)]
+                 _accounting:Ticket::new(Class::Readback,gl_bpp(format,layout).and_then(|b|logical_bytes(region.size.w,region.size.h,b/8))),
+                 pbo,
+                 format,
+@@ -1810,6 +1826,7 @@
+             let mut tex = 0;
+             self.gl.GenTextures(1, &mut tex);
+             self.gl.BindTexture(ffi::TEXTURE_2D, tex);
++            #[cfg(debug_assertions)]
+             resource_stats::note_storage_request(2);
+             self.gl.TexImage2D(
+                 ffi::TEXTURE_2D,
+@@ -1854,12 +1871,14 @@
+             let mut rbo = 0;
+             self.gl.GenRenderbuffers(1, &mut rbo);
+             self.gl.BindRenderbuffer(ffi::RENDERBUFFER, rbo);
++            #[cfg(debug_assertions)]
+             resource_stats::note_storage_request(3);
+             self.gl
+                 .RenderbufferStorage(ffi::RENDERBUFFER, internal, size.w, size.h);
+             self.gl.BindRenderbuffer(ffi::RENDERBUFFER, 0);
+
+             Ok(GlesRenderbuffer(Rc::new(GlesRenderbufferInternal {
++                #[cfg(debug_assertions)]
+                 _accounting:Ticket::new(Class::Renderbuffer,texture::texture_bytes(size,Some(internal))),
+                 rbo,
+                 format: internal,
+--- a/src/backend/renderer/gles/texture.rs
++++ b/src/backend/renderer/gles/texture.rs
+@@ -2,7 +2,10 @@
+
+ use super::*;
+ use std::sync::Arc;
++#[cfg(debug_assertions)]
+ use crate::backend::resource_stats::{Class,Ticket,logical_bytes};
++
++#[cfg(debug_assertions)]
+
+ pub(super) fn texture_bytes(size:Size<i32,BufferCoord>,format:Option<ffi::types::GLenum>)->Option<u64>{
+     let (f,t)=gl_read_for_internal(format?)?;
+@@ -35,6 +38,7 @@
+     ) -> GlesTexture {
+         GlesTexture(Arc::new(GlesTextureInternal {
+             texture: tex,
++            #[cfg(debug_assertions)]
+             _accounting:Ticket::new(Class::OffscreenTexture,texture_bytes(size,internal_format)),
+             sync: RwLock::default(),
+             format: internal_format,
+@@ -130,6 +134,7 @@
+ #[derive(Debug)]
+ pub(super) struct GlesTextureInternal {
+     pub(super) texture: ffi::types::GLuint,
++    #[cfg(debug_assertions)]
+     pub(super) _accounting:Ticket,
+     pub(super) sync: RwLock<TextureSync>,
+     pub(super) format: Option<ffi::types::GLenum>,
+@@ -192,6 +197,7 @@
+ /// Texture mapping of a GLES2 texture
+ #[derive(Debug)]
+ pub struct GlesMapping {
++    #[cfg(debug_assertions)]
+     pub(super) _accounting:Ticket,
+     pub(super) pbo: ffi::types::GLuint,
+     pub(super) format: ffi::types::GLenum,
+--- a/src/backend/renderer/gles/idle_imports.rs
++++ b/src/backend/renderer/gles/idle_imports.rs
+@@ -20,12 +20,15 @@
+     misses: u8,
+     last_miss: Option<Instant>,
+     total_evictions: u64,
++    #[cfg(debug_assertions)]
+     total_misses: u64,
+ }
+ impl<K> Default for IdleImports<K> {
+     fn default() -> Self {
+         Self { next: None, pending: 0, recent: HashMap::new(), misses: 0,
+-            last_miss: None, total_evictions: 0, total_misses: 0 }
++            last_miss: None, total_evictions: 0,
++            #[cfg(debug_assertions)]
++            total_misses: 0 }
+     }
+ }
+ impl<K: Eq + Hash> IdleImports<K> {
+@@ -50,6 +53,10 @@
+         prepare()?;
+         Ok(true)
+     }
++    // The eviction generation is functional: the renderer uses it to
++    // flush actual retired objects. Detailed counts are debug-only.
++    pub(crate) fn evictions(&self) -> u64 { self.total_evictions }
++    #[cfg(debug_assertions)]
+     pub(crate) fn stats(&self, now: Instant) -> (usize, u64, u64, u64) {
+         (self.pending, self.total_evictions, self.total_misses, self.grace(now).as_secs())
+     }
+@@ -86,7 +93,8 @@
+     pub(crate) fn used(&mut self, key: &K, now: Instant) {
+         // O(1) lookup only, no scan on normal visible swapchain use.
+         if let Some(since) = self.recent.remove(key) {
+-            self.total_misses += 1;
++            #[cfg(debug_assertions)]
++            { self.total_misses += 1; }
+             if now.saturating_duration_since(since) <= MAX {
+                 self.misses = self.aged(now).saturating_add(1).min(3);
+                 self.last_miss = Some(now);
+@@ -107,7 +115,7 @@
+         p.start_scan(); assert!(!p.observe(&mut a, true, later));
+         p.start_scan(); assert!(p.observe(&mut a, true, later + Duration::from_secs(15)));
+         p.evict(1, a.take().unwrap(), later + Duration::from_secs(15));
+-        assert!(p.deadline().is_none()); assert_eq!(p.stats(later).1, 1);
++        assert!(p.deadline().is_none()); assert_eq!(p.evictions(), 1);
+         p.start_scan(); assert!(p.deadline().is_none());
+     }
+     #[test]
+@@ -122,7 +130,7 @@
+         policy.start_scan();assert!(!policy.observe(&mut lease,Arc::strong_count(&cache)==1,due-Duration::from_millis(1)));
+         assert_eq!(policy.deadline(),Some(due));policy.start_scan();assert!(policy.observe(&mut lease,Arc::strong_count(&cache)==1,due));
+         policy.evict(7,lease.take().unwrap(),due);drop(cache);assert!(weak.upgrade().is_none());
+-        assert!(policy.deadline().is_none());assert_eq!(policy.stats(due).1,1);
++        assert!(policy.deadline().is_none());assert_eq!(policy.evictions(),1);
+         // No timer is rearmed when the actual cache has no remaining owner.
+         policy.start_scan();assert!(policy.deadline().is_none());
+     }
+@@ -145,7 +153,7 @@
+         let due=p.deadline().unwrap();p.claim();a.take();p.repair_minimum(b.into_iter());
+         assert!(!p.prepare_expiry(due,||->Result<(),&str>{panic!("stale context acquisition")}).unwrap());
+         let due=p.deadline().unwrap();assert_eq!(p.prepare_expiry(due,||Err("context failed")),Err("context failed"));
+-        assert_eq!(p.deadline(),Some(due));assert_eq!(p.stats(due).0,1);
++        assert_eq!(p.deadline(),Some(due));assert_eq!(p.pending,1);
+         assert!(p.prepare_expiry(due,||Ok::<(),&str>(())).unwrap());
+         p.start_scan();assert!(p.observe(&mut b,true,due));p.evict(2,b.take().unwrap(),due);assert!(p.deadline().is_none());
+     }
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -290,6 +290,7 @@
+     // state
+     min_filter: TextureFilter,
+     max_filter: TextureFilter,
++    #[cfg(debug_assertions)]
+     debug_flags: DebugFlags,
+
+     // internals
+@@ -326,6 +327,7 @@
+
+     // debug
+     span: tracing::Span,
++    #[cfg(debug_assertions)]
+     gl_debug_span: Option<*mut tracing::Span>,
+ }
+
+@@ -382,6 +384,7 @@
+     }
+ }
+
++#[cfg(debug_assertions)]
+ extern "system" fn gl_debug_log(
+     _source: ffi::types::GLenum,
+     gltype: ffi::types::GLenum,
+@@ -611,6 +614,7 @@
+             capabilities.push(Capability::ExportFence);
+         }
+
++        #[cfg(debug_assertions)]
+         if exts.iter().any(|ext| ext == "GL_KHR_debug") {
+             capabilities.push(Capability::Debug);
+             debug!("GL Debug is supported");
+@@ -683,7 +687,7 @@
+             return Err(err);
+         };
+
+-        let (gl, gl_version, exts, capabilities, gl_debug_span) = {
++        let (gl, gl_version, exts, capabilities) = {
+             let gl = ffi::Gles2::load_with(|s| crate::backend::egl::get_proc_address(s) as *const _);
+             let ext_ptr = gl.GetString(ffi::EXTENSIONS) as *const c_char;
+             if ext_ptr.is_null() {
+@@ -728,17 +732,18 @@
+                 return Err(GlesError::GLExtensionNotSupported(&["GL_EXT_unpack_subimage"]));
+             }
+
+-            let gl_debug_span = if requested_capabilities.contains(&Capability::Debug) {
+-                gl.Enable(ffi::DEBUG_OUTPUT);
+-                gl.Enable(ffi::DEBUG_OUTPUT_SYNCHRONOUS);
+-                let span = Box::into_raw(Box::new(span.clone()));
+-                gl.DebugMessageCallback(Some(gl_debug_log), span as *mut _);
+-                Some(span)
+-            } else {
+-                None
+-            };
+-
+-            (gl, gl_version, exts, requested_capabilities, gl_debug_span)
++            (gl, gl_version, exts, requested_capabilities)
++        };
++
++        #[cfg(debug_assertions)]
++        let gl_debug_span = if capabilities.contains(&Capability::Debug) {
++            gl.Enable(ffi::DEBUG_OUTPUT);
++            gl.Enable(ffi::DEBUG_OUTPUT_SYNCHRONOUS);
++            let span = Box::into_raw(Box::new(span.clone()));
++            gl.DebugMessageCallback(Some(gl_debug_log), span as *mut _);
++            Some(span)
++        } else {
++            None
+         };
+
+         let (tx, rx) = channel();
+@@ -803,9 +808,11 @@
+             destruction_callback: rx,
+             destruction_callback_sender: tx,
+
++            #[cfg(debug_assertions)]
+             debug_flags: DebugFlags::empty(),
+             _not_send: PhantomData,
+             span,
++            #[cfg(debug_assertions)]
+             gl_debug_span,
+         };
+         renderer.egl.unbind()?;
+@@ -2022,6 +2029,7 @@
+                 self.gl.DeleteProgram(self.solid_program.program);
+                 self.gl.DeleteBuffers(self.vbos.len() as i32, self.vbos.as_ptr());
+
++                #[cfg(debug_assertions)]
+                 if self.extensions.iter().any(|ext| ext == "GL_KHR_debug") {
+                     self.gl.Disable(ffi::DEBUG_OUTPUT);
+                     self.gl.DebugMessageCallback(None, ptr::null());
+@@ -2032,6 +2040,7 @@
+                 let _ = self.egl.unbind();
+             }
+
++            #[cfg(debug_assertions)]
+             if let Some(gl_debug_ptr) = self.gl_debug_span.take() {
+                 let _ = Box::from_raw(gl_debug_ptr);
+             }
+@@ -2102,7 +2111,9 @@
+
+         let shader = format!("#version 100\n{}", src.as_ref());
+         let program = unsafe { link_program(&self.gl, shaders::VERTEX_SHADER, &shader)? };
++        #[cfg(debug_assertions)]
+         let debug_shader = format!("#version 100\n#define {}\n{}", shaders::DEBUG_FLAGS, src.as_ref());
++        #[cfg(debug_assertions)]
+         let debug_program = unsafe { link_program(&self.gl, shaders::VERTEX_SHADER, &debug_shader)? };
+
+         let vert = c"vert";
+@@ -2111,6 +2122,7 @@
+         let tex_matrix = c"tex_matrix";
+         let size = c"size";
+         let alpha = c"alpha";
++        #[cfg(debug_assertions)]
+         let tint = c"tint";
+
+         unsafe {
+@@ -2152,6 +2164,7 @@
+                         })
+                         .collect(),
+                 },
++                #[cfg(debug_assertions)]
+                 debug: GlesPixelProgramInternal {
+                     program: debug_program,
+                     uniform_matrix: self
+@@ -2192,6 +2205,7 @@
+                         .collect(),
+                 },
+                 destruction_callback_sender: self.destruction_callback_sender.clone(),
++                #[cfg(debug_assertions)]
+                 uniform_tint: self
+                     .gl
+                     .GetUniformLocation(debug_program, tint.as_ptr() as *const ffi::types::GLchar),
+@@ -2287,11 +2301,17 @@
+     }
+
+     fn set_debug_flags(&mut self, flags: DebugFlags) {
+-        self.debug_flags = flags;
++        #[cfg(debug_assertions)]
++        { self.debug_flags = flags; }
++        #[cfg(not(debug_assertions))]
++        let _ = flags;
+     }
+
+     fn debug_flags(&self) -> DebugFlags {
+-        self.debug_flags
++        #[cfg(debug_assertions)]
++        { self.debug_flags }
++        #[cfg(not(debug_assertions))]
++        { DebugFlags::empty() }
+     }
+
+     #[profiling::function]
+@@ -2977,6 +2997,9 @@
+             if !tex.0.is_external { tex.0.format } else { None },
+             tex.0.has_alpha,
+         );
++        #[cfg(not(debug_assertions))]
++        let program = &program_variant.normal;
++        #[cfg(debug_assertions)]
+         let program = if self.renderer.debug_flags.is_empty() {
+             &program_variant.normal
+         } else {
+@@ -3013,6 +3036,7 @@
+             gl.UniformMatrix3fv(program.uniform_tex_matrix, 1, ffi::FALSE, tex_matrix.as_ptr());
+             gl.Uniform1f(program.uniform_alpha, alpha);
+
++            #[cfg(debug_assertions)]
+             if !self.renderer.debug_flags.is_empty() {
+                 let tint = if self.renderer.debug_flags.contains(DebugFlags::TINT) {
+                     1.0f32
+@@ -3148,6 +3172,9 @@
+         //apply output transformation
+         matrix = self.current_projection * matrix;
+
++        #[cfg(not(debug_assertions))]
++        let program = &pixel_shader.0.normal;
++        #[cfg(debug_assertions)]
+         let program = if self.renderer.debug_flags.is_empty() {
+             &pixel_shader.0.normal
+         } else {
+@@ -3163,12 +3190,14 @@
+             gl.UniformMatrix3fv(program.uniform_tex_matrix, 1, ffi::FALSE, tex_matrix.as_ptr());
+             gl.Uniform2f(program.uniform_size, size.w as f32, size.h as f32);
+             gl.Uniform1f(program.uniform_alpha, alpha);
++            #[cfg(debug_assertions)]
+             let tint = if self.renderer.debug_flags.contains(DebugFlags::TINT) {
+                 1.0f32
+             } else {
+                 0.0f32
+             };
+
++            #[cfg(debug_assertions)]
+             if !self.renderer.debug_flags.is_empty() {
+                 gl.Uniform1f(pixel_shader.0.uniform_tint, tint);
+             }
+--- a/src/backend/renderer/gles/shaders/mod.rs
++++ b/src/backend/renderer/gles/shaders/mod.rs
+@@ -128,6 +128,7 @@
+                 shader
+             }),
+         );
++        #[cfg(debug_assertions)]
+         let debug_shader = src.replace(
+             "//_DEFINES_",
+             &defines
+@@ -140,6 +141,7 @@
+         );
+
+         let program = unsafe { link_program(gl, shaders::VERTEX_SHADER, &shader)? };
++        #[cfg(debug_assertions)]
+         let debug_program = unsafe { link_program(gl, shaders::VERTEX_SHADER, debug_shader.as_ref())? };
+
+         let vert = c"vert";
+@@ -148,6 +150,7 @@
+         let matrix = c"matrix";
+         let tex_matrix = c"tex_matrix";
+         let alpha = c"alpha";
++        #[cfg(debug_assertions)]
+         let tint = c"tint";
+
+         Ok(GlesTexProgramVariant {
+@@ -177,6 +180,7 @@
+                     })
+                     .collect(),
+             },
++            #[cfg(debug_assertions)]
+             debug: GlesTexProgramInternal {
+                 program: debug_program,
+                 uniform_tex: gl.GetUniformLocation(debug_program, tex.as_ptr() as *const ffi::types::GLchar),
+@@ -206,6 +210,7 @@
+                     .collect(),
+             },
+             // debug flags
++            #[cfg(debug_assertions)]
+             uniform_tint: gl.GetUniformLocation(debug_program, tint.as_ptr() as *const ffi::types::GLchar),
+         })
+     };
+--- a/src/backend/renderer/gles/shaders/implicit/mod.rs
++++ b/src/backend/renderer/gles/shaders/implicit/mod.rs
+@@ -22,9 +22,11 @@
+ #[derive(Debug)]
+ pub(in super::super) struct GlesTexProgramVariant {
+     pub(in super::super) normal: GlesTexProgramInternal,
++    #[cfg(debug_assertions)]
+     pub(in super::super) debug: GlesTexProgramInternal,
+
+     // debug flags
++    #[cfg(debug_assertions)]
+     pub(in super::super) uniform_tint: ffi::types::GLint,
+ }
+
+@@ -68,6 +70,7 @@
+             let _ = self
+                 .destruction_callback_sender
+                 .send(CleanupResource::Program(variant.normal.program));
++            #[cfg(debug_assertions)]
+             let _ = self
+                 .destruction_callback_sender
+                 .send(CleanupResource::Program(variant.debug.program));
+@@ -94,10 +97,12 @@
+ #[derive(Debug)]
+ pub(in super::super) struct GlesPixelProgramInner {
+     pub(in super::super) normal: GlesPixelProgramInternal,
++    #[cfg(debug_assertions)]
+     pub(in super::super) debug: GlesPixelProgramInternal,
+     pub(in super::super) destruction_callback_sender: Sender<CleanupResource>,
+
+     // debug flags
++    #[cfg(debug_assertions)]
+     pub(in super::super) uniform_tint: ffi::types::GLint,
+ }
+
+@@ -118,6 +123,7 @@
+         let _ = self
+             .destruction_callback_sender
+             .send(CleanupResource::Program(self.normal.program));
++        #[cfg(debug_assertions)]
+         let _ = self
+             .destruction_callback_sender
+             .send(CleanupResource::Program(self.debug.program));
+--- a/src/backend/egl/ffi.rs
++++ b/src/backend/egl/ffi.rs
+@@ -1,5 +1,6 @@
+ #![allow(missing_docs)]
+
++#[cfg(debug_assertions)]
+ use tracing::{error, info, warn};
+
+ use super::Error;
+@@ -18,6 +19,7 @@
+ pub type NativePixmapType = *const c_void;
+ pub type NativeWindowType = *const c_void;
+
++#[cfg(debug_assertions)]
+ fn error_str(error: egl::types::EGLenum) -> &'static str {
+     match error {
+         egl::SUCCESS => "SUCCESS",
+@@ -39,6 +41,7 @@
+     }
+ }
+
++#[cfg(debug_assertions)]
+ extern "system" fn egl_debug_log(
+     error: egl::types::EGLenum,
+     command: *const EGLchar,
+@@ -98,6 +101,7 @@
+         egl::BindWaylandDisplayWL::load_with(&proc_address);
+         egl::UnbindWaylandDisplayWL::load_with(&proc_address);
+         egl::QueryWaylandBufferWL::load_with(&proc_address);
++        #[cfg(debug_assertions)]
+         egl::DebugMessageControlKHR::load_with(&proc_address);
+     });
+
+@@ -116,6 +120,7 @@
+         }
+     };
+
++    #[cfg(debug_assertions)]
+     egl::DEBUG.call_once(|| unsafe {
+         if extensions.iter().any(|ext| ext == "EGL_KHR_debug") {
+             let debug_attribs = [
+@@ -148,6 +153,7 @@
+         LazyLock::new(|| unsafe { Library::new("libEGL.so.1") }.expect("Failed to load LibEGL"));
+
+     pub static LOAD: Once = Once::new();
++    #[cfg(debug_assertions)]
+     pub static DEBUG: Once = Once::new();
+
+     include!(concat!(env!("OUT_DIR"), "/egl_bindings.rs"));
+@@ -176,6 +182,7 @@
+
+     #[allow(non_snake_case, unused_variables, dead_code)]
+     #[inline]
++    #[cfg(debug_assertions)]
+     pub unsafe fn DebugMessageControlKHR(
+         callback: EGLDEBUGPROCKHR,
+         attrib_list: *const types::EGLAttrib,
+@@ -247,6 +254,7 @@
+             f: super::missing_fn_panic as *const raw::c_void,
+             is_loaded: false,
+         };
++        #[cfg(debug_assertions)]
+         pub static mut DebugMessageControlKHR: FnPtr = FnPtr {
+             f: super::missing_fn_panic as *const raw::c_void,
+             is_loaded: false,
+@@ -254,6 +262,7 @@
+     }
+
+     #[allow(non_snake_case)]
++    #[cfg(debug_assertions)]
+     pub mod DebugMessageControlKHR {
+         use super::FnPtr;
+         use super::__gl_imports::raw;
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -1081,6 +1081,7 @@
+     opaque_regions: Vec<Rectangle<i32, Physical>>,
+     element_opaque_regions_workhouse: Vec<Rectangle<i32, Physical>>,
+
++    #[cfg(debug_assertions)]
+     debug_flags: DebugFlags,
+     span: tracing::Span,
+ }
+@@ -1267,6 +1268,7 @@
+                         opaque_regions: Vec::new(),
+                         element_opaque_regions_workhouse: Vec::new(),
+                         supports_fencing,
++                        #[cfg(debug_assertions)]
+                         debug_flags: DebugFlags::empty(),
+                         span,
+                     };
+@@ -1449,6 +1451,7 @@
+             opaque_regions: Vec::new(),
+             element_opaque_regions_workhouse: Vec::new(),
+             supports_fencing,
++            #[cfg(debug_assertions)]
+             debug_flags: DebugFlags::empty(),
+             span,
+         };
+@@ -2189,7 +2192,9 @@
+
+             // store the current renderer debug flags and replace them
+             // with our own
++            #[cfg(debug_assertions)]
+             let renderer_debug_flags = renderer.debug_flags();
++            #[cfg(debug_assertions)]
+             renderer.set_debug_flags(self.debug_flags);
+
+             // First we collect all our fake elements for overlay and underlays
+@@ -2246,6 +2251,7 @@
+                     .render_output(renderer, &mut framebuffer, age, &elements, clear_color);
+
+             // restore the renderer debug flags
++            #[cfg(debug_assertions)]
+             renderer.set_debug_flags(renderer_debug_flags);
+
+             match render_res {
+@@ -2780,15 +2786,21 @@
+     /// Note: This will reset the primary plane swapchain if
+     /// the flags differ from the current flags
+     pub fn set_debug_flags(&mut self, flags: DebugFlags) {
++        #[cfg(debug_assertions)]
+         if self.debug_flags != flags {
+             self.debug_flags = flags;
+             self.swapchain.reset_buffers();
+         }
+-    }
+-
+-    /// Returns the current enabled [`DebugFlags`]
++        #[cfg(not(debug_assertions))]
++        let _ = flags;
++    }
++
++    /// Returns the current enabled [`DebugFlags`] (always empty in release builds).
+     pub fn debug_flags(&self) -> DebugFlags {
+-        self.debug_flags
++        #[cfg(debug_assertions)]
++        { self.debug_flags }
++        #[cfg(not(debug_assertions))]
++        { DebugFlags::empty() }
+     }
+
+     /// Returns a reference to the underlying drm surface

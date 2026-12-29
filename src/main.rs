@@ -8,6 +8,7 @@ mod clipboard_access;
 mod selection_transfer;
 mod config;
 mod ddc;
+#[cfg(debug_assertions)]
 mod diagnostics;
 mod drag;
 mod cursor;
@@ -56,7 +57,71 @@ pub struct CalloopData {
     display_handle: DisplayHandle,
 }
 
+#[derive(Debug)]
+enum StartupMode {
+    Normal,
+    Command(String, Vec<String>),
+    #[cfg(debug_assertions)]
+    Fixture,
+    #[cfg(debug_assertions)]
+    PreviewUi,
+    #[cfg(debug_assertions)]
+    PreviewPanel,
+    #[cfg(debug_assertions)]
+    PreviewSettings,
+    #[cfg(debug_assertions)]
+    PreviewLock,
+    #[cfg(debug_assertions)]
+    PreviewCapture,
+}
+
+fn startup_mode(args: impl Iterator<Item=String>) -> Result<StartupMode, String> {
+    let mut args = args.filter(|a| a != "--with-notifications" && a != "--native" && a != "--with-portal");
+    let Some(flag) = args.next() else { return Ok(StartupMode::Normal); };
+    Ok(match flag.as_str() {
+        "--command" | "-c" => StartupMode::Command(args.next().ok_or("missing program")?, args.collect()),
+        #[cfg(debug_assertions)]
+        "--preview-ui" => StartupMode::PreviewUi,
+        #[cfg(debug_assertions)]
+        "--preview-panel" => StartupMode::PreviewPanel,
+        #[cfg(debug_assertions)]
+        "--preview-settings" => StartupMode::PreviewSettings,
+        #[cfg(debug_assertions)]
+        "--preview-lock" => StartupMode::PreviewLock,
+        #[cfg(debug_assertions)]
+        "--preview-capture" | "--test-capture" => StartupMode::PreviewCapture,
+        #[cfg(debug_assertions)]
+        "--test-data-control" | "--test-cursor" => StartupMode::Fixture,
+        #[cfg(debug_assertions)]
+        "--test-ime-private" => {
+            // This mode never grants an ordinary/native client a trusted
+            // provider endpoint. Reject invalid capability before startup.
+            if std::env::args().any(|arg|arg=="--native")
+                || std::env::var_os("MYWM_PRIVATE_IME_FIXTURE").as_deref()!=Some(std::ffi::OsStr::new("1"))
+                || std::env::var_os("MYWM_PRIVATE_IME_SERVER_FD").is_none() || args.next().is_some()
+            { return Err("private IME fixture requires an inherited nested endpoint".into()); }
+            StartupMode::Fixture
+        }
+        _ => return Err(format!("unsupported startup option {flag:?}; see --help")),
+    })
+}
+
+#[test]
+fn startup_parser_keeps_normal_modes_and_gates_developer_options() {
+    let parse = |args: &[&str]| startup_mode(args.iter().map(|v| v.to_string()));
+    assert!(matches!(parse(&[]), Ok(StartupMode::Normal)));
+    assert!(matches!(parse(&["--native", "--with-portal"]), Ok(StartupMode::Normal)));
+    assert!(matches!(parse(&["--native", "--command", "example", "arg"]),
+        Ok(StartupMode::Command(p, a)) if p=="example" && a==["arg"]));
+    assert!(parse(&["--command"]).is_err());
+    assert!(parse(&["--unknown"]).unwrap_err().contains("--unknown"));
+    for arg in ["--preview-ui","--preview-lock","--test-cursor","--test-data-control","--test-capture"] {
+        assert_eq!(parse(&[arg]).is_ok(), cfg!(debug_assertions), "{arg}");
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(debug_assertions)]
     if std::env::args().nth(1).as_deref()==Some("--status-notifier-test-host"){
         return background::fixture_host();
     }
@@ -101,13 +166,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match std::env::args().nth(1).as_deref() {
         Some("-h" | "--help") => {
-            println!("Usage: mywm [--native] [--command PROGRAM [ARGS...]]\n       mywm --diagnostics | --gpu-info | --notification-service | --version\n       mywm cli --help");
+            println!("Usage: mywm [--native] [--command PROGRAM [ARGS...]]\n       mywm --gpu-info | --notification-service | --version\n       mywm cli --help");
+            #[cfg(debug_assertions)]
+            println!("Debug-only: mywm --diagnostics");
             return Ok(());
         }
         Some("ctl" | "cli") => {
             return ipc::cli(&std::env::args().nth(2).unwrap_or_else(|| "--help".into()))
         }
         Some("--mcp") => return Err("Use mywm cli --help".into()),
+        #[cfg(debug_assertions)]
         Some("--diagnostics") => return diagnostics::report(),
         Some("-V" | "--version") => {
             println!("mywm {}", env!("CARGO_PKG_VERSION"));
@@ -140,6 +208,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::thread::park();
         }
     }
+
+    // Reject unknown and disabled developer options before opening any display,
+    // registering IPC or evaluating provider startup.
+    let startup = startup_mode(std::env::args().skip(1))?;
 
     if std::env::args().any(|a| a == "--native") {
         // Avoid loading Mesa and LLVM alongside the proprietary NVIDIA EGL driver.
@@ -187,6 +259,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         display_handle,
     };
 
+    #[cfg(debug_assertions)]
     if let Err(e) = diagnostics::listen(&event_loop, &data.state) {
         eprintln!("diagnostics: {e}");
     }
@@ -275,48 +348,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "mywm nested socket: {}",
         data.state.socket_name.to_string_lossy()
     );
-    let mut args = std::env::args()
-        .skip(1)
-        .filter(|a| a != "--with-notifications" && a != "--native" && a != "--with-portal");
-    if let Some(flag) = args.next() {
-        if flag == "--preview-ui" {
+    match startup {
+        StartupMode::Normal => {},
+        #[cfg(debug_assertions)]
+        StartupMode::PreviewUi => {
             data.state.menu = Some((String::new(), 0));
-            data.state.osd = Some((
-                mywm::ui::Control::Brightness,
-                65,
-                std::time::Instant::now() + std::time::Duration::from_secs(30),
-            ));
-        } else if flag == "--test-data-control" || flag == "--test-cursor" {
-        } else if flag == "--test-ime-private" {
-            // The inherited server endpoint is admitted exclusively by
-            // configured_endpoint; this parser must accept its explicit
-            // nested fixture marker without making it a native bypass.
-            if std::env::args().any(|arg|arg=="--native")
-                || std::env::var_os("MYWM_PRIVATE_IME_FIXTURE").as_deref()!=Some(std::ffi::OsStr::new("1"))
-                || std::env::var_os("MYWM_PRIVATE_IME_SERVER_FD").is_none() || args.next().is_some()
-            { return Err("private IME fixture requires an inherited nested endpoint".into()); }
-        } else if flag == "--preview-panel" {
+            data.state.osd = Some((mywm::ui::Control::Brightness, 65,
+                std::time::Instant::now() + std::time::Duration::from_secs(30)));
+        }
+        #[cfg(debug_assertions)]
+        StartupMode::Fixture => {},
+        #[cfg(debug_assertions)]
+        StartupMode::PreviewPanel => {
             data.state.quick_panel = Some(0);
             data.state.refresh_panel_controls();
-        } else if flag == "--preview-settings" {
-            data.state.settings_menu = Some(0);
-        } else if flag == "--preview-lock" {
-        } else if flag == "--preview-capture" || flag == "--test-capture" {
-            data.state.selecting = true;
-        } else {
-            if flag != "--command" && flag != "-c" {
-                return Err("expected --command PROGRAM [ARGS]".into());
-            }
-            let command = args.next().ok_or("missing program")?;
-            data.state.spawn_client(
-                mywm::launcher::client(command, &data.state.socket_name).args(args),
-            )?;
+        }
+        #[cfg(debug_assertions)]
+        StartupMode::PreviewSettings => { data.state.settings_menu = Some(0); }
+        #[cfg(debug_assertions)]
+        StartupMode::PreviewLock => { data.state.request_lock(); }
+        #[cfg(debug_assertions)]
+        StartupMode::PreviewCapture => { data.state.selecting = true; }
+        StartupMode::Command(program, args) => {
+            data.state.spawn_client(mywm::launcher::client(program, &data.state.socket_name).args(args))?;
         }
     }
 
-    if std::env::args().any(|a| a == "--preview-lock") {
-        data.state.request_lock();
-    }
     if std::env::args().any(|a| a == "--native") {
         data.state.refresh_panel_controls();
     }
@@ -330,6 +387,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .handle()
             .insert_source(Timer::from_duration(interval), move |_, _, data| {
                 data.state.reap();
+                #[cfg(debug_assertions)]
                 diagnostics::tick(&mut data.state);
                 TimeoutAction::ToDuration(interval)
             })
@@ -337,7 +395,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if std::env::args().any(|a| a == "--native") { scheduler::prioritize_event_loop(); }
     event_loop.run(None, &mut data, move |data| {
-        data.state.stats.wakeups += 1;
+        #[cfg(debug_assertions)]
+        { data.state.stats.wakeups += 1; }
         // Broker closure must release its exact producer and optional
         // texture owner even when the native draw is blocked by KMS.
         let retired_capture = data.state.share.retire_closed();

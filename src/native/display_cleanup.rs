@@ -122,6 +122,7 @@ mod tests {
     /// the second stays live as a stand-in for a capture or submitted frame.
     #[test]
     #[ignore = "requires explicitly provided MYWM_TEST_RENDER_NODE; no KMS modeset"]
+    #[cfg(debug_assertions)]
     fn dpms_retired_gbm_targets_are_drained_without_touching_live_owner() -> Result<(),Box<dyn std::error::Error>> {
         use smithay::{backend::{allocator::{Allocator, dmabuf::AsDmabuf, Fourcc, Modifier, gbm::{GbmAllocator,GbmBufferFlags,GbmDevice}}, drm::DrmDeviceFd, egl::{EGLContext,EGLDisplay}, renderer::{Bind,Renderer,gles::GlesRenderer}},utils::DeviceFd};
         let node=std::fs::canonicalize(std::env::var("MYWM_TEST_RENDER_NODE")?)?;

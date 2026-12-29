@@ -444,8 +444,12 @@ class PrivateHeadlessSession:
             self.display = wait_for(nested, "nested display readiness")
             self.ctl = self.runtime / f"mywm-{self.display}.ctl"
             self.stat_socket = self.runtime / f"mywm-{self.display}.stats"
-            for path in (self.runtime / self.display, self.ctl, self.stat_socket):
+            for path in (self.runtime / self.display, self.ctl):
                 self._ready_socket(path, self.wm)
+            # Instrumented debug binaries also expose this socket. Release
+            # product tests must not depend on diagnostic counters to start.
+            if self.stat_socket.exists():
+                self._ready_socket(self.stat_socket, self.wm)
             return self
         except BaseException as exc:
             try:
@@ -497,6 +501,8 @@ class PrivateHeadlessSession:
         return self._reply(self.ctl, self.wm, dict(action=action, **fields))
 
     def stats(self):
+        if not self.stat_socket.exists():
+            raise RuntimeError("diagnostic counters require a debug MyWM build")
         return self._reply(self.stat_socket, self.wm)
 
     def windows(self):

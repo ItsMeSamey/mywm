@@ -28,7 +28,8 @@ primary_fence="$root/patches/smithay-primary-fence-admission.patch"
 readback="$root/patches/smithay-shared-readback.patch"
 role_retirement="$root/patches/smithay-role-retirement.patch"
 readback_pbo="$root/patches/smithay-readback-pbo-errors.patch"
-key=$(sha256sum "$patch" "$accounting" "$popup" "$primary" "$lock" "$clipboard" "$sampling" "$idle" "$dpms" "$retired" "$scoped" "$gui_scoped" "$passive_owner" "$pointer" "$ime" "$dnd" "$key_release" "$subsurface" "$primary_fence" "$readback" "$role_retirement" "$readback_pbo" | cut -d' ' -f1 | sha256sum | cut -d' ' -f1)
+release_instrumentation="$root/patches/smithay-release-instrumentation.patch"
+key=$(sha256sum "$patch" "$accounting" "$popup" "$primary" "$lock" "$clipboard" "$sampling" "$idle" "$dpms" "$retired" "$scoped" "$gui_scoped" "$passive_owner" "$pointer" "$ime" "$dnd" "$key_release" "$subsurface" "$primary_fence" "$readback" "$role_retirement" "$readback_pbo" "$release_instrumentation" | cut -d' ' -f1 | sha256sum | cut -d' ' -f1)
 mkdir -p "$work"
 if [ -f "$work/$crate/.mywm-patch" ] && [ "$(cat "$work/$crate/.mywm-patch")" = "$key" ]; then exit 0; fi
 valid() { [ -f "$1" ] && printf '%s  %s\n' "$sha" "$1" | sha256sum -c --status -; }
@@ -66,6 +67,7 @@ patch -d "$stage/$crate" --batch -p1 < "$readback"
 patch -d "$stage/$crate" --batch -p1 < "$role_retirement"
 patch -d "$stage/$crate" --batch -p1 < "$readback_pbo"
 patch -d "$stage/$crate" --batch -p1 < "$key_release"
+patch -d "$stage/$crate" --batch -p1 < "$release_instrumentation"
 printf '%s\n' "$key" > "$stage/$crate/.mywm-patch"
 if [ -e "$work/$crate" ]; then mv "$work/$crate" "$work/$crate.old.$$"; fi
 mv "$stage/$crate" "$work/$crate"

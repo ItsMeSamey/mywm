@@ -314,7 +314,8 @@ pub fn preview(state: &mut MyWm, renderer: &mut GlesRenderer, output: &Output) -
         let icons: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
             render_elements_from_surface_tree(renderer, surface, loc, scale, 1., Kind::Unspecified);
         if !icons.is_empty() {
-            state.stats.icon_frames += 1;
+            #[cfg(debug_assertions)]
+            { state.stats.icon_frames += 1; }
             return icons.into_iter().map(Overlay::Surface).collect();
         }
     }

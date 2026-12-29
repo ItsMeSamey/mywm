@@ -363,6 +363,7 @@ fn rgba_error(expected:&[u8],actual:&[u8])->(f64,u8){
 
 #[test]
 #[ignore = "requires private idle-safe MYWM_TEST_RENDER_NODE; no live KMS or desktop"]
+#[cfg(debug_assertions)]
 fn spatial_blur_gpu_roi_and_cost()->Result<(),Box<dyn std::error::Error>>{
     // This costly fixture must use only an explicitly supplied Intel render
     // node. Never open a modesetting card or the user's NVIDIA decode GPU.
@@ -546,6 +547,7 @@ fn spatial_blur_gpu_roi_and_cost()->Result<(),Box<dyn std::error::Error>>{
 /// advances only the renderer's explicit deadline argument, not host time.
 #[test]
 #[ignore = "requires explicitly granted private Intel render node; no KMS"]
+#[cfg(debug_assertions)]
 fn claimed_idle_import_retirement_preserves_live_owner_and_pixels()->Result<(),Box<dyn std::error::Error>>{
     use smithay::backend::{allocator::{Allocator,dmabuf::AsDmabuf,Modifier,gbm::{GbmAllocator,GbmBufferFlags}},renderer::{Frame,ImportDma,Renderer}};
     let node=std::fs::canonicalize(std::env::var("MYWM_TEST_RENDER_NODE")?)?;

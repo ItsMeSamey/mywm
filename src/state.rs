@@ -154,6 +154,7 @@ pub struct MyWm {
     pub(crate) idle_inhibition: crate::protocol_feedback::IdleInhibition,
     pub(crate) presentation_feedback: crate::protocol_feedback::PresentationPending,
     pub(crate) foreground_qos: Option<crate::foreground_qos::Qos>,
+    #[cfg(debug_assertions)]
     pub stats: crate::diagnostics::Stats,
     pub share: crate::cast::Share,
     pub forwarded_keys: std::collections::HashSet<u32>,
@@ -331,6 +332,7 @@ pub struct MyWm {
     pub(crate) clipboard_lease_token: Option<smithay::reexports::calloop::RegistrationToken>,
     pub(crate) ime_input_blocked: bool,
     pub(crate) keyboard_delivery_pending: bool,
+    #[cfg(debug_assertions)]
     pub(crate) keyboard_fixture: bool,
     ime: Option<ImeSupervisor>,
     pub(crate) dictation: Option<std::os::unix::net::UnixDatagram>,
@@ -390,6 +392,7 @@ impl MyWm {
     }
     pub fn new(event_loop: &mut EventLoop<'static, CalloopData>, display: Display<Self>) -> Self {
         let start_time = std::time::Instant::now();
+        #[cfg(debug_assertions)]
         let stats = crate::diagnostics::Stats::from_startup();
 
         let dh = display.handle();
@@ -432,6 +435,7 @@ impl MyWm {
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         // Standard focused selection, independent from clipboard history.
         let primary_selection_state = smithay::wayland::selection::primary_selection::PrimarySelectionState::new::<Self>(&dh);
+        #[cfg(debug_assertions)]
         let test_control = std::env::args().any(|a| a == "--test-data-control")
             && !std::env::args().any(|a| a == "--native");
         let clipboard_access=crate::clipboard_access::Gate::new();
@@ -441,16 +445,22 @@ impl MyWm {
         // Existing isolated nested tests retain their explicit legacy
         // fixture-only access. Real clients get only the live active-pane
         // grant, for regular clipboard and primary through both protocols.
+        #[cfg(debug_assertions)]
         let data_control_state=if test_control{
             smithay::wayland::selection::wlr_data_control::DataControlState::new::<Self,_>(&dh,None,move |_|true)
         }else{
             smithay::wayland::selection::wlr_data_control::DataControlState::new_scoped::<Self>(&dh,Some(&primary_selection_state),access.clone())
         };
+        #[cfg(debug_assertions)]
         let ext_data_control_state=if test_control{
             smithay::wayland::selection::ext_data_control::DataControlState::new::<Self,_>(&dh,None,move |_|true)
         }else{
             smithay::wayland::selection::ext_data_control::DataControlState::new_scoped::<Self>(&dh,Some(&primary_selection_state),access)
         };
+        #[cfg(not(debug_assertions))]
+        let data_control_state=smithay::wayland::selection::wlr_data_control::DataControlState::new_scoped::<Self>(&dh,Some(&primary_selection_state),access.clone());
+        #[cfg(not(debug_assertions))]
+        let ext_data_control_state=smithay::wayland::selection::ext_data_control::DataControlState::new_scoped::<Self>(&dh,Some(&primary_selection_state),access);
         let popups = PopupManager::default();
 
         // A seat is a group of keyboards, pointer and touch devices.
@@ -486,7 +496,7 @@ impl MyWm {
         // Outputs become views of a part of the Space and can be rendered via Space::render_output.
         let space = Space::default();
 
-        let (socket_name,ime,keyboard_fixture) = Self::init_wayland_listener(display, event_loop);
+        let (socket_name,ime,_keyboard_fixture) = Self::init_wayland_listener(display, event_loop);
 
         // Get the loop signal, used to stop the event loop
         let loop_signal = event_loop.get_signal();
@@ -995,6 +1005,7 @@ impl MyWm {
             idle_inhibition: Default::default(),
             presentation_feedback: Default::default(),
             foreground_qos: crate::foreground_qos::Qos::new(),
+            #[cfg(debug_assertions)]
             stats,
             forwarded_keys: Default::default(),
             consumed_dnd_keys: Default::default(),
@@ -1161,7 +1172,9 @@ impl MyWm {
             ext_data_control_state,
             clipboard_access,
             clipboard_lease_token:None,
-            ime_input_blocked:false,keyboard_delivery_pending:false,keyboard_fixture,
+            ime_input_blocked:false,keyboard_delivery_pending:false,
+            #[cfg(debug_assertions)]
+            keyboard_fixture:_keyboard_fixture,
             ime,dictation:None,dictation_key:0,dictating:None,dictation_keys:Default::default(),
             popups,
             popup_handoff: Default::default(),
@@ -1198,25 +1211,36 @@ impl MyWm {
         }).expect("Failed to init fence cancellation source");
 
         let mut ime = None;
-        let mut keyboard_fixture=false;
-        if std::env::var_os("MYWM_PRIVATE_IME_SERVER_FD").is_some() ||
-            std::env::var_os("MYWM_IME_EXEC").is_some() {
+        #[cfg(debug_assertions)]
+        let mut keyboard_fixture = false;
+        #[cfg(not(debug_assertions))]
+        let keyboard_fixture = false;
+        #[cfg(debug_assertions)]
+        let wants_fixture = std::env::var_os("MYWM_PRIVATE_IME_SERVER_FD").is_some();
+        #[cfg(not(debug_assertions))]
+        let wants_fixture = false;
+        if wants_fixture || std::env::var_os("MYWM_IME_EXEC").is_some() {
+            #[cfg(debug_assertions)]
             let mut dh = display.handle();
+            #[cfg(not(debug_assertions))]
+            let dh = display.handle();
             smithay::wayland::input_method::InputMethodManagerState::new::<Self,_>(
                 &dh, crate::handlers::ime::trusted_ime_client);
             crate::handlers::ime::register_passthrough(&dh);
-            if std::env::var_os("MYWM_PRIVATE_IME_SERVER_FD").is_some() {
+            #[cfg(debug_assertions)]
+            if wants_fixture {
                 // A nested test owns its endpoint and has no supervised child.
                 match crate::ime_connection::fixture_endpoint() {
                     Ok(stream) => {
                         let mut client = ClientState::new(fence_cancel_tx.clone());
                         client.trusted_ime = true;
                         dh.insert_client(stream, Arc::new(client)).expect("private test IME");
-                        keyboard_fixture=true;
+                        keyboard_fixture = true;
                     }
                     Err(e) => eprintln!("private test IME unavailable: {e}"),
                 }
-            } else {
+            }
+            if !wants_fixture {
                 ime = Some(ImeSupervisor::new(fence_cancel_tx.clone()));
                 loop_handle.insert_idle(|data| data.state.start_ime());
             }

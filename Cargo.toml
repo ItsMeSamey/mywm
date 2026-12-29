@@ -44,6 +44,8 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 incremental = false
+debug = 0
+debug-assertions = false
 strip = "symbols"
 
 [patch.crates-io]

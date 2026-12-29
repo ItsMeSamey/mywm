@@ -6,7 +6,13 @@ pub struct Remote;
 pub struct RemoteDevice(pub u8);
 impl Device for RemoteDevice {
     fn id(&self) -> String {
-        match self.0{1=>"mywm-fixture-keyboard-a",2=>"mywm-fixture-keyboard-b",3=>"mywm-fixture-pointer-a",4=>"mywm-fixture-pointer-b",_=>"mywm-ipc"}.into()
+        match self.0 {
+            #[cfg(debug_assertions)] 1 => "mywm-fixture-keyboard-a",
+            #[cfg(debug_assertions)] 2 => "mywm-fixture-keyboard-b",
+            #[cfg(debug_assertions)] 3 => "mywm-fixture-pointer-a",
+            #[cfg(debug_assertions)] 4 => "mywm-fixture-pointer-b",
+            _ => "mywm-ipc",
+        }.into()
     }
     fn name(&self) -> String {
         "mywm remote input".into()
