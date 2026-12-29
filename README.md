@@ -55,7 +55,7 @@ For native use, select **mywm** in a session manager or run `mywm --native` from
 - The drawer header shows the current bank and ten workspace slots per page. Click the bank name to toggle banks, a number to select that workspace, the page arrows to browse additional slots without switching, or the clock to open timers. Swipe wraps within all slots of the current bank.
 - Optional startup configuration: create `~/.config/mywm/workspaces.conf` (or `$XDG_CONFIG_HOME/mywm/workspaces.conf`) with `workspaces_per_bank = 24` to use 24 slots in each bank. Supported range 10–256; invalid settings report an error and use 10. Changes apply on next compositor start; MyWM never rewrites this file. Slots above ten are available through the drawer pages, swipe and IPC.
 - **Super+A** opens the launcher and controls. Type to search apps.
-- **Super+T** or **Super+D** opens a floating word lookup when WikiDict is installed. **Super+Ctrl+T** types the clipboard after all keys are released.
+- **Super+D** opens a floating word lookup when WikiDict is installed. **Super+Ctrl+T** types the clipboard after all keys are released.
 - **Super+Q** launches MyTerm, **Super+E** launches MyFM, **Super+V** launches MyVid, and **Super+N** launches MyTed.
 - Select the clock for timers, alarms and the stopwatch.
 - Use the history buttons beside Clipboard and Notifications to search saved entries. Escape goes back.

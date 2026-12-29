@@ -929,7 +929,7 @@ impl MyWm {
                                         || sym == 0x6e
                                         || sym == 0x68
                                         || sym == 0x6c
-                                        || (sym == 0x74 && !modifiers.alt && !modifiers.shift)
+                                        || (sym == 0x74 && modifiers.ctrl && !modifiers.alt && !modifiers.shift)
                                         || sym == 0x73
                                         || matches!(
                                             sym,
@@ -1364,7 +1364,7 @@ impl MyWm {
                                 self.toggle_group(&w);
                             }
                         }
-                        Some(key @ (0x71 | 0x62 | 0x64 | 0x74 | 0x65 | 0x76 | 0x6e)) => {
+                        Some(key @ (0x71 | 0x62 | 0x64 | 0x65 | 0x76 | 0x6e)) => {
                             if let Some(mut command) = mywm::launcher::shortcut_command(key, &self.socket_name) {
                                 if let Err(e) = self.spawn_application(&mut command) {
                                     eprintln!("shortcut: {e}");
