@@ -714,7 +714,7 @@ impl MyWm {
                 // Smithay otherwise ignores a new focus while the old
                 // grab is active, leaving visual activation and input split.
                 self.dismiss_tracked_popup_grab(None);
-                if keyboard.is_grabbed() { return false; }
+                if self.grab_owns_focus() { return false; }
                 // Popup teardown itself emits newer seat serials.
                 serial = smithay::utils::SERIAL_COUNTER.next_serial();
             }

@@ -529,7 +529,10 @@ impl XdgShellHandler for MyWm {
             return;
         };
         let previous = grab.previous_serial().unwrap_or(serial);
-        if (k.is_grabbed() && !k.has_grab(serial) && !k.has_grab(previous))
+        // An active trusted input method follows the editor and has its own
+        // keyboard serial. It cannot veto an authenticated popup pointer press.
+        // Exclusive grabs still require exact current/previous serial ownership.
+        if (self.grab_owns_focus() && !k.has_grab(serial) && !k.has_grab(previous))
             || (p.is_grabbed() && !p.has_grab(serial) && !p.has_grab(previous) && !secondary_right)
         {
             grab.ungrab(PopupUngrabStrategy::All);

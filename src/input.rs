@@ -74,8 +74,8 @@ fn microphone_shortcut_has_priority_over_media_panel(){
 }
 
 // A pointer click cannot bypass the shared focus/modal admission.
-fn click_drag_admitted(focus_accepted: bool, keyboard_grabbed: bool, exact_clicked_target: bool) -> bool {
-    focus_accepted && !keyboard_grabbed && exact_clicked_target
+fn click_drag_admitted(focus_accepted: bool, exclusive_keyboard_grab: bool, exact_clicked_target: bool) -> bool {
+    focus_accepted && !exclusive_keyboard_grab && exact_clicked_target
 }
 fn blank_deactivation_admitted(grabbed: bool, no_focus: bool) -> bool {
     !grabbed && no_focus
@@ -1900,7 +1900,9 @@ impl MyWm {
                             // Transfer may emit a newer focus/enter serial.
                             serial = SERIAL_COUNTER.next_serial();
                         }
-                        if click_drag_admitted(accepted, keyboard.is_grabbed(), self.modal_focus(&window) == window) {
+                        // The trusted input-method keyboard grab follows the actual editor.
+                        // It does not own pointer focus or veto compositor gestures.
+                        if click_drag_admitted(accepted, self.grab_owns_focus(), self.modal_focus(&window) == window) {
                             let mods = keyboard.modifier_state();
                             use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
                             let expanded = window.toplevel().is_none_or(|t| t.with_pending_state(|s| {
@@ -1933,7 +1935,7 @@ impl MyWm {
                         }
                     } else if !self.grab_owns_focus() {
                         keyboard.set_focus(self, Option::<WlSurface>::None, serial);
-                        if blank_deactivation_admitted(keyboard.is_grabbed(), keyboard.current_focus().is_none()) {
+                        if blank_deactivation_admitted(self.grab_owns_focus(), keyboard.current_focus().is_none()) {
                             self.space.elements().for_each(|window| {
                                 window.set_activated(false);
                                 window.toplevel().unwrap().send_pending_configure();
