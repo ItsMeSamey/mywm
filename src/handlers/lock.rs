@@ -1,3 +1,4 @@
+use crate::resource_identity::{same_object};
 use crate::MyWm;
 use smithay::{
     reexports::{
@@ -73,10 +74,11 @@ fn accepted_owner_disconnect_stays_locked_without_client_snapshot(){
 
 impl SessionLockHandler for MyWm {
     fn lock_state(&mut self) -> &mut SessionLockManagerState {
-        &mut self.lock_manager
+        &mut self.protocols_mut().lock_manager
     }
     fn lock(&mut self, confirmation: SessionLocker) {
-        if self.locked || !self.external_lock_owner.claim(confirmation.ext_session_lock().clone()) {
+        let Some(owner)=crate::session_domain::ScopedResource::new(confirmation.ext_session_lock().clone()) else {return;};
+        if self.locked || !self.external_lock_owner.claim(owner) {
             return;
         }
         self.lock_allow_snapshot=false;
@@ -125,18 +127,19 @@ impl SessionLockHandler for MyWm {
         self.clear_client_input_focus();
     }
     fn is_lock_owner(&self, lock:&ExtSessionLockV1)->bool {
-        self.locked && !self.internal_lock && self.external_lock_owner.matches(lock)
+        self.locked && !self.internal_lock && crate::session_domain::ScopedResource::new(lock.clone()).is_some_and(|owner|self.external_lock_owner.matches(&owner))
     }
     fn lock_destroyed(&mut self, lock:&ExtSessionLockV1){
         // Disconnecting or destroying the accepted lock object is *not*
         // authentication. Keep the locked state; transition to the existing
         // PAM-backed recovery UI without taking another client snapshot.
-        if !recover_owner(&mut self.external_lock_owner,lock,self.locked,
+        let Some(owner)=crate::session_domain::ScopedResource::new(lock.clone()) else {return;};
+        if !recover_owner(&mut self.external_lock_owner,&owner,self.locked,
             &mut self.internal_lock,&mut self.lock_allow_snapshot){return}
         self.lock_confirmation=None;
         self.lock_surface=None;
         self.lock_surface_output=None;
-        self.lock_pointer=self.seat.get_pointer().unwrap().current_location();
+        self.lock_pointer=self.pointer_seat().get_pointer().unwrap().current_location();
         self.auth_pending=false;
         self.auth_failed=false;
         // External state cannot authorize internal authentication.
@@ -166,7 +169,15 @@ impl SessionLockHandler for MyWm {
         if !self.locked || self.internal_lock {
             return;
         }
-        let Some(output)=smithay::output::Output::from_resource(&output) else{return;};
+        let Some(advertised)=smithay::output::Output::from_resource(&output) else{return;};
+        let output=if self.isolation_enabled(){
+            use crate::session_domain::{object_id,DomainId};
+            let (Some(owner),Some(output_owner))=(object_id(surface.wl_surface()),object_id(&output)) else{return;};
+            if owner.domain!=output_owner.domain{return;}
+            if owner.domain==DomainId::INITIAL{advertised}else{
+                let Some(master)=self.domain_outputs.master(owner.domain,&advertised)else{return;};master.clone()
+            }
+        }else{advertised};
         if self.space.output_geometry(&output).is_none(){return}
         self.lock_surface=Some(surface);
         self.lock_surface_output=Some(output.clone());
@@ -217,15 +228,18 @@ impl MyWm {
         // Only an explicitly carried live file/window drag is exceptional;
         // all ordinary held clicks and non-user transfers retire as before.
         if bank_changed { self.clear_activation_tokens(); }
+        self.keyboard_drag=None;
         self.type_pending = false;
         self.cancel_text_repeat();
         if !carry_window { self.drag = None; }
         self.cancel_panel_drag();
+        if bank_changed&&((!carry_file&&self.park_isolated_bank_focus())||(carry_file&&self.park_isolated_dnd_keyboard())){return;}
+        if self.isolation_enabled(){self.isolated_focus.forget_active();}
         self.dismiss_tracked_popup_grab(None);
         // A cancelled resize must never leave its root waiting for a final
         // geometry commit after it is hidden. The grab's unset hook clears
         // the actual xdg resizing state.
-        let resizing = self.seat.get_pointer().and_then(|pointer| {
+        let resizing = self.pointer_seat().get_pointer().and_then(|pointer| {
             pointer.with_grab(|_, grab| {
                 grab.downcast_ref::<crate::grabs::ResizeSurfaceGrab>()
                     .map(|g| g.window().clone())
@@ -236,7 +250,7 @@ impl MyWm {
         }
         // A held click belongs to the departing workspace. Unsetting
         // ClickGrab alone would deliver its release to the new focus.
-        if let Some(pointer) = self.seat.get_pointer() {
+        if let Some(pointer) = self.pointer_seat().get_pointer() {
             let click = pointer.with_grab(|_, grab|
                 grab.downcast_ref::<smithay::input::pointer::ClickGrab<MyWm>>().is_some()
             ).unwrap_or(false);
@@ -250,24 +264,25 @@ impl MyWm {
             }
         }
         self.clear_client_input_focus_preserving_drag(carry_file);
-        if !carry_file || !self.seat.get_pointer().is_some_and(|p| crate::drag::live_client_pointer_dnd(&p)) {
+        if !carry_file || !self.pointer_seat().get_pointer().is_some_and(|p| crate::drag::live_client_pointer_dnd(&p)||self.bridged_drag_live()) {
             self.dnd = None;
         }
     }
 
     fn clear_client_input_focus(&mut self){
+        if self.locked{self.revoke_isolated_lock_focus();}
         self.clear_client_input_focus_preserving_drag(false);
     }
     fn clear_client_input_focus_preserving_drag(&mut self, carry_file:bool){
         self.cancel_client_gesture();
         let serial=SERIAL_COUNTER.next_serial();
-        if let Some(pointer)=self.seat.get_pointer(){
+        if let Some(pointer)=self.pointer_seat().get_pointer(){
             let time=self.start_time.elapsed().as_millis()as u32;
             let event=smithay::input::pointer::MotionEvent{location:pointer.current_location(),serial,time};
             // Cancel DnD without committing its target, and preserve an
             // existing release drain across lock/workspace transitions.
             // It has no client focus, but Smithay still needs the release.
-            let keep = carry_file && crate::drag::live_client_pointer_dnd(&pointer);
+            let keep = carry_file && (crate::drag::live_client_pointer_dnd(&pointer)||self.bridged_drag_live());
             if !keep && !crate::drag::cancel_pointer_dnd(self,&pointer,serial,time)
                 && pointer.is_grabbed() && !crate::drag::cancel_drain_active(&pointer) {
                 pointer.unset_grab(self,serial,time);
@@ -291,7 +306,7 @@ impl MyWm {
         self.retired_buffers=true;
     }
     pub(crate) fn lock_surface_retired(&mut self,surface:&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface){
-        if self.lock_surface.as_ref().is_some_and(|s|s.wl_surface()==surface){
+        if self.lock_surface.as_ref().is_some_and(|s|crate::session_domain::same_object(s.wl_surface(),surface)){
             self.lock_surface=None;
             self.lock_surface_output=None;
             if self.locked{self.clear_client_input_focus();}
@@ -316,7 +331,7 @@ impl MyWm {
         if let Some(root) = self.dismiss_tracked_popup_grab(None) { self.prelock_focus = Some(root); }
         self.internal_lock = true;
         self.lock_allow_snapshot = true;
-        self.lock_pointer = self.seat.get_pointer().unwrap().current_location();
+        self.lock_pointer = self.pointer_seat().get_pointer().unwrap().current_location();
         self.auth_failed = false;
         self.menu = None;
         self.revert_display();
@@ -389,7 +404,7 @@ impl MyWm {
         let focus = self.prelock_focus.take().filter(|s| {
             self.space.elements().any(|w| {
                 w.toplevel()
-                    .is_some_and(|t| t.alive() && t.wl_surface() == s)
+                    .is_some_and(|t| t.alive() && same_object(t.wl_surface(),s))
             })
         });
         let keyboard=self.seat.get_keyboard().unwrap();
@@ -399,6 +414,9 @@ impl MyWm {
         keyboard.set_focus(self,None,SERIAL_COUNTER.next_serial());
         keyboard.forget_unfocused_client_keys();
         self.forwarded_keys.clear();
-        keyboard.set_focus(self,focus,SERIAL_COUNTER.next_serial());
+        let serial=SERIAL_COUNTER.next_serial();
+        if self.select_isolated_keyboard_focus(focus.as_ref(),serial){
+            self.seat.get_keyboard().unwrap().set_focus(self,focus,serial);
+        }
     }
 }

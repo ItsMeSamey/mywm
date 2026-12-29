@@ -45,6 +45,11 @@ def get(q,what,timeout=6):
     line=q.get(timeout=timeout)
     assert line and line.startswith(what),(what,line)
     return line.split()
+configured_focus=os.getenv("MYWM_TEST_FOCUS_CONFIG")
+assert configured_focus in (None,"0","1")
+if configured_focus is not None:
+    config=root/"config"/"mywm";config.mkdir(mode=0o700)
+    (config/"focus.conf").write_text(f"retain_workspace_focus = {'true' if configured_focus=='1' else 'false'}\n")
 try:
     we=dict(env)
     if weston_prefix:
@@ -52,7 +57,7 @@ try:
             WESTON_MODULE_MAP=f"headless-backend.so={backend};pixman-renderer.so={modules}/pixman-renderer.so;kiosk-shell.so={base}/lib/weston/kiosk-shell.so")
     weston=launch([weston_bin,"--backend=headless","--renderer=pixman","--shell=kiosk","--socket=transient-parent","--width=1280","--height=720","--no-config","--idle-time=0",f"--log={root}/weston.log"],we,stdout=open(root/"weston-start.log","w"),stderr=subprocess.STDOUT)
     wait(lambda:(runtime/"transient-parent").is_socket())
-    wm=launch([binary],dict(env,WAYLAND_DISPLAY="transient-parent"),stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
+    wm=launch([binary,*(["--test-isolated-domains"] if configured_focus is None and os.environ.get("MYWM_TEST_FOREIGN_DOMAINS")=="1" else [])],dict(env,WAYLAND_DISPLAY="transient-parent"),stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
     def ctl_ready():
         log=(root/"wm.log").read_text(errors="replace")
         m=re.search(r"mywm nested socket: ([^\s]+)",log)
@@ -65,6 +70,48 @@ try:
             reply=json.loads(s.makefile().readline())
         assert reply["ok"],reply
         return reply["result"]
+    if os.environ.get("MYWM_TEST_FOREIGN_DOMAINS")=="1":
+        def windows():return {w["id"]:w for w in ipc("windows")}
+        def client(tag):
+            p=launch([root/"client"],dict(clientenv,MYWM_TEST_FOREIGN_DOMAINS="1"),stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                stderr=open(root/(tag+".err"),"w"),text=True,bufsize=1)
+            q=lines(p);get(q,"READY");return p,q
+        def command(client,text):
+            p,q=client;p.stdin.write(text+"\n");p.stdin.flush();return get(q,"DOMAIN ")
+        def window(client,i):
+            known=set(windows());result=command(client,f"domain-make {i}")
+            new=wait(lambda:set(windows())-known);assert len(new)==1,new
+            ident=new.pop();wait(lambda:windows()[ident]["rect"] is not None)
+            return ident,int(result[-1])
+        a,b,c=client("parent"),client("child"),client("peer")
+        aid,raw_a=window(a,0);bid,raw_b=window(b,0);cid,raw_c=window(c,0)
+        assert raw_a==raw_b==raw_c,(raw_a,raw_b,raw_c)
+        h0=command(a,"domain-export 0 0")[-1];h1=command(a,"domain-export 1 0")[-1];assert h0!=h1
+        assert command(b,f"domain-import 0 {h0}")[-1]=="0"
+        assert command(b,f"domain-import 1 {h1}")[-1]=="0"
+        assert command(c,f"domain-import 0 {h0}")[-1]=="0"
+        b2,_=window(b,1)
+        command(b,"domain-parent 0 0");command(b,"domain-parent 0 1");command(c,"domain-parent 0 0")
+        wait(lambda:all(windows()[i]["parent"]==aid for i in (bid,b2,cid)))
+        print("FOREIGN_COLLIDING_IDS_DISTINCT_RELATIONSHIPS_PASS",raw_a,aid,bid,b2,cid,flush=True)
+        command(b,"domain-parent 1 0");command(b,"domain-unimport 0")
+        wait(lambda:windows()[b2]["parent"] is None)
+        assert windows()[bid]["parent"]==aid and windows()[cid]["parent"]==aid
+        command(a,"domain-unexport 0")
+        wait(lambda:windows()[cid]["parent"] is None)
+        assert command(c,"domain-status")[2:]==["1","0","0"]
+        assert windows()[bid]["parent"]==aid
+        print("FOREIGN_LATER_SAME_PARENT_RELATION_AND_EXPORT_REVOKE_PASS",flush=True)
+        assert command(c,f"domain-import 1 {h1}")[-1]=="0"
+        command(c,"domain-parent 1 0");wait(lambda:windows()[cid]["parent"]==aid)
+        c[0].terminate();c[0].wait(timeout=3);wait(lambda:cid not in windows())
+        assert windows()[bid]["parent"]==aid
+        command(a,"domain-destroy 0")
+        wait(lambda:aid not in windows() and windows()[bid]["parent"] is None)
+        assert command(b,"domain-status")[2:]==["0","1","0"]
+        other=client("stale-import");assert command(other,f"domain-import 0 {h1}")[-1]=="1"
+        print("FOREIGN_TARGET_DISCONNECT_SOURCE_DESTROY_STALE_HANDLE_PASS",flush=True)
+        sys.exit(0)
     ipc("input_sequence",events=[{"action":"key","code":125,"pressed":True},
         {"action":"key","code":18,"pressed":True},{"action":"key","code":18,"pressed":False},
         {"action":"key","code":125,"pressed":False}])

@@ -168,6 +168,7 @@ impl MyWm {
             return Err(error);
         }
         ime.child = Some(child);
+        self.ime_provider_domain=crate::session_domain::DomainId::INITIAL;
         self.dictation = Some(control);
         Ok(())
     }

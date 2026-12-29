@@ -43,6 +43,11 @@ def get(q,what,timeout=6):
     line=q.get(timeout=timeout)
     assert line and line.startswith(what),(what,line)
     return line.split()
+configured_focus=os.getenv("MYWM_TEST_FOCUS_CONFIG")
+assert configured_focus in (None,"0","1")
+if configured_focus is not None:
+    config=root/"config"/"mywm";config.mkdir(mode=0o700)
+    (config/"focus.conf").write_text(f"retain_workspace_focus = {'true' if configured_focus=='1' else 'false'}\n")
 try:
     we=dict(env)
     if weston_prefix:
@@ -50,7 +55,7 @@ try:
             WESTON_MODULE_MAP=f"headless-backend.so={backend};pixman-renderer.so={modules}/pixman-renderer.so;kiosk-shell.so={base}/lib/weston/kiosk-shell.so")
     weston=launch([weston_bin,"--backend=headless","--renderer=pixman","--shell=kiosk","--socket=transient-parent","--width=1280","--height=720","--no-config","--idle-time=0",f"--log={root}/weston.log"],we,stdout=open(root/"weston-start.log","w"),stderr=subprocess.STDOUT)
     wait(lambda:(runtime/"transient-parent").is_socket())
-    wm=launch([binary],dict(env,WAYLAND_DISPLAY="transient-parent"),stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
+    wm=launch([binary,*(["--test-isolated-domains"] if configured_focus is None and os.environ.get("MYWM_POPUP_TEST_DOMAINS")=="1" else [])],dict(env,WAYLAND_DISPLAY="transient-parent"),stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
     def ctl_ready():
         log=(root/"wm.log").read_text(errors="replace")
         m=re.search(r"mywm nested socket: ([^\s]+)",log)
@@ -69,11 +74,47 @@ try:
         q=lines(p);get(q,"READY");new=wait(lambda:set(windows())-old);assert len(new)==1,new
         return p,q,new.pop()
     def command(pair,action):
-        p,q,_=pair;p.stdin.write(action+"\n");p.stdin.flush();values=get(q,"DONE "+action.split()[0],8);return list(map(int,values[2:]))
+        p,q,_=pair;p.stdin.write(action+"\n");p.stdin.flush();values=get(q,"DONE "+action.split()[0],8);result=list(map(int,values[2:]))
+        if os.environ.get("MYWM_POPUP_TEST_DOMAINS")=="1":result.extend(map(int,get(q,"FOCUS_WIRE")[1:]))
+        return result
     def click(w,pressed,code=272):
         x,y,a,b=windows()[w]["rect"]
         ipc("pointer",x=x+max(1,a//3),y=y+max(1,b//3));ipc("button",code=code,pressed=pressed)
     def release():ipc("button",code=272,pressed=False)
+    if os.environ.get("MYWM_POPUP_TEST_DOMAINS")=="1":
+        def super_s():
+            ipc("input_sequence",events=[{"action":"key","code":125,"pressed":True},
+              {"action":"key","code":31,"pressed":True},{"action":"key","code":31,"pressed":False},
+              {"action":"key","code":125,"pressed":False}])
+        def open_menu(pair):
+            ipc("focus",id=pair[2]);prior=command(pair,"status")
+            click(pair[2],True,273)
+            wait(lambda:command(pair,"status")[10]==prior[10]+1)
+            result=command(pair,"popup 1 0");assert result[0]==1 and result[12]>0,result
+            ipc("button",code=273,pressed=False)
+            return command(pair,"status")
+        a=client();a0=open_menu(a);super_s();wait(lambda:ipc("status")["bank"]=="special")
+        hidden_a=command(a,"status")
+        assert hidden_a[0]==a0[0] and hidden_a[5]==a0[5] and hidden_a[19]==a0[19],(a0,hidden_a)
+        b=client();b0=open_menu(b);a1=command(a,"status")
+        assert a1[0]==a0[0] and a1[5]==a0[5] and a1[19]==a0[19],a1
+        ipc("input_sequence",events=[{"action":"key","code":30,"pressed":True},{"action":"key","code":30,"pressed":False}])
+        assert command(b,"status")[3]==b0[3]+1 and command(a,"status")[3]==a1[3]
+        super_s();wait(lambda:ipc("status")["bank"]=="normal")
+        a2=command(a,"status");b2=command(b,"status")
+        assert a2[0]==a0[0] and a2[5]==a0[5] and a2[19]==a0[19]
+        assert b2[0]==b0[0] and b2[5]==b0[5] and b2[19]==b0[19]
+        print("DOMAIN_REAL_SUPER_S_BOTH_POPUPS_AND_WIRE_FOCUS_RETAINED_PASS",flush=True)
+        # Ordinary focus change in the same bank still genuinely dismisses
+        # its own popup; the independent hidden special popup remains live.
+        c=client();ipc("focus",id=c[2]);lost=wait(lambda:(v if (v:=command(a,"status"))[5]>a2[5] else None))
+        assert lost[19]>a2[19] and command(b,"status")[5]==b2[5],lost
+        print("DOMAIN_ORDINARY_SAME_BANK_LEAVE_AND_INDEPENDENT_POPUP_PASS",flush=True)
+        command(a,"clear")
+        ipc("lock");wait(lambda:ipc("status")["locked"])
+        locked=command(b,"status");assert locked[5]>b2[5] and locked[19]>b2[19],locked
+        print("DOMAIN_GLOBAL_LOCK_RETIRES_HIDDEN_POPUP_PASS",flush=True)
+        sys.exit(0)
     a=client();b=client();aid=a[2];bid=b[2]
     if os.environ.get("MYWM_POPUP_TEST_RETIREMENT") == "1":
         def open_menu(pair,nested=False):

@@ -1,3 +1,4 @@
+use crate::resource_identity::{same_object,same_optional,same_toplevel};
 use smithay::{
     delegate_xdg_shell,
     desktop::{
@@ -55,7 +56,7 @@ fn placement_for_client(
 
 impl XdgShellHandler for MyWm {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
-        &mut self.xdg_shell_state
+        &mut self.protocols_mut().xdg_shell_state
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
@@ -67,7 +68,11 @@ impl XdgShellHandler for MyWm {
         let launch = surface
             .wl_surface()
             .client()
-            .and_then(|c| c.get_credentials(&self.display_handle).ok())
+            .and_then(|c| {
+                let owner=crate::session_domain::client_id(&c)?;
+                let handle=self.domain_displays.handle(owner.domain)?;
+                c.get_credentials(handle).ok()
+            })
             .and_then(|c| std::fs::read(format!("/proc/{}/environ", c.pid)).ok())
             .and_then(|env| {
                 restore_float = env.split(|b| *b == 0).find_map(|e| {
@@ -83,7 +88,7 @@ impl XdgShellHandler for MyWm {
                 })
             })
             .filter(|ws| *ws < self.workspaces.len());
-        let new_surface = surface.wl_surface().id();
+        let new_surface = surface.wl_surface();
         // Borrow the existing workspace lists once (including minimized and
         // concurrently-created pending surfaces). No copied window lists,
         // processes, application IDs, or separate per-client caches.
@@ -93,11 +98,13 @@ impl XdgShellHandler for MyWm {
             .chain(self.minimized.iter().map(|(w, ws, _)| (w, *ws)))
             .chain(self.pending_toplevels.iter().map(|p| (&p.window, p.workspace)))
             .filter_map(|(window, ws)| window.toplevel()
-                .filter(|t| t.alive() && t.wl_surface().id().same_client_as(&new_surface))
+                .filter(|t| t.alive() && crate::session_domain::same_client(t.wl_surface(),new_surface))
                 .map(|_| ws));
         let workspace = placement_for_client(self.active_workspace, &self.workspace_selection, launch, known);
         let group = (workspace == self.active_workspace).then(|| self.hovered_group()).flatten();
+        let Some(domain)=crate::session_domain::object_id(new_surface).map(|owner|owner.domain) else{return;};
         let window = Window::new_wayland_window(surface);
+        window.user_data().insert_if_missing_threadsafe(||domain);
         self.ipc_ids.push((window.clone(), self.ipc_next_id));
         self.ipc_next_id += 1;
         self.pending_toplevels
@@ -115,6 +122,7 @@ impl XdgShellHandler for MyWm {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        smithay::wayland::xdg_foreign::revoke_surface(self,surface.wl_surface());
         // An XDG role can be destroyed while its wl_surface and wl_buffer
         // stay alive. Role destruction is an actual protocol unmap, not
         // mere workspace hiding. Retire the old root's attachment now.
@@ -123,13 +131,13 @@ impl XdgShellHandler for MyWm {
         let closed = self
             .window_order
             .iter()
-            .find(|w| w.toplevel() == Some(&surface))
+            .find(|w| w.toplevel().is_some_and(|t|same_toplevel(t,&surface)))
             .cloned();
         let Some(w) = closed else {
             if let Some(i) = self
                 .pending_toplevels
                 .iter()
-                .position(|p| p.window.toplevel() == Some(&surface))
+                .position(|p| p.window.toplevel().is_some_and(|t|same_toplevel(t,&surface)))
             {
                 let pending = self.pending_toplevels.remove(i);
                 self.retired_buffers |= self.share.retire_window_source(&pending.window);
@@ -151,7 +159,7 @@ impl XdgShellHandler for MyWm {
             self.drag = None;
         }
         let keyboard = self.seat.get_keyboard().unwrap();
-        let focused = focused_popup || keyboard.current_focus().as_ref() == Some(surface.wl_surface());
+        let focused = focused_popup || same_optional(keyboard.current_focus().as_ref(),Some(surface.wl_surface()));
         self.minimized.retain(|(v, _, _)| v != &w);
         self.restore_rects.retain(|(v, _)| v != &w);
         self.detach(&w);
@@ -196,7 +204,7 @@ impl XdgShellHandler for MyWm {
         if self
             .pending_toplevels
             .iter()
-            .any(|p| p.window.toplevel() == Some(&surface))
+            .any(|p| p.window.toplevel().is_some_and(|t|same_toplevel(t,&surface)))
         {
             surface.with_pending_state(|s| {
                 s.states.set(State::Fullscreen);
@@ -210,7 +218,7 @@ impl XdgShellHandler for MyWm {
         if self
             .pending_toplevels
             .iter()
-            .any(|p| p.window.toplevel() == Some(&surface))
+            .any(|p| p.window.toplevel().is_some_and(|t|same_toplevel(t,&surface)))
         {
             surface.with_pending_state(|s| {
                 s.states.unset(State::Fullscreen);
@@ -235,7 +243,7 @@ impl XdgShellHandler for MyWm {
         let mapped = self
             .space
             .elements()
-            .any(|w| w.toplevel() == Some(&surface) && !w.geometry().size.is_empty());
+            .any(|w| w.toplevel().is_some_and(|t|same_toplevel(t,&surface)) && !w.geometry().size.is_empty());
         if !mapped {
             if surface.is_initial_configure_sent() {
                 surface.send_configure();
@@ -254,7 +262,7 @@ impl XdgShellHandler for MyWm {
         let Some(w) = self
             .space
             .elements()
-            .find(|w| w.toplevel() == Some(&surface))
+            .find(|w| w.toplevel().is_some_and(|t|same_toplevel(t,&surface)))
             .cloned()
         else {
             return;
@@ -267,12 +275,12 @@ impl XdgShellHandler for MyWm {
         // Both grab origin and ordinary current focus matter. A plain
         // stationary pointer needs a leave even without a grab. Smithay
         // keeps a DnD target separately from ordinary pointer focus.
-        let pointer = self.seat.get_pointer();
+        let pointer = self.pointer_seat().get_pointer();
         let owns_surface = |surface: &WlSurface| {
             members.iter().any(|member| {
                 if self.space.element_location(member).is_none() { return false; }
-                let mut owned = member.toplevel().is_some_and(|top| top.wl_surface() == surface);
-                member.with_surfaces(|s, _| owned |= s == surface);
+                let mut owned = member.toplevel().is_some_and(|top| same_object(top.wl_surface(),surface));
+                member.with_surfaces(|s, _| owned |= same_object(s,surface));
                 owned
             })
         };
@@ -297,7 +305,7 @@ impl XdgShellHandler for MyWm {
         let focused = focused_popup || keyboard.current_focus().is_some_and(|f| {
             members
                 .iter()
-                .any(|m| m.toplevel().is_some_and(|t| t.wl_surface() == &f))
+                .any(|m| m.toplevel().is_some_and(|t| same_object(t.wl_surface(),&f)))
         });
         let refresh_pointer = pointer_departing || departing_grab.is_some();
         if let (Some(pointer), Some(start)) = (pointer.as_ref(), departing_grab) {
@@ -355,7 +363,7 @@ impl XdgShellHandler for MyWm {
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
         self.idle_inhibition_hierarchy_changed();
         self.unconstrain_popup(&surface);
-        let _ = self.popups.track_popup(PopupKind::Xdg(surface));
+        let _ = self.protocols_mut().popups.track_popup(PopupKind::Xdg(surface));
     }
 
     fn popup_destroyed(&mut self, surface: PopupSurface) {
@@ -398,7 +406,7 @@ impl XdgShellHandler for MyWm {
             let Some(window) = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().unwrap().wl_surface() == wl_surface)
+                .find(|w| same_object(w.toplevel().unwrap().wl_surface(),wl_surface))
                 .cloned()
             else {
                 return;
@@ -455,7 +463,7 @@ impl XdgShellHandler for MyWm {
             let Some(window) = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().unwrap().wl_surface() == wl_surface)
+                .find(|w| same_object(w.toplevel().unwrap().wl_surface(),wl_surface))
                 .cloned()
             else {
                 return;
@@ -504,9 +512,8 @@ impl XdgShellHandler for MyWm {
                         while let Some(parent) = smithay::wayland::compositor::get_parent(&owner) {
                             owner = parent;
                         }
-                        owner == root || self.popups.find_popup(&owner)
-                            .and_then(|popup| find_popup_root_surface(&popup).ok())
-                            .as_ref() == Some(&root)
+                        same_object(&owner,&root) || same_optional(self.find_popup(&owner)
+                            .and_then(|popup| find_popup_root_surface(&popup).ok()).as_ref(),Some(&root))
                     })
         });
         if secondary_right { self.implicit_popup_press = None; }
@@ -520,7 +527,7 @@ impl XdgShellHandler for MyWm {
                 let seat = Seat::<MyWm>::from_resource(&seat)?;
                 let k = seat.get_keyboard()?;
                 let p = seat.get_pointer()?;
-                let focused = k.current_focus().is_some_and(|f| f.id().same_client_as(&root.id()));
+                let focused = k.current_focus().is_some_and(|f| crate::session_domain::same_client(&f,&root));
                 (focused || secondary_right || check_grab(&seat, &root, serial).is_some()).then_some((seat, k, p))
             },
             || {
@@ -528,13 +535,13 @@ impl XdgShellHandler for MyWm {
                 if PopupManager::dismiss_popup(&root, &popup).is_err() {
                     surface.send_popup_done();
                 }
-                self.popups.cleanup();
+                self.cleanup_domain_popups();
                 self.retired_buffers = true;
             },
         ) else {
             return;
         };
-        let Ok(mut grab) = self.popups.grab_popup(root, popup, &seat, serial) else {
+        let Ok(mut grab) = self.protocols_mut().popups.grab_popup(root, popup, &seat, serial) else {
             return;
         };
         let previous = grab.previous_serial().unwrap_or(serial);
@@ -607,12 +614,12 @@ impl MyWm {
     // input serial. Check its concrete type as well as the recorded serial.
     fn popup_grab_owners(&self, grab: &smithay::desktop::PopupGrab<MyWm>) -> (bool, bool) {
         let keyboard = self.seat.get_keyboard().is_some_and(|k|grab.owns_keyboard_grab(&k));
-        let pointer = self.seat.get_pointer().is_some_and(|p|grab.owns_pointer_grab(&p));
+        let pointer = self.pointer_seat().get_pointer().is_some_and(|p|grab.owns_pointer_grab(&p));
         (keyboard, pointer)
     }
 
     fn popup_root_is_mapped(&self, root: &WlSurface) -> bool {
-        self.space.elements().any(|w| w.toplevel().is_some_and(|t| t.alive() && t.wl_surface() == root))
+        self.space.elements().any(|w| w.toplevel().is_some_and(|t| t.alive() && same_object(t.wl_surface(),root)))
     }
 
     /// Restore the pointer to the newly visible surface, without replacing
@@ -623,7 +630,7 @@ impl MyWm {
     }
 
     fn refresh_popup_pointer(&mut self, allow_client: bool, serial: Serial) {
-        let Some(pointer) = self.seat.get_pointer() else {return;};
+        let Some(pointer) = self.pointer_seat().get_pointer() else {return;};
         if allow_client && self.popup_handoff.waiting() {return;}
         let pos = pointer.current_location();
         let focus = if allow_client && crate::drag::pointer_grab_active(&pointer) {
@@ -634,8 +641,7 @@ impl MyWm {
             && !crate::render::drawer_open(self) && self.share.prompt().is_none()
             && self.drag.is_none() && self.dnd.is_none() {self.surface_under(pos)} else {None};
         let time = self.start_time.elapsed().as_millis() as u32;
-        pointer.motion(self, focus, &smithay::input::pointer::MotionEvent {location:pos,serial,time});
-        pointer.frame(self);
+        self.route_domain_pointer_motion(focus,&smithay::input::pointer::MotionEvent{location:pos,serial,time});
         self.refresh_pointer_protocol();
     }
 
@@ -652,7 +658,7 @@ impl MyWm {
             }
         }
         if owns_pointer {
-            if let Some(p) = self.seat.get_pointer() {
+            if let Some(p) = self.pointer_seat().get_pointer() {
                 let time=self.start_time.elapsed().as_millis() as u32;
                 p.unset_grab(self,serial,time);
                 self.refresh_popup_pointer(allow_client,serial);
@@ -664,7 +670,7 @@ impl MyWm {
     pub(crate) fn popup_resources_changed(&mut self, destroyed: Option<&WlSurface>) {
         // Remove dead role references before testing whether the shared grab
         // stack is empty. No periodic wake or scan is required.
-        self.popups.cleanup();
+        self.cleanup_domain_popups();
         let Some(grab)=self.active_popup_grab.take() else {return;};
         let (owns_keyboard,owns_pointer)=self.popup_grab_owners(&grab);
         if !owns_keyboard && !owns_pointer {return;}
@@ -677,10 +683,10 @@ impl MyWm {
         if owns_keyboard {
             if let Some(k)=self.seat.get_keyboard() {
                 let focus=grab.current_grab();
-                if k.current_focus()!=focus {k.set_focus(self,focus,serial);}
+                if !same_optional(k.current_focus().as_ref(),focus.as_ref()) {k.set_focus(self,focus,serial);}
             }
         }
-        if owns_pointer && destroyed.is_some_and(|surface| self.seat.get_pointer().and_then(|p|p.current_focus()).as_ref()==Some(surface)) {
+        if owns_pointer && destroyed.is_some_and(|surface| same_optional(self.pointer_seat().get_pointer().and_then(|p|p.current_focus()).as_ref(),Some(surface))) {
             self.refresh_popup_pointer(true,serial);
         }
         self.active_popup_grab=Some(grab);
@@ -704,26 +710,26 @@ impl MyWm {
         let root = self.popup_keyboard_root()?;
         let keyboard = self.seat.get_keyboard()?;
         let current = grab.current_grab()?;
-        (current.alive() && keyboard.current_focus().as_ref() == Some(&current)).then_some(root)
+        (current.alive() && same_optional(keyboard.current_focus().as_ref(),Some(&current))).then_some(root)
     }
 
     fn tracked_popup_branch_roles(&self, root: &WlSurface) -> Vec<PopupSurface> {
         self.active_popup_grab.as_ref().and_then(|g| g.current_grab())
             .and_then(|mut current| {
                 loop {
-                    let PopupKind::Xdg(p) = self.popups.find_popup(&current)? else { return None; };
+                    let PopupKind::Xdg(p) = self.find_popup(&current)? else { return None; };
                     let parent = p.get_parent_surface()?;
-                    if &parent == root { break; }
+                    if same_object(&parent,root) { break; }
                     current = parent;
                 }
                 Some(PopupManager::popups_for_surface(root).filter_map(|(candidate, _)| {
                     let PopupKind::Xdg(p) = candidate else { return None; };
                     let mut surface = p.wl_surface().clone();
                     loop {
-                        if surface == current { return Some(p); }
-                        let PopupKind::Xdg(ancestor) = self.popups.find_popup(&surface)? else { return None; };
+                        if same_object(&surface,&current) { return Some(p); }
+                        let PopupKind::Xdg(ancestor) = self.find_popup(&surface)? else { return None; };
                         surface = ancestor.get_parent_surface()?;
-                        if &surface == root { return None; }
+                        if same_object(&surface,root) { return None; }
                     }
                 }).collect())
             }).unwrap_or_default()
@@ -768,7 +774,7 @@ impl MyWm {
         let actual_hit=self.surface_under(pos).filter(|(hit,_)|hit.is_alive());
         let hit = match actual_hit.clone() {
             None => PopupPressHit::InsideOrAbsent,
-            Some((hit, _)) if !hit.id().same_client_as(&root.id()) => PopupPressHit::DifferentClient,
+            Some((hit, _)) if !crate::session_domain::same_client(&hit,&root) => PopupPressHit::DifferentClient,
             Some((mut hit, _)) => {
                 // Subsurfaces inherit the containing popup's ownership.
                 // Every actual popup in this root's hierarchy, including
@@ -777,9 +783,8 @@ impl MyWm {
                 while let Some(parent) = smithay::wayland::compositor::get_parent(&hit) {
                     hit = parent;
                 }
-                if self.popups.find_popup(&hit)
-                    .and_then(|popup| find_popup_root_surface(&popup).ok())
-                    .as_ref() == Some(&root) {
+                if same_optional(self.find_popup(&hit)
+                    .and_then(|popup| find_popup_root_surface(&popup).ok()).as_ref(),Some(&root)) {
                     PopupPressHit::InsideOrAbsent
                 } else { PopupPressHit::SameClientOutside }
             }
@@ -826,18 +831,18 @@ impl MyWm {
     /// so unlock can restore the real toplevel instead of its destroyed role.
     pub(crate) fn dismiss_tracked_popup_grab(&mut self, root_filter: Option<&WlSurface>) -> Option<WlSurface> {
         let Some(mut grab)=self.active_popup_grab.take() else {return None;};
-        if root_filter.is_some_and(|r|grab.keyboard_grab_start_data().focus.as_ref()!=Some(r)) {
+        if root_filter.is_some_and(|r|!same_optional(grab.keyboard_grab_start_data().focus.as_ref(),Some(r))) {
             self.active_popup_grab=Some(grab);return None;
         }
         // Compositor-driven dismissal can preempt a held popup click,
         // e.g. the drawer opens before its physical release. Capture only
         // this exact pointer grab and actual held-seat stream. Do not send
         // its remaining release to a new window or let a modal swallow it.
-        let drain = self.seat.get_pointer()
+        let drain = self.pointer_seat().get_pointer()
             .filter(|p| grab.owns_pointer_grab(p) && p.has_pressed_buttons())
             .and_then(|p| p.grab_start_data().map(|start| (p, start)));
         grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
-        self.popups.cleanup();
+        self.cleanup_domain_popups();
         let root = self.release_popup_grab(&grab,false);
         if let Some((pointer, start)) = drain {
             let time = self.start_time.elapsed().as_millis() as u32;
@@ -867,7 +872,7 @@ fn check_grab(
 
     let (focus, _) = start_data.focus.as_ref()?;
     // If the focus was for a different surface, ignore the request.
-    if !focus.id().same_client_as(&surface.id()) {
+    if !crate::session_domain::same_client(focus,surface) {
         return None;
     }
 
@@ -900,7 +905,7 @@ impl MyWm {
         let Some(window) = self
             .space
             .elements()
-            .find(|w| w.toplevel().unwrap().wl_surface() == &root)
+            .find(|w| same_object(w.toplevel().unwrap().wl_surface(),&root))
         else {
             return;
         };
@@ -947,7 +952,7 @@ use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_k
 use smithay::wayland::shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState};
 impl KdeDecorationHandler for MyWm {
     fn kde_decoration_state(&self) -> &KdeDecorationState {
-        &self.kde_decoration
+        &self.protocols().kde_decoration
     }
     fn request_mode(
         &mut self,
@@ -980,7 +985,7 @@ impl MyWm {
         let Some(w) = self
             .window_order
             .iter()
-            .find(|w| w.toplevel() == Some(t))
+            .find(|w| w.toplevel().is_some_and(|top|same_toplevel(top,t)))
             .cloned()
         else {
             return;
@@ -1017,7 +1022,7 @@ impl MyWm {
                 }
                 if visible && !self.locked {
                     let k = self.seat.get_keyboard().unwrap();
-                    let may_raise = k.current_focus().is_none_or(|f| f == *t.wl_surface())
+                    let may_raise = k.current_focus().is_none_or(|f| same_object(&f,t.wl_surface()))
                         || !t.is_initial_configure_sent();
                     if self.space.element_location(&w) != Some(area.loc) {
                         self.space.map_element(w.clone(), area.loc, false);
@@ -1153,7 +1158,8 @@ impl XdgActivationHandler for MyWm {
         let Some(focus) = k.current_focus() else {
             return false;
         };
-        if focus.client().map(|c| c.id()) != data.client_id || data.client_id.is_none() {
+        let Some(focused_client)=focus.client().as_ref().and_then(crate::session_domain::client_id) else {return false;};
+        if Some(focused_client.domain)!=self.dispatch_domain || Some(focused_client.client)!=data.client_id {
             return false;
         }
         if let Some((serial, seat)) = data.serial {
@@ -1163,7 +1169,7 @@ impl XdgActivationHandler for MyWm {
                 return false;
             }
         }
-        data.surface.as_ref().is_none_or(|s| s.id().same_client_as(&focus.id()))
+        data.surface.as_ref().is_none_or(|s| crate::session_domain::same_client(s,&focus))
             && self.arm_activation_expiry(activation_expires(data.timestamp))
     }
     fn request_activation(
@@ -1185,7 +1191,7 @@ impl XdgActivationHandler for MyWm {
         let Some(w) = self
             .window_order
             .iter()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &surface))
+            .find(|w| w.toplevel().is_some_and(|t| same_object(t.wl_surface(),&surface)))
             .cloned()
         else {
             return;
@@ -1290,6 +1296,11 @@ use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
 impl XdgForeignHandler for MyWm {
     fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
         &mut self.foreign
+    }
+    fn foreign_toplevel(&mut self,surface:&WlSurface)->Option<ToplevelSurface>{
+        let owner=crate::session_domain::object_id(surface)?;
+        self.domain_protocols.get(&owner.domain)?.xdg_shell_state.toplevel_surfaces()
+            .iter().find(|t|same_object(t.wl_surface(),surface)).cloned()
     }
 }
 smithay::delegate_xdg_foreign!(MyWm);

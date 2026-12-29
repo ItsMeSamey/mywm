@@ -1,5 +1,5 @@
 """Private native Wayland primary selection, Qt middle click and stale-offer guard."""
-import ctypes as C,json,os,pathlib,queue,re,select,shutil,socket,subprocess,sys,threading,time
+import ctypes as C,json,os,pathlib,queue,re,select,shutil,socket,struct,subprocess,sys,threading,time
 binary,root=map(pathlib.Path,sys.argv[1:3]);runtime=root/"runtime";home=root/"home"
 for p in (runtime,home,root/"config",root/"data",root/"cache",root/"state"):
     p.mkdir(mode=0o700,exist_ok=True)
@@ -37,6 +37,11 @@ def get(q,prefix,timeout=6):
     line=q.get(timeout=timeout)
     assert line and line.startswith(prefix),(prefix,line)
     return line
+configured_focus=os.getenv("MYWM_TEST_FOCUS_CONFIG")
+assert configured_focus in (None,"0","1")
+if configured_focus is not None:
+    config=root/"config"/"mywm";config.mkdir(mode=0o700)
+    (config/"focus.conf").write_text(f"retain_workspace_focus = {'true' if configured_focus=='1' else 'false'}\n")
 try:
     we=dict(env)
     if private_xvfb:
@@ -58,7 +63,7 @@ try:
         weston=launch([weston_bin,"--backend=headless","--renderer=pixman","--shell=kiosk","--socket=primary-parent","--width=1280","--height=720","--no-config","--idle-time=0",f"--log={root}/weston.log"],we,stdout=open(root/"weston-start.log","w"),stderr=subprocess.STDOUT)
         wait(lambda:(runtime/"primary-parent").is_socket())
         outer=dict(env,WAYLAND_DISPLAY="primary-parent")
-    wm=launch([binary],outer,stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
+    wm=launch([binary,*(["--test-isolated-domains"] if configured_focus is None and os.environ.get("MYWM_TEST_DOMAIN_SELECTION")=="1" else [])],outer,stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
     def ready():
         m=re.search(r"mywm nested socket: ([^\s]+)",(root/"wm.log").read_text(errors="replace"))
         return m.group(1) if m and (runtime/f"mywm-{m.group(1)}.ctl").is_socket() else None
@@ -96,6 +101,58 @@ try:
         line=get(q,"DONE "+action.split()[0])
         if action.startswith("read"):return line.split(" ",2)[2]
         vals=list(map(int,line.split()[2:]));return dict(zip(["focus","p","c","pnull","cnull","psend","csend","pcancel","ccancel"],vals))
+    if os.environ.get("MYWM_TEST_DOMAIN_SELECTION")=="1":
+        a,qa,aid=client({});ipc("focus",id=aid);cmd(a,qa,"bindp")
+        cmd(a,qa,"setc-raw private-mime-A");cmd(a,qa,"save-source-c")
+        cmd(a,qa,"setp primary-A");cmd(a,qa,"save-source-p")
+        assert cmd(a,qa,"readc-raw")=="private-mime-A" and cmd(a,qa,"readp")=="primary-A"
+        ipc("workspace",bank="special",slot=1)
+        b,qb,bid=client({aid});ipc("focus",id=bid);cmd(b,qb,"bindp")
+        hidden=cmd(a,qa,"status");assert hidden["focus"] and not hidden["p"],hidden
+        # Core wl_data_device leaves old offer objects intact on focus
+        # loss; its epoch rejects reads. In contrast primary explicitly
+        # sends selection(nil). Test actual access, not handle presence.
+        assert cmd(a,qa,"readc-raw")=="-" and cmd(a,qa,"status")["csend"]==hidden["csend"]
+        assert cmd(a,qa,"readp")=="-" and cmd(a,qa,"status")["psend"]==hidden["psend"]
+        sent=cmd(a,qa,"status")
+        assert cmd(b,qb,"readc-raw")=="private-mime-A" and cmd(b,qb,"readp")=="primary-A"
+        after=cmd(a,qa,"status");assert after["csend"]==sent["csend"]+1 and after["psend"]==sent["psend"]+1
+        assert cmd(b,qb,"readc")=="-" and cmd(a,qa,"status")["csend"]==after["csend"]
+        cmd(a,qa,"setc-raw hidden-attempt");cmd(a,qa,"setp hidden-attempt")
+        assert cmd(b,qb,"readc-raw")=="private-mime-A" and cmd(b,qb,"readp")=="primary-A"
+        print("DOMAIN_RAW_CLIPBOARD_PRIMARY_FD_AND_HIDDEN_WRITE_DENIED_PASS",flush=True)
+        cmd(b,qb,"save-c");cmd(b,qb,"save");before=cmd(b,qb,"status")
+        cmd(a,qa,"destroy-saved-source-c");dead=wait(lambda:(v if not(v:=cmd(b,qb,"status"))["c"] else None))
+        assert dead["focus"] and dead["cnull"]>before["cnull"] and cmd(b,qb,"read-stale-c")=="-"
+        assert cmd(b,qb,"readp")=="primary-A"
+        cmd(a,qa,"destroy-saved-source-p");dead=wait(lambda:(v if not(v:=cmd(b,qb,"status"))["p"] else None))
+        assert dead["focus"] and dead["pnull"]>before["pnull"] and cmd(b,qb,"read-stale")=="-"
+        cmd(b,qb,"drop-saved-c");cmd(b,qb,"drop-saved")
+        print("DOMAIN_HIDDEN_SOURCE_OBJECT_DESTROY_REVOKES_ACTIVE_MIRROR_PASS",flush=True)
+        cmd(b,qb,"setc-raw reverse-B");cmd(b,qb,"setp reverse-primary-B")
+        ipc("workspace",bank="normal",slot=1)
+        assert cmd(a,qa,"status")["focus"] and cmd(a,qa,"readc-raw")=="reverse-B" and cmd(a,qa,"readp")=="reverse-primary-B"
+        assert cmd(b,qb,"status")["focus"] and not cmd(b,qb,"status")["p"]
+        cmd(a,qa,"save-c");cmd(a,qa,"save");stop(b)
+        wait(lambda: not cmd(a,qa,"status")["p"] and not cmd(a,qa,"status")["c"])
+        assert cmd(a,qa,"read-stale-c")=="-" and cmd(a,qa,"read-stale")=="-"
+        cmd(a,qa,"drop-saved-c");cmd(a,qa,"drop-saved")
+        print("DOMAIN_REVERSE_AND_SOURCE_DISCONNECT_PASS",flush=True)
+        cmd(a,qa,"setc-raw before-lock");cmd(a,qa,"setp before-primary-lock")
+        assert cmd(a,qa,"readc-raw")=="before-lock" and cmd(a,qa,"readp")=="before-primary-lock", "colliding departed peer removed surviving devices"
+        c,qc,cid=client({aid});ipc("focus",id=cid);cmd(c,qc,"bindp")
+        assert cmd(c,qc,"readc-raw")=="before-lock";cmd(c,qc,"save-c")
+        ipc("focus",id=aid);cmd(c,qc,"take-lock")
+        def lock_state():
+            c.stdin.write("lock-status\n");c.stdin.flush();return get(qc,"DONE lock-status").split()[2:]
+        wait(lambda:lock_state()[:2]==["1","1"]);assert ipc("status")["locked"]
+        assert cmd(c,qc,"read-stale-c")=="-" and not cmd(a,qa,"status")["focus"]
+        cmd(c,qc,"setc-raw locked-attempt");cmd(c,qc,"setp locked-attempt")
+        cmd(c,qc,"drop-lock");wait(lambda:not ipc("status")["locked"])
+        ipc("focus",id=aid);assert cmd(a,qa,"readc-raw")=="before-lock" and cmd(a,qa,"readp")=="before-primary-lock"
+        assert cmd(c,qc,"read-stale-c")=="-"
+        print("DOMAIN_EXTERNAL_LOCK_OUTPUT_HIDDEN_CLIPBOARD_AND_UNLOCK_PASS",flush=True)
+        sys.exit(0)
     # Real text-copy path in a disposable compositor history, not the user's.
     # The same two LF bytes must reuse the durable blob and move to MRU.
     a,qa,aid=client({});ipc("focus",id=aid);wait(lambda:cmd(a,qa,"status")["focus"])
@@ -113,15 +170,43 @@ try:
     cmd(a,qa,"setc-double-lf")
     wait(lambda:rows() and rows()[0]==(first,b"\n\n"))
     assert sum(value==b"\n\n" for _,value in rows())==1
-    stable=index.stat();sent=cmd(a,qa,"status")["csend"]
-    cmd(a,qa,"setc-double-lf")
-    wait(lambda:cmd(a,qa,"status")["csend"]>sent)
-    time.sleep(.25)
-    after=index.stat();stored=(history/f"{first}.blob").stat()
-    assert (stable.st_ino,stable.st_mtime_ns)==(after.st_ino,after.st_mtime_ns)
+    # The new external owner is not known byte-identical until its FD is
+    # captured. Persisting an admission clear is deliberate crash safety
+    # (otherwise a crash/failed read could resurrect the previous current).
+    # A writer that coalesces clear+restore needs zero index replacements;
+    # otherwise exactly two are allowed. No blob or history rewrite.
+    stable=index.stat();initial=json.loads(index.read_text())
+    assert initial["current"]==[first,False],initial
+    libc=C.CDLL(None,use_errno=True)
+    inotify=libc.inotify_init1(os.O_NONBLOCK|os.O_CLOEXEC)
+    assert inotify>=0,C.get_errno()
+    try:
+        assert libc.inotify_add_watch(inotify,os.fsencode(history),0x80)>=0,C.get_errno() # IN_MOVED_TO
+        sent=cmd(a,qa,"status")["csend"]
+        cmd(a,qa,"setc-double-lf")
+        wait(lambda:cmd(a,qa,"status")["csend"]>sent)
+        moves=0
+        # External capture's actual timeout is 2s. Wait on the atomic
+        # index replacement events, not an assumed compositor/SSD latency.
+        deadline=time.monotonic()+2.5
+        while moves<2:
+            remaining=max(0,deadline-time.monotonic())
+            if not select.select([inotify],[],[],remaining)[0]:break
+            raw=os.read(inotify,4096);offset=0
+            while offset<len(raw):
+                _,mask,_,size=struct.unpack_from("iIII",raw,offset)
+                name=raw[offset+16:offset+16+size].rstrip(b"\0")
+                if mask&0x80 and name==b"index.json":moves+=1
+                offset+=16+size
+        assert moves in (0,2),moves
+        assert json.loads(index.read_text())==initial
+        after=index.stat();stored=(history/f"{first}.blob").stat()
+        if moves==0:assert (stable.st_ino,stable.st_mtime_ns)==(after.st_ino,after.st_mtime_ns)
+        else:assert (stable.st_ino,stable.st_mtime_ns)!=(after.st_ino,after.st_mtime_ns)
+    finally:os.close(inotify)
     assert (original.st_ino,original.st_mtime_ns)==(stored.st_ino,stored.st_mtime_ns)
     assert rows()[0]==(first,b"\n\n") and sum(value==b"\n\n" for _,value in rows())==1
-    print("REAL_CLIPBOARD_DUPLICATE_MRU_PASS exact two LF bytes, same durable ID, no duplicate/no-op rewrite",flush=True)
+    print("REAL_CLIPBOARD_DUPLICATE_MRU_PASS exact two LF bytes, same durable ID, no blob rewrite, justified index revisions",moves,flush=True)
     stop(a);wait(lambda:not windows())
     # Core selection raw custom MIME bypasses MyWM's intentional
     # text/image history capture; the provider remains a live client.

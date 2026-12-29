@@ -830,7 +830,7 @@ pub fn overlays(
             values[2]=level;
             let mic_muted=state.control_jobs.confirmed_audio_value(mywm::ui::Control::Microphone,state.audio_receipt_epochs[1],mywm::controls::mic_muted());
             let audio_hover=if state.quick_panel.is_some()&&fit>0.{
-                state.seat.get_pointer().and_then(|pointer|{
+                state.pointer_seat().get_pointer().and_then(|pointer|{
                     let pos=pointer.current_location()-geometry.loc.to_f64();
                     crate::panel::audio_mute_hit((pos.x-drawer.right)/fit,(pos.y-drawer.top)/fit)
                 })
@@ -1555,7 +1555,7 @@ pub fn overlays(
     if cursor {
         if let Some(icon)=crate::cursor::shape(state){
             let pos=state.selection_pointer.filter(|_|state.selecting)
-                .unwrap_or_else(||state.seat.get_pointer().unwrap().current_location());
+                .unwrap_or_else(||state.pointer_seat().get_pointer().unwrap().current_location());
             let element=crate::cursor::named(renderer,icon,pos,scale).or_else(||{
                 MemoryRenderBufferRenderElement::from_buffer(renderer,(pos.x*scale,pos.y*scale),&cursor_buffer(scale.ceil() as u32),None,None,None,Kind::Cursor).ok()
             });

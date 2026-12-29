@@ -63,12 +63,12 @@ pub(crate) fn pointer_grab_active(pointer: &smithay::input::pointer::PointerHand
 // An absent icon or local (source-less) drag does not imply owner death.
 pub(crate) fn retire_dead_client_pointer_dnd(state: &mut MyWm) {
     let Some(dnd) = state.dnd.as_ref() else { return; };
-    let Some(pointer) = state.seat.get_pointer() else { return; };
+    let Some(pointer) = state.pointer_seat().get_pointer() else { return; };
     use smithay::wayland::selection::data_device::DnDGrab;
     let client_grab = pointer.with_grab(|_, grab|
         grab.downcast_ref::<DnDGrab<MyWm>>().is_some()).unwrap_or(false);
     let source_dead = dnd.source.as_ref().is_some_and(|source| !source.is_alive());
-    let origin_dead = pointer.grab_start_data().is_some_and(|start|
+    let origin_dead = state.bridged_origin_dead()||pointer.grab_start_data().is_some_and(|start|
         start.focus.as_ref().is_some_and(|(surface, _)| !surface.is_alive()));
     if !dead_client_dnd_owner(client_grab, source_dead, origin_dead) { return; }
     // Existing cancellation leaves/inactivates the exact target offer
@@ -194,7 +194,7 @@ pub(crate) fn cancel_pointer_dnd(state: &mut MyWm, pointer: &pt::PointerHandle<M
     // destroying that surface must not bypass release draining.
     start.focus = None;
     pointer.set_grab(state, CancelledPointerDrain { start }, serial, pt::Focus::Clear);
-    state.dnd = None;
+    state.dnd = None;state.mark_bridged_drag_cancelled();
     state.retired_buffers = true;
     // A compositor-controlled drag may already have no held buttons. In
     // that case the drain's motion retires it immediately.
@@ -308,7 +308,7 @@ pub fn preview(state: &mut MyWm, renderer: &mut GlesRenderer, output: &Output) -
         return vec![];
     };
     let scale = output.current_scale().fractional_scale();
-    let pos = state.seat.get_pointer().unwrap().current_location();
+    let pos = state.pointer_seat().get_pointer().unwrap().current_location();
     if let Some(surface) = dnd.surface.as_ref().filter(|s| s.is_alive()) {
         let loc = (pos + dnd.offset.to_f64()).to_physical_precise_round::<f64, i32>(scale);
         let icons: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =

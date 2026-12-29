@@ -1,0 +1,16 @@
+--- a/src/wayland/selection/source.rs
++++ b/src/wayland/selection/source.rs
+@@ -26,6 +26,13 @@ impl SelectionSource {
+     pub fn mime_types(&self) -> Vec<String> {
+         self.provider.mime_types()
+     }
++
++    /// Whether the actual client selection resource is still alive. A
++    /// compositor retaining a remote selection manifest can revoke it on
++    /// source-backend dispatch without reading or copying its contents.
++    pub fn is_alive(&self) -> bool {
++        self.provider.alive()
++    }
+ }
+ 
+ /// Provider of the selection data.

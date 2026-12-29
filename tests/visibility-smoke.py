@@ -38,6 +38,10 @@ def get(q,what,timeout=6):
     line=q.get(timeout=timeout)
     assert line and line.startswith(what),(what,line)
     return line.split()
+isolated_capture=os.getenv("MYWM_TEST_FOCUS_CAPTURE")=="1"
+if isolated_capture:
+    config=root/"config"/"mywm";config.mkdir(mode=0o700)
+    (config/"focus.conf").write_text("retain_workspace_focus = true\n")
 try:
     we=dict(env)
     if weston_prefix:
@@ -112,6 +116,38 @@ try:
         path=pathlib.Path(wait(lambda:ipc("screenshot_result",capture_id=cap).get("path"))).resolve()
         assert path.is_relative_to(root.resolve()),path
         return png_rgb(path,x+w//2,y+h//2)
+    if isolated_capture:
+        assert ipc("status")["retain_workspace_focus"]
+        def switch():
+            for key,down in ((125,True),(31,True),(31,False),(125,False)):
+                ipc("key",code=key,pressed=down)
+        def geometry(id,x,y):
+            ipc("geometry",id=id,x=x,y=y,width=320,height=220)
+            wait(lambda:windows()[id]["rect"]==[x,y,320,220])
+        def expected(id,channel):
+            return wait(lambda:(rgb if (rgb:=shot(id))[channel]>max(rgb[i] for i in range(3) if i!=channel)+100 else None))
+        p,q=client();a,_=make(p,q,0);geometry(a,100,100)
+        red=expected(a,0);a0=cmd(p,q,"status",0)
+        switch();wait(lambda:ipc("status")["bank"]=="special")
+        hidden=wait(lambda:(v if (v:=cmd(p,q,"status",0))["suspended"] else None))
+        cmd(p,q,"frame",0)
+        b,qb=client();bid,_=make(b,qb,1);geometry(bid,100,100)
+        green=expected(bid,1);assert cmd(p,q,"status",0)["frames"]==hidden["frames"]
+        switch();wait(lambda:ipc("status")["bank"]=="normal")
+        resumed=wait(lambda:(v if not (v:=cmd(p,q,"status",0))["suspended"] and v["frames"]>hidden["frames"] else None))
+        assert resumed["attaches"]==hidden["attaches"]
+        red2=expected(a,0);assert red==red2
+        assert cmd(b,qb,"status",1)["suspended"] and windows()[bid]["rect"] is None
+        # The real window may move to another bank without migrating its
+        # immutable home backend. Both independent raw IDs coexist.
+        ipc("move_workspace",id=bid,bank="normal",slot=1)
+        geometry(bid,500,100)
+        mixed_red=expected(a,0);mixed_green=expected(bid,1)
+        assert mixed_red==red and mixed_green==green,(mixed_red,mixed_green,red,green)
+        print("INDEPENDENT_CAPTURE_VISIBLE_BANK_AND_MIXED_HOME_PIXELS_PASS",red,green,red2,mixed_red,mixed_green,flush=True)
+        for proc in (p,b):
+            proc.stdin.write("quit\n");proc.stdin.flush();proc.wait(timeout=3);assert proc.returncode==0
+        wait(lambda:not windows());sys.exit(0)
     if os.environ.get("MYWM_TEST_PIXEL_METADATA") == "1":
         p,q=client();a,initial=make(p,q,0)
         rgb=shot(a);assert rgb[0]>rgb[1]+100 and rgb[0]>rgb[2]+100,rgb

@@ -2,6 +2,7 @@
 //! A scope is an ordinary systemd user scope, not a per-PID nice operation.
 //! Unknown apps, unowned cgroups, unavailable delegation and old kernels
 //! leave normal scheduling unchanged.
+use crate::resource_identity::{same_optional};
 use crate::{state::ClientState, MyWm};
 use smithay::reexports::wayland_server::Resource;
 use std::{
@@ -143,6 +144,14 @@ pub(crate) struct Peer {
 impl Peer {
     pub(crate) fn pid_if_alive(&self)->Option<u32>{
         self.identity.alive().then_some(self.identity.pid)
+    }
+    /// Group only two independently kernel-pinned live peers. Checking both
+    /// pidfds again after matching numeric PIDs closes the exit/reuse window;
+    /// a bare PID, app-id, executable path, or claimed environment is never
+    /// a group identity. Failure means a fresh independent domain.
+    pub(crate) fn same_live_process(&self,other:&Self)->bool {
+        let Some(pid)=self.pid_if_alive() else{return false;};
+        other.pid_if_alive()==Some(pid)&&self.pid_if_alive()==Some(pid)&&other.pid_if_alive()==Some(pid)
     }
     // Only use for an already authenticated descendant whose kernel start
     // identity is verified immediately before and after acquiring pidfd.
@@ -560,7 +569,7 @@ impl MyWm {
                 };
                 let Some(weight) = presentation_weight(mapped, !mapped,
                     !w.geometry().size.is_empty() && crate::transient::client_mapped(w),
-                    focus.as_ref() == Some(t.wl_surface()))
+                    same_optional(focus.as_ref(),Some(t.wl_surface())))
                 else { continue; };
                 let Some(client) = t.wl_surface().client() else {
                     continue;

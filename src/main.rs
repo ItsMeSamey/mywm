@@ -41,6 +41,18 @@ mod shm;
 mod hidden_imports;
 mod pending_imports;
 mod state;
+mod session_domain;
+mod resource_identity;
+mod domain_focus;
+mod domain_seats;
+mod domain_key_ledger;
+mod domain_outputs;
+mod isolated_runtime;
+mod isolated_focus_runtime;
+mod domain_dnd;
+mod domain_selection;
+#[cfg(debug_assertions)]
+mod debug_render_harness;
 mod typing;
 mod transient;
 mod visibility;
@@ -76,7 +88,10 @@ enum StartupMode {
 }
 
 fn startup_mode(args: impl Iterator<Item=String>) -> Result<StartupMode, String> {
-    let mut args = args.filter(|a| a != "--with-notifications" && a != "--native" && a != "--with-portal");
+    let args:Vec<_>=args.collect();
+    #[cfg(debug_assertions)]
+    let native=args.iter().any(|a|a=="--native");
+    let mut args = args.into_iter().filter(|a| a != "--with-notifications" && a != "--native" && a != "--with-portal");
     let Some(flag) = args.next() else { return Ok(StartupMode::Normal); };
     Ok(match flag.as_str() {
         "--command" | "-c" => StartupMode::Command(args.next().ok_or("missing program")?, args.collect()),
@@ -93,12 +108,27 @@ fn startup_mode(args: impl Iterator<Item=String>) -> Result<StartupMode, String>
         #[cfg(debug_assertions)]
         "--test-data-control" | "--test-cursor" => StartupMode::Fixture,
         #[cfg(debug_assertions)]
+        "--test-render-node" => {
+            if native||std::env::var_os("MYWM_TEST_RENDER_NODE").is_none()||args.next().is_some(){return Err("private render-node fixture requires explicit render node and no native session".into());}
+            StartupMode::Fixture
+        }
+        #[cfg(debug_assertions)]
+        "--test-isolated-domains" => {
+            if native{return Err("isolated domain fixture requires nested private session".into());}
+            if let Some(extra)=args.next(){
+                if extra!="--test-ime-private" || args.next().is_some()
+                    || std::env::var_os("MYWM_PRIVATE_IME_FIXTURE").as_deref()!=Some(std::ffi::OsStr::new("1"))
+                    ||std::env::var_os("MYWM_PRIVATE_IME_SERVER_FD").is_none(){return Err("isolated IME requires explicit inherited nested endpoint".into());}
+            }
+            StartupMode::Fixture
+        }
+        #[cfg(debug_assertions)]
         "--test-ime-private" => {
             // This mode never grants an ordinary/native client a trusted
             // provider endpoint. Reject invalid capability before startup.
-            if std::env::args().any(|arg|arg=="--native")
+            if native
                 || std::env::var_os("MYWM_PRIVATE_IME_FIXTURE").as_deref()!=Some(std::ffi::OsStr::new("1"))
-                || std::env::var_os("MYWM_PRIVATE_IME_SERVER_FD").is_none() || args.next().is_some()
+                || std::env::var_os("MYWM_PRIVATE_IME_SERVER_FD").is_none() || args.next().is_some_and(|extra|extra!="--test-isolated-domains"||args.next().is_some())
             { return Err("private IME fixture requires an inherited nested endpoint".into()); }
             StartupMode::Fixture
         }
@@ -115,9 +145,13 @@ fn startup_parser_keeps_normal_modes_and_gates_developer_options() {
         Ok(StartupMode::Command(p, a)) if p=="example" && a==["arg"]));
     assert!(parse(&["--command"]).is_err());
     assert!(parse(&["--unknown"]).unwrap_err().contains("--unknown"));
-    for arg in ["--preview-ui","--preview-lock","--test-cursor","--test-data-control","--test-capture"] {
+    for arg in ["--preview-ui","--preview-lock","--test-cursor","--test-data-control","--test-capture","--test-isolated-domains"] {
         assert_eq!(parse(&[arg]).is_ok(), cfg!(debug_assertions), "{arg}");
     }
+    assert!(parse(&["--native","--test-isolated-domains"]).is_err());
+    assert!(parse(&["--native","--test-render-node"]).is_err());
+    assert!(parse(&["--test-isolated-domains","--unknown"]).is_err());
+    assert!(parse(&["--test-isolated-domains","--test-isolated-domains"]).is_err());
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -252,7 +286,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let display: Display<MyWm> = Display::new()?;
     let display_handle = display.handle();
-    let state = MyWm::new(&mut event_loop, display);
+    let mut state = MyWm::new(&mut event_loop, display);
+    if state.isolation_enabled(){state.init_physical_keyboard()?;}
 
     let mut data = CalloopData {
         state,
@@ -340,8 +375,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .name("mywm-portals".into())
             .spawn(portal::activate)?;
     } else {
-        data.state.request_launcher_refresh();
-        crate::winit::init_winit(&mut event_loop, &mut data)?;
+        #[cfg(debug_assertions)]
+        let render_node_fixture=std::env::args().any(|arg|arg=="--test-render-node");
+        #[cfg(not(debug_assertions))]
+        let render_node_fixture=false;
+        if render_node_fixture{
+            #[cfg(debug_assertions)]
+            crate::debug_render_harness::init(&mut event_loop,&mut data)?;
+        }else{
+            data.state.request_launcher_refresh();
+            crate::winit::init_winit(&mut event_loop,&mut data)?;
+        }
     }
 
     eprintln!(
@@ -416,11 +460,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &seat, mime, fd,
             ).is_ok()
         });
+        data.state.sync_domain_selection();
         if native || configured || requested {
-            if let Err(e) = data.display_handle.flush_clients() {
-                eprintln!("Wayland flush: {e}");
-            }
+            data.state.domain_displays.flush_all();
         }
+        if data.state.isolation_enabled(){data.state.retire_disconnected_domains();}
         data.state.sync_foreground_qos();
         ipc::publish(&mut data.state);
     })?;

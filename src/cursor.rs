@@ -116,7 +116,7 @@ pub fn client_elements(state:&MyWm,renderer:&mut GlesRenderer,output:&Output)->V
     let Some(surface)=client_surface(state)else{return Vec::new();};
     let hotspot=smithay::wayland::compositor::with_states(surface,|s|s.data_map.get::<CursorImageSurfaceData>().and_then(|v|v.lock().ok()).map(|v|v.hotspot).unwrap_or_default());
     let scale=output.current_scale().fractional_scale();
-    let pos=state.seat.get_pointer().unwrap().current_location()-hotspot.to_f64();
+    let pos=state.pointer_seat().get_pointer().unwrap().current_location()-hotspot.to_f64();
     render_elements_from_surface_tree(renderer,surface,pos.to_physical_precise_round::<f64,i32>(scale),scale,1.,Kind::Cursor)
 }
 // Isolated nested renderer oracle. Real theme frames are imported into GL,

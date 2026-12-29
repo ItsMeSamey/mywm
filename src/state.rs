@@ -149,6 +149,102 @@ fn audio_receipt_reconciles_only_matching_osd_without_extending_it(){
     reconcile_audio_osd(&mut hidden,Control::Microphone,Some(1));assert!(hidden.is_none());
     reconcile_audio_osd(&mut hidden,Control::Volume,Some(20));assert!(hidden.is_none());
 }
+/// Backend-local Smithay protocol registries. A separate Display must not
+/// reuse these global IDs, surface lists, or selection managers. No rendering
+/// resource is stored here. Activation/foreign bridging is a separate policy.
+pub(crate) struct DomainProtocols {
+    pub(crate) compositor_state: CompositorState,
+    pub(crate) xdg_shell_state: XdgShellState,
+    pub(crate) kde_decoration: smithay::wayland::shell::kde::decoration::KdeDecorationState,
+    pub(crate) shm_state: ShmState,
+    pub(crate) output_manager_state: OutputManagerState,
+    pub(crate) data_device_state: DataDeviceState,
+    pub(crate) primary_selection_state: smithay::wayland::selection::primary_selection::PrimarySelectionState,
+    pub(crate) data_control_state: smithay::wayland::selection::wlr_data_control::DataControlState,
+    pub(crate) ext_data_control_state: smithay::wayland::selection::ext_data_control::DataControlState,
+    pub(crate) dmabuf_state: smithay::wayland::dmabuf::DmabufState,
+    pub(crate) syncobj: Option<smithay::wayland::drm_syncobj::DrmSyncobjState>,
+    pub(crate) lock_manager: smithay::wayland::session_lock::SessionLockManagerState,
+    pub(crate) popups: PopupManager,
+}
+
+impl DomainProtocols {
+    /// Register the complete standard protocol bundle on the actual backend.
+    /// Only the explicit private initial fixture can request debug data control.
+    /// Activation/foreign and physical output/seat globals are separate.
+    pub(crate) fn register(dh:&DisplayHandle,clipboard_access:&crate::clipboard_access::Gate,_test_control:bool)->Self {
+        smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<MyWm>(dh);
+        smithay::wayland::text_input::TextInputManagerState::new::<MyWm>(dh);
+        smithay::wayland::viewporter::ViewporterState::new::<MyWm>(dh);
+        smithay::wayland::idle_inhibit::IdleInhibitManagerState::new::<MyWm>(dh);
+        // Advisory committed surface metadata. Accept the hint without
+        // inventing display-mode, refresh-rate or idle-inhibit policies.
+        smithay::wayland::content_type::ContentTypeState::new::<MyWm>(dh);
+        // Smithay's GLES surface renderer maps this resource directly to a
+        // SolidColor element; native and nested paths share that renderer.
+        smithay::wayland::single_pixel_buffer::SinglePixelBufferState::new::<MyWm>(dh);
+        let lock_manager =
+            smithay::wayland::session_lock::SessionLockManagerState::new::<MyWm, _>(dh, |_| true);
+
+        let compositor_state = CompositorState::new::<MyWm>(dh);
+        let _cursor_shape=smithay::wayland::cursor_shape::CursorShapeManagerState::new::<MyWm>(dh);
+        let kde_decoration = smithay::wayland::shell::kde::decoration::KdeDecorationState::new::<MyWm>(dh, smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode::Server);
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities;
+        smithay::wayland::shell::xdg::dialog::XdgDialogState::new::<MyWm>(dh);
+        let xdg_shell_state = XdgShellState::new_with_capabilities::<MyWm>(
+            dh,
+            [
+                WmCapabilities::Fullscreen,
+                WmCapabilities::Maximize,
+                WmCapabilities::Minimize,
+            ],
+        );
+        smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<MyWm>(dh);
+        let shm_state = ShmState::new::<MyWm>(dh, vec![]);
+        let output_manager_state = OutputManagerState::new_with_xdg_output::<MyWm>(dh);
+        smithay::wayland::relative_pointer::RelativePointerManagerState::new::<MyWm>(dh);
+        smithay::wayland::pointer_constraints::PointerConstraintsState::new::<MyWm>(dh);
+        smithay::wayland::pointer_gestures::PointerGesturesState::new::<MyWm>(dh);
+        let data_device_state = DataDeviceState::new::<MyWm>(dh);
+        // Standard focused selection, independent from clipboard history.
+        let primary_selection_state = smithay::wayland::selection::primary_selection::PrimarySelectionState::new::<MyWm>(dh);
+        let access:smithay::wayland::selection::ScopedDataControlAccess={
+            let gate=clipboard_access.clone();std::sync::Arc::new(move |client|gate.access(client))
+        };
+        // Existing isolated nested tests retain their explicit legacy
+        // fixture-only access. Real clients get only the live active-pane
+        // grant, for regular clipboard and primary through both protocols.
+        #[cfg(debug_assertions)]
+        let data_control_state=if _test_control{
+            smithay::wayland::selection::wlr_data_control::DataControlState::new::<MyWm,_>(dh,None,move |_|true)
+        }else{
+            smithay::wayland::selection::wlr_data_control::DataControlState::new_scoped::<MyWm>(dh,Some(&primary_selection_state),access.clone())
+        };
+        #[cfg(debug_assertions)]
+        let ext_data_control_state=if _test_control{
+            smithay::wayland::selection::ext_data_control::DataControlState::new::<MyWm,_>(dh,None,move |_|true)
+        }else{
+            smithay::wayland::selection::ext_data_control::DataControlState::new_scoped::<MyWm>(dh,Some(&primary_selection_state),access)
+        };
+        #[cfg(not(debug_assertions))]
+        let data_control_state=smithay::wayland::selection::wlr_data_control::DataControlState::new_scoped::<MyWm>(dh,Some(&primary_selection_state),access.clone());
+        #[cfg(not(debug_assertions))]
+        let ext_data_control_state=smithay::wayland::selection::ext_data_control::DataControlState::new_scoped::<MyWm>(dh,Some(&primary_selection_state),access);
+        let popups = PopupManager::default();
+
+        Self { compositor_state, xdg_shell_state, kde_decoration, shm_state,
+            output_manager_state, data_device_state, primary_selection_state,
+            data_control_state, ext_data_control_state, lock_manager, popups,
+            dmabuf_state:smithay::wayland::dmabuf::DmabufState::new(), syncobj:None }
+    }
+}
+
+pub(crate) fn find_domain_popup(protocols:&std::collections::BTreeMap<crate::session_domain::DomainId,DomainProtocols>,surface:&WlSurface)->Option<smithay::desktop::PopupKind> {
+    let domain=crate::session_domain::object_id(surface)?.domain;
+    protocols.get(&domain)?.popups.find_popup(surface)
+        .filter(|p|crate::resource_identity::same_object(p.wl_surface(),surface))
+}
+
 pub struct MyWm {
     pub(crate) visibility: crate::visibility::Visibility,
     pub(crate) idle_inhibition: crate::protocol_feedback::IdleInhibition,
@@ -157,7 +253,7 @@ pub struct MyWm {
     #[cfg(debug_assertions)]
     pub stats: crate::diagnostics::Stats,
     pub share: crate::cast::Share,
-    pub forwarded_keys: std::collections::HashSet<u32>,
+    pub(crate) forwarded_keys: crate::domain_key_ledger::ForwardedKeys<crate::session_domain::DomainId>,
     pub(crate) consumed_dnd_keys: std::collections::HashSet<u32>,
     pub(crate) consumed_mic_keys: crate::input::PhysicalKeys,
     pub(crate) physical_keys: crate::input::PhysicalKeys,
@@ -212,6 +308,15 @@ pub struct MyWm {
     pub start_time: std::time::Instant,
     pub socket_name: OsString,
     pub display_handle: DisplayHandle,
+    pub(crate) domain_displays: crate::session_domain::DomainDisplays,
+    pub(crate) domain_outputs:crate::domain_outputs::DomainOutputs,
+    pub(crate) domain_admission:crate::session_domain::DomainAdmission,
+    pub(crate) domain_clients:crate::session_domain::DomainClients,
+    pub(crate) domain_capabilities:crate::isolated_runtime::DomainCapabilities,
+    // Latched at startup: a client backend/seat cannot be moved in a live session.
+    pub(crate) isolate_workspace_focus:bool,
+    // Set only around a real backend dispatch or its own deferred transaction.
+    pub(crate) dispatch_domain: Option<crate::session_domain::DomainId>,
 
     pub space: Space<Window>,
     pub workspaces: Vec<Vec<(Window, Point<i32, Logical>)>>,
@@ -228,6 +333,7 @@ pub struct MyWm {
     pub(crate) compositor_drag_buttons: crate::input::CompositorDragButtons,
     pub(crate) wire_pointer_buttons: crate::input::WirePointerButtons,
     pub dnd: Option<crate::drag::Icon>,
+    pub(crate) cross_domain_drag:Option<crate::domain_dnd::CrossDomainDrag>,
     pub cursor_hotspot: Point<i32, Logical>,
     pub cursor_image: smithay::input::pointer::CursorImageStatus,
     pub minimized: Vec<(Window, usize, Point<i32, Logical>)>,
@@ -247,10 +353,9 @@ pub struct MyWm {
     pub notice_buttons: u8,
     pub notice_history: bool,
     pub notice_selected: usize,
-    pub dmabuf_state: smithay::wayland::dmabuf::DmabufState,
     pub shm_dirty: bool,
     pub hidden_import_dirty: std::collections::HashSet<Window>,
-    pub dma_history: std::collections::HashMap<crate::hidden_imports::DmaOwnerId, crate::hidden_imports::DmaHistory>,
+    pub(crate) dma_history: std::collections::HashMap<crate::hidden_imports::DmaOwnerId, crate::hidden_imports::DmaHistory>,
     pub retired_surfaces: bool,
     pub retired_buffers: bool,
     pub(crate) dmabuf_imports: crate::pending_imports::PendingImports,
@@ -259,7 +364,7 @@ pub struct MyWm {
     pub internal_lock: bool,
     // External lock failover must not sample normal clients again.
     pub lock_allow_snapshot: bool,
-    pub(crate) external_lock_owner: crate::handlers::LockOwner<smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1>,
+    pub(crate) external_lock_owner: crate::handlers::LockOwner<crate::session_domain::ScopedResource<smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1>>,
     pub lock_pointer: Point<f64, Logical>,
     pub lock_password: Vec<u8>,
     pub auth_pending: bool,
@@ -267,7 +372,6 @@ pub struct MyWm {
     pub held_control: Option<(u32, mywm::ui::Control, i8, std::time::Instant)>,
     pub control_jobs: crate::control_queue::Queue,
     pub auth_tx: smithay::reexports::calloop::channel::Sender<bool>,
-    pub lock_manager: smithay::wayland::session_lock::SessionLockManagerState,
     pub lock_confirmation: Option<smithay::wayland::session_lock::SessionLocker>,
     pub lock_surface: Option<smithay::wayland::session_lock::LockSurface>,
     pub(crate) lock_surface_output: Option<smithay::output::Output>,
@@ -312,26 +416,18 @@ pub struct MyWm {
     pub apps: Vec<mywm::launcher::App>,
     pub loop_signal: LoopSignal,
     pub loop_handle: smithay::reexports::calloop::LoopHandle<'static, CalloopData>,
-    pub syncobj: Option<smithay::wayland::drm_syncobj::DrmSyncobjState>,
 
+    // Per-backend protocol registries. Physical seat and policies stay central.
+    pub(crate) domain_protocols: std::collections::BTreeMap<crate::session_domain::DomainId, DomainProtocols>,
     // Smithay State
-    pub compositor_state: CompositorState,
     pub activation: smithay::wayland::xdg_activation::XdgActivationState,
     pub(crate) activation_expiry: Option<smithay::reexports::calloop::RegistrationToken>,
     pub foreign: smithay::wayland::xdg_foreign::XdgForeignState,
-    pub xdg_shell_state: XdgShellState,
-    pub kde_decoration: smithay::wayland::shell::kde::decoration::KdeDecorationState,
-    pub shm_state: ShmState,
-    pub output_manager_state: OutputManagerState,
     pub seat_state: SeatState<MyWm>,
-    pub data_device_state: DataDeviceState,
-    pub primary_selection_state: smithay::wayland::selection::primary_selection::PrimarySelectionState,
-    pub data_control_state: smithay::wayland::selection::wlr_data_control::DataControlState,
-    pub ext_data_control_state: smithay::wayland::selection::ext_data_control::DataControlState,
     pub(crate) clipboard_access: crate::clipboard_access::Gate,
     pub(crate) clipboard_lease_token: Option<smithay::reexports::calloop::RegistrationToken>,
     pub(crate) keyboard_origin: Option<(i32,i32)>,
-    pub(crate) keyboard_drag: Option<(smithay::wayland::input_method::PopupSurface, (f64,f64))>,
+    pub(crate) keyboard_drag: Option<crate::handlers::ime::KeyboardDrag>,
     pub(crate) ime_input_blocked: bool,
     pub(crate) keyboard_delivery_pending: bool,
     #[cfg(debug_assertions)]
@@ -341,13 +437,43 @@ pub struct MyWm {
     pub(crate) dictation_key: u32,
     pub(crate) dictating: Option<u32>,
     pub(crate) dictation_keys: crate::input::PhysicalKeys,
-    pub popups: PopupManager,
     pub(crate) popup_handoff: crate::popup_handoff::PopupHandoff,
     pub(crate) active_popup_grab: Option<smithay::desktop::PopupGrab<MyWm>>,
     pub(crate) implicit_popup_press: Option<crate::focus_policy::ImplicitPopupPress<
-        smithay::utils::Serial, smithay::reexports::wayland_server::backend::ObjectId>>,
+        smithay::utils::Serial, crate::session_domain::DomainObjectId>>,
 
+    pub(crate) domain_seats:crate::domain_seats::DomainSeats,
+    pub(crate) domain_selection:crate::domain_selection::SelectionBroker,
+    pub(crate) ime_provider_domain:crate::session_domain::DomainId,
+    // No advertised wl_seat; only physical XKB shortcut interpretation.
+    pub(crate) physical_keyboard_seat:Option<Seat<Self>>,
+    pub(crate) isolated_focus:crate::domain_focus::BankFocus<crate::session_domain::DomainId,crate::resource_identity::ScopedResource<WlSurface>>,
     pub seat: Seat<Self>,
+}
+
+impl MyWm {
+    pub(crate) fn pointer_seat(&self)->&Seat<Self>{self.domain_seats.pointer_seat()}
+    pub(crate) fn isolation_enabled(&self)->bool{
+        self.isolate_workspace_focus
+    }
+    pub(crate) fn protocols(&self) -> &DomainProtocols {
+        let id=self.dispatch_domain.unwrap_or(crate::session_domain::DomainId::INITIAL);
+        self.domain_protocols.get(&id).expect("registered dispatch domain")
+    }
+    pub(crate) fn protocols_mut(&mut self) -> &mut DomainProtocols {
+        let id=self.dispatch_domain.unwrap_or(crate::session_domain::DomainId::INITIAL);
+        self.domain_protocols.get_mut(&id).expect("registered dispatch domain")
+    }
+    pub(crate) fn initial_protocols_mut(&mut self) -> &mut DomainProtocols {
+        self.domain_protocols.get_mut(&crate::session_domain::DomainId::INITIAL).expect("initial backend")
+    }
+    pub(crate) fn find_popup(&self,surface:&WlSurface)->Option<smithay::desktop::PopupKind> {
+        find_domain_popup(&self.domain_protocols,surface)
+    }
+    pub(crate) fn cleanup_domain_popups(&mut self) {
+        for protocol in self.domain_protocols.values_mut(){protocol.popups.cleanup();}
+    }
+
 }
 
 impl MyWm {
@@ -355,13 +481,14 @@ impl MyWm {
     /// clipboard focus changes or on lock-owner recovery.
     pub(crate) fn fence_clipboard_lock(&mut self) {
         self.cancel_popup_handoff();
+        self.keyboard_drag=None;
         self.dictating=None;
         if let Some(control)=&self.dictation { let _=control.send(b"x"); }
         lock_clipboard_generations(&mut self.clipboard_generation,&mut self.clipboard_lock_epoch);
         self.selection_writes.cancel();
         self.pending_clipboard=None;
     }
-    pub fn publish_clipboard(&self) {
+    pub fn publish_clipboard(&mut self) {
         if self.locked {
             return;
         }
@@ -377,12 +504,14 @@ impl MyWm {
                 "UTF8_STRING".into(),
             ]
         };
-        smithay::wayland::selection::data_device::set_data_device_selection(
-            &self.display_handle,
-            &self.seat,
-            types,
-            bytes.clone(),
-        );
+        let bytes=bytes.clone();
+        if self.isolation_enabled(){
+            self.publish_domain_selection(smithay::wayland::selection::SelectionTarget::Clipboard,types,bytes);
+        }else{
+            smithay::wayland::selection::data_device::set_data_device_selection(
+                &self.display_handle,&self.seat,types,crate::domain_selection::SelectionPayload::Bytes(bytes),
+            );
+        }
     }
     pub(crate) fn request_launcher_refresh(&mut self) {
         if self.app_refresh.request() {
@@ -399,71 +528,16 @@ impl MyWm {
 
         let dh = display.handle();
 
-        smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<Self>(&dh);
-        smithay::wayland::text_input::TextInputManagerState::new::<Self>(&dh);
-        smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh);
-        smithay::wayland::idle_inhibit::IdleInhibitManagerState::new::<Self>(&dh);
-        // Advisory committed surface metadata. Accept the hint without
-        // inventing display-mode, refresh-rate or idle-inhibit policies.
-        smithay::wayland::content_type::ContentTypeState::new::<Self>(&dh);
-        // Smithay's GLES surface renderer maps this resource directly to a
-        // SolidColor element; native and nested paths share that renderer.
-        smithay::wayland::single_pixel_buffer::SinglePixelBufferState::new::<Self>(&dh);
-        let lock_manager =
-            smithay::wayland::session_lock::SessionLockManagerState::new::<Self, _>(&dh, |_| true);
-
-        let compositor_state = CompositorState::new::<Self>(&dh);
-        let _cursor_shape=smithay::wayland::cursor_shape::CursorShapeManagerState::new::<Self>(&dh);
-        let kde_decoration = smithay::wayland::shell::kde::decoration::KdeDecorationState::new::<Self>(&dh, smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode::Server);
-        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities;
-        let activation = smithay::wayland::xdg_activation::XdgActivationState::new::<Self>(&dh);
-        smithay::wayland::shell::xdg::dialog::XdgDialogState::new::<Self>(&dh);
-        let foreign = smithay::wayland::xdg_foreign::XdgForeignState::new::<Self>(&dh);
-        let xdg_shell_state = XdgShellState::new_with_capabilities::<Self>(
-            &dh,
-            [
-                WmCapabilities::Fullscreen,
-                WmCapabilities::Maximize,
-                WmCapabilities::Minimize,
-            ],
-        );
-        smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Self>(&dh);
-        let shm_state = ShmState::new::<Self>(&dh, vec![]);
-        let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
-        let mut seat_state = SeatState::new();
-        smithay::wayland::relative_pointer::RelativePointerManagerState::new::<Self>(&dh);
-        smithay::wayland::pointer_constraints::PointerConstraintsState::new::<Self>(&dh);
-        smithay::wayland::pointer_gestures::PointerGesturesState::new::<Self>(&dh);
-        let data_device_state = DataDeviceState::new::<Self>(&dh);
-        // Standard focused selection, independent from clipboard history.
-        let primary_selection_state = smithay::wayland::selection::primary_selection::PrimarySelectionState::new::<Self>(&dh);
+        let clipboard_access=crate::clipboard_access::Gate::new();
         #[cfg(debug_assertions)]
         let test_control = std::env::args().any(|a| a == "--test-data-control")
             && !std::env::args().any(|a| a == "--native");
-        let clipboard_access=crate::clipboard_access::Gate::new();
-        let access:smithay::wayland::selection::ScopedDataControlAccess={
-            let gate=clipboard_access.clone();std::sync::Arc::new(move |client|gate.access(client))
-        };
-        // Existing isolated nested tests retain their explicit legacy
-        // fixture-only access. Real clients get only the live active-pane
-        // grant, for regular clipboard and primary through both protocols.
-        #[cfg(debug_assertions)]
-        let data_control_state=if test_control{
-            smithay::wayland::selection::wlr_data_control::DataControlState::new::<Self,_>(&dh,None,move |_|true)
-        }else{
-            smithay::wayland::selection::wlr_data_control::DataControlState::new_scoped::<Self>(&dh,Some(&primary_selection_state),access.clone())
-        };
-        #[cfg(debug_assertions)]
-        let ext_data_control_state=if test_control{
-            smithay::wayland::selection::ext_data_control::DataControlState::new::<Self,_>(&dh,None,move |_|true)
-        }else{
-            smithay::wayland::selection::ext_data_control::DataControlState::new_scoped::<Self>(&dh,Some(&primary_selection_state),access)
-        };
         #[cfg(not(debug_assertions))]
-        let data_control_state=smithay::wayland::selection::wlr_data_control::DataControlState::new_scoped::<Self>(&dh,Some(&primary_selection_state),access.clone());
-        #[cfg(not(debug_assertions))]
-        let ext_data_control_state=smithay::wayland::selection::ext_data_control::DataControlState::new_scoped::<Self>(&dh,Some(&primary_selection_state),access);
-        let popups = PopupManager::default();
+        let test_control=false;
+        let protocols=DomainProtocols::register(&dh,&clipboard_access,test_control);
+        let activation=smithay::wayland::xdg_activation::XdgActivationState::new::<Self>(&dh);
+        let foreign=smithay::wayland::xdg_foreign::XdgForeignState::new::<Self>(&dh);
+        let mut seat_state=SeatState::new();
 
         // A seat is a group of keyboards, pointer and touch devices.
         // A seat typically has a pointer and maintains a keyboard focus and a pointer focus.
@@ -480,6 +554,11 @@ impl MyWm {
             eprintln!("input config: {e}");
             Default::default()
         });
+        let isolate_workspace_focus=crate::config::load_focus_isolation().unwrap_or_else(|e|{
+            eprintln!("focus config: {e}; using single-seat mode");false
+        });
+        #[cfg(debug_assertions)]
+        let isolate_workspace_focus=isolate_workspace_focus||std::env::args().any(|arg|arg=="--test-isolated-domains");
         let config_writer = crate::config::InputConfigWriter::start(&input_config);
         seat.add_keyboard(
             Default::default(),
@@ -498,7 +577,7 @@ impl MyWm {
         // Outputs become views of a part of the Space and can be rendered via Space::render_output.
         let space = Space::default();
 
-        let (socket_name,ime,_keyboard_fixture) = Self::init_wayland_listener(display, event_loop);
+        let (socket_name,ime,_keyboard_fixture,display_registration) = Self::init_wayland_listener(display, event_loop);
 
         // Get the loop signal, used to stop the event loop
         let loop_signal = event_loop.get_signal();
@@ -1076,6 +1155,13 @@ impl MyWm {
             clipboard_menu: None,
             pending_clipboard: None,
             start_time,
+            domain_displays: crate::session_domain::DomainDisplays::initial(dh.clone(),display_registration),
+            domain_outputs:Default::default(),
+            domain_admission:Default::default(),
+            domain_clients:Default::default(),
+            domain_capabilities:Default::default(),
+            isolate_workspace_focus,
+            dispatch_domain: None,
             display_handle: dh,
 
             space,
@@ -1091,6 +1177,7 @@ impl MyWm {
             compositor_drag_buttons: Default::default(),
             wire_pointer_buttons: Default::default(),
             dnd: None,
+            cross_domain_drag:None,
             cursor_hotspot: Default::default(),
             cursor_image: smithay::input::pointer::CursorImageStatus::default_named(),
             minimized: vec![],
@@ -1106,7 +1193,6 @@ impl MyWm {
             notice_buttons: 0,
             notice_history: false,
             notice_selected: 0,
-            dmabuf_state: smithay::wayland::dmabuf::DmabufState::new(),
             shm_dirty: false,
             hidden_import_dirty: Default::default(),
             dma_history: Default::default(),
@@ -1125,7 +1211,6 @@ impl MyWm {
             held_control: None,
             control_jobs,
             auth_tx,
-            lock_manager,
             lock_confirmation: None,
             lock_surface: None,
             lock_surface_output: None,
@@ -1156,40 +1241,35 @@ impl MyWm {
             app_icons: Default::default(),
             loop_signal,
             loop_handle: event_loop.handle(),
-            syncobj: None,
             socket_name,
 
-            compositor_state,
+            domain_protocols: [(crate::session_domain::DomainId::INITIAL,protocols)].into(),
             activation,
             activation_expiry: None,
             foreign,
-            xdg_shell_state,
-            kde_decoration,
-            shm_state,
-            output_manager_state,
             seat_state,
-            data_device_state,
-            primary_selection_state,
-            data_control_state,
-            ext_data_control_state,
             clipboard_access,
             clipboard_lease_token:None,
             keyboard_origin:None,keyboard_drag:None,ime_input_blocked:false,keyboard_delivery_pending:false,
             #[cfg(debug_assertions)]
             keyboard_fixture:_keyboard_fixture,
             ime,dictation:None,dictation_key:0,dictating:None,dictation_keys:Default::default(),
-            popups,
             popup_handoff: Default::default(),
             active_popup_grab: None,
             implicit_popup_press: None,
+            domain_seats:crate::domain_seats::DomainSeats::initial(seat.clone()),
+            domain_selection:Default::default(),
+            ime_provider_domain:crate::session_domain::DomainId::INITIAL,
+            physical_keyboard_seat:None,
+            isolated_focus:crate::domain_focus::BankFocus::new(crate::domain_focus::Bank::Normal),
             seat,
         }
     }
 
     fn init_wayland_listener(
         display: Display<MyWm>,
-        event_loop: &mut EventLoop<CalloopData>,
-    ) -> (OsString,Option<ImeSupervisor>,bool) {
+        event_loop: &mut EventLoop<'static, CalloopData>,
+    ) -> (OsString,Option<ImeSupervisor>,bool,smithay::reexports::calloop::RegistrationToken) {
         // Creates a new listening socket, automatically choosing the next available `wayland` socket name.
         let listening_socket = ListeningSocketSource::new_auto().unwrap();
 
@@ -1211,6 +1291,15 @@ impl MyWm {
                 for (_, token) in tokens { data.state.loop_handle.remove(token); }
             }
         }).expect("Failed to init fence cancellation source");
+
+        let (domain_disconnect_tx,domain_disconnect_rx)=smithay::reexports::calloop::channel::channel::<crate::session_domain::DomainDisconnect>();
+        let domain_disconnect_tx=Arc::new(domain_disconnect_tx);
+        loop_handle.insert_source(domain_disconnect_rx,|event,_,data|{
+            if let smithay::reexports::calloop::channel::Event::Msg(receipt)=event{
+                for (_,token) in receipt.fences{data.state.loop_handle.remove(token);}
+                data.state.domain_clients.disconnected(&receipt.owner);
+            }
+        }).expect("Failed to init independent domain disconnect source");
 
         let mut ime = None;
         #[cfg(debug_assertions)]
@@ -1253,47 +1342,57 @@ impl MyWm {
                 // Inside the callback, you should insert the client into the display.
                 //
                 // You may also associate some data with the client when inserting the client.
-                let mut client = ClientState::new(fence_cancel_tx.clone());
-                // Capture kernel-authenticated peer identity once at
-                // accept. Share the existing QoS pidfd with clipboard gate;
-                // no second fd when QoS is enabled.
-                client.qos_peer = crate::foreground_qos::Peer::from_socket(&client_stream);
-                state
-                    .display_handle
-                    .insert_client(client_stream, Arc::new(client))
-                    .unwrap();
+                let peer=crate::foreground_qos::Peer::from_socket(&client_stream);
+                if state.state.isolation_enabled(){
+                    if let Err(e)=state.state.admit_isolated_client(client_stream,peer,fence_cancel_tx.clone(),domain_disconnect_tx.clone()){
+                        eprintln!("Wayland independent domain admission: {e}");
+                    }
+                }else{
+                    let mut client=ClientState::new(fence_cancel_tx.clone());client.qos_peer=peer;
+                    if let Err(e)=state.display_handle.insert_client(client_stream,Arc::new(client)){eprintln!("Wayland client admission: {e}");}
+                }
             })
             .expect("Failed to init the wayland event source.");
 
-        // You also need to add the display itself to the event loop, so that client events will be processed by wayland-server.
-        loop_handle
-            .insert_source(
-                Generic::new(display, Interest::READ, Mode::Level),
-                |_, display, state| {
-                    // Safety: we don't drop the display
-                    unsafe {
-                        display
-                            .get_mut()
-                            .dispatch_clients(&mut state.state)
-                            .unwrap();
-                    }
-                    // A trusted method returned an exact hardware key.
-                    // Flush after protocol dispatch returns (not recursively
-                    // inside a request) and before potentially costly native
-                    // or nested render work. Never add an idle flush timer.
-                    state.state.retire_popup_handoff_if_ready();
-                    state.state.flush_keyboard_delivery();
-                    // Source and origin resource destruction has completed.
-                    crate::drag::retire_dead_client_pointer_dnd(&mut state.state);
-                    // The backend has now removed disconnected clients. Do
-                    // not wait for an active VT, page flip or Winit redraw.
-                    state.state.dmabuf_imports.reap_disconnected(&state.display_handle);
-                    Ok(PostAction::Continue)
-                },
-            )
-            .unwrap();
+        let registration=Self::register_domain_display(crate::session_domain::DomainId::INITIAL,display,&loop_handle)
+            .expect("Failed to init Wayland display source");
+        (socket_name,ime,keyboard_fixture,registration)
+    }
 
-        (socket_name,ime,keyboard_fixture)
+    /// Register a backend's actual poll fd in the existing event loop. Never
+    /// poll or dispatch a foreign display on behalf of this backend.
+    pub(crate) fn register_domain_display(domain: crate::session_domain::DomainId,
+        display: Display<MyWm>, loop_handle: &smithay::reexports::calloop::LoopHandle<'static,CalloopData>)
+        -> Result<smithay::reexports::calloop::RegistrationToken, smithay::reexports::calloop::InsertError<Generic<Display<MyWm>>>> {
+        let mut handle=display.handle();
+        loop_handle.insert_source(Generic::new(display, Interest::READ, Mode::Level), move |_, display, data| {
+            // Registration owns Display until the source is retired. The
+            // callback runs on this event thread; no recursive dispatch.
+            let before=data.state.dispatch_domain.replace(domain);
+            let result=unsafe { display.get_mut().dispatch_clients(&mut data.state) };
+            data.state.dispatch_domain=before;
+            result?;
+            if domain==crate::session_domain::DomainId::INITIAL{data.state.route_started_ime_provider();}
+            if data.state.isolation_enabled(){
+                let initial=crate::session_domain::DomainId::INITIAL;
+                let active=data.state.domain_seats.active_domain();
+                // Actual trusted input method sends and commits span the
+                // original private provider and current editor display.
+                // No all-domain scan, no need to wait for a frame.
+                if active!=initial&&data.state.ime_provider_domain==active{
+                    if domain==initial{data.state.domain_displays.flush_domain(active);}
+                    else if domain==active{data.state.domain_displays.flush_domain(initial);}
+                }
+            }
+            data.state.retire_dispatched_selection_sources(domain);
+            data.state.sync_dispatched_domain_selection();
+            data.state.retire_popup_handoff_if_ready();
+            data.state.flush_keyboard_delivery();
+            crate::drag::retire_dead_client_pointer_dnd(&mut data.state);
+            data.state.dmabuf_imports.reap_disconnected(domain,&handle);
+            if domain!=crate::session_domain::DomainId::INITIAL{handle.flush_clients()?;}
+            Ok(PostAction::Continue)
+        })
     }
 
     // A window may be mapped or stored in exactly one workspace. Ambiguous
@@ -1344,11 +1443,11 @@ impl MyWm {
             && !self.ipc_capture_inflight && self.pending_frame.is_none()
             && self.share.prompt().is_none() && !crate::render::drawer_open(self)
             && !self.submenu_open() && self.panel_drag.is_none();
-        let live_file = self.drag.is_none() && self.dnd.is_some() && self.seat.get_pointer()
-            .is_some_and(|p| crate::drag::live_client_pointer_dnd(&p));
+        let live_file = self.drag.is_none() && self.dnd.is_some() && self.pointer_seat().get_pointer()
+            .is_some_and(|p| crate::drag::live_client_pointer_dnd(&p)||self.bridged_drag_live());
         let window_move = self.drag.as_ref().filter(|d|
             !d.client_drag && !d.resize && d.button == 272 && self.dnd.is_none()
-            && self.seat.get_pointer().is_some_and(|p| !p.is_grabbed())
+            && self.pointer_seat().get_pointer().is_some_and(|p| !p.is_grabbed())
             && self.space.element_location(&d.window).is_some()
             && d.window.toplevel().is_some_and(|t| t.alive()));
         let carried_owner = window_move.map(|d| d.window.clone());
@@ -1373,7 +1472,7 @@ impl MyWm {
         // Keep the focused tile last so returning to a workspace restores it.
         if let Some(i) = windows.iter().position(|(w, _)| {
             w.toplevel()
-                .is_some_and(|t| Some(t.wl_surface()) == focus.as_ref())
+                .is_some_and(|t| crate::resource_identity::same_optional(Some(t.wl_surface()),focus.as_ref()))
         }) {
             let item = windows.remove(i);
             windows.push(item);
@@ -1450,7 +1549,10 @@ impl MyWm {
         let focus = self.replacement_focus(preferred);
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         if let Some(w)=focus { self.focus_client(&w,serial,true); }
-        else { self.seat.get_keyboard().unwrap().set_focus(self,None,serial); }
+        else {
+            if self.isolation_enabled(){self.select_isolated_keyboard_focus(None,serial);}
+            self.seat.get_keyboard().unwrap().set_focus(self,None,serial);
+        }
         // Restore real pointer enter/motion without replacing the
         // destination's remembered keyboard focus.
         self.refresh_workspace_pointer();
@@ -1475,7 +1577,7 @@ impl MyWm {
 mod ime_supervisor;
 use ime_supervisor::ImeSupervisor;
 
-type FenceToken = smithay::reexports::calloop::RegistrationToken;
+pub(crate) type FenceToken = smithay::reexports::calloop::RegistrationToken;
 
 struct PendingFences<T> {
     connected: bool,
@@ -1510,17 +1612,23 @@ impl<T> PendingFences<T> {
 }
 
 pub struct ClientState {
+    pub(crate) domain: crate::session_domain::DomainId,
     pub compositor_state: CompositorClientState,
     pub(crate) qos_peer: Option<Arc<crate::foreground_qos::Peer>>,
     pub(crate) trusted_ime: bool,
     pub(crate) clipboard_terminal_exe: std::sync::OnceLock<crate::clipboard_access::ExeIdentity>,
     pub(crate) clipboard_detached_parent: std::sync::OnceLock<crate::clipboard_access::DetachedClipboardParent>,
     fences: std::sync::Mutex<PendingFences<FenceToken>>,
+    pub(crate) domain_disconnect:Option<Arc<smithay::reexports::calloop::channel::Sender<crate::session_domain::DomainDisconnect>>>,
     fence_cancel: Arc<smithay::reexports::calloop::channel::Sender<Vec<(u64, FenceToken)>>>,
 }
 impl ClientState {
     fn new(fence_cancel: Arc<smithay::reexports::calloop::channel::Sender<Vec<(u64, FenceToken)>>>) -> Self {
-        Self { compositor_state: Default::default(), qos_peer: None, trusted_ime:false, clipboard_terminal_exe:Default::default(), clipboard_detached_parent:Default::default(), fences: Default::default(), fence_cancel }
+        Self::new_for_domain(crate::session_domain::DomainId::INITIAL, fence_cancel)
+    }
+    pub(crate) fn new_for_domain(domain: crate::session_domain::DomainId,
+        fence_cancel: Arc<smithay::reexports::calloop::channel::Sender<Vec<(u64, FenceToken)>>>) -> Self {
+        Self { domain, compositor_state: Default::default(), qos_peer: None, trusted_ime:false, clipboard_terminal_exe:Default::default(), clipboard_detached_parent:Default::default(), fences: Default::default(), domain_disconnect:None, fence_cancel }
     }
     pub(crate) fn reserve_fence(&self) -> Option<u64> {
         self.fences.lock().unwrap().reserve()
@@ -1534,9 +1642,12 @@ impl ClientState {
 }
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
-    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {
+    fn disconnected(&self, client_id: ClientId, _reason: DisconnectReason) {
         let tokens = self.fences.lock().unwrap().disconnect();
-        if !tokens.is_empty() { let _ = self.fence_cancel.send(tokens); }
+        if let Some(tx)=&self.domain_disconnect{
+            let receipt=crate::session_domain::DomainDisconnect{owner:crate::session_domain::DomainClientId{domain:self.domain,client:client_id},fences:tokens};
+            let _=tx.send(receipt);
+        }else if !tokens.is_empty(){let _=self.fence_cancel.send(tokens);}
     }
 }
 

@@ -23,15 +23,15 @@ struct window {struct wl_surface *surface;struct xdg_surface *xdg;struct xdg_top
 static struct window w[6];
 static int kfocus=-1,pfocus=-1,buttons,keys,dismissals,motions,releases;
 static int left_presses,left_releases,right_presses,right_releases;
-static int dismissals_at_last_press;
+static int dismissals_at_last_press,keyboard_enters,keyboard_leaves;
 static uint32_t pressed_serial,last_right_down,last_right_up;
 static wl_fixed_t pointer_x,pointer_y,last_right_x,last_right_y;
 static int id(struct wl_surface *s){for(int i=0;i<6;i++)if(w[i].surface==s)return i;return -1;}
 static void ping(void *p,struct xdg_wm_base *b,uint32_t serial){xdg_wm_base_pong(b,serial);}
 static const struct xdg_wm_base_listener wm_l={.ping=ping};
 static void keymap(void*p,struct wl_keyboard*k,uint32_t format,int fd,uint32_t size){close(fd);}
-static void enter(void*p,struct wl_keyboard*k,uint32_t serial,struct wl_surface*s,struct wl_array*a){kfocus=id(s);}
-static void leave(void*p,struct wl_keyboard*k,uint32_t serial,struct wl_surface*s){if(kfocus==id(s))kfocus=-1;}
+static void enter(void*p,struct wl_keyboard*k,uint32_t serial,struct wl_surface*s,struct wl_array*a){kfocus=id(s);keyboard_enters++;}
+static void leave(void*p,struct wl_keyboard*k,uint32_t serial,struct wl_surface*s){if(kfocus==id(s))kfocus=-1;keyboard_leaves++;}
 static void key(void*p,struct wl_keyboard*k,uint32_t serial,uint32_t t,uint32_t code,uint32_t state){if(state==WL_KEYBOARD_KEY_STATE_PRESSED)keys++;}
 static void modifiers(void*p,struct wl_keyboard*k,uint32_t serial,uint32_t a,uint32_t b,uint32_t c,uint32_t g){}
 static void repeat(void*p,struct wl_keyboard*k,int32_t rate,int32_t delay){}
@@ -101,5 +101,5 @@ int main(void){d=wl_display_connect(NULL);if(!d)return 1;struct wl_registry*r=wl
  while(1){if(wl_display_dispatch_pending(d)<0||wl_display_flush(d)<0)return 4;struct pollfd p[2]={{wl_display_get_fd(d),POLLIN,0},{STDIN_FILENO,POLLIN,0}};if(poll(p,2,-1)<0)continue;if(p[0].revents&POLLIN)if(wl_display_dispatch(d)<0)return 4;
  if(p[1].revents&(POLLIN|POLLHUP)){if(!fgets(line,sizeof(line),stdin))break;a=b=-1;serial=0;if(sscanf(line,"%31s %d %d %u",cmd,&a,&b,&serial)<1)return 5;if(!strcmp(cmd,"quit"))break;
  if(!strcmp(cmd,"popup")||!strcmp(cmd,"popupserial")){if(a<1||a>3||b<0||(b>=a&&b!=4))return 5;make_popup(a,b,!strcmp(cmd,"popupserial")?serial:pressed_serial);}else if(!strcmp(cmd,"destroy")){if(a<1||a>3||!w[a].popup)return 6;xdg_popup_destroy(w[a].popup);w[a].popup=NULL;}else if(!strcmp(cmd,"clear"))clear_popups();else if(!strcmp(cmd,"child"))make_child();else if(!strcmp(cmd,"emptyinput"))set_root_input(1);else if(!strcmp(cmd,"normalinput"))set_root_input(0);else if(!strcmp(cmd,"unmap"))hide_root();else if(!strcmp(cmd,"second"))make_root(4);else if(!strcmp(cmd,"parent")){if(!w[0].top||!w[4].top)return 8;xdg_toplevel_set_parent(w[0].top,w[4].top);}else if(!strcmp(cmd,"destroyroot")){xdg_toplevel_destroy(w[0].top);w[0].top=NULL;}else if(strcmp(cmd,"status"))return 7;
- sync_display();printf("DONE %s %d %d %d %d %u %d %d %d %d %d %d %d %d %d %d %d %u %u\n",cmd,kfocus,pfocus,buttons,keys,pressed_serial,dismissals,motions,releases,left_presses,left_releases,right_presses,right_releases,w[1].configured,dismissals_at_last_press,last_right_x,last_right_y,last_right_down,last_right_up);fflush(stdout);}}
+ sync_display();printf("DONE %s %d %d %d %d %u %d %d %d %d %d %d %d %d %d %d %d %u %u\n",cmd,kfocus,pfocus,buttons,keys,pressed_serial,dismissals,motions,releases,left_presses,left_releases,right_presses,right_releases,w[1].configured,dismissals_at_last_press,last_right_x,last_right_y,last_right_down,last_right_up);if(getenv("MYWM_POPUP_TEST_DOMAINS"))printf("FOCUS_WIRE %d %d\n",keyboard_enters,keyboard_leaves);fflush(stdout);}}
  wl_display_disconnect(d);return 0;}

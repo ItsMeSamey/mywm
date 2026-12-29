@@ -1,5 +1,6 @@
 mod compositor;
 mod lock;
+use crate::resource_identity::{same_object};
 pub(crate) use lock::LockOwner;
 mod xdg_shell;
 pub(crate) mod ime;
@@ -34,10 +35,14 @@ impl SeatHandler for MyWm {
 
     fn cursor_image(
         &mut self,
-        _seat: &Seat<Self>,
+        seat: &Seat<Self>,
         image: smithay::input::pointer::CursorImageStatus,
     ) {
         use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
+        let Some(domain)=crate::domain_seats::DomainSeats::owner(seat) else {return;};
+        if matches!(&image,CursorImageStatus::Surface(s) if crate::session_domain::object_id(s).is_none_or(|owner|owner.domain!=domain)){return;}
+        if self.isolation_enabled(){self.domain_seats.set_cursor(domain,image.clone());}
+        if domain!=self.domain_seats.pointer_domain(){return;}
         if self.dnd.is_none() {
             self.cursor_hotspot = match &image {
                 CursorImageStatus::Surface(s) => {
@@ -57,27 +62,28 @@ impl SeatHandler for MyWm {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
-        // Core leave stops the old client's independently running repeat
-        // timer. Promptly flush genuine focus ownership changes as well.
+        // A hidden domain may retain protocol focus but cannot become the
+        // physical desktop's clipboard, cursor, QoS or stacking owner.
+        let Some(domain)=crate::domain_seats::DomainSeats::owner(seat) else {return;};
+        let Some(dh)=self.domain_displays.handle(domain).cloned() else {return;};
+        let active=domain==self.domain_seats.active_domain();
         self.keyboard_delivery_pending=true;
-        self.qos_changed();
-        if !self.locked {
-            if let Some(w)=focused.and_then(|f|self.space.elements().find(|w|w.toplevel().is_some_and(|t|t.wl_surface()==f)).cloned()){
-                self.raise_transient_family(&w);
+        if active {
+            self.qos_changed();
+            if !self.locked {
+                if let Some(w)=focused.and_then(|f|self.space.elements().find(|w|w.toplevel().is_some_and(|t|same_object(t.wl_surface(),f))).cloned()){
+                    self.raise_transient_family(&w);
+                }
             }
         }
-        let client = if self.locked {
-            None
-        } else {
-            focused.and_then(|s| self.display_handle.get_client(s.id()).ok())
+        let client = if self.locked || !active { None } else {
+            focused.and_then(|s| s.client()).filter(|c| crate::session_domain::client_id(c).is_some_and(|owner|owner.domain==domain))
         };
-        self.clipboard_focus(client.as_ref());
-        let dh=&self.display_handle;
-        set_data_device_focus(dh, seat, client.clone());
-        // Primary selection is only offered to the focused, unlocked
-        // desktop client. Never expose it to the lock surface or data
-        // control clients that don't have an ordinary keyboard focus.
-        smithay::wayland::selection::primary_selection::set_primary_focus(dh, seat, client);
+        if active {self.sync_domain_selection();self.clipboard_focus(client.as_ref());}
+        set_data_device_focus(&dh, seat, client.clone());
+        // Primary selection is only offered to the active, unlocked
+        // desktop client; this is separate from retained keyboard focus.
+        smithay::wayland::selection::primary_selection::set_primary_focus(&dh, seat, client);
     }
 }
 
@@ -89,16 +95,12 @@ smithay::delegate_cursor_shape!(MyWm);
 // Wl Data Device
 //
 
-impl SelectionHandler for MyWm {
-    type SelectionUserData = std::sync::Arc<Vec<u8>>;
-    fn new_selection(
-        &mut self,
-        ty: smithay::wayland::selection::SelectionTarget,
-        source: Option<smithay::wayland::selection::SelectionSource>,
-        seat: Seat<Self>,
-    ) {
+impl MyWm{
+    fn record_selection(&mut self,ty:smithay::wayland::selection::SelectionTarget,source:Option<smithay::wayland::selection::SelectionSource>,seat:Seat<Self>,scoped:bool){
         use std::io::Read;
-        if self.locked || ty != smithay::wayland::selection::SelectionTarget::Clipboard {
+        if self.isolation_enabled(){self.observe_domain_selection(&seat,ty,source.as_ref(),scoped);}
+        if self.locked || (!scoped&&crate::domain_seats::DomainSeats::owner(&seat)!=Some(self.domain_seats.active_domain()))
+            || ty != smithay::wayland::selection::SelectionTarget::Clipboard {
             return;
         }
         self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
@@ -143,29 +145,43 @@ impl SelectionHandler for MyWm {
             let _ = tx.send(crate::state::ClipboardInput::External(valid.then_some((bytes,image)),generation));
         });
     }
-    fn send_selection(
-        &mut self,
-        _: smithay::wayland::selection::SelectionTarget,
-        _: String,
-        fd: std::os::fd::OwnedFd,
-        _: Seat<Self>,
-        data: &std::sync::Arc<Vec<u8>>,
-    ) {
-        if self.locked {
+    fn transfer_selection(&mut self,ty:smithay::wayland::selection::SelectionTarget,mime:String,fd:std::os::fd::OwnedFd,seat:Seat<Self>,data:&crate::domain_selection::SelectionPayload,scoped:bool){
+        if self.locked || (!scoped&&crate::domain_seats::DomainSeats::owner(&seat)!=Some(self.domain_seats.active_domain())) {
             return;
         }
+        let Some((fd,bytes))=self.resolve_domain_selection(ty,mime,fd,&seat,data,scoped)else{return;};
         let Ok(Some(permit)) = self.selection_writes.admit() else { return; };
         let admitted = std::time::Instant::now();
-        let bytes = data.clone();
         let _ = mywm::worker::spawn_named("mywm-selection", move || {
             let _ = crate::selection_transfer::send(fd, bytes.as_slice(), &permit, admitted);
         });
     }
 }
+impl SelectionHandler for MyWm{
+    type SelectionUserData=crate::domain_selection::SelectionPayload;
+    fn new_selection(&mut self,ty:smithay::wayland::selection::SelectionTarget,source:Option<smithay::wayland::selection::SelectionSource>,seat:Seat<Self>){
+        self.record_selection(ty,source,seat,false);
+    }
+    fn prepare_scoped_data_control(&mut self,seat:&Seat<Self>,client:&smithay::reexports::wayland_server::Client){
+        self.prepare_domain_scoped_device(seat,client);
+    }
+    fn new_scoped_selection(&mut self,ty:smithay::wayland::selection::SelectionTarget,source:Option<smithay::wayland::selection::SelectionSource>,seat:Seat<Self>,client:&smithay::reexports::wayland_server::Client){
+        if self.scoped_domain_allowed(&seat,client){self.record_selection(ty,source,seat,true);}
+    }
+    fn scoped_client_receive_allowed(&self,ty:smithay::wayland::selection::SelectionTarget,source:&smithay::wayland::selection::SelectionSource,seat:&Seat<Self>,client:&smithay::reexports::wayland_server::Client)->bool{
+        self.scoped_domain_source_current(ty,source,seat,client)
+    }
+    fn send_selection(&mut self,ty:smithay::wayland::selection::SelectionTarget,mime:String,fd:std::os::fd::OwnedFd,seat:Seat<Self>,data:&Self::SelectionUserData){
+        self.transfer_selection(ty,mime,fd,seat,data,false);
+    }
+    fn send_scoped_selection(&mut self,ty:smithay::wayland::selection::SelectionTarget,mime:String,fd:std::os::fd::OwnedFd,seat:Seat<Self>,data:&Self::SelectionUserData,client:&smithay::reexports::wayland_server::Client){
+        if self.scoped_domain_allowed(&seat,client){self.transfer_selection(ty,mime,fd,seat,data,true);}
+    }
+}
 
 impl DataDeviceHandler for MyWm {
     fn data_device_state(&self) -> &DataDeviceState {
-        &self.data_device_state
+        &self.protocols().data_device_state
     }
 }
 
@@ -174,9 +190,9 @@ impl ClientDndGrabHandler for MyWm {
         &mut self,
         source: Option<smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource>,
         icon: Option<WlSurface>,
-        _: Seat<Self>,
+        seat: Seat<Self>,
     ) {
-        if !self.locked {
+        if !self.locked&&crate::domain_seats::DomainSeats::owner(&seat)==Some(self.domain_seats.pointer_domain()) {
             self.dnd = Some(crate::drag::Icon::new(icon, source, self.cursor_hotspot));
             #[cfg(debug_assertions)]
             { self.stats.drags += 1; }
@@ -188,15 +204,16 @@ impl ClientDndGrabHandler for MyWm {
         // crossed onto the destination. Establish that real target now,
         // using current geometry and modal policy, not a synthetic move,
         // button, acceptance, keyboard focus or timer.
-        if !self.locked && self.dnd.is_some() && seat == self.seat
+        if !self.locked && self.dnd.is_some() && &seat == self.pointer_seat()
             && seat.get_pointer().is_some_and(|pointer| crate::drag::pointer_grab_active(&pointer))
         {
             self.refresh_workspace_pointer();
         }
     }
-    fn dropped(&mut self, _: Option<WlSurface>, _: bool, _: Seat<Self>) {
-        self.dnd = None;
-        self.retired_buffers = true;
+    fn dropped(&mut self, _: Option<WlSurface>, _: bool, seat: Seat<Self>) {
+        if crate::domain_seats::DomainSeats::owner(&seat)==Some(self.domain_seats.pointer_domain()){
+            self.dnd = None;self.retired_buffers = true;
+        }
     }
 }
 impl ServerDndGrabHandler for MyWm {}
@@ -207,7 +224,7 @@ impl smithay::wayland::selection::primary_selection::PrimarySelectionHandler for
     fn primary_selection_state(
         &self,
     ) -> &smithay::wayland::selection::primary_selection::PrimarySelectionState {
-        &self.primary_selection_state
+        &self.protocols().primary_selection_state
     }
 }
 smithay::delegate_primary_selection!(MyWm);
@@ -223,13 +240,13 @@ impl smithay::wayland::selection::wlr_data_control::DataControlHandler for MyWm 
     fn data_control_state(
         &self,
     ) -> &smithay::wayland::selection::wlr_data_control::DataControlState {
-        &self.data_control_state
+        &self.protocols().data_control_state
     }
 }
 smithay::delegate_data_control!(MyWm);
 impl smithay::wayland::selection::ext_data_control::DataControlHandler for MyWm {
     fn data_control_state(&self)->&smithay::wayland::selection::ext_data_control::DataControlState {
-        &self.ext_data_control_state
+        &self.protocols().ext_data_control_state
     }
 }
 smithay::delegate_ext_data_control!(MyWm);

@@ -1,3 +1,4 @@
+use crate::resource_identity::{same_object,same_optional};
 use crate::MyWm;
 use smithay::{
     input::pointer::{
@@ -198,7 +199,7 @@ impl MyWm {
             .element_under(pointer.current_location())
             .is_some_and(|(w, _)| {
                 w.toplevel()
-                    .is_some_and(|t| Some(t.wl_surface()) == keyboard_root.as_ref())
+                    .is_some_and(|t| same_optional(Some(t.wl_surface()),keyboard_root.as_ref()))
             });
         let limits = if same_root {
             smithay::backend::renderer::utils::with_renderer_surface_state(&surface, |s| {
@@ -258,7 +259,7 @@ impl MyWm {
             return (start, true);
         }
         let p = origin + limits.clip(start - origin, end - origin);
-        if self.surface_under(p).is_some_and(|(s, _)| s == surface) {
+        if self.surface_under(p).is_some_and(|(s, _)| same_object(&s,&surface)) {
             (p, false)
         } else {
             (start, false)
@@ -267,8 +268,36 @@ impl MyWm {
     /// A client geometry commit may move the surface beneath a stationary
     /// pointer. Update real pointer enter/leave/local coordinates when needed,
     /// but never convert a client's commit into a keyboard focus action.
+    /// Route physical absolute motion to the exact domain of the actual
+    /// hit. Ordinary hover leaves the prior *visible* pointer owner, while
+    /// a parked hidden bank receives no fabricated leave or new motion.
+    /// An actual implicit/explicit grab owns its held stream until released;
+    /// cross-domain DnD gets an explicit transfer path, never a foreign hit.
+    pub(crate) fn route_domain_pointer_motion(&mut self,mut focus:Option<(WlSurface,Pos)>,event:&smithay::input::pointer::MotionEvent)->Option<PointerHandle<Self>>{
+        let mut pointer=self.pointer_seat().get_pointer()?;
+        if self.isolation_enabled(){
+            let old=self.domain_seats.pointer_domain();
+            let parked=self.domain_seats.take_pointer_parked();
+            let requested=focus.as_ref().and_then(|(surface,_)|crate::session_domain::object_id(surface)).map(|id|id.domain);
+            let target=requested.unwrap_or(if parked{self.domain_seats.active_domain()}else{old});
+            if target!=old&&crate::drag::pointer_grab_active(&pointer)&&self.transfer_domain_drag(target,event){
+                pointer=self.pointer_seat().get_pointer()?;
+            }else if target!=old&&(parked||(!pointer.is_grabbed()&&!pointer.has_pressed_buttons())){
+                // Cancel real gesture ownership before changing the routing
+                // seat. A parked hidden popup keeps its actual pointer grab.
+                if !parked{self.cancel_client_gesture();pointer.motion(self,None,event);pointer.frame(self);}
+                if let Some(seat)=self.activate_domain_pointer(target){
+                    pointer=seat.get_pointer()?;
+                }
+            }
+            let owner=self.domain_seats.pointer_domain();
+            focus=focus.filter(|(surface,_)|crate::session_domain::object_id(surface).is_some_and(|id|id.domain==owner));
+        }
+        pointer.motion(self,focus,event);pointer.frame(self);Some(pointer)
+    }
+
     pub(crate) fn refresh_committed_geometry_pointer(&mut self, changed: &smithay::desktop::Window) {
-        let Some(pointer) = self.seat.get_pointer() else { return; };
+        let Some(pointer) = self.pointer_seat().get_pointer() else { return; };
         // Leave existing grabs (including client drag and explicit popups),
         // compositor overlays and locked pointers on their previous protocol
         // paths. The ordinary refresh still retires invalid constraints.
@@ -281,7 +310,7 @@ impl MyWm {
         let pos = pointer.current_location();
         let affected = self.space.element_under(pos).is_some_and(|(w, _)| w == changed);
         let target = self.surface_under(pos).map(|(surface, _)| surface);
-        if affected || pointer.current_focus() != target {
+        if affected || !same_optional(pointer.current_focus().as_ref(),target.as_ref()) {
             // This path sends pointer motion/frame only; it deliberately
             // does not call focus_hovered_window().
             self.refresh_workspace_pointer();
@@ -291,7 +320,7 @@ impl MyWm {
         }
     }
     pub(crate) fn refresh_pointer_protocol(&mut self) {
-        let Some(pointer) = self.seat.get_pointer() else {
+        let Some(pointer) = self.pointer_seat().get_pointer() else {
             return;
         };
         let _ = self.pointer_limits(&pointer);
@@ -303,7 +332,7 @@ impl MyWm {
         let Some(kind) = self.client_gesture.take() else {
             return;
         };
-        let Some(pointer) = self.seat.get_pointer() else {
+        let Some(pointer) = self.pointer_seat().get_pointer() else {
             return;
         };
         let time = self.start_time.elapsed().as_millis() as u32;
@@ -338,7 +367,7 @@ impl MyWm {
 }
 impl PointerConstraintsHandler for MyWm {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
-        if pointer.current_focus().as_ref() == Some(surface) {
+        if same_optional(pointer.current_focus().as_ref(),Some(surface)) {
             let _ = self.pointer_limits(pointer);
         }
     }

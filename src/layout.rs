@@ -572,7 +572,7 @@ impl crate::MyWm {
     }
 
     pub(crate) fn hovered_group(&self) -> Option<Window> {
-        let pos = self.seat.get_pointer()?.current_location();
+        let pos = self.pointer_seat().get_pointer()?.current_location();
         let (window, _) = self.space.element_under(pos)?;
         self.groups
             .iter()
@@ -647,7 +647,7 @@ impl crate::MyWm {
             .outputs()
             .next()
             .and_then(|o| self.space.output_geometry(o))
-            .zip(self.seat.get_pointer())
+            .zip(self.pointer_seat().get_pointer())
             .and_then(|(area, pointer)| {
                 self.splits[self.active_workspace].insert_at_cursor(
                     area,

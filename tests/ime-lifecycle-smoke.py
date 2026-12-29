@@ -74,7 +74,7 @@ try:
         server,provider_socket=socket.socketpair()
         outer.pop("MYWM_IME_EXEC",None)
         outer.update(MYWM_PRIVATE_IME_FIXTURE="1",MYWM_PRIVATE_IME_SERVER_FD=str(server.fileno()))
-        wm=launch([binary,"--test-ime-private"],outer,pass_fds=(server.fileno(),),stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
+        wm=launch([binary,"--test-ime-private",*(["--test-isolated-domains"] if keyboard_repeat=="domains" or os.getenv("MYWM_TEST_ISOLATED_DOMAINS")=="1" else [])],outer,pass_fds=(server.fileno(),),stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
         server.close()
     def ready():
         m=re.search(r"mywm nested socket: ([^\s]+)",(root/"wm.log").read_text(errors="replace"))
@@ -99,10 +99,15 @@ try:
     def cmd(client,command):
         p,q,kind=client
         p.stdin.write(command+"\n");p.stdin.flush()
-        return list(map(int,get(q,kind).split()[1:]))
+        result=list(map(int,get(q,kind).split()[1:]))
+        if keyboard_repeat in ("domains","grip","repeat-config") or os.getenv("MYWM_TEST_ISOLATED_DOMAINS")=="1":result.extend(map(int,get(q,"REPEAT").split()[1:]))
+        if keyboard_repeat=="grip":result.extend(map(int,get(q,"GRIP").split()[1:]))
+        return result
     def raw(kind):
         args=[root/"client"]
         raw_env=dict(env,MYWM_PRIVATE_IME_FIXTURE="1")
+        if keyboard_repeat in ("domains","grip","repeat-config"):raw_env["MYWM_TEST_ISOLATED_DOMAINS"]="1"
+        if keyboard_repeat=="grip":raw_env["MYWM_TEST_IME_GRIP"]="1"
         if kind=="METHOD":
             args.append("method");raw_env["WAYLAND_SOCKET"]=str(provider_socket.fileno());fds=(provider_socket.fileno(),)
         else:raw_env["WAYLAND_DISPLAY"]=display;fds=()
@@ -159,6 +164,109 @@ try:
         print("KEYBOARD_PRIVATE_ACTIONS_DENIED_NORMAL_SESSION",flush=True)
         sys.exit(0)
     m=raw("METHOD");provider_socket.close()
+    def repeat_config(a,b):
+        one,two,grab=(cmd(a,"round")[-3:],cmd(b,"round")[-3:],cmd(m,"round")[-3:])
+        assert one[1:]==two[1:]==grab[1:]==[40,190],(one,two,grab)
+        ipc("adjust_setting",index=7,delta=1)
+        ipc("adjust_setting",index=8,delta=1)
+        def wanted(client,prior):
+            v=cmd(client,"round")[-3:]
+            return v if v==[prior[0]+2,41,200] else None
+        changed_one=wait(lambda:wanted(a,one))
+        changed_two=wait(lambda:wanted(b,two))
+        changed_grab=wait(lambda:wanted(m,grab))
+        cmd(m,"release")
+        ipc("adjust_setting",index=7,delta=-1)
+        ipc("adjust_setting",index=8,delta=-1)
+        assert cmd(a,"round")[-3:]==[changed_one[0]+2,40,190]
+        assert cmd(b,"round")[-3:]==[changed_two[0]+2,40,190]
+        # Revoked grab must not receive new repeat state.
+        assert cmd(m,"round")[-3:]==changed_grab
+        cmd(m,"grab")
+        assert cmd(m,"round")[-3:]==[changed_grab[0]+1,40,190]
+        print("REAL_ALL_SEAT_AND_CURRENT_IME_REPEAT_CONFIG_PASS",keyboard_repeat,flush=True)
+    if keyboard_repeat=="repeat-config":
+        a,aid=editor();focus(a,aid);cmd(a,"enable 0")
+        b,bid=editor();focus(b,bid);cmd(b,"enable 0");cmd(m,"grab")
+        repeat_config(a,b);cmd(m,"release");sys.exit(0)
+    if keyboard_repeat=="grip":
+        a,aid=editor();focus(a,aid);cmd(a,"enable 0")
+        wait(lambda:cmd(m,"round")[0]>0)
+        cmd(m,"popup")
+        def pointer(x,y):
+            ipc("pointer",x=x,y=y)
+            return cmd(m,"round")[-7:]
+        def button(dev,pressed):
+            ipc("fixture-button",device=dev,code=272,pressed=pressed)
+            return cmd(m,"round")[-7:]
+        outputs=ipc("outputs");assert len(outputs)==1,outputs
+        # The actual 100x42 floating provider is centered and 24px above
+        # the bottom, not a caret-attached suggestion strip.
+        ox,oy,w,h=outputs[0]["rect"]
+        x=ox+(w-100)//2+10;y=oy+h-42-24+10
+        first=wait(lambda:(v if (v:=pointer(x,y))[4] and v[-2:]==[10,10] else None))
+        down=button(1,True);assert down[2]==first[2]+1,down
+        moved=pointer(x+100,y-100);assert moved[4] and moved[-2:]==[10,10],moved
+        # An additional same-code physical owner cannot end the primary
+        # grip. Its release does not send a duplicate logical edge.
+        button(2,True);secondary=button(2,False)
+        assert secondary[3]==down[3],secondary
+        moved=pointer(x+150,y-140);assert moved[-2:]==[10,10],moved
+        up=button(1,False);assert up[3]==down[3]+1,up
+        free=pointer(x+155,y-135);assert free[-2:]==[15,15] and free[4],free
+        assert windows()[aid]["focused"],"grip stole editor keyboard focus"
+        # Device retirement cancels its grip before another motion.
+        assert button(1,True)[2]==down[2]+1
+        ipc("fixture-pointer-remove",device=1);released=cmd(m,"round")[-7:]
+        assert released[3]==up[3]+1,released
+        moved=pointer(x+160,y-130);assert moved[-2:]==[20,20],moved
+        print("IME_FLOATING_GRIP_REAL_POINTER_DEVICE_AND_EDITOR_FOCUS_PASS",flush=True)
+        sys.exit(0)
+    if keyboard_repeat=="domains":
+        def fk(code,down,dev=1,ms=123456):
+            ipc("fixture-key",device=dev,code=code,pressed=down,time_ms=ms)
+        def super_s():
+            for code,down in ((125,True),(31,True),(31,False),(125,False)):fk(code,down)
+        a,aid=editor();a0=focus(a,aid);assert a0[22]>0 and a0[23:25]==[40,190],a0
+        cmd(a,"enable 0");m0=cmd(m,"round");assert m0[0]>0 and m0[3]==0,m0
+        cmd(m,"grab");cmd(m,"popup");old=cmd(m,"round");assert old[8]>0 and old[9:13]==[12,12,4,16],old
+        assert old[16]>0 and old[17:19]==[40,190],old
+        a0=cmd(a,"round");fk(30,True);p=cmd(m,"round");assert p[7]>old[7],(old,p)
+        cmd(m,"forward");assert cmd(a,"round")[15:17]==[a0[15]+1,a0[16]]
+        cmd(m,"stage");stale=cmd(m,"round")[2]
+        super_s();wait(lambda:ipc("status")["bank"]=="special")
+        hidden=cmd(a,"round");assert hidden[21]==a0[21] and hidden[1]>a0[1],(a0,hidden)
+        fk(30,False);hidden=cmd(a,"round");assert hidden[15:17]==[a0[15]+1,a0[16]+1],hidden
+        cmd(m,f"commit {stale}");assert cmd(a,"round")[2:6]==hidden[2:6]
+        print("DOMAIN_RETAINED_CORE_PHYSICAL_UP_PASS",flush=True)
+        b,bid=editor();b0=focus(b,bid);assert b0[22]>0 and b0[23:25]==[40,190],b0
+        cmd(b,"enable 0");now=cmd(m,"round");assert now[0]>old[0] and now[3]==0 and now[2]!=stale,now
+        assert now[9:13]==[12,12,4,16],now
+        cmd(m,"commit "+str(stale));assert cmd(b,"round")[2:6]==b0[2:6]
+        cmd(m,"release");cmd(m,"grab");repeat_config(a,b);b0=cmd(b,"round")
+        fk(30,True);q=cmd(m,"round");assert q[14]!=p[14],(p,q)
+        cmd(m,f"return-time {p[14]} 30 1");assert cmd(b,"round")[15:17]==b0[15:17]
+        cmd(m,"forward");assert cmd(b,"round")[15:17]==[b0[15]+1,b0[16]]
+        # Same logical key from two distinct physical devices must not
+        # re-arm repeat; removing the last owner sends one real release.
+        fk(30,True,2);assert cmd(m,"round")[7]==q[7]
+        ipc("fixture-keyboard-remove",device=1);assert cmd(b,"round")[15:17]==[b0[15]+1,b0[16]]
+        ipc("fixture-keyboard-remove",device=2);assert cmd(b,"round")[15:17]==[b0[15]+1,b0[16]+1]
+        print("DOMAIN_IME_STALE_RECEIPT_AND_MULTI_DEVICE_UP_PASS",flush=True)
+        cmd(m,"stage");serial=cmd(m,"round")[2];before=cmd(b,"round");cmd(m,f"commit {serial}")
+        assert cmd(b,"round")[2:6]==[n+1 for n in before[2:6]]
+        assert cmd(a,"round")[2:6]==hidden[2:6]
+        cmd(m,"release")
+        super_s();wait(lambda:ipc("status")["bank"]=="normal")
+        back=cmd(a,"round");assert back[21]==hidden[21] and back[0]>hidden[0],back
+        cmd(a,"enable 0");cmd(m,"grab");now=cmd(m,"round");assert now[0]>old[0] and now[3]==0,now
+        cmd(m,"release");fk(30,True);before=cmd(a,"round");assert before[15]==hidden[15]+1,before
+        b_before=cmd(b,"round");ipc("lock");wait(lambda:ipc("status")["locked"])
+        locked=cmd(a,"round");b_locked=cmd(b,"round");assert locked[21]>before[21] and b_locked[21]>b_before[21],(locked,b_locked)
+        fk(30,False);assert cmd(a,"round")[15:17]==locked[15:17]
+        assert cmd(b,"round")[15:17]==b_locked[15:17]
+        print("DOMAIN_TWO_BANK_LOCK_RELEASE_LOCAL_PASS",flush=True)
+        sys.exit(0)
     if render_latency:
         old=windows()
         qtenv=dict(clientenv,QT_QPA_PLATFORM="wayland")

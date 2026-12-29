@@ -1,0 +1,72 @@
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -254,6 +254,8 @@
+     #[cfg(feature = "wayland_frontend")]
+     pub(crate) global: Option<wayland_server::backend::GlobalId>,
+     #[cfg(feature = "wayland_frontend")]
++    pub(crate) global_backend: Option<wayland_server::backend::WeakHandle>,
++    #[cfg(feature = "wayland_frontend")]
+     pub(crate) known_seats: Vec<wayland_server::Weak<wayland_server::protocol::wl_seat::WlSeat>>,
+ }
+ 
+@@ -320,6 +322,36 @@
+         Self { seats: Vec::new() }
+     }
+ 
++    /// Retire an advertised seat after its owning display's clients and all
++    /// externally retained input callbacks/grabs have been torn down. The
++    /// caller must first cancel focus/grabs and remove all input capabilities.
++    /// A live bound resource or capability rejects retirement; the physical
++    /// unadvertised seat cannot be removed here. The original backend is
++    /// retained weakly so its global is never removed on a foreign display.
++    #[cfg(feature = "wayland_frontend")]
++    pub fn retire_closed_wayland_seat(&mut self, seat: &Seat<D>) -> bool
++    where D: 'static
++    {
++        let Some(index) = self.seats.iter().position(|live| std::sync::Arc::ptr_eq(&live.arc, &seat.arc)) else {
++            return false;
++        };
++        let (global, backend) = {
++            let mut inner = seat.arc.inner.lock().unwrap();
++            if inner.pointer.is_some() || inner.keyboard.is_some() || inner.touch.is_some()
++                || inner.known_seats.iter().any(|resource| resource.upgrade().is_ok())
++            {
++                return false;
++            }
++            let Some(global) = inner.global.take() else { return false; };
++            (global, inner.global_backend.take())
++        };
++        if let Some(backend) = backend.and_then(|backend| backend.upgrade()) {
++            backend.remove_global::<D>(global);
++        }
++        self.seats.swap_remove(index);
++        true
++    }
++
+     /// Create a new seat
+     pub fn new_seat<N>(&mut self, name: N) -> Seat<D>
+     where
+@@ -337,6 +369,8 @@
+ 
+                 #[cfg(feature = "wayland_frontend")]
+                 global: None,
++                #[cfg(feature = "wayland_frontend")]
++                global_backend: None,
+                 #[cfg(feature = "wayland_frontend")]
+                 known_seats: Vec::new(),
+             }),
+--- a/src/wayland/seat/mod.rs
++++ b/src/wayland/seat/mod.rs
+@@ -174,7 +174,11 @@
+         let Seat { arc } = self.new_seat(name);
+ 
+         let global_id = display.create_global::<D, _, _>(9, SeatGlobalData { arc: arc.clone() });
+-        arc.inner.lock().unwrap().global = Some(global_id);
++        {
++            let mut inner = arc.inner.lock().unwrap();
++            inner.global = Some(global_id);
++            inner.global_backend = Some(display.backend_handle().downgrade());
++        }
+ 
+         Seat { arc }
+     }

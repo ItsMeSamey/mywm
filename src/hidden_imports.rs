@@ -5,7 +5,6 @@ use crate::MyWm;
 use smithay::{
     backend::{allocator::dmabuf::WeakDmabuf, renderer::{gles::{GlesError, GlesRenderer}, Renderer}},
     desktop::Window,
-    reexports::wayland_server::{backend::ObjectId, Resource},
 };
 use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 
@@ -15,10 +14,11 @@ const DECAY_SECONDS: u64 = 300;
 
 // Identify the xdg_toplevel role, not its reused numeric protocol ID or
 // its wl_surface (which can be assigned a new role). ObjectId equality is
-// generation- and client-aware, and unlike Window it owns no surface data.
-pub(crate) type DmaOwnerId = ObjectId;
+// generation- and client-aware within one backend. Qualify by immutable
+// display domain; unlike Window it owns no surface data.
+pub(crate) type DmaOwnerId = crate::session_domain::DomainObjectId;
 pub(crate) fn dma_owner(window: &Window) -> Option<DmaOwnerId> {
-    window.toplevel().map(|top| top.xdg_toplevel().id())
+    window.toplevel().and_then(|top| crate::session_domain::object_id(top.xdg_toplevel()))
 }
 
 /// One weak identity per distinct live protocol buffer, never per frame.

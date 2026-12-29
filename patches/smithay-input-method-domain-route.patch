@@ -1,0 +1,287 @@
+--- a/src/wayland/input_method/input_method_handle.rs
++++ b/src/wayland/input_method/input_method_handle.rs
+@@ -27,14 +27,14 @@
+     wayland::{
+         compositor,
+         seat::{keyboard::for_each_focused_kbds, WaylandFocus},
+-        text_input::TextInputHandle,
++        text_input::{TextInputHandle,TextInputSeat},
+     },
+ };
+ 
+ use super::{
+     input_method_keyboard_grab::{take_forwarded, GrabOwner, InputMethodKeyboardGrab},
+     input_method_popup_surface::{PopupHandle, PopupParent, PopupSurface},
+-    InputMethodHandler, InputMethodKeyboardUserData, InputMethodManagerState,
++    InputMethodHandler, InputMethodKeyboardUserData, InputMethodManagerState, InputMethodSeat,
+     InputMethodPopupSurfaceUserData, INPUT_POPUP_SURFACE_ROLE,
+ };
+ 
+@@ -132,6 +132,37 @@
+     /// Whether there's an acitve instance of input-method.
+     pub(crate) fn has_instance(&self) -> bool {
+         self.inner.lock().unwrap().instance.is_some()
++    }
++
++    /// Move one trusted, already suspended provider's actual resource to the
++    /// next logical keyboard/text-input seat. No protocol object migrates
++    /// between backend displays: only internal compositor routing changes.
++    /// A live composition, old keyboard grab or attached popup is rejected.
++    /// The same receipt clock travels with the provider, preventing old
++    /// millisecond/key returns from matching a new seat's hardware receipt.
++    pub fn relocate_idle_provider<D: SeatHandler + 'static>(&self, seat:&Seat<D>)->bool {
++        let next=seat.input_method().clone();
++        if Arc::ptr_eq(&self.inner,&next.inner){return false;}
++        let Some(keyboard)=seat.get_keyboard()else{return false;};
++        let text=seat.text_input().clone();
++        let mut old=self.inner.lock().unwrap();
++        let Some(instance)=old.instance.as_ref().filter(|i|!i.active && i.object.is_alive())else{return false;};
++        if old.keyboard_grab.inner.lock().unwrap().grab.is_some()||
++            old.popup_handle.surface.as_ref().is_some_and(|p|p.get_parent().is_some()){return false;}
++        let object=instance.object.clone();
++        let Some(data)=object.data::<InputMethodUserData<D>>()else{return false;};
++        let mut route=data.route.lock().unwrap();
++        if !Arc::ptr_eq(&route.handle.inner,&self.inner)||route.text_input_handle.focus().is_some()||
++            route.text_input_handle.active_generation().is_some(){return false;}
++        let mut new=next.inner.lock().unwrap();
++        if new.instance.is_some()||new.keyboard_grab.inner.lock().unwrap().grab.is_some()||
++            new.popup_handle.surface.is_some(){return false;}
++        // Swap the actual provider and its receipt clock together, leaving
++        // a previously empty method on the former logical seat.
++        std::mem::swap(&mut *old,&mut *new);
++        new.keyboard_grab.inner.lock().unwrap().text_input_handle=text.clone();
++        *route=InputMethodRoute{handle:next.clone(),text_input_handle:text,keyboard_handle:keyboard};
++        true
+     }
+ 
+     /// Callback function to access the input method object
+@@ -380,11 +411,18 @@
+     }
+ }
+ 
+-/// User data of ZwpInputMethodV2 object
++/// Internal routing of one genuine provider.
++pub(super) struct InputMethodRoute<D:SeatHandler>{
++    pub(super) handle:InputMethodHandle,
++    pub(super) text_input_handle:TextInputHandle,
++    pub(super) keyboard_handle:KeyboardHandle<D>,
++}
++impl<D:SeatHandler> Clone for InputMethodRoute<D>{
++    fn clone(&self)->Self{Self{handle:self.handle.clone(),text_input_handle:self.text_input_handle.clone(),keyboard_handle:self.keyboard_handle.clone()}}
++}
++/// User data of ZwpInputMethodV2 object.
+ pub struct InputMethodUserData<D: SeatHandler> {
+-    pub(super) handle: InputMethodHandle,
+-    pub(crate) text_input_handle: TextInputHandle,
+-    pub(crate) keyboard_handle: KeyboardHandle<D>,
++    pub(super) route:Mutex<InputMethodRoute<D>>,
+     pub(crate) popup_geometry_callback: fn(&D, &WlSurface) -> Rectangle<i32, Logical>,
+     pub(crate) new_popup: fn(&mut D, PopupSurface),
+     pub(crate) popup_repositioned: fn(&mut D, PopupSurface),
+@@ -393,10 +431,11 @@
+ 
+ impl<D: SeatHandler> fmt::Debug for InputMethodUserData<D> {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let route=self.route.lock().unwrap();
+         f.debug_struct("InputMethodUserData")
+-            .field("handle", &self.handle)
+-            .field("text_input_handle", &self.text_input_handle)
+-            .field("keyboard_handle", &self.keyboard_handle)
++            .field("handle", &route.handle)
++            .field("text_input_handle", &route.text_input_handle)
++            .field("keyboard_handle", &route.keyboard_handle)
+             .finish()
+     }
+ }
+@@ -420,7 +459,8 @@
+         _dh: &DisplayHandle,
+         data_init: &mut DataInit<'_, D>,
+     ) {
+-        if !data.handle.owns(seat) {
++        let route=data.route.lock().unwrap().clone();
++        if !route.handle.owns(seat) {
+             match request {
+                 zwp_input_method_v2::Request::GetInputPopupSurface { id, .. } => {
+                     data_init.init(
+@@ -435,7 +475,7 @@
+                         keyboard,
+                         InputMethodKeyboardUserData {
+                             handle: InputMethodKeyboardGrab::default(),
+-                            keyboard_handle: data.keyboard_handle.clone(),
++                            keyboard_handle: route.keyboard_handle.clone(),
+                         },
+                     );
+                 }
+@@ -446,13 +486,13 @@
+         // Overlay ownership can change within this Wayland dispatch batch
+         // before the compositor's event boundary revokes text focus. Never
+         // stage or publish edits, or admit a keyboard grab, in that interval.
+-        let editor_allowed = data.text_input_handle.focus().as_ref()
++        let editor_allowed = route.text_input_handle.focus().as_ref()
+             .is_some_and(|surface| state.text_input_allowed(surface));
+-        let generation = editor_allowed.then(|| data.text_input_handle.active_generation()).flatten();
++        let generation = editor_allowed.then(|| route.text_input_handle.active_generation()).flatten();
+         match request {
+             zwp_input_method_v2::Request::CommitString { text } => {
+                 if let Some(generation) = generation {
+-                    data.handle.with_instance(|instance| {
++                    route.handle.with_instance(|instance| {
+                         if instance.active && text.len() <= 4000 {
+                             instance.edit(generation).commit = Some(text);
+                         }
+@@ -465,7 +505,7 @@
+                 cursor_end,
+             } => {
+                 if let Some(generation) = generation {
+-                    data.handle.with_instance(|instance| {
++                    route.handle.with_instance(|instance| {
+                         if instance.active && valid_preedit(&text, cursor_begin, cursor_end) {
+                             instance.edit(generation).preedit =
+                                 Some((text, cursor_begin, cursor_end));
+@@ -478,7 +518,7 @@
+                 after_length,
+             } => {
+                 if let Some(generation) = generation {
+-                    data.handle.with_instance(|instance| {
++                    route.handle.with_instance(|instance| {
+                         if instance.active && before_length <= 4000 && after_length <= 4000 {
+                             instance.edit(generation).delete = Some((before_length, after_length));
+                         }
+@@ -490,7 +530,7 @@
+                 // serial and editor generation. A stale request consumes its own
+                 // pending buffer without delivering any partial events.
+                 let pending = {
+-                    let mut im = data.handle.inner.lock().unwrap();
++                    let mut im = route.handle.inner.lock().unwrap();
+                     im.instance.as_mut().and_then(|instance| {
+                         instance.pending.take_for_commit(
+                             instance.active,
+@@ -502,7 +542,7 @@
+                 };
+                 if let Some(pending) = pending {
+                     if let Some(generation) = pending.generation {
+-                        data.text_input_handle.apply_ime_edit(generation, |ti| {
++                        route.text_input_handle.apply_ime_edit(generation, |ti| {
+                             if let Some((before, after)) = pending.delete {
+                                 ti.delete_surrounding_text(before, after);
+                             }
+@@ -523,7 +563,7 @@
+                     return;
+                 }
+ 
+-                let parent = match data
++                let parent = match route
+                     .text_input_handle
+                     .focus()
+                     .filter(|_| generation.is_some())
+@@ -537,7 +577,7 @@
+                     }
+                     None => None,
+                 };
+-                let mut input_method = data.handle.inner.lock().unwrap();
++                let mut input_method = route.handle.inner.lock().unwrap();
+ 
+                 let instance = data_init.init(
+                     id,
+@@ -561,12 +601,12 @@
+                 }
+             }
+             zwp_input_method_v2::Request::GrabKeyboard { keyboard } => {
+-                let grab = data.handle.inner.lock().unwrap().keyboard_grab.clone();
++                let grab = route.handle.inner.lock().unwrap().keyboard_grab.clone();
+                 let instance = data_init.init(
+                     keyboard,
+                     InputMethodKeyboardUserData {
+                         handle: grab.clone(),
+-                        keyboard_handle: data.keyboard_handle.clone(),
++                        keyboard_handle: route.keyboard_handle.clone(),
+                     },
+                 );
+                 // No active editor or other compositor-owned grab: do not
+@@ -574,8 +614,8 @@
+                 let Some(generation) = generation else {
+                     return;
+                 };
+-                if data.keyboard_handle.is_grabbed() {
+-                    let retired = data
++                if route.keyboard_handle.is_grabbed() {
++                    let retired = route
+                         .keyboard_handle
+                         .with_grab(|_, current| {
+                             current
+@@ -595,10 +635,10 @@
+                     if !retired {
+                         return;
+                     }
+-                    data.keyboard_handle.unset_grab(state);
++                    route.keyboard_handle.unset_grab(state);
+                 }
+                 let serial = SERIAL_COUNTER.next_serial();
+-                data.keyboard_handle.set_grab(state, grab.clone(), serial);
++                route.keyboard_handle.set_grab(state, grab.clone(), serial);
+                 {
+                     let mut keyboard = grab.inner.lock().unwrap();
+                     keyboard.grab = Some(GrabOwner {
+@@ -607,11 +647,11 @@
+                         generation,
+                         forwarded: Default::default(),
+                     });
+-                    keyboard.text_input_handle = data.text_input_handle.clone();
+-                }
+-                let guard = data.keyboard_handle.arc.internal.lock().unwrap();
++                    keyboard.text_input_handle = route.text_input_handle.clone();
++                }
++                let guard = route.keyboard_handle.arc.internal.lock().unwrap();
+                 instance.repeat_info(guard.repeat_rate, guard.repeat_delay);
+-                let keymap_file = data.keyboard_handle.arc.keymap.lock().unwrap();
++                let keymap_file = route.keyboard_handle.arc.keymap.lock().unwrap();
+                 let res = keymap_file.with_fd(false, |fd, size| {
+                     instance.keymap(KeymapFormat::XkbV1, fd, size as u32);
+                 });
+@@ -645,8 +685,9 @@
+         data: &InputMethodUserData<D>,
+     ) {
+         // Rejected and retired objects cannot tear down the incumbent.
++        let route=data.route.lock().unwrap().clone();
+         let (popup, grab) = {
+-            let mut im = data.handle.inner.lock().unwrap();
++            let mut im = route.handle.inner.lock().unwrap();
+             if !im
+                 .instance
+                 .as_ref()
+@@ -659,16 +700,16 @@
+             (im.popup_handle.surface.take(), im.keyboard_grab.clone())
+         };
+         let serial = grab.inner.lock().unwrap().grab.take().map(|g| g.serial);
+-        if serial.is_some_and(|serial| data.keyboard_handle.has_grab(serial)) {
+-            data.keyboard_handle.unset_grab(state);
++        if serial.is_some_and(|serial| route.keyboard_handle.has_grab(serial)) {
++            route.keyboard_handle.unset_grab(state);
+         }
+         if let Some(popup) = popup {
+             if popup.get_parent().is_some() {
+                 state.dismiss_popup(popup);
+             }
+         }
+-        data.text_input_handle.leave();
+-        data.text_input_handle.enter();
++        route.text_input_handle.leave();
++        route.text_input_handle.enter();
+     }
+ }
+ 
+--- a/src/wayland/input_method/mod.rs
++++ b/src/wayland/input_method/mod.rs
+@@ -216,9 +216,9 @@
+                 let instance = data_init.init(
+                     input_method,
+                     InputMethodUserData {
+-                        handle: handle.clone(),
+-                        text_input_handle: text_input_handle.clone(),
+-                        keyboard_handle,
++                        route:std::sync::Mutex::new(input_method_handle::InputMethodRoute{
++                            handle:handle.clone(),text_input_handle:text_input_handle.clone(),keyboard_handle,
++                        }),
+                         popup_geometry_callback: D::parent_geometry,
+                         popup_repositioned: D::popup_repositioned,
+                         new_popup: D::new_popup,

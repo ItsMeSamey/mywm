@@ -50,6 +50,11 @@ def read(path, protocol, target, expected, saved=False, mode="raw"):
     assert actual==expected,(protocol,target,expected,actual)
 def write(path, protocol, target, value, mode="raw"):
     assert reply(path,f"set {protocol} {target} {mode} {value}")=="SET"
+configured_focus=os.getenv("MYWM_TEST_FOCUS_CONFIG")
+assert configured_focus in (None,"0","1")
+if configured_focus is not None:
+    config=root/"config"/"mywm";config.mkdir(mode=0o700)
+    (config/"focus.conf").write_text(f"retain_workspace_focus = {'true' if configured_focus=='1' else 'false'}\n")
 try:
     we=dict(env)
     prefix=os.getenv("MYWM_TEST_WESTON_PREFIX")
@@ -68,7 +73,7 @@ try:
            we,stdout=open(root/"weston-start.log","w"),stderr=subprocess.STDOUT)
     wait(lambda:(runtime/"scoped-parent").is_socket())
     # No --test-data-control: production scoped policy only.
-    launch([binary],dict(env,WAYLAND_DISPLAY="scoped-parent"),stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
+    launch([binary,*(["--test-isolated-domains"] if configured_focus is None and os.getenv("MYWM_TEST_ISOLATED_DOMAINS")=="1" else [])],dict(env,WAYLAND_DISPLAY="scoped-parent"),stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
     def ready():
         m=re.search(r"mywm nested socket: ([^\s]+)",(root/"wm.log").read_text(errors="replace"))
         return m.group(1) if m and (runtime/f"mywm-{m.group(1)}.ctl").is_socket() else None
@@ -185,6 +190,42 @@ try:
     wait(reaped)
     wait(lambda:connected(first))
     print("SAME_TTY_FOREGROUND_JOB PASS actual child, background pgrp denied, foreground pgrp admitted, old offer revoked",flush=True)
+    if os.getenv("MYWM_TEST_CLIPBOARD_UTILITIES")=="1":
+        assert shutil.which("wl-copy") and shutil.which("wl-paste") and shutil.which("nvim")
+        (root/"utility-fixture.sh").write_text("""#!/bin/sh
+set -eu
+cd "$MYWM_SCOPED_TEST_ROOT"
+exec > utility.log 2>&1
+set -x
+trap 'echo failure > utilities.done' EXIT
+test "$(wl-paste --no-newline)" = "utility_seed"
+printf %s actual_wl_copy | wl-copy --type text/plain
+test "$(wl-paste --no-newline)" = "actual_wl_copy"
+# The real Neovim clipboard provider launches wl-copy/wl-paste children.
+nvim --clean -i NONE -n --headless \
+  '+call assert_equal("actual_wl_copy", getreg("+"))' \
+  '+call setreg("+", "actual_neovim_copy")' \
+  '+call assert_equal("actual_neovim_copy", getreg("+"))' \
+  '+call writefile([provider#clipboard#Executable()], "nvim-provider")' \
+  '+sleep 1500m' '+if len(v:errors) | cquit | endif' '+qa!' &
+nvim_pid=$!
+for step in 1 2 3 4 5 6 7 8 9 10; do
+    test ! -e nvim-provider || break
+    sleep .05
+done
+cat nvim-provider
+test "$(wl-paste --no-newline)" = "actual_neovim_copy"
+wait "$nvim_pid"
+test "$(wl-paste --no-newline)" = "actual_neovim_copy"
+trap - EXIT
+echo success > utilities.done
+""")
+        write(first,"e","c","utility_seed","text")
+        assert reply(first,"run-utility").startswith("UTILITY ")
+        wait(lambda:(root/"utilities.done").exists(),12)
+        assert (root/"utilities.done").read_text().strip()=="success"
+        read(first,"e","c","VALUE actual_neovim_copy",mode="text")
+        print("ACTUAL_WL_COPY_NEOVIM_MYTERM_PTY_PASS",flush=True)
     # Both actual protocols and both selection targets.
     write(first,"w","c","WLR_clip")
     read(first,"e","c","VALUE WLR_clip")

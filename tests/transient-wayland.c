@@ -38,6 +38,11 @@ struct window {
     const char *name;
 };
 static struct window mainw, pre, late, modalw, orphan, foreignw, cleared, unmapped_parent, mid, grand, late_child;
+static struct window domain_windows[3];
+static struct zxdg_exported_v2 *domain_exports[2];
+static struct zxdg_imported_v2 *domain_imports[3];
+static char *domain_handles[2];
+static unsigned domain_destroyed[3];
 static struct wl_buffer *make_buffer(int w,int h){
     if(w<=0||h<=0||w>4096||h>4096)abort();
     size_t n=(size_t)w*h*4;
@@ -167,6 +172,51 @@ static void destroy(struct window*v){
     if(v->buffer)wl_buffer_destroy(v->buffer);
     v->surface=NULL;v->top=NULL;v->buffer=NULL;
 }
+static void domain_handle(void*p,struct zxdg_exported_v2*x,const char*name){
+    (void)x;unsigned i=(unsigned)(uintptr_t)p;free(domain_handles[i]);domain_handles[i]=strdup(name);
+}
+static const struct zxdg_exported_v2_listener domain_export_listener={.handle=domain_handle};
+static void domain_import_destroyed(void*p,struct zxdg_imported_v2*x){
+    (void)x;domain_destroyed[(unsigned)(uintptr_t)p]++;
+}
+static const struct zxdg_imported_v2_listener domain_import_listener={.destroyed=domain_import_destroyed};
+static int domain_command(const char*command){
+    unsigned i=0,j=0;char token[64]={0};
+    if(sscanf(command,"domain-make %u",&i)==1 && i<3){
+        if(domain_windows[i].surface)return -1;
+        create(&domain_windows[i],"private-domain",310,180,NULL,-1,0);
+        printf("DOMAIN WINDOW %u %u\n",i,wl_proxy_get_id((struct wl_proxy*)domain_windows[i].surface));
+    }else if(sscanf(command,"domain-export %u %u",&i,&j)==2 && i<2 && j<3){
+        if(domain_exports[i]||!domain_windows[j].surface)return -1;
+        domain_exports[i]=zxdg_exporter_v2_export_toplevel(exporter,domain_windows[j].surface);
+        zxdg_exported_v2_add_listener(domain_exports[i],&domain_export_listener,(void*)(uintptr_t)i);
+        roundtrips();if(!domain_handles[i])return -1;
+        printf("DOMAIN HANDLE %u %s\n",i,domain_handles[i]);
+    }else if(sscanf(command,"domain-import %u %63s",&i,token)==2 && i<3){
+        if(domain_imports[i])return -1;
+        domain_imports[i]=zxdg_importer_v2_import_toplevel(importer,token);
+        zxdg_imported_v2_add_listener(domain_imports[i],&domain_import_listener,(void*)(uintptr_t)i);
+        roundtrips();printf("DOMAIN IMPORT %u %u\n",i,domain_destroyed[i]);
+    }else if(sscanf(command,"domain-parent %u %u",&i,&j)==2 && i<3 && j<3){
+        if(!domain_imports[i]||!domain_windows[j].surface)return -1;
+        zxdg_imported_v2_set_parent_of(domain_imports[i],domain_windows[j].surface);
+        roundtrips();printf("DOMAIN PARENT %u %u\n",i,j);
+    }else if(sscanf(command,"domain-unimport %u",&i)==1 && i<3){
+        if(!domain_imports[i])return -1;
+        zxdg_imported_v2_destroy(domain_imports[i]);domain_imports[i]=NULL;
+        roundtrips();printf("DOMAIN UNIMPORT %u\n",i);
+    }else if(sscanf(command,"domain-unexport %u",&i)==1 && i<2){
+        if(!domain_exports[i])return -1;
+        zxdg_exported_v2_destroy(domain_exports[i]);domain_exports[i]=NULL;
+        roundtrips();printf("DOMAIN UNEXPORT %u\n",i);
+    }else if(sscanf(command,"domain-destroy %u",&i)==1 && i<3){
+        if(!domain_windows[i].surface)return -1;
+        destroy(&domain_windows[i]);roundtrips();printf("DOMAIN DESTROY %u\n",i);
+    }else if(!strcmp(command,"domain-status")){
+        roundtrips();printf("DOMAIN STATUS %u %u %u\n",domain_destroyed[0],domain_destroyed[1],domain_destroyed[2]);
+    }else{return -1;}
+    fflush(stdout);return 0;
+}
 static void popup_config(void*p,struct xdg_popup*x,int32_t a,int32_t b,int32_t w,int32_t h){}
 static void popup_done(void*p,struct xdg_popup*x){}
 static void popup_reposition(void*p,struct xdg_popup*x,uint32_t token){}
@@ -205,6 +255,10 @@ int main(void){
         if(p[1].revents&(POLLIN|POLLHUP)){
             if(!fgets(command,sizeof(command),stdin))break;
             command[strcspn(command,"\r\n")]=0;
+            if(!strncmp(command,"domain-",7)){
+                if(!getenv("MYWM_TEST_FOREIGN_DOMAINS")||domain_command(command))return 21;
+                continue;
+            }
             struct window*v=NULL;
             if(!strcmp(command,"main")){v=&mainw;create(v,"main",420,300,NULL,-1,0);}
             else if(!strcmp(command,"pre")){v=&pre;create(v,"pre",320,220,&mainw,0,0);}

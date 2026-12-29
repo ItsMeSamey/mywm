@@ -283,7 +283,7 @@ class PrivateHeadlessSession:
     def __init__(self, root: Path, weston_prefix: Path, mywm: Path,
                  *, parent_mnt: str, parent_pid: str,
                  executables: Iterable[Path] = (), size=(1600, 900),
-                 private_capture: bool = False, bus: bool = True):
+                 private_capture: bool = False, bus: bool = True, isolated_domains: bool = False, focus_config: bool | None = None):
         self.root = owned_root(root)
         require_isolation(self.root, parent_mnt, parent_pid)
         self.width, self.height = size
@@ -293,6 +293,7 @@ class PrivateHeadlessSession:
         self.weston = Path(weston_prefix).resolve(strict=True)
         self.mywm = Path(mywm).resolve(strict=True)
         self.capture = bool(private_capture)
+        self.isolated_domains=bool(isolated_domains)
         self.enable_bus = bool(bus)
         self.approved = {Path(x).resolve(strict=True) for x in executables}
         self.approved.update((self.weston / "bin/weston", self.mywm,
@@ -302,6 +303,11 @@ class PrivateHeadlessSession:
         self.runtime = self.root / "runtime"
         for name in ("runtime", "home", "config", "cache", "state", "data", "tmp"):
             (self.root / name).mkdir(mode=0o700, exist_ok=False)
+        if focus_config is not None:
+            # Ordinary product config, not a compositor fixture switch.
+            config=self.root/"config"/"mywm"
+            config.mkdir(mode=0o700)
+            (config/"focus.conf").write_text(f"retain_workspace_focus = {'true' if focus_config else 'false'}\n")
         self.bus_path = self.runtime / "bus"
         self.outer_path = self.runtime / "outer"
         if len(os.fsencode(self.bus_path)) >= 104:
@@ -422,7 +428,7 @@ class PrivateHeadlessSession:
                 args.append("--debug")  # ONLY this isolated synthetic output.
             self.outer = self._spawn(args, env, "weston")
             self._ready_socket(self.outer_path, self.outer)
-            self.wm = self._spawn([self.mywm],
+            self.wm = self._spawn([self.mywm,*(["--test-isolated-domains"] if self.isolated_domains else [])],
                                   dict(self.env, WAYLAND_DISPLAY="outer"), "wm")
 
             def nested():

@@ -1,0 +1,330 @@
+--- a/src/input/pointer/mod.rs
++++ b/src/input/pointer/mod.rs
+@@ -224,6 +224,23 @@
+         }
+     }
+ 
++    // Internal cross-display transfer ownership check. Never admit a
++    // second held button or a stale release stream as the carried press.
++    pub(crate) fn pressed_buttons_are_only(&self, button: u32) -> bool {
++        self.inner.lock().unwrap().pressed_buttons.as_slice() == [button]
++    }
++
++    // Internal transfer primitive: the closure may mutate only the exact
++    // active grab while its mutex is held. It must not call pointer methods.
++    pub(crate) fn with_grab_mut<T>(&self, f: impl FnOnce(Serial, &mut dyn PointerGrab<D>) -> T) -> Option<T> {
++        let mut guard = self.inner.lock().unwrap();
++        if let GrabStatus::Active(s, g) = &mut guard.grab {
++            Some(f(*s, &mut **g))
++        } else {
++            None
++        }
++    }
++
+     /// Notify that the pointer moved
+     ///
+     /// You provide the new location of the pointer, in the form of:
+@@ -549,6 +566,12 @@
+         handler.unset(data);
+         self.inner
+             .unset_grab(data, self.seat, serial, time, restore_focus);
++    }
++
++    // A transferred/retired pointer must not restore a foreign or hidden
++    // pending focus on release. The active compositor re-enters its target.
++    pub(crate) fn clear_pending_focus(&mut self) {
++        self.inner.pending_focus = None;
+     }
+ 
+     /// Access the current focus of this pointer
+--- a/src/wayland/selection/data_device/dnd_grab.rs
++++ b/src/wayland/selection/data_device/dnd_grab.rs
+@@ -33,6 +33,162 @@
+ 
+ use super::{with_source_metadata, ClientDndGrabHandler, DataDeviceHandler};
+ 
++// Retire only the original physical release; never emit a client input
++// event or keep a source/client capability here. The owner identifies a
++// legitimate return to the original seat before that release.
++struct TransferPointerDrain<D: SeatHandler> {
++    start: PointerGrabStartData<D>,
++    owner: Arc<()>,
++}
++
++macro_rules! transfer_drain_gestures {
++    ($($method:ident: $kind:ident),+ $(,)?) => {
++        $(fn $method(&mut self, _: &mut D, _: &mut PointerInnerHandle<'_, D>, _: &$kind) {})+
++    };
++}
++
++impl<D: SeatHandler + 'static> PointerGrab<D> for TransferPointerDrain<D> {
++    fn motion(&mut self, data: &mut D, h: &mut PointerInnerHandle<'_, D>,
++              _: Option<(D::PointerFocus, Point<f64, Logical>)>, event: &MotionEvent) {
++        h.clear_pending_focus();
++        h.motion(data, None, event);
++        if h.current_pressed().is_empty() { h.unset_grab(self, data, event.serial, event.time, false); }
++    }
++    fn relative_motion(&mut self, _: &mut D, _: &mut PointerInnerHandle<'_, D>,
++                       _: Option<(D::PointerFocus, Point<f64, Logical>)>, _: &RelativeMotionEvent) {}
++    fn button(&mut self, data: &mut D, h: &mut PointerInnerHandle<'_, D>, event: &ButtonEvent) {
++        h.clear_pending_focus();
++        if h.current_pressed().is_empty() { h.unset_grab(self, data, event.serial, event.time, false); }
++    }
++    fn axis(&mut self, _: &mut D, _: &mut PointerInnerHandle<'_, D>, _: AxisFrame) {}
++    fn frame(&mut self, data: &mut D, h: &mut PointerInnerHandle<'_, D>) { h.frame(data); }
++    transfer_drain_gestures!(
++        gesture_swipe_begin: GestureSwipeBeginEvent,
++        gesture_swipe_update: GestureSwipeUpdateEvent,
++        gesture_swipe_end: GestureSwipeEndEvent,
++        gesture_pinch_begin: GesturePinchBeginEvent,
++        gesture_pinch_update: GesturePinchUpdateEvent,
++        gesture_pinch_end: GesturePinchEndEvent,
++        gesture_hold_begin: GestureHoldBeginEvent,
++        gesture_hold_end: GestureHoldEndEvent,
++    );
++    fn start_data(&self) -> &PointerGrabStartData<D> { &self.start }
++    fn unset(&mut self, _: &mut D) {}
++}
++
++/// Single-use compositor-side capability for a live client pointer drag
++/// transferred to another display. An unused token cancels its source once.
++pub struct PointerDndTransfer {
++    owner: Arc<()>,
++    source: Option<wl_data_source::WlDataSource>,
++    origin: WlSurface,
++    icon: Option<WlSurface>,
++    button: u32,
++}
++
++impl PointerDndTransfer {
++    /// The original physical button; its actual release remains compositor-owned.
++    pub fn button(&self) -> u32 { self.button }
++
++    /// Original icon for rendering, not a target protocol object.
++    pub fn icon(&self) -> Option<&WlSurface> { self.icon.as_ref() }
++}
++
++impl Drop for PointerDndTransfer {
++    fn drop(&mut self) {
++        if let Some(source) = self.source.take().filter(|source| source.alive()) {
++            source.cancelled();
++        }
++    }
++}
++
++/// Detach the exact live pointer drag on an explicitly authenticated
++/// cross-display gesture. Leave/revoke old offers first. Replace the
++/// original held pointer with a private release-only drain sharing the
++/// token's marker. No source terminal event is emitted on successful detach.
++pub fn detach_pointer_dnd<D>(
++    data: &mut D,
++    seat: &Seat<D>,
++    expected_grab_serial: Serial,
++    event: MotionEvent,
++) -> Option<PointerDndTransfer>
++where
++    D: SeatHandler + DataDeviceHandler + 'static,
++    D::PointerFocus: WaylandFocus,
++{
++    let pointer = seat.get_pointer()?;
++    let (button, transferred) = pointer.with_grab(|serial, grab| {
++        if serial != expected_grab_serial { return None; }
++        let drag = grab.downcast_ref::<DnDGrab<D>>()?;
++        if !drag.can_transfer_pointer() { return None; }
++        Some((drag.pointer_start_data.as_ref()?.button, drag.transfer_owner.is_some()))
++    }).flatten()?;
++    if pointer.has_pressed_buttons() {
++        if !pointer.pressed_buttons_are_only(button) { return None; }
++    } else if !transferred {
++        return None;
++    }
++    pointer.motion(data, None, &event);
++    let mut start = pointer.grab_start_data()?;
++    let token = pointer.with_grab_mut(|serial, grab| {
++        if serial != expected_grab_serial { return None; }
++        grab.downcast_mut::<DnDGrab<D>>()?.take_pointer_transfer()
++    }).flatten()?;
++    start.focus = None;
++    if pointer.has_pressed_buttons() {
++        pointer.set_grab(data, TransferPointerDrain { start, owner: token.owner.clone() }, event.serial, crate::input::pointer::Focus::Clear);
++    } else {
++        pointer.unset_grab(data, event.serial, event.time);
++    }
++    pointer.frame(data);
++    Some(token)
++}
++
++/// Attach a detached source to a free target pointer. Its source stays on
++/// the original backend; normal DnD offer machinery creates target-local
++/// offers and forwards the exact MIME/action/fd/finish to the source.
++/// No synthetic button-down is made. Route the genuine carried release to
++/// this grab while draining the original pointer separately.
++pub fn attach_pointer_dnd<D>(
++    data: &mut D,
++    dh: &DisplayHandle,
++    seat: &Seat<D>,
++    mut token: PointerDndTransfer,
++    serial: Serial,
++    location: Point<f64, Logical>,
++) -> bool
++where
++    D: SeatHandler + DataDeviceHandler + 'static,
++    D::PointerFocus: WaylandFocus,
++{
++    let Some(pointer) = seat.get_pointer() else { return false; };
++    // Only the original exact drain may be resumed while its physical
++    // button remains held. Other grabs or pressed streams are not ours.
++    let resume = pointer.with_grab(|_, grab| {
++        grab.downcast_ref::<TransferPointerDrain<D>>().is_some_and(|drain| {
++            Arc::ptr_eq(&drain.owner, &token.owner) && drain.start.button == token.button
++        })
++    }).unwrap_or(false) && pointer.pressed_buttons_are_only(token.button);
++    if (!resume && (pointer.is_grabbed() || pointer.has_pressed_buttons()))
++        || !token.origin.alive() || !token.source.as_ref().is_some_and(|source| source.alive())
++    {
++        return false;
++    }
++    let source = token.source.take();
++    let start = PointerGrabStartData {
++        focus: None,
++        button: token.button,
++        location,
++    };
++    seat.user_data().insert_if_missing(|| RefCell::new(SeatData::<D::SelectionUserData>::new()));
++    let mut grab = DnDGrab::new_pointer(dh, start, source, token.origin.clone(), seat.clone(), token.icon.take());
++    grab.cross_display = true;
++    grab.transfer_owner = Some(token.owner.clone());
++    pointer.set_grab(data, grab, serial, crate::input::pointer::Focus::Clear);
++    data.pointer_grab_started(seat.clone());
++    true
++}
++
+ /// Grab during a client-initiated DnD operation.
+ pub struct DnDGrab<D: SeatHandler> {
+     dh: DisplayHandle,
+@@ -45,6 +201,14 @@
+     icon: Option<WlSurface>,
+     origin: WlSurface,
+     seat: Seat<D>,
++    // A cross-display hand-off consumes the original source from this grab.
++    // Unset then drains the pointer without emitting another terminal event.
++    detached_for_transfer: bool,
++    // Only transferred grabs can hold a foreign origin resource; targets
++    // still must belong to this grab's local backend.
++    cross_display: bool,
++    // Unforgeable identity of the physical gesture across multiple displays.
++    transfer_owner: Option<Arc<()>>,
+ }
+ 
+ impl<D: SeatHandler + 'static> fmt::Debug for DnDGrab<D> {
+@@ -84,6 +248,9 @@
+             origin,
+             icon,
+             seat,
++            detached_for_transfer: false,
++            cross_display: false,
++            transfer_owner: None,
+         }
+     }
+ 
+@@ -106,6 +273,9 @@
+             origin,
+             icon,
+             seat,
++            detached_for_transfer: false,
++            cross_display: false,
++            transfer_owner: None,
+         }
+     }
+ }
+@@ -116,6 +286,34 @@
+     D: SeatHandler,
+     D: 'static,
+ {
++    fn can_transfer_pointer(&self) -> bool {
++        !self.detached_for_transfer && self.pointer_start_data.is_some()
++            && self.origin.alive()
++            && self.data_source.as_ref().is_some_and(|source| {
++                source.alive() && with_source_metadata(source, |meta| !meta.mime_types.is_empty())
++                    .unwrap_or(false)
++            })
++    }
++
++    fn take_pointer_transfer(&mut self) -> Option<PointerDndTransfer> {
++        if !self.can_transfer_pointer() || self.current_focus.is_some()
++            || self.offer_data.is_some() || !self.pending_offers.is_empty()
++        {
++            return None;
++        }
++        let button = self.pointer_start_data.as_ref()?.button;
++        let source = self.data_source.take()?;
++        self.detached_for_transfer = true;
++        let owner = self.transfer_owner.get_or_insert_with(|| Arc::new(())).clone();
++        Some(PointerDndTransfer {
++            owner,
++            source: Some(source),
++            origin: self.origin.clone(),
++            icon: self.icon.take(),
++            button,
++        })
++    }
++
+     fn update_focus<F: WaylandFocus>(
+         &mut self,
+         focus: Option<(F, Point<f64, Logical>)>,
+@@ -123,6 +321,18 @@
+         serial: Serial,
+         time: u32,
+     ) {
++        // Raw IDs are backend-local. A foreign ID may resolve to a local
++        // integer slot. Verify actual surface object data before any offer.
++        let focus = if self.cross_display {
++            focus.filter(|(target, _)| {
++                let Some(surface) = target.wl_surface() else { return false; };
++                let Ok(local) = WlSurface::from_id(&self.dh, surface.id()) else { return false; };
++                match (surface.object_data(), local.object_data()) {
++                    (Some(actual), Some(expected)) => Arc::ptr_eq(actual, expected),
++                    _ => false,
++                }
++            })
++        } else { focus };
+         let seat_data = self
+             .seat
+             .user_data()
+@@ -349,8 +559,12 @@
+ 
+     fn button(&mut self, data: &mut D, handle: &mut PointerInnerHandle<'_, D>, event: &ButtonEvent) {
+         if handle.current_pressed().is_empty() {
+-            // the user dropped, proceed to the drop
+-            handle.unset_grab(self, data, event.serial, event.time, true);
++            // A transferred grab may have observed an invalid/foreign
++            // pointer target; never restore it implicitly. The active
++            // compositor re-enters its actual target after handoff/drop.
++            let restore_focus = !self.cross_display;
++            if !restore_focus { handle.clear_pending_focus(); }
++            handle.unset_grab(self, data, event.serial, event.time, restore_focus);
+         }
+     }
+ 
+@@ -440,7 +654,9 @@
+     }
+ 
+     fn unset(&mut self, data: &mut D) {
+-        self.drop(data);
++        if !self.detached_for_transfer {
++            self.drop(data);
++        }
+     }
+ }
+ 
+--- a/src/wayland/selection/data_device/mod.rs
++++ b/src/wayland/selection/data_device/mod.rs
+@@ -100,7 +100,7 @@
+ mod source;
+ 
+ pub use device::{DataDeviceUserData, DND_ICON_ROLE};
+-pub use dnd_grab::DnDGrab;
++pub use dnd_grab::{DnDGrab, PointerDndTransfer, detach_pointer_dnd, attach_pointer_dnd};
+ pub use server_dnd_grab::ServerDnDGrab;
+ pub use source::{with_source_metadata, DataSourceUserData, SourceMetadata};
+ 

@@ -1,5 +1,6 @@
 //! xdg-shell transient placement. A parent is a protocol relationship, not
 //! a window title, application identity, fixed-size hint or modal flag.
+use crate::resource_identity::{same_object,same_optional};
 use crate::MyWm;
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
@@ -159,7 +160,7 @@ impl MyWm {
     fn window_for_surface(&self, surface: &WlSurface) -> Option<Window> {
         self.window_order
             .iter()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+            .find(|w| w.toplevel().is_some_and(|t| same_object(t.wl_surface(),surface)))
             .cloned()
     }
     pub(crate) fn parent_window(&self, w: &Window) -> Option<Window> {
@@ -216,7 +217,7 @@ impl MyWm {
         let Some(i) = self.pending_toplevels.iter().position(|p| {
             p.window
                 .toplevel()
-                .is_some_and(|t| t.wl_surface() == surface)
+                .is_some_and(|t| same_object(t.wl_surface(),surface))
         }) else {
             return;
         };
@@ -388,7 +389,7 @@ impl MyWm {
             let keyboard = self.seat.get_keyboard().unwrap();
             if focused_popup || keyboard.current_focus().as_ref().is_some_and(|focus| {
                 branch.iter().any(|(_, member)| {
-                    member.toplevel().is_some_and(|t| t.wl_surface() == focus)
+                    member.toplevel().is_some_and(|t| same_object(t.wl_surface(),focus))
                         && self.space.element_location(member).is_none()
                 })
             }) {
@@ -432,7 +433,7 @@ impl MyWm {
         if let Some(t) = w.toplevel() {
             crate::grabs::resize_grab::cancel(t.wl_surface());
         }
-        if let Some(pointer) = self.seat.get_pointer() {
+        if let Some(pointer) = self.pointer_seat().get_pointer() {
             let owns = pointer
                 .with_grab(|_, g| {
                     g.downcast_ref::<crate::grabs::MoveSurfaceGrab>()
@@ -532,7 +533,7 @@ impl MyWm {
         self.retile_with_hover_focus(was_visible);
         if !self.locked {
             let keyboard = self.seat.get_keyboard().unwrap();
-            if focused_popup || keyboard.current_focus().as_ref() == Some(t.wl_surface()) {
+            if focused_popup || same_optional(keyboard.current_focus().as_ref(),Some(t.wl_surface())) {
                 let next = self.replacement_focus(parent);
                 let serial = smithay::utils::SERIAL_COUNTER.next_serial();
                 if let Some(next) = next {
@@ -607,7 +608,7 @@ impl MyWm {
             .chain(self.pending_toplevels.iter().map(|p| &p.window))
             .filter_map(|w| {
                 w.toplevel()
-                    .filter(|v| v.alive() && protocol_parent(v).as_ref() == Some(t.wl_surface()))
+                    .filter(|v| v.alive() && same_optional(protocol_parent(v).as_ref(),Some(t.wl_surface())))
                     .cloned()
             })
             .collect();
@@ -737,9 +738,11 @@ impl MyWm {
             return false;
         };
         let focus = t.wl_surface().clone();
+        if !self.select_isolated_keyboard_focus(Some(&focus),serial){return false;}
         let Some(keyboard) = self.seat.get_keyboard() else { return false; };
-        let admission = focus_admission(self.grab_owns_focus(),
-            self.current_popup_keyboard_root().as_ref(), &focus);
+        let Some(target)=crate::resource_identity::ScopedResource::new(focus.clone()) else {return false;};
+        let popup_root=self.current_popup_keyboard_root().and_then(crate::resource_identity::ScopedResource::new);
+        let admission = focus_admission(self.grab_owns_focus(),popup_root.as_ref(),&target);
         let mut serial = serial;
         match admission {
             FocusAdmission::Refuse => return false,
@@ -758,10 +761,10 @@ impl MyWm {
             return false;
         }
         if admission == FocusAdmission::PreservePopup {
-            if self.current_popup_keyboard_root().as_ref() != Some(&focus) { return false; }
+            if !same_optional(self.current_popup_keyboard_root().as_ref(),Some(&focus)) { return false; }
         } else {
             keyboard.set_focus(self, Some(focus.clone()), serial);
-            if keyboard.current_focus().as_ref() != Some(&focus) { return false; }
+            if !same_optional(keyboard.current_focus().as_ref(), Some(&focus)) { return false; }
         }
         self.popup_handoff_focus(&focus);
         if raise {
@@ -778,7 +781,7 @@ impl MyWm {
         // unrelated pointer grab, re-enter the real surface under the
         // stationary pointer without changing remembered keyboard focus.
         if admission == FocusAdmission::RetirePopup
-            && self.seat.get_pointer().is_some_and(|p| !p.is_grabbed()) {
+            && self.pointer_seat().get_pointer().is_some_and(|p| !p.is_grabbed()) {
             self.refresh_workspace_pointer();
         } else {
             self.refresh_pointer_protocol();

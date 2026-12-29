@@ -74,6 +74,7 @@ package() {
   install -Dm644 -t "$ime/assets" "$_mykb"/app/src/main/assets/{context.bin,letters.bin,trace.bin,words.bin,fusion.bin,NOTICE.txt}
   install -Dm644 packaging/mywm-display.service "$pkgdir/usr/lib/systemd/system/mywm-display.service"
   install -Dm644 packaging/mywm-keyboard.service "$pkgdir/usr/lib/systemd/user/mywm-keyboard.service"
+  install -Dm644 packaging/focus.conf "$pkgdir/usr/share/mywm/focus.conf"
   install -Dm644 /dev/stdin "$pkgdir/usr/share/wayland-sessions/mywm.desktop" <<'EOF'
 [Desktop Entry]
 Name=MyWM

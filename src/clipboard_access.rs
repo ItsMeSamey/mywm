@@ -403,6 +403,7 @@ impl MyWm {
         if let Some(token) = self.clipboard_lease_token.take() {
             self.loop_handle.remove(token);
         }
+        self.revoke_domain_scoped_devices();
         smithay::wayland::selection::revoke_scoped_data_control(&self.seat);
     }
     pub(crate) fn clipboard_focus(&mut self, client: Option<&Client>) {
@@ -436,7 +437,7 @@ impl MyWm {
             .seat
             .get_keyboard()
             .and_then(|k| k.current_focus())
-            .and_then(|s| self.display_handle.get_client(s.id()).ok())
+            .and_then(|s| s.client())
             .and_then(|c| c.get_data::<ClientState>().and_then(|d| d.qos_peer.clone()))
             .ok_or("no focused terminal")?;
         if current.pid_if_alive() != peer.pid_if_alive() || peer.pid_if_alive().is_none() {

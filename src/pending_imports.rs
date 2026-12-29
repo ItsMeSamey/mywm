@@ -2,7 +2,7 @@
 //! page flip or inactive VT must preserve scanout resources, but clients
 //! must not turn that waiting interval into an unbounded import reservation.
 use smithay::{backend::allocator::{Buffer, dmabuf::Dmabuf},
-    reexports::wayland_server::{backend::ClientId, DisplayHandle},
+    reexports::wayland_server::DisplayHandle,
     wayland::dmabuf::ImportNotifier};
 
 // A single 4K RGBA buffer is about 32 MiB. Leave normal multi-buffer and
@@ -75,7 +75,7 @@ impl<B,N> Queue<B,N> {
     }
 }
 
-pub(crate) struct PendingImports(Queue<Dmabuf,(ClientId,ImportNotifier)>);
+pub(crate) struct PendingImports(Queue<Dmabuf,(crate::session_domain::DomainClientId,ImportNotifier)>);
 impl Default for PendingImports {
     fn default()->Self { Self(Queue::new()) }
 }
@@ -85,13 +85,16 @@ impl PendingImports {
         // Capture the connection identity during the request. A live client
         // may destroy its params object immediately after create_immed.
         let Some(client) = notifier.client() else { notifier.failed(); return false };
+        let Some(owner)=crate::session_domain::client_id(&client) else { notifier.failed(); return false; };
         let bytes=charge(&buffer);
-        self.0.admit(buffer,(client.id(),notifier),bytes,|(_,n)| n.failed())
+        self.0.admit(buffer,(owner,notifier),bytes,|(_,n)| n.failed())
     }
-    pub(crate) fn reap_disconnected(&mut self, display: &DisplayHandle) {
+    pub(crate) fn reap_disconnected(&mut self, domain: crate::session_domain::DomainId, display: &DisplayHandle) {
         if self.len() == 0 { return; }
         let backend = display.backend_handle();
-        self.0.cancel_if(|(id,_)| backend.get_client_data(id.clone()).is_err(), |(_,n)| n.failed());
+        // A dispatch on one backend must not cancel a pending import from
+        // another domain whose raw client ID happens to occupy that slot.
+        self.0.cancel_if(|(id,_)| id.domain==domain && backend.get_client_data(id.client.clone()).is_err(), |(_,n)| n.failed());
     }
     pub(crate) fn drain(&mut self)->impl Iterator<Item=(Dmabuf,ImportNotifier)> + '_ {
         self.0.drain().map(|(b,(_,n))| (b,n))

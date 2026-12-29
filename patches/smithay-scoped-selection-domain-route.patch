@@ -1,0 +1,205 @@
+--- a/src/wayland/selection/mod.rs
++++ b/src/wayland/selection/mod.rs
+@@ -87,6 +87,29 @@
+     #[allow(unused_variables)]
+     fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, seat: Seat<Self>) {}
+ 
++    /// An actual scoped data-control client has passed the existing grant
++    /// check before its device receives the initial selection. A compositor
++    /// with independent domains can mirror authorized state on this seat.
++    fn prepare_scoped_data_control(&mut self,_seat:&Seat<Self>,_client:&wayland_server::Client){}
++
++    /// A scoped device's actual SetSelection/SetPrimarySelection request
++    /// passed its existing grant and source epoch checks, including NULL.
++    /// The default is exactly the regular single-seat callback.
++    fn new_scoped_selection(&mut self,ty:SelectionTarget,source:Option<SelectionSource>,seat:Seat<Self>,_client:&wayland_server::Client){
++        self.new_selection(ty,source,seat);
++    }
++
++    /// Optional compositor check before an already-authorized scoped
++    /// offer forwards a client-backed source. Independent domains can
++    /// reject a stale source even before a queued mirror update.
++    fn scoped_client_receive_allowed(&self,_ty:SelectionTarget,_source:&SelectionSource,_seat:&Seat<Self>,_client:&wayland_server::Client)->bool{true}
++
++    /// An actual scoped receive passed its existing grant and offer epoch.
++    /// The default preserves the ordinary server-set selection callback.
++    fn send_scoped_selection(&mut self,ty:SelectionTarget,mime_type:String,fd:OwnedFd,seat:Seat<Self>,user_data:&Self::SelectionUserData,_client:&wayland_server::Client){
++        self.send_selection(ty,mime_type,fd,seat,user_data);
++    }
++
+     /// A client requested to read the server-set selection.
+     ///
+     /// * `mime_type` - the requested mime type
+--- a/src/wayland/selection/source.rs
++++ b/src/wayland/selection/source.rs
+@@ -25,6 +25,12 @@
+     /// Mime types associated with the source.
+     pub fn mime_types(&self) -> Vec<String> {
+         self.provider.mime_types()
++    }
++
++    /// Exact source resource identity, including independent displays.
++    pub fn same_source(&self,other:&Self)->bool{
++        let provider=&self.provider;
++        selection_dispatch!(provider; SelectionSourceProvider(source) => other.provider.owns_resource(source))
+     }
+ 
+     /// Whether the actual client selection resource is still alive. A
+--- a/src/wayland/selection/wlr_data_control/mod.rs
++++ b/src/wayland/selection/wlr_data_control/mod.rs
+@@ -205,7 +205,7 @@
+         D: 'static,
+     {
+         fn request(
+-            _handler: &mut D,
++            handler: &mut D,
+             client: &wayland_server::Client,
+             _resource: &ZwlrDataControlManagerV1,
+             request: <ZwlrDataControlManagerV1 as wayland_server::Resource>::Request,
+@@ -236,16 +236,13 @@
+                                 },
+                             ));
+ 
+-                            let mut seat_data = seat
+-                                .user_data()
+-                                .get::<RefCell<SeatData<D::SelectionUserData>>>()
+-                                .unwrap()
+-                                .borrow_mut();
+-
+-                            if data.scoped.as_ref().is_some_and(|grant|!grant.client_valid(client)){
+-                                device.finish_scoped();
+-                                return;
++                            if let Some(grant)=data.scoped.as_ref(){
++                                if !grant.client_valid(client){device.finish_scoped();return;}
++                                // No SeatData RefCell borrow while the compositor mirrors actual state.
++                                handler.prepare_scoped_data_control(&seat,client);
+                             }
++                            let mut seat_data=seat.user_data()
++                                .get::<RefCell<SeatData<D::SelectionUserData>>>().unwrap().borrow_mut();
+                             seat_data.add_device(device.clone());
+ 
+                             // NOTE: broadcast selection only to the newly created device.
+--- a/src/wayland/selection/wlr_data_control/device.rs
++++ b/src/wayland/selection/wlr_data_control/device.rs
+@@ -95,11 +95,10 @@
+                 }
+                 let source = source.map(SelectionSourceProvider::WlrDataControl);
+ 
+-                handler.new_selection(
+-                    SelectionTarget::Clipboard,
+-                    source.clone().map(|provider| SelectionSource { provider }),
+-                    seat.clone(),
+-                );
++                let observed=source.clone().map(|provider|SelectionSource{provider});
++                if data.scoped.is_some(){
++                    handler.new_scoped_selection(SelectionTarget::Clipboard,observed,seat.clone(),client);
++                }else{handler.new_selection(SelectionTarget::Clipboard,observed,seat.clone());}
+ 
+                 seat.user_data()
+                     .get::<RefCell<SeatData<D::SelectionUserData>>>()
+@@ -123,11 +122,10 @@
+                 }
+                 let source = source.map(SelectionSourceProvider::WlrDataControl);
+ 
+-                handler.new_selection(
+-                    SelectionTarget::Primary,
+-                    source.clone().map(|provider| SelectionSource { provider }),
+-                    seat.clone(),
+-                );
++                let observed=source.clone().map(|provider|SelectionSource{provider});
++                if data.scoped.is_some(){
++                    handler.new_scoped_selection(SelectionTarget::Primary,observed,seat.clone(),client);
++                }else{handler.new_selection(SelectionTarget::Primary,observed,seat.clone());}
+ 
+                 seat.user_data()
+                     .get::<RefCell<SeatData<D::SelectionUserData>>>()
+--- a/src/wayland/selection/ext_data_control/mod.rs
++++ b/src/wayland/selection/ext_data_control/mod.rs
+@@ -198,7 +198,7 @@
+         D: 'static,
+     {
+         fn request(
+-            _handler: &mut D,
++            handler: &mut D,
+             client: &wayland_server::Client,
+             _resource: &ExtDataControlManagerV1,
+             request: <ExtDataControlManagerV1 as wayland_server::Resource>::Request,
+@@ -229,16 +229,13 @@
+                                 },
+                             ));
+ 
+-                            let mut seat_data = seat
+-                                .user_data()
+-                                .get::<RefCell<SeatData<D::SelectionUserData>>>()
+-                                .unwrap()
+-                                .borrow_mut();
+-
+-                            if data.scoped.as_ref().is_some_and(|grant|!grant.client_valid(client)){
+-                                device.finish_scoped();
+-                                return;
++                            if let Some(grant)=data.scoped.as_ref(){
++                                if !grant.client_valid(client){device.finish_scoped();return;}
++                                // No SeatData RefCell borrow while the compositor mirrors actual state.
++                                handler.prepare_scoped_data_control(&seat,client);
+                             }
++                            let mut seat_data=seat.user_data()
++                                .get::<RefCell<SeatData<D::SelectionUserData>>>().unwrap().borrow_mut();
+                             seat_data.add_device(device.clone());
+ 
+                             // NOTE: broadcast selection only to the newly created device.
+--- a/src/wayland/selection/ext_data_control/device.rs
++++ b/src/wayland/selection/ext_data_control/device.rs
+@@ -94,11 +94,10 @@
+                 }
+                 let source = source.map(SelectionSourceProvider::ExtDataControl);
+ 
+-                handler.new_selection(
+-                    SelectionTarget::Clipboard,
+-                    source.clone().map(|provider| SelectionSource { provider }),
+-                    seat.clone(),
+-                );
++                let observed=source.clone().map(|provider|SelectionSource{provider});
++                if data.scoped.is_some(){
++                    handler.new_scoped_selection(SelectionTarget::Clipboard,observed,seat.clone(),client);
++                }else{handler.new_selection(SelectionTarget::Clipboard,observed,seat.clone());}
+ 
+                 seat.user_data()
+                     .get::<RefCell<SeatData<D::SelectionUserData>>>()
+@@ -122,11 +121,10 @@
+                 }
+                 let source = source.map(SelectionSourceProvider::ExtDataControl);
+ 
+-                handler.new_selection(
+-                    SelectionTarget::Primary,
+-                    source.clone().map(|provider| SelectionSource { provider }),
+-                    seat.clone(),
+-                );
++                let observed=source.clone().map(|provider|SelectionSource{provider});
++                if data.scoped.is_some(){
++                    handler.new_scoped_selection(SelectionTarget::Primary,observed,seat.clone(),client);
++                }else{handler.new_selection(SelectionTarget::Primary,observed,seat.clone());}
+ 
+                 seat.user_data()
+                     .get::<RefCell<SeatData<D::SelectionUserData>>>()
+--- a/src/wayland/selection/offer.rs
++++ b/src/wayland/selection/offer.rs
+@@ -232,11 +232,18 @@
+         } else {
+             match source {
+                 OfferReplySource::Client(source) => {
++                    if let Some(grant)=&self.scoped{
++                        let seat=Seat::<D>::from_resource(&self.seat)?;
++                        let observed=super::SelectionSource{provider:source.clone()};
++                        if !handle.scoped_client_receive_allowed(self.target,&observed,&seat,&grant.client){return None;}
++                    }
+                     source.send(mime_type, fd);
+                 }
+                 OfferReplySource::Compositor(source) => {
+                     if let Some(seat) = Seat::<D>::from_resource(&self.seat) {
+-                        handle.send_selection(source.ty, mime_type, fd, seat, &source.user_data);
++                        if let Some(grant)=&self.scoped{
++                            handle.send_scoped_selection(source.ty,mime_type,fd,seat,&source.user_data,&grant.client);
++                        }else{handle.send_selection(source.ty, mime_type, fd, seat, &source.user_data);}
+                     }
+                 }
+             }

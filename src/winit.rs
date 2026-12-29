@@ -29,8 +29,9 @@ pub fn init_winit(
 
     let formats = backend.renderer().dmabuf_formats();
     if formats.iter().next().is_some() {
+        if state.isolation_enabled(){state.domain_capabilities.dmabuf_formats=formats.iter().copied().collect();}
         state
-            .dmabuf_state
+            .initial_protocols_mut().dmabuf_state
             .create_global::<MyWm>(display_handle, formats.iter().copied());
         eprintln!(
             "DMA-BUF: {} supported format/modifier pairs",
@@ -51,7 +52,7 @@ pub fn init_winit(
             model: "Winit".into(),
         },
     );
-    let _global = output.create_global::<MyWm>(display_handle);
+    if !state.isolation_enabled(){output.create_global::<MyWm>(display_handle);}
     output.change_current_state(
         Some(mode),
         Some(Transform::Flipped180),
@@ -59,6 +60,7 @@ pub fn init_winit(
         Some((0, 0).into()),
     );
     output.set_preferred(mode);
+    if state.isolation_enabled(){state.domain_outputs.advertise(crate::session_domain::DomainId::INITIAL,&output,display_handle);}
 
     state.space.map_output(&output, (0, 0));
 
@@ -93,6 +95,7 @@ pub fn init_winit(
                         Some(Scale::Fractional(scale_factor)),
                         None,
                     );
+                    if state.isolation_enabled(){state.domain_outputs.sync_config(&output);}
                     state.reconfigure_lock_surface(&output);
                     state.update_mapped_surface_scales();
                 }
@@ -108,6 +111,7 @@ pub fn init_winit(
                                 Some(Scale::Fractional(scale)),
                                 None,
                             );
+                            if state.isolation_enabled(){state.domain_outputs.sync_config(&output);}
                             state.reconfigure_lock_surface(&output);
                             state.frozen = None;
                             state.selecting = false;
@@ -297,13 +301,13 @@ pub fn init_winit(
                                 |_, _| Some(output.clone()),
                             );
                         }
-                        let _ = display.flush_clients();
+                        if state.isolation_enabled(){state.domain_displays.flush_all();}else{let _=display.flush_clients();}
                         backend.window().request_redraw();
                         return;
                     }
 
                     if state.screen_off_due() {
-                        let _ = display.flush_clients();
+                        if state.isolation_enabled(){state.domain_displays.flush_all();}else{let _=display.flush_clients();}
                         backend.window().request_redraw();
                         return;
                     }
@@ -318,8 +322,8 @@ pub fn init_winit(
                     });
 
                     state.space.refresh();
-                    state.popups.cleanup();
-                    let _ = display.flush_clients();
+                    state.cleanup_domain_popups();
+                    if state.isolation_enabled(){state.domain_displays.flush_all();}else{let _=display.flush_clients();}
 
                     // Ask for redraw to schedule new frame.
                     backend.window().request_redraw();

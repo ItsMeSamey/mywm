@@ -43,7 +43,11 @@ static struct zwp_primary_selection_source_v1*psource;
 static struct wl_surface*keyboard_surface;
 static int focused,pnull,cnull,psends,csends,pcancel,ccancel;
 static uint32_t serial;
-static char ptext[128],ctext[128];
+static char texts[128][128];
+static unsigned next_text;
+static struct wl_data_source*saved_source_c;
+static struct zwp_primary_selection_source_v1*saved_source_p;
+static const char *payload(const char*str){if(next_text>=128)abort();char*slot=texts[next_text++];snprintf(slot,128,"%s",str);return slot;}
 static void rounds(void){if(wl_display_roundtrip(d)<0||wl_display_roundtrip(d)<0)exit(4);}
 static void keymap(void*p,struct wl_keyboard*k,uint32_t f,int fd,uint32_t n){close(fd);}
 static void enter(void*p,struct wl_keyboard*k,uint32_t s,struct wl_surface*w,struct wl_array*keys){focused=1;keyboard_surface=w;serial=s;}
@@ -115,11 +119,11 @@ static void cselection(void*p,struct wl_data_device*dev,struct wl_data_offer*o){
     coffer=o;if(!o)cnull++;
 }
 static const struct wl_data_device_listener cdl={.data_offer=cdata,.enter=center,.leave=cleave,.motion=cmotion,.drop=cdrop,.selection=cselection};
-static void psend(void*p,struct zwp_primary_selection_source_v1*s,const char*m,int fd){psends++;if(write(fd,ptext,strlen(ptext))<0){}close(fd);}
+static void psend(void*p,struct zwp_primary_selection_source_v1*s,const char*m,int fd){psends++;if(write(fd,p,strlen(p))<0){}close(fd);}
 static void pcancelled(void*p,struct zwp_primary_selection_source_v1*s){pcancel++;}
 static const struct zwp_primary_selection_source_v1_listener psl={.send=psend,.cancelled=pcancelled};
 static void ctarget(void*p,struct wl_data_source*s,const char*m){}
-static void csend(void*p,struct wl_data_source*s,const char*m,int fd){csends++;if(write(fd,ctext,strlen(ctext))<0){}close(fd);}
+static void csend(void*p,struct wl_data_source*s,const char*m,int fd){csends++;if(write(fd,p,strlen(p))<0){}close(fd);}
 static void ccancelled(void*p,struct wl_data_source*s){ccancel++;}
 static const struct wl_data_source_listener csl={.target=ctarget,.send=csend,.cancelled=ccancelled};
 static void bindp(void){if(pd)abort();pd=zwp_primary_selection_device_manager_v1_get_device(pdm,seat);zwp_primary_selection_device_v1_add_listener(pd,&pdl,NULL);}
@@ -161,15 +165,15 @@ static void make(int late){
     wl_surface_commit(surface);rounds();
 }
 static void setp(const char *str){
-    if(!pd)abort();snprintf(ptext,sizeof(ptext),"%s",str);
-    psource=zwp_primary_selection_device_manager_v1_create_source(pdm);zwp_primary_selection_source_v1_add_listener(psource,&psl,NULL);
+    if(!pd)abort();
+    psource=zwp_primary_selection_device_manager_v1_create_source(pdm);zwp_primary_selection_source_v1_add_listener(psource,&psl,(void*)payload(str));
     zwp_primary_selection_source_v1_offer(psource,"text/plain");zwp_primary_selection_device_v1_set_selection(pd,psource,serial);
 }
 static void setc(const char *str,int raw){
-    if(!cd)abort();snprintf(ctext,sizeof(ctext),"%s",str);
+    if(!cd)abort();
     // Old source deliberately remains alive until disconnect; a stale offer
     // must not be accepted just because its provider still exists.
-    csource=wl_data_device_manager_create_data_source(cdm);wl_data_source_add_listener(csource,&csl,NULL);
+    csource=wl_data_device_manager_create_data_source(cdm);wl_data_source_add_listener(csource,&csl,(void*)payload(str));
     wl_data_source_offer(csource,raw?core_mime:"text/plain");wl_data_device_set_selection(cd,csource,serial);
 }
 static void receive(const char*cmd,int primary,int old,int raw){
@@ -232,6 +236,10 @@ int main(void){
             else if(!strncmp(cmd,"setc ",5))setc(cmd+5,0);
             else if(!strcmp(cmd,"setc-double-lf"))setc("\n\n",0);
             else if(!strncmp(cmd,"setc-raw ",9))setc(cmd+9,1);
+            else if(!strcmp(cmd,"save-source-c")){if(!csource||saved_source_c)abort();saved_source_c=csource;}
+            else if(!strcmp(cmd,"save-source-p")){if(!psource||saved_source_p)abort();saved_source_p=psource;}
+            else if(!strcmp(cmd,"destroy-saved-source-c")){if(!saved_source_c)abort();if(csource==saved_source_c)csource=NULL;wl_data_source_destroy(saved_source_c);saved_source_c=NULL;}
+            else if(!strcmp(cmd,"destroy-saved-source-p")){if(!saved_source_p)abort();if(psource==saved_source_p)psource=NULL;zwp_primary_selection_source_v1_destroy(saved_source_p);saved_source_p=NULL;}
             else if(!strcmp(cmd,"save-c")){if(!coffer||savedc)abort();savedc=coffer;}
             else if(!strcmp(cmd,"drop-saved-c")){if(savedc&&savedc!=coffer)wl_data_offer_destroy(savedc);savedc=NULL;}
             else if(!strcmp(cmd,"clear-c")){wl_data_device_set_selection(cd,NULL,serial);}

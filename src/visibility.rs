@@ -181,6 +181,7 @@ impl MyWm {
         let ime_changed=self.sync_ime_input_owner();
         let blocked = self.locked || !self.visibility.output_active;
         let idle_visibility_changed=self.visibility.dirty||self.visibility.blocked!=blocked;
+        if self.isolation_enabled()&&idle_visibility_changed{self.domain_outputs.refresh_scene(&self.space);}
         self.sync_idle_inhibition(idle_visibility_changed);
         let captured = self.share.window();
         let captured_workspace = self.share.captured_workspace();

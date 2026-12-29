@@ -1,0 +1,220 @@
+--- a/src/wayland/mod.rs
++++ b/src/wayland/mod.rs
+@@ -106,3 +106,11 @@
+         .zip(target.object_data()).is_some_and(|(found,actual)|std::sync::Arc::ptr_eq(&found,actual));
+     if !local{flush_resource_client(target);}
+ }
++
++/// Exact resource identity survives resource death on retained clones. Raw
++/// backend-local IDs can collide across independent Displays.
++pub(crate) fn same_resource<A:wayland_server::Resource,B:wayland_server::Resource>(a:&A,b:&B)->bool{
++    a.id()==b.id()&&match(a.object_data(),b.object_data()){
++        (Some(a),Some(b))=>std::sync::Arc::ptr_eq(a,b),_=>false,
++    }
++}
+--- a/src/wayland/shell/mod.rs
++++ b/src/wayland/shell/mod.rs
+@@ -51,9 +51,7 @@
+ /// Backend-local ObjectId equality alone is not resource identity when
+ /// one compositor handles more than one Display.
+ pub(crate) fn same_shell_resource<A:Resource,B:Resource>(a:&A,b:&B)->bool{
+-    a.id()==b.id()&&match(a.object_data(),b.object_data()){
+-        (Some(a),Some(b))=>std::sync::Arc::ptr_eq(a,b),_=>false,
+-    }
++    crate::wayland::same_resource(a,b)
+ }
+ 
+ /// Returns true if the `parent` is valid to set for `child`.
+--- a/src/wayland/selection/data_device/device.rs
++++ b/src/wayland/selection/data_device/device.rs
+@@ -169,7 +169,7 @@
+                 .unwrap()
+                 .borrow_mut()
+                 .retain_devices(|ndd| match ndd {
+-                    SelectionDevice::DataDevice(ndd) => ndd != resource,
++                    SelectionDevice::DataDevice(ndd) => !crate::wayland::same_resource(ndd,resource),
+                     _ => true,
+                 }),
+ 
+@@ -183,7 +183,7 @@
+         for seat in &handler.seat_state().seats {
+             if let Some(data) = seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>() {
+                 data.borrow_mut()
+-                    .retain_devices(|device| !matches!(device, SelectionDevice::DataDevice(d) if d == resource));
++                    .retain_devices(|device| !matches!(device, SelectionDevice::DataDevice(d) if crate::wayland::same_resource(d,resource)));
+             }
+         }
+     }
+--- a/src/wayland/selection/primary_selection/device.rs
++++ b/src/wayland/selection/primary_selection/device.rs
+@@ -93,7 +93,7 @@
+                 .unwrap()
+                 .borrow_mut()
+                 .retain_devices(|ndd| match ndd {
+-                    SelectionDevice::Primary(ndd) => ndd != resource,
++                    SelectionDevice::Primary(ndd) => !crate::wayland::same_resource(ndd,resource),
+                     _ => true,
+                 }),
+             _ => unreachable!(),
+@@ -106,7 +106,7 @@
+         for seat in &handler.seat_state().seats {
+             if let Some(data) = seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>() {
+                 data.borrow_mut()
+-                    .retain_devices(|device| !matches!(device, SelectionDevice::Primary(d) if d == resource));
++                    .retain_devices(|device| !matches!(device, SelectionDevice::Primary(d) if crate::wayland::same_resource(d,resource)));
+             }
+         }
+     }
+--- a/src/wayland/selection/wlr_data_control/device.rs
++++ b/src/wayland/selection/wlr_data_control/device.rs
+@@ -55,7 +55,7 @@
+                 zwlr_data_control_device_v1::Request::SetSelection{source:Some(source),..} |
+                 zwlr_data_control_device_v1::Request::SetPrimarySelection{source:Some(source),..} => {
+                     let current=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>()
+-                        .is_some_and(|data|data.borrow().source_is_current(&source.id()));
++                        .is_some_and(|data|data.borrow().source_is_current(source));
+                     if !current {source.cancelled();}
+                 },
+                 _=>(),
+@@ -77,7 +77,7 @@
+             if let Some(source)=source {
+                 if !source.data::<super::DataControlSourceUserData>().and_then(|u|u.scoped_epoch).is_some_and(|epoch|Some(epoch)==grant.active_epoch()) {
+                     let current=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>()
+-                        .is_some_and(|data|data.borrow().source_is_current(&source.id()));
++                        .is_some_and(|data|data.borrow().source_is_current(source));
+                     if !current {source.cancelled();}
+                     return;
+                 }
+@@ -141,7 +141,7 @@
+                 .unwrap()
+                 .borrow_mut()
+                 .retain_devices(|ndd| match ndd {
+-                    SelectionDevice::WlrDataControl(ndd) => ndd != resource,
++                    SelectionDevice::WlrDataControl(ndd) => !crate::wayland::same_resource(ndd,resource),
+                     _ => true,
+                 }),
+ 
+@@ -154,7 +154,7 @@
+         // even if the client's seat object already died.
+         for seat in &handler.seat_state().seats{
+             if let Some(data)=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>(){
+-                data.borrow_mut().retain_devices(|device|!matches!(device,SelectionDevice::WlrDataControl(d) if d==resource));
++                data.borrow_mut().retain_devices(|device|!matches!(device,SelectionDevice::WlrDataControl(d) if crate::wayland::same_resource(d,resource)));
+             }
+         }
+     }
+--- a/src/wayland/selection/ext_data_control/device.rs
++++ b/src/wayland/selection/ext_data_control/device.rs
+@@ -54,7 +54,7 @@
+                 ext_data_control_device_v1::Request::SetSelection{source:Some(source),..} |
+                 ext_data_control_device_v1::Request::SetPrimarySelection{source:Some(source),..} => {
+                     let current=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>()
+-                        .is_some_and(|data|data.borrow().source_is_current(&source.id()));
++                        .is_some_and(|data|data.borrow().source_is_current(source));
+                     if !current {source.cancelled();}
+                 },
+                 _=>(),
+@@ -76,7 +76,7 @@
+             if let Some(source)=source {
+                 if !source.data::<super::ExtDataControlSourceUserData>().and_then(|u|u.scoped_epoch).is_some_and(|epoch|Some(epoch)==grant.active_epoch()) {
+                     let current=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>()
+-                        .is_some_and(|data|data.borrow().source_is_current(&source.id()));
++                        .is_some_and(|data|data.borrow().source_is_current(source));
+                     if !current {source.cancelled();}
+                     return;
+                 }
+@@ -140,7 +140,7 @@
+                 .unwrap()
+                 .borrow_mut()
+                 .retain_devices(|ndd| match ndd {
+-                    SelectionDevice::ExtDataControl(ndd) => ndd != resource,
++                    SelectionDevice::ExtDataControl(ndd) => !crate::wayland::same_resource(ndd,resource),
+                     _ => true,
+                 }),
+ 
+@@ -153,7 +153,7 @@
+         // even if the client's seat object already died.
+         for seat in &handler.seat_state().seats{
+             if let Some(data)=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>(){
+-                data.borrow_mut().retain_devices(|device|!matches!(device,SelectionDevice::ExtDataControl(d) if d==resource));
++                data.borrow_mut().retain_devices(|device|!matches!(device,SelectionDevice::ExtDataControl(d) if crate::wayland::same_resource(d,resource)));
+             }
+         }
+     }
+--- a/src/wayland/selection/source.rs
++++ b/src/wayland/selection/source.rs
+@@ -49,6 +49,10 @@
+ }
+ 
+ impl SelectionSourceProvider {
++    pub(crate) fn owns_resource<R:Resource>(&self,resource:&R)->bool{
++        selection_dispatch!(self; Self(source) => crate::wayland::same_resource(source,resource))
++    }
++
+     pub(crate) fn object_id(&self) -> wayland_server::backend::ObjectId {
+         selection_dispatch!(self; Self(source) => source.id())
+     }
+--- a/src/wayland/selection/seat_data.rs
++++ b/src/wayland/selection/seat_data.rs
+@@ -55,16 +55,16 @@
+         });
+     }
+ 
+-    pub(crate) fn source_is_current(&self,id:&wayland_server::backend::ObjectId)->bool{
++    pub(crate) fn source_is_current<R:Resource>(&self,resource:&R)->bool{
+         [&self.clipboard_selection,&self.primary_selection].into_iter().any(|selection|{
+-            matches!(selection,Some(OfferReplySource::Client(source)) if source.alive() && source.object_id()==*id)
++            matches!(selection,Some(OfferReplySource::Client(source)) if source.alive() && source.owns_resource(resource))
+         })
+     }
+ 
+-    pub(crate) fn data_control_source_destroyed<D>(&mut self,dh:&DisplayHandle,id:&wayland_server::backend::ObjectId)
++    pub(crate) fn data_control_source_destroyed<D,R:Resource>(&mut self,dh:&DisplayHandle,resource:&R)
+     where D:SelectionHandler<SelectionUserData=U>+'static {
+-        let clipboard=matches!(&self.clipboard_selection,Some(OfferReplySource::Client(source)) if source.object_id()==*id);
+-        let primary=matches!(&self.primary_selection,Some(OfferReplySource::Client(source)) if source.object_id()==*id);
++        let clipboard=matches!(&self.clipboard_selection,Some(OfferReplySource::Client(source)) if source.owns_resource(resource));
++        let primary=matches!(&self.primary_selection,Some(OfferReplySource::Client(source)) if source.owns_resource(resource));
+         if clipboard { self.clipboard_selection=None;self.clipboard_selection_epoch=self.clipboard_selection_epoch.wrapping_add(1); }
+         if primary { self.primary_selection=None;self.primary_selection_epoch=self.primary_selection_epoch.wrapping_add(1); }
+         if clipboard {self.send_selection::<D>(dh,SelectionTarget::Clipboard,None,true);}
+@@ -157,7 +157,7 @@
+         D: SelectionHandler<SelectionUserData = U> + 'static,
+     {
+         use super::source::SelectionSourceProvider;
+-        if matches!(&self.clipboard_selection, Some(OfferReplySource::Client(SelectionSourceProvider::DataDevice(source))) if source == resource)
++        if matches!(&self.clipboard_selection, Some(OfferReplySource::Client(SelectionSourceProvider::DataDevice(source))) if crate::wayland::same_resource(source,resource))
+         {
+             self.clipboard_selection = None;
+             self.clipboard_selection_epoch = self.clipboard_selection_epoch.wrapping_add(1);
+@@ -215,7 +215,7 @@
+         D: SelectionHandler<SelectionUserData = U> + 'static,
+     {
+         use super::source::SelectionSourceProvider;
+-        if matches!(&self.primary_selection, Some(OfferReplySource::Client(SelectionSourceProvider::Primary(source))) if source == resource)
++        if matches!(&self.primary_selection, Some(OfferReplySource::Client(SelectionSourceProvider::Primary(source))) if crate::wayland::same_resource(source,resource))
+         {
+             // The source has already gone away; do not send cancelled to
+             // that dead object. Revoke the offer on the currently focused
+--- a/src/wayland/selection/wlr_data_control/source.rs
++++ b/src/wayland/selection/wlr_data_control/source.rs
+@@ -75,7 +75,7 @@
+             let dh=DisplayHandle::from(handle);
+             for seat in &state.seat_state().seats {
+                 if let Some(data)=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>() {
+-                    data.borrow_mut().data_control_source_destroyed::<D>(&dh,&resource.id());
++                    data.borrow_mut().data_control_source_destroyed::<D,_>(&dh,resource);
+                 }
+             }
+         }
+--- a/src/wayland/selection/ext_data_control/source.rs
++++ b/src/wayland/selection/ext_data_control/source.rs
+@@ -76,7 +76,7 @@
+             let dh=DisplayHandle::from(handle);
+             for seat in &state.seat_state().seats {
+                 if let Some(data)=seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>() {
+-                    data.borrow_mut().data_control_source_destroyed::<D>(&dh,&resource.id());
++                    data.borrow_mut().data_control_source_destroyed::<D,_>(&dh,resource);
+                 }
+             }
+         }

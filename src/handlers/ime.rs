@@ -1,6 +1,7 @@
 //! Text input is ordinary focused-client protocol. Input method and its
 //! hardware-key return path are capabilities of one explicitly admitted
 //! private connection, never a public virtual input device.
+use crate::resource_identity::{same_object,same_optional};
 use crate::{state::ClientState, MyWm};
 use smithay::{
     backend::{input::KeyState, renderer::{element::{Element,Id,surface::WaylandSurfaceRenderElement},gles::GlesRenderer}},
@@ -8,7 +9,7 @@ use smithay::{
         find_popup_root_surface, get_popup_toplevel_coords, utils::{bbox_from_surface_tree,under_from_surface_tree},
         space::SpaceRenderElements, PopupKind, PopupManager, Window, WindowSurfaceType,
     },
-    input::{Seat, SeatHandler},
+    input::Seat,
     reexports::{
         wayland_protocols_misc::zwp_virtual_keyboard_v1::server::{
             zwp_virtual_keyboard_manager_v1::{self, ZwpVirtualKeyboardManagerV1},
@@ -36,7 +37,35 @@ pub(crate) fn trusted_ime_client(client: &Client) -> bool {
 smithay::delegate_text_input_manager!(MyWm);
 smithay::delegate_input_method_manager!(MyWm);
 
+pub(crate) struct KeyboardDrag {
+    popup:PopupSurface,
+    offset:Point<f64,Logical>,
+    pointer_owner:crate::session_domain::DomainId,
+    editor_owner:crate::session_domain::DomainId,
+    device:String,
+}
 impl MyWm {
+    /// Route the single private provider to the active actual logical seat.
+    /// The old seat's editor/grab must already have been truly revoked.
+    pub(crate) fn route_ime_provider(&mut self,target:crate::session_domain::DomainId)->bool{
+        if !self.isolation_enabled()||target==self.ime_provider_domain{return false;}
+        let Some(old)=self.domain_seats.seat(self.ime_provider_domain).cloned()else{return false;};
+        let Some(new)=self.domain_seats.seat(target).cloned()else{return false;};
+        if !old.input_method().relocate_idle_provider(&new){return false;}
+        self.ime_provider_domain=target;true
+    }
+    /// Supervisor (re)connects to the original private display. After the
+    /// actual provider registration request, move it to the currently
+    /// active editor and re-enter that real text input if already focused.
+    pub(crate) fn route_started_ime_provider(&mut self){
+        if self.ime_provider_domain!=crate::session_domain::DomainId::INITIAL{return;}
+        if self.route_ime_provider(self.domain_seats.active_domain()){
+            let seat=self.seat.clone();let text=seat.text_input();
+            if let Some(surface)=text.focus().filter(|s|self.ime_focus_allowed(s)){
+                text.leave();text.set_focus(Some(surface));text.enter();
+            }
+        }
+    }
     // An IME follows focus. Popup, lock and other exclusive grabs own it.
     pub(crate) fn grab_owns_focus(&self) -> bool {
         use smithay::wayland::input_method::InputMethodKeyboardGrab;
@@ -64,12 +93,13 @@ impl MyWm {
         let seat=self.seat.clone();
         let text=seat.text_input().clone();
         if blocked {
+            self.keyboard_drag=None;
             seat.input_method().clone().suspend_for_compositor(self,&seat);
             if text.focus().is_some(){text.leave();text.set_focus(None);}
         } else if let Some(surface)=seat.get_keyboard().and_then(|k|k.current_focus())
             .filter(|surface|self.ime_focus_allowed(surface))
         {
-            if text.focus().as_ref()!=Some(&surface){
+            if !same_optional(text.focus().as_ref(),Some(&surface)){
                 text.set_focus(Some(surface));text.enter();
             }
         }
@@ -79,10 +109,10 @@ impl MyWm {
     /// This is invoked by Smithay *before* text-input.enter, including for
     /// external lock surfaces. No kernel keyboard-lock recursion here.
     pub(crate) fn ime_focus_allowed(&self, surface: &WlSurface) -> bool {
-        if self.ime_input_blocked_now() || !surface.alive() {
+        if self.ime_input_blocked_now() || !surface.alive() || self.isolation_enabled() && crate::session_domain::object_id(surface).is_none_or(|id|id.domain!=self.domain_seats.active_domain()) {
             return false;
         }
-        let root = if let Some(kind) = self.popups.find_popup(surface) {
+        let root = if let Some(kind) = self.find_popup(surface) {
             // An IME candidate must never become a new editable client.
             if !matches!(kind, PopupKind::Xdg(_)) {
                 return false;
@@ -97,7 +127,7 @@ impl MyWm {
         self.space.elements().any(|window| {
             window
                 .toplevel()
-                .is_some_and(|top| top.wl_surface() == &root)
+                .is_some_and(|top| same_object(top.wl_surface(),&root))
         })
     }
 
@@ -106,8 +136,8 @@ impl MyWm {
     fn active_ime_owner(&self) -> Option<(&Window,WlSurface)> {
         let focus=self.seat.text_input().focus()?;
         if !self.ime_focus_allowed(&focus) {return None;}
-        let root=if let Some(kind)=self.popups.find_popup(&focus){find_popup_root_surface(&kind).ok()?}else{focus.clone()};
-        self.space.elements().find(|w|w.toplevel().is_some_and(|top|top.wl_surface()==&root)).map(|w|(w,focus))
+        let root=if let Some(kind)=self.find_popup(&focus){find_popup_root_surface(&kind).ok()?}else{focus.clone()};
+        self.space.elements().find(|w|w.toplevel().is_some_and(|top|same_object(top.wl_surface(),&root))).map(|w|(w,focus))
     }
 
     /// Same top-first surface-tree order and global logical origin as the
@@ -118,7 +148,7 @@ impl MyWm {
         let root=window.toplevel()?.wl_surface();
         for (kind,offset) in PopupManager::popups_for_surface(root){
             let PopupKind::InputMethod(ref popup)=kind else{continue;};
-            if !popup.alive()||!popup.get_parent().is_some_and(|parent|parent.surface==focus){continue;}
+            if !popup.alive()||!popup.get_parent().is_some_and(|parent|same_object(&parent.surface,&focus)){continue;}
             // Space render_location = mapped location - window geometry;
             // Window popup render offset adds window geometry back.
             let origin=location+offset-kind.geometry().loc;
@@ -137,7 +167,7 @@ impl MyWm {
         use smithay::wayland::compositor::{with_surface_tree_downward,TraversalAction};
         for (kind,_) in PopupManager::popups_for_surface(top.wl_surface()){
             let PopupKind::InputMethod(ref popup)=kind else{continue;};
-            if !popup.alive()||!popup.get_parent().is_some_and(|parent|parent.surface==focus){continue;}
+            if !popup.alive()||!popup.get_parent().is_some_and(|parent|same_object(&parent.surface,&focus)){continue;}
             with_surface_tree_downward(kind.wl_surface(),(),
                 |_,_,_|TraversalAction::DoChildren(()),
                 |surface,_,_|ids.push(Id::from_wayland_resource(surface)),|_,_,_|true);
@@ -151,13 +181,13 @@ impl MyWm {
     /// stationary pointer. Reconcile only the actual old/new IME hit, never
     /// an ordinary window commit or an implicit/explicit pointer grab.
     pub(crate) fn refresh_ime_popup_pointer(&mut self,old:Option<&WlSurface>){
-        let Some(pointer)=self.seat.get_pointer() else{return;};
+        let Some(pointer)=self.pointer_seat().get_pointer() else{return;};
         if pointer.is_grabbed(){return;}
         let hit=self.ime_popup_hit(pointer.current_location());
         let current=pointer.current_focus();
         let was_ime=current.as_ref().is_some_and(|surface|old.is_some_and(|root|{
             let mut child=surface.clone();
-            loop {if &child==root{break true;}
+            loop {if same_object(&child,root){break true;}
                 let Some(parent)=smithay::wayland::compositor::get_parent(&child) else{break false;};child=parent;}
         })||!surface.alive());
         if hit.is_some()||was_ime {self.refresh_workspace_pointer();}
@@ -167,18 +197,40 @@ impl MyWm {
     /// actual fitted output. Reuses Smithay popup tree/render ownership.
     // The private provider reserves the upper left 34px of its full keyboard.
     // Candidate strips have no grip and continue to track the editor.
-    pub(crate) fn begin_keyboard_drag(&mut self, surface:&WlSurface, offset:Point<f64,Logical>) {
-        if !(0.0..34.0).contains(&offset.x) || !(0.0..34.0).contains(&offset.y) { return; }
-        let Some(PopupKind::InputMethod(popup))=self.popups.find_popup(surface) else {return};
-        if bbox_from_surface_tree(surface,(0,0)).size.h>34 {
-            self.keyboard_drag=Some((popup,(offset.x,offset.y)));
-        }
+    pub(crate) fn begin_keyboard_drag(&mut self,surface:&WlSurface,pos:Point<f64,Logical>,device:String) {
+        let Some((window,focus))=self.active_ime_owner() else{return;};
+        let Some(location)=self.space.element_location(window) else{return;};
+        let Some(top)=window.toplevel() else{return;};
+        let mut root=surface.clone();
+        while let Some(parent)=smithay::wayland::compositor::get_parent(&root){root=parent;}
+        let Some((popup,offset))=PopupManager::popups_for_surface(top.wl_surface()).find_map(|(kind,offset)|{
+            let PopupKind::InputMethod(popup)=kind else{return None;};
+            (same_object(popup.wl_surface(),&root)&&popup.alive()&&popup.get_parent().is_some_and(|p|same_object(&p.surface,&focus))).then_some((popup,offset))
+        }) else{return;};
+        if bbox_from_surface_tree(popup.wl_surface(),(0,0)).size.h<=34{return;}
+        let origin=(location+offset-PopupKind::InputMethod(popup.clone()).geometry().loc).to_f64();
+        let offset=pos-origin;
+        if !(0.0..34.0).contains(&offset.x)||!(0.0..34.0).contains(&offset.y){return;}
+        let Some(pointer_owner)=crate::session_domain::object_id(surface).map(|id|id.domain) else{return;};
+        if pointer_owner!=self.domain_seats.pointer_domain(){return;}
+        self.keyboard_drag=Some(KeyboardDrag{popup,offset,pointer_owner,editor_owner:self.domain_seats.active_domain(),device});
     }
 
+    pub(crate) fn cancel_keyboard_drag_device(&mut self,device:&str){
+        if self.keyboard_drag.as_ref().is_some_and(|drag|drag.device==device){self.keyboard_drag=None;}
+    }
+    pub(crate) fn cancel_keyboard_drag_domain(&mut self,domain:crate::session_domain::DomainId){
+        if self.keyboard_drag.as_ref().is_some_and(|drag|drag.pointer_owner==domain||drag.editor_owner==domain){self.keyboard_drag=None;}
+    }
     pub(crate) fn move_keyboard(&mut self,pos:Point<f64,Logical>) {
-        let Some((popup,(x,y)))=self.keyboard_drag.clone() else {return};
+        let Some(drag)=self.keyboard_drag.as_ref() else{return;};
+        if self.domain_seats.pointer_domain()!=drag.pointer_owner
+            ||self.domain_seats.active_domain()!=drag.editor_owner
+            ||self.wire_pointer_buttons.owner(272)!=Some(drag.pointer_owner)
+        {self.keyboard_drag=None;return;}
+        let popup=drag.popup.clone();let offset=drag.offset;
         let old=self.keyboard_origin;
-        self.keyboard_origin=Some(((pos.x-x).round() as i32,(pos.y-y).round() as i32));
+        self.keyboard_origin=Some(((pos.x-offset.x).round() as i32,(pos.y-offset.y).round() as i32));
         if !self.position_ime_popup(&popup) {
             self.keyboard_origin=old;
             self.keyboard_drag=None;
@@ -191,7 +243,7 @@ impl MyWm {
         };
         if !popup.alive()
             || !self.ime_focus_allowed(&parent.surface)
-            || self.seat.text_input().focus().as_ref() != Some(&parent.surface)
+            || !same_optional(self.seat.text_input().focus().as_ref(),Some(&parent.surface))
         {
             return false;
         }
@@ -202,7 +254,7 @@ impl MyWm {
         let Some(window) = self
             .space
             .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+            .find(|w| w.toplevel().is_some_and(|t| same_object(t.wl_surface(),&root)))
         else {
             return false;
         };
@@ -291,16 +343,20 @@ fn bounded(value: i64) -> i32 {
 impl InputMethodHandler for MyWm {
     fn new_popup(&mut self, popup: PopupSurface) {
         if self.position_ime_popup(&popup) {
-            let _ = self.popups.track_popup(PopupKind::InputMethod(popup));
+            if let Some(owner)=crate::session_domain::object_id(popup.wl_surface()){
+                if let Some(protocol)=self.domain_protocols.get_mut(&owner.domain){
+                    let _=protocol.popups.track_popup(PopupKind::InputMethod(popup));
+                }
+            }
         }
     }
     fn dismiss_popup(&mut self, popup: PopupSurface) {
-        self.keyboard_drag=None;
+        if self.keyboard_drag.as_ref().is_some_and(|drag|same_object(drag.popup.wl_surface(),popup.wl_surface())){self.keyboard_drag=None;}
         let kind = PopupKind::InputMethod(popup);
         if let Ok(root) = find_popup_root_surface(&kind) {
             let _ = PopupManager::dismiss_popup(&root, &kind);
         }
-        self.popups.cleanup();
+        self.cleanup_domain_popups();
         self.retired_buffers = true;
         self.refresh_ime_popup_pointer(Some(kind.wl_surface()));
     }
@@ -310,12 +366,12 @@ impl InputMethodHandler for MyWm {
         } else { self.refresh_ime_popup_pointer(Some(popup.wl_surface())); }
     }
     fn parent_geometry(&self, parent: &WlSurface) -> Rectangle<i32, Logical> {
-        if let Some(kind) = self.popups.find_popup(parent) {
+        if let Some(kind) = self.find_popup(parent) {
             return kind.geometry();
         }
         self.space
             .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == parent))
+            .find(|w| w.toplevel().is_some_and(|t| same_object(t.wl_surface(),parent)))
             .map(|w| w.geometry())
             .unwrap_or_default()
     }
@@ -356,7 +412,7 @@ impl GlobalDispatch<ZwpVirtualKeyboardManagerV1, ()> for MyWm {
 }
 impl Dispatch<ZwpVirtualKeyboardManagerV1, ()> for MyWm {
     fn request(
-        state: &mut Self,
+        _state: &mut Self,
         client: &Client,
         _: &ZwpVirtualKeyboardManagerV1,
         request: zwp_virtual_keyboard_manager_v1::Request,
@@ -368,7 +424,7 @@ impl Dispatch<ZwpVirtualKeyboardManagerV1, ()> for MyWm {
             request
         {
             let seat = if trusted_ime_client(client) {
-                Seat::<Self>::from_resource(&seat).filter(|s| s == &state.seat)
+                Seat::<Self>::from_resource(&seat).filter(|s| crate::domain_seats::DomainSeats::owner(s)==Some(crate::session_domain::DomainId::INITIAL))
             } else {
                 None
             };
@@ -429,8 +485,9 @@ impl Dispatch<ZwpVirtualKeyboardV1, PassthroughKeyboard> for MyWm {
                     1 => KeyState::Pressed,
                     _ => return,
                 };
-                let handle = seat.input_method().clone();
-                if handle.forward_hardware_key(state, seat, &resource.id(), time, key, key_state) {
+                let active=if state.isolation_enabled(){state.seat.clone()}else{seat.clone()};
+                let handle = active.input_method().clone();
+                if handle.forward_hardware_key(state, &active, &resource.id(), time, key, key_state) {
                     state.keyboard_delivery_pending=true;
                 }
             }

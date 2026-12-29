@@ -1036,6 +1036,7 @@ impl Native {
                 changed = true;
             }
             if changed {
+                if state.isolation_enabled(){state.domain_outputs.sync_config(&self.output);}
                 state.reconfigure_lock_surface(&self.output);
                 state.retile();
                 self.last_desktop_valid = false;
@@ -1055,7 +1056,7 @@ impl Native {
         // A new video buffer or a frame callback does not change tile sizes.
         state.space.refresh();
         if std::mem::take(&mut state.retired_surfaces) {
-            state.popups.cleanup();
+            state.cleanup_domain_popups();
             state.retired_buffers = true;
         }
         state.check_idle();
@@ -1739,7 +1740,8 @@ pub fn init(
         .ok_or("no compatible CRTC")?;
     use smithay::wayland::drm_syncobj::{supports_syncobj_eventfd, DrmSyncobjState};
     if supports_syncobj_eventfd(&fd) {
-        data.state.syncobj = Some(DrmSyncobjState::new::<MyWm>(
+        if data.state.isolation_enabled(){data.state.domain_capabilities.syncobj_device=Some(fd.clone());}
+        data.state.initial_protocols_mut().syncobj = Some(DrmSyncobjState::new::<MyWm>(
             &data.display_handle,
             fd.clone(),
         ));
@@ -1798,7 +1800,7 @@ pub fn init(
         .unwrap_or(mode);
     let drm_mode = mode;
     let mode = Mode::from(mode);
-    output.create_global::<MyWm>(&data.display_handle);
+    if !data.state.isolation_enabled(){output.create_global::<MyWm>(&data.display_handle);}
     output.change_current_state(
         Some(mode),
         Some(Transform::Normal),
@@ -1814,18 +1816,21 @@ pub fn init(
         output.add_mode(Mode::from(*m));
     }
     data.state.space.map_output(&output, (0, 0));
+    if data.state.isolation_enabled(){data.state.domain_outputs.advertise(crate::session_domain::DomainId::INITIAL,&output,&data.display_handle);}
     if monotonic_timestamp {
         smithay::wayland::presentation::PresentationState::new::<MyWm>(
             &data.display_handle,libc::CLOCK_MONOTONIC as u32);
         data.state.presentation_feedback.enabled=true;
+        if data.state.isolation_enabled(){data.state.domain_capabilities.presentation=true;}
     }
     let feedback = smithay::wayland::dmabuf::DmabufFeedbackBuilder::new(
         drm.device_id(),
         renderer.dmabuf_formats().iter().copied(),
     )
     .build()?;
+    if data.state.isolation_enabled(){data.state.domain_capabilities.dmabuf_feedback=Some(feedback.clone());}
     data.state
-        .dmabuf_state
+        .initial_protocols_mut().dmabuf_state
         .create_global_with_default_feedback::<MyWm>(&data.display_handle, &feedback);
     let cursor_size = drm.cursor_size();
     let surface = DrmCompositor::new(
@@ -1891,7 +1896,7 @@ pub fn init(
                     let was_stalled = n.frames.stall_reported;
                     if !n.active || !n.frames.completed(receipt) { return; }
                     let output=n.output.clone();
-                    n.presentation_receipt.presented(receipt.serial,&output,metadata.as_ref().copied());
+                    n.presentation_receipt.presented(receipt.serial,&output,metadata.as_ref().copied(),data.state.isolation_enabled().then_some(&data.state.domain_outputs));
                     n.hidden_imports.presented();
                     data.state.visibility.frozen_scene.completed(receipt.serial);
                     #[cfg(debug_assertions)]

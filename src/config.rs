@@ -83,6 +83,59 @@ fn workspace_count_configuration_is_bounded_and_ignores_comments(){
         assert!(parse_workspace_count(invalid).is_err());
     }
 }
+/// One startup-only policy, independent of live input settings. Splitting
+/// live Wayland connections cannot be performed retroactively; never rewrite
+/// the file automatically or silently move an existing client to a new seat.
+const DEFAULT_RETAIN_WORKSPACE_FOCUS:bool=false;
+fn parse_focus_isolation(text:&str)->io::Result<Option<bool>>{
+    let mut configured=None;
+    for line in text.lines(){
+        let line=line.split('#').next().unwrap_or("").trim();
+        if line.is_empty(){continue;}
+        let (key,value)=line.split_once('=').ok_or_else(||io::Error::other("expected retain_workspace_focus=true|false"))?;
+        if key.trim()!="retain_workspace_focus"||configured.is_some(){return Err(io::Error::other("invalid or duplicate focus setting"));}
+        configured=Some(value.trim().parse::<bool>().map_err(|_|io::Error::other("retain_workspace_focus must be true or false"))?);
+    }
+    Ok(configured)
+}
+fn read_focus_isolation(path:&std::path::Path)->io::Result<Option<bool>>{
+    match std::fs::read_to_string(path){
+        Ok(text)=>parse_focus_isolation(&text),
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(None),
+        Err(e)=>Err(e),
+    }
+}
+fn focus_isolation_from(user:&std::path::Path,system:&std::path::Path)->io::Result<bool>{
+    if let Some(value)=read_focus_isolation(user)?{return Ok(value);}
+    Ok(read_focus_isolation(system)?.unwrap_or(DEFAULT_RETAIN_WORKSPACE_FOCUS))
+}
+pub(crate) fn load_focus_isolation()->io::Result<bool>{
+    let user=InputConfig::path()?.with_file_name("focus.conf");
+    focus_isolation_from(&user,std::path::Path::new("/usr/share/mywm/focus.conf"))
+}
+#[test]
+fn focus_isolation_is_explicit_strict_and_startup_only(){
+    assert_eq!(parse_focus_isolation("").unwrap(),None);
+    assert_eq!(parse_focus_isolation("# note\nretain_workspace_focus = true # next start").unwrap(),Some(true));
+    assert_eq!(parse_focus_isolation("retain_workspace_focus=false").unwrap(),Some(false));
+    for invalid in ["retain_workspace_focus=1","retain_workspace_focus=TRUE","other=true","retain_workspace_focus=true\nretain_workspace_focus=false","retain_workspace_focus"]{assert!(parse_focus_isolation(invalid).is_err(),"{invalid}");}
+}
+#[test]
+fn focus_isolation_user_override_precedes_packaged_default_without_writes(){
+    let dir=tempfile::tempdir().unwrap();
+    let user=dir.path().join("user.conf");let system=dir.path().join("system.conf");
+    assert!(!focus_isolation_from(&user,&system).unwrap());
+    std::fs::write(&system,"retain_workspace_focus=true\n").unwrap();
+    assert!(focus_isolation_from(&user,&system).unwrap());
+    assert!(!user.exists());
+    std::fs::write(&user,"retain_workspace_focus=false\n").unwrap();
+    assert!(!focus_isolation_from(&user,&system).unwrap());
+    assert_eq!(std::fs::read_to_string(&user).unwrap(),"retain_workspace_focus=false\n");
+    std::fs::write(&user,"# no override\n").unwrap();
+    assert!(focus_isolation_from(&user,&system).unwrap());
+    std::fs::write(&user,"retain_workspace_focus=invalid\n").unwrap();
+    assert!(focus_isolation_from(&user,&system).is_err());
+}
 impl InputConfig {
     fn path() -> io::Result<PathBuf> {
         Ok(std::env::var_os("XDG_CONFIG_HOME")

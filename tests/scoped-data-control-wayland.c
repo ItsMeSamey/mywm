@@ -177,6 +177,22 @@ static void prepared(int fd,char protocol,int target,const char *value,int publi
     rounds();dprintf(fd,"SET\n");
 }
 #endif
+// Run the actual installed clipboard clients in the real foreground pane
+// process group. This fixture only passes fixed synthetic strings; the
+// original raw source must keep dispatching while the child receives.
+static void run_utility(int fd){
+    if(!isatty(STDIN_FILENO)||tcgetpgrp(STDIN_FILENO)!=getpgrp()){
+        dprintf(fd,"UTILITY ERROR\n");return;
+    }
+    const char *root=getenv("MYWM_SCOPED_TEST_ROOT");
+    char script[4096];if(!root||snprintf(script,sizeof script,"%s/utility-fixture.sh",root)>=(int)sizeof script)abort();
+    pid_t pid=fork();
+    if(pid<0){dprintf(fd,"UTILITY ERROR\n");return;}
+    if(pid==0){
+        execl("/bin/sh","sh",script,NULL);_exit(24);
+    }
+    dprintf(fd,"UTILITY %ld\n",(long)pid);
+}
 static int command(int fd){
     char buffer[256]={0};ssize_t n=read(fd,buffer,sizeof buffer-1);
     if(n<=0)return 1;
@@ -184,6 +200,7 @@ static int command(int fd){
     if(sscanf(buffer,"%23s",op)!=1)return 1;
     if(!strcmp(op,"connect")){connect_display();globals(fd);}
     else if(!strcmp(op,"spawn-job"))spawn_job(fd);
+    else if(!strcmp(op,"run-utility"))run_utility(fd);
     else if(!strcmp(op,"spawn-detached"))spawn_detached(fd);
     else if(!strcmp(op,"foreground-job"))focus_group(fd,job_pid);
     else if(!strcmp(op,"foreground-root"))focus_group(fd,getpgrp());

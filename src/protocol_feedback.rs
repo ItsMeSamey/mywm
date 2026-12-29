@@ -1,6 +1,8 @@
 //! Native client idle inhibition and presentation feedback. Neither protocol
 //! authorizes background capture, simulated input, or bypassing a manual lock.
 use crate::MyWm;
+use crate::session_domain::{ScopedResource, same_object};
+type ScopedSurface=ScopedResource<WlSurface>;
 use smithay::{
     backend::{
         drm::{DrmEventMetadata as EventMetadata, DrmEventTime as Time},
@@ -34,7 +36,7 @@ struct Inhibitor {
 }
 #[derive(Default)]
 pub(crate) struct IdleInhibition {
-    surfaces: HashMap<WlSurface, Inhibitor>,
+    surfaces: HashMap<ScopedSurface, Inhibitor>,
     dirty: bool,
     active: bool,
     complex:bool,
@@ -70,17 +72,17 @@ fn observe_commit<T:Eq+std::hash::Hash>(surfaces:&HashMap<T,Inhibitor>,complex:b
 }
 impl IdleInhibition {
     fn forget(&mut self, surface: &WlSurface) {
-        if self.surfaces.remove(surface).is_some()||self.complex {
+        if ScopedSurface::new(surface.clone()).is_some_and(|s|self.surfaces.remove(&s).is_some())||self.complex {
             // An ancestor of a complex inhibitor may be destroyed before
             // the inhibitor object itself is released.
             self.dirty = true;
         }
     }
     fn observe_commit(&mut self,surface:&WlSurface)->bool{
-        observe_commit(&self.surfaces,self.complex,&mut self.dirty,surface)
+        ScopedSurface::new(surface.clone()).is_some_and(|s|observe_commit(&self.surfaces,self.complex,&mut self.dirty,&s))
     }
     fn observe_attachment(&mut self,surface:&WlSurface,attached:bool){
-        if self.surfaces.get_mut(surface).is_some_and(|entry|attachment_changed(entry,attached)){
+        if ScopedSurface::new(surface.clone()).is_some_and(|s|self.surfaces.get_mut(&s).is_some_and(|entry|attachment_changed(entry,attached))){
             self.dirty=true;
         }
     }
@@ -118,6 +120,7 @@ fn restart_idle_after_inhibition(
 }
 impl IdleInhibitHandler for MyWm {
     fn inhibit(&mut self, surface: WlSurface) {
+        let Some(surface)=ScopedSurface::new(surface) else {return;};
         if adjust_count(&mut self.idle_inhibition.surfaces,surface,true){
             // Unknown until the next visibility sync classifies this role.
             self.idle_inhibition.complex=true;
@@ -125,6 +128,7 @@ impl IdleInhibitHandler for MyWm {
         }
     }
     fn uninhibit(&mut self, surface: WlSurface) {
+        let Some(surface)=ScopedSurface::new(surface) else {return;};
         if adjust_count(&mut self.idle_inhibition.surfaces,surface,false){
             self.idle_inhibition.dirty=true;
         }
@@ -143,10 +147,10 @@ impl MyWm {
         self.idle_inhibition.observe_attachment(surface,attached);
     }
     pub(crate) fn idle_inhibition_direct(&self,surface:&WlSurface)->bool{
-        self.idle_inhibition.surfaces.get(surface).is_some_and(|entry|entry.direct_attachment.is_some())
+        ScopedSurface::new(surface.clone()).is_some_and(|s|self.idle_inhibition.surfaces.get(&s).is_some_and(|entry|entry.direct_attachment.is_some()))
     }
     pub(crate) fn idle_inhibition_geometry(&mut self,root:&WlSurface,was_empty:bool,is_empty:bool){
-        if was_empty!=is_empty&&self.idle_inhibition.surfaces.contains_key(root){
+        if was_empty!=is_empty&&ScopedSurface::new(root.clone()).is_some_and(|s|self.idle_inhibition.surfaces.contains_key(&s)){
             self.idle_inhibition.dirty=true;
         }
     }
@@ -155,7 +159,7 @@ impl MyWm {
     }
     pub(crate) fn forget_protocol_surface(&mut self, surface: &WlSurface) {
         self.idle_inhibition.forget(surface);
-        self.presentation_feedback.pending.remove(surface);
+        if let Some(surface)=ScopedSurface::new(surface.clone()){self.presentation_feedback.pending.remove(&surface);}
     }
     /// Only surfaces on the actually mapped current desktop can inhibit.
     /// A window capture does not make an off-workspace window display-visible.
@@ -176,7 +180,7 @@ impl MyWm {
             // A real xdg-toplevel root has no mutable parent relation.
             // Membership/geometry changes already invalidate visibility.
             let direct=if get_parent(surface).is_none(){
-                self.window_order.iter().find(|w|w.toplevel().is_some_and(|t|t.alive()&&t.wl_surface()==surface))
+                self.window_order.iter().find(|w|w.toplevel().is_some_and(|t|t.alive()&&same_object(t.wl_surface(),surface.resource())))
             }else{None};
             let mapped=if let Some(window)=direct{
                 entry.direct_attachment=Some(attached);
@@ -186,13 +190,13 @@ impl MyWm {
                 complex=true;
                 // Preserve the old conservative ancestry logic for roles
                 // whose actual attachment can change in a parent commit.
-                let root=rendered_subsurface_root(surface.clone(),get_parent,|ancestor| {
+                let root=rendered_subsurface_root(surface.resource().clone(),get_parent,|ancestor| {
                     ancestor.is_alive() && with_renderer_surface_state(ancestor,|s|s.view().is_some()).unwrap_or(false)
                 });
                 root.is_some_and(|root| {
-                    let top=self.popups.find_popup(&root)
+                    let top=crate::state::find_domain_popup(&self.domain_protocols,&root)
                         .and_then(|popup|smithay::desktop::find_popup_root_surface(&popup).ok()).unwrap_or(root);
-                    self.space.elements().any(|w|w.toplevel().is_some_and(|t|t.wl_surface()==&top)
+                    self.space.elements().any(|w|w.toplevel().is_some_and(|t|same_object(t.wl_surface(),&top))
                         && self.space.element_location(w).is_some()&&!w.geometry().size.is_empty())
                 })
             };
@@ -218,7 +222,7 @@ impl MyWm {
 #[derive(Default)]
 pub(crate) struct PresentationPending {
     pub enabled: bool,
-    pending: HashSet<WlSurface>,
+    pending: HashSet<ScopedSurface>,
 }
 impl PresentationPending {
     pub(crate) fn committed(&mut self, surface: &WlSurface) {
@@ -235,7 +239,7 @@ impl PresentationPending {
                     .is_empty()
         });
         if requested {
-            self.pending.insert(surface.clone());
+            if let Some(surface)=ScopedSurface::new(surface.clone()){self.pending.insert(surface);}
         }
     }
     /// Collect only feedback for surfaces the renderer reports as presented
@@ -244,13 +248,13 @@ impl PresentationPending {
     pub(crate) fn collect(
         &mut self,
         states: &RenderElementStates,
-    ) -> Vec<SurfacePresentationFeedback> {
+    ) -> Vec<(crate::session_domain::DomainId,SurfacePresentationFeedback)> {
         let mut presented = Vec::new();
         for surface in self.pending.drain() {
             if !surface.is_alive() {
                 continue;
             }
-            let visible = states.element_was_presented(&surface);
+            let visible = states.element_was_presented(surface.resource());
             let flags = if visible {
                 surface_presentation_feedback_flags_from_states(&surface, states)
             } else {
@@ -261,7 +265,7 @@ impl PresentationPending {
             });
             if let Some(feedback) = feedback {
                 if visible {
-                    presented.push(feedback);
+                    if let Some(owner)=crate::session_domain::object_id(surface.resource()){presented.push((owner.domain,feedback));}
                 }
                 // SurfacePresentationFeedback::drop discards unpresented.
             }
@@ -285,7 +289,7 @@ smithay::delegate_presentation!(MyWm);
 /// discards any remaining callback when SurfacePresentationFeedback drops.
 #[derive(Default)]
 pub(crate) struct PresentationReceipt {
-    feedback: Option<(u64, Vec<SurfacePresentationFeedback>)>,
+    feedback: Option<(u64, Vec<(crate::session_domain::DomainId,SurfacePresentationFeedback)>)>,
     sequence: Option<u64>,
 }
 fn extend_sequence(previous: Option<u64>, next: u32) -> u64 {
@@ -319,7 +323,7 @@ fn monotonic_receipt(
     }
 }
 impl PresentationReceipt {
-    pub(crate) fn queued(&mut self, serial: u64, feedback: Vec<SurfacePresentationFeedback>) {
+    pub(crate) fn queued(&mut self, serial: u64, feedback: Vec<(crate::session_domain::DomainId,SurfacePresentationFeedback)>) {
         debug_assert!(self.feedback.is_none());
         if !feedback.is_empty() {
             self.feedback = Some((serial, feedback));
@@ -332,7 +336,7 @@ impl PresentationReceipt {
         self.discard();
         self.sequence = None;
     }
-    pub(crate) fn presented(&mut self, serial: u64, output: &Output, event: Option<EventMetadata>) {
+    pub(crate) fn presented(&mut self, serial: u64, output: &Output, event: Option<EventMetadata>,mirrors:Option<&crate::domain_outputs::DomainOutputs>) {
         // If this isn't the matching receipt, leave the actual outstanding
         // feedback alone. A monotonic hardware timestamp is mandatory.
         let Some((expected, _)) = self.feedback.as_ref() else {
@@ -356,9 +360,12 @@ impl PresentationReceipt {
                 ))
             })
             .unwrap_or(Refresh::Unknown);
-        for feedback in &mut callbacks {
+        for (domain,feedback) in &mut callbacks {
+            // Actual hardware receipt is shared, but sync_output is a
+            // backend-local wl_output on the callback's genuine display.
+            let advertised=match mirrors{Some(m)=>{let Some(out)=m.advertised(*domain,output)else{continue;};out},None=>output};
             feedback.presented(
-                output,
+                advertised,
                 libc::CLOCK_MONOTONIC as u32,
                 time,
                 refresh,

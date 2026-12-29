@@ -1,3 +1,4 @@
+use crate::resource_identity::{same_object,same_optional};
 use crate::{CalloopData, MyWm};
 use mywm::policy::{WorkspaceBank, workspaces_per_bank};
 use serde_json::{json, Value};
@@ -236,7 +237,7 @@ fn workspace_ipc_accepts_absolute_or_bank_relative_targets() {
 pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
     let action = v["action"].as_str().ok_or("missing action")?;
     if action == "status" {
-        return Ok(json!({"locked":s.locked,"workspaces_per_bank":workspaces_per_bank(),"workspace":s.active_workspace,"bank":bank_name(s.active_workspace),"slot":WorkspaceBank::slot_of(s.active_workspace).map(|slot|slot+1).unwrap_or(0)}));
+        return Ok(json!({"locked":s.locked,"retain_workspace_focus":s.isolation_enabled(),"workspaces_per_bank":workspaces_per_bank(),"workspace":s.active_workspace,"bank":bank_name(s.active_workspace),"slot":WorkspaceBank::slot_of(s.active_workspace).map(|slot|slot+1).unwrap_or(0)}));
     }
     // Only the already-admitted inherited nested private IME fixture can
     // manufacture multiple input device identities or simulate backend
@@ -411,7 +412,7 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
         }).collect::<Vec<_>>()))
         }
         "pointer_position" => {
-            let p = s.seat.get_pointer().unwrap().current_location();
+            let p = s.pointer_seat().get_pointer().unwrap().current_location();
             return Ok(json!({"x":p.x,"y":p.y}));
         }
         "windows" => {
@@ -420,7 +421,7 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
                 let rect=s.space.element_geometry(w).map(|r|[r.loc.x,r.loc.y,r.size.w,r.size.h]);
                 let ws=s.workspaces.iter().position(|list|list.iter().any(|(x,_)|x==w)).or_else(||s.minimized.iter().find(|(x,_,_)|x==w).map(|(_,ws,_)|*ws)).unwrap_or(s.active_workspace);
                 let parent=s.parent_window(w).and_then(|p|s.ipc_ids.iter().find_map(|(v,id)|(v==&p).then_some(*id)));
-                json!({"id":id,"workspace":ws,"bank":bank_name(ws),"slot":WorkspaceBank::slot_of(ws).map(|slot|slot+1).unwrap_or(0),"rect":rect,"floating":s.floating.contains(w),"group":s.groups.iter().position(|g|g.contains(w)),"parent":parent,"modal":s.is_modal_dialog(w),"focused":w.toplevel().is_some_and(|t|Some(t.wl_surface())==focus.as_ref())})
+                json!({"id":id,"workspace":ws,"bank":bank_name(ws),"slot":WorkspaceBank::slot_of(ws).map(|slot|slot+1).unwrap_or(0),"rect":rect,"floating":s.floating.contains(w),"group":s.groups.iter().position(|g|g.contains(w)),"parent":parent,"modal":s.is_modal_dialog(w),"focused":w.toplevel().is_some_and(|t|same_optional(Some(t.wl_surface()),focus.as_ref()))})
             }).collect::<Vec<_>>()));
         }
         "workspace" => {
@@ -531,9 +532,9 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
             let y = coordinate(v, "y")? as f64;
             let pos = if s.selecting {
                 s.selection_pointer
-                    .unwrap_or_else(|| s.seat.get_pointer().unwrap().current_location())
+                    .unwrap_or_else(|| s.pointer_seat().get_pointer().unwrap().current_location())
             } else {
-                s.seat.get_pointer().unwrap().current_location()
+                s.pointer_seat().get_pointer().unwrap().current_location()
             };
             s.process_input_event::<crate::ipc_input::Remote>(InputEvent::PointerMotion {
                 event: crate::ipc_input::Motion(time, x - pos.x, y - pos.y),
@@ -637,13 +638,13 @@ impl MyWm {
         let leaves_visible = |member: &Window| ws != self.active_workspace && self.space.element_location(member).is_some();
         let focus = self.popup_keyboard_root().or_else(|| self.seat.get_keyboard().and_then(|k|k.current_focus()));
         let keyboard_departing = members.iter().any(|member| leaves_visible(member) &&
-            member.toplevel().is_some_and(|top| Some(top.wl_surface()) == focus.as_ref()));
-        let grab_focus = self.seat.get_pointer().filter(|p| p.is_grabbed()).and_then(|p|
+            member.toplevel().is_some_and(|top| same_optional(Some(top.wl_surface()),focus.as_ref())));
+        let grab_focus = self.pointer_seat().get_pointer().filter(|p| p.is_grabbed()).and_then(|p|
             p.grab_start_data().and_then(|start| start.focus.map(|(surface, _)| surface)).or_else(||p.current_focus()));
         let pointer_departing = grab_focus.as_ref().is_some_and(|surface| members.iter().any(|member| {
             if !leaves_visible(member) { return false; }
             let mut owns = false;
-            member.with_surfaces(|s, _| { owns |= s == surface; });
+            member.with_surfaces(|s, _| { owns |= same_object(s,surface); });
             owns
         }));
         let clear_focus = keyboard_departing || pointer_departing;
@@ -683,7 +684,7 @@ impl MyWm {
         self.refresh_capture_bank();
         self.retile_with_hover_focus(false);
         if (clear_focus || focused_popup) && !self.locked {
-            let preferred = self.space.elements().find(|w| w.toplevel().is_some_and(|top| Some(top.wl_surface()) == focus.as_ref())).cloned();
+            let preferred = self.space.elements().find(|w| w.toplevel().is_some_and(|top| same_optional(Some(top.wl_surface()),focus.as_ref()))).cloned();
             let next = self.replacement_focus(preferred);
             let serial = SERIAL_COUNTER.next_serial();
             if let Some(next) = next {
@@ -704,7 +705,7 @@ pub fn publish(s: &mut MyWm) {
         json!({"locked":true})
     } else {
         let focus = s.seat.get_keyboard().unwrap().current_focus();
-        json!({"locked":false,"workspaces_per_bank":workspaces_per_bank(),"workspace":s.active_workspace,"bank":bank_name(s.active_workspace),"slot":WorkspaceBank::slot_of(s.active_workspace).map(|slot|slot+1).unwrap_or(0),"windows":s.ipc_ids.iter().filter(|(w,_)|s.window_order.contains(w)).map(|(w,id)|json!({"id":id,"focused":w.toplevel().is_some_and(|t|Some(t.wl_surface())==focus.as_ref()),"rect":s.space.element_geometry(w).map(|r|[r.loc.x,r.loc.y,r.size.w,r.size.h]),"group":s.groups.iter().position(|g|g.contains(w))})).collect::<Vec<_>>()})
+        json!({"locked":false,"workspaces_per_bank":workspaces_per_bank(),"workspace":s.active_workspace,"bank":bank_name(s.active_workspace),"slot":WorkspaceBank::slot_of(s.active_workspace).map(|slot|slot+1).unwrap_or(0),"windows":s.ipc_ids.iter().filter(|(w,_)|s.window_order.contains(w)).map(|(w,id)|json!({"id":id,"focused":w.toplevel().is_some_and(|t|same_optional(Some(t.wl_surface()),focus.as_ref())),"rect":s.space.element_geometry(w).map(|r|[r.loc.x,r.loc.y,r.size.w,r.size.h]),"group":s.groups.iter().position(|g|g.contains(w))})).collect::<Vec<_>>()})
     };
     s.ipc_subscribers.retain(|(start, since, reply)| {
         let changed = *since != snapshot;

@@ -346,7 +346,7 @@ def instrumentation_case(s, wm, instrumented):
     """Determine the *actual executable* profile and reject fixture leakage."""
     markers = (b"MYWM_LOG_STATS", b"gpu_resource_accounting", b"gl_storage_requests",
                b"peak_known_bytes", b"--diagnostics", b"private keyboard fixture required",
-               b"--test-data-control", b"--test-ime-private", b"--status-notifier-test-host",
+               b"--test-data-control", b"--test-ime-private", b"--test-isolated-domains", b"--test-render-node", b"--status-notifier-test-host",
                b"MYWM_PRIVATE_IME_SERVER_FD", b"MYWM_PRIVATE_IME_FIXTURE")
     with wm.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as elf:
         for marker in markers:
@@ -369,7 +369,7 @@ def instrumentation_case(s, wm, instrumented):
         original=set(s.runtime.iterdir())
         env=dict(s.client_env(),MYWM_PRIVATE_IME_FIXTURE="1",MYWM_PRIVATE_IME_SERVER_FD="99")
         for arg in ("--diagnostics","--test-data-control","--test-ime-private","--test-cursor",
-                    "--test-capture","--preview-ui","--preview-lock","--status-notifier-test-host"):
+                    "--test-capture","--test-isolated-domains","--test-render-node","--preview-ui","--preview-lock","--status-notifier-test-host"):
             result=subprocess.run([wm,arg],env=env,capture_output=True,timeout=5)
             require(result.returncode!=0 and b"unsupported startup option" in result.stderr and arg.encode() in result.stderr,(arg,result.returncode,result.stderr))
         require(set(s.runtime.iterdir())==original,"disabled flags started another socket")
@@ -392,10 +392,19 @@ def main():
     profile=sys.argv[6] if len(sys.argv)==7 else "debug"
     require(len(sys.argv) in (6,7) and profile in ("debug","release"),"invalid profile")
     instrumented=profile=="debug"
+    fixture=os.environ.get("MYWM_TEST_ISOLATED_DOMAINS")=="1"
+    configured=os.environ.get("MYWM_TEST_FOCUS_CONFIG")
+    require(configured in (None,"0","1"),"invalid ordinary focus test config")
+    require(not fixture or instrumented,"private debug flag cannot be used in release")
+    require(not fixture or configured is None,"choose ordinary config or debug fixture")
+    system_default=os.environ.get("MYWM_TEST_FOCUS_SYSTEM_DEFAULT","0")
+    require(system_default in ("0","1"),"invalid packaged-default expectation")
+    isolated=fixture or (configured=="1" if configured is not None else system_default=="1")
     checks={"instrumentation-profile":False,"visible-callback":False,"normal-to-special":False,"special-to-normal":False,"cancel":False,"disconnect":False,"window-multihop":False}
     evidence=[]
-    with PrivateHeadlessSession(root,weston,wm,parent_mnt=os.environ["MYWM_TEST_PARENT_MNT_NS"],parent_pid=os.environ["MYWM_TEST_PARENT_PID_NS"],executables=[exe],size=(1280,720)) as s:
+    with PrivateHeadlessSession(root,weston,wm,parent_mnt=os.environ["MYWM_TEST_PARENT_MNT_NS"],parent_pid=os.environ["MYWM_TEST_PARENT_PID_NS"],executables=[exe],size=(1280,720),isolated_domains=fixture,focus_config=None if configured is None else configured=="1") as s:
         instrumentation_case(s,wm,instrumented);checks["instrumentation-profile"]=True
+        require(s.ipc("status")["retain_workspace_focus"]==isolated,"ordinary startup focus selection was not loaded")
         frame_case(s,exe,evidence);checks["visible-callback"]=True
         for label,sbank,sslot,dbank,dslot,terminal in (("normal-to-special","normal",2,"special",1,"drop"),("special-to-normal","special",1,"normal",2,"drop"),("cancel","normal",2,"special",1,"cancel"),("disconnect","special",1,"normal",2,"disconnect")):
             drag_case(s,exe,label,sbank,sslot,dbank,dslot,terminal,evidence,instrumented=instrumented);checks[label]=True
@@ -406,7 +415,7 @@ def main():
         else:
             require(not s.stat_socket.exists(),"release created stats listener during actual rendering")
     evidence.extend(root/x for x in ("wm.log","weston.log","weston-render.log"))
-    result_receipt(root,"raw-workspace" if instrumented else "raw-workspace-release",checks,artifacts,evidence)
+    result_receipt(root,"raw-workspace-isolated-domains" if isolated else "raw-workspace" if instrumented else "raw-workspace-release",checks,artifacts,evidence)
     print("RAW_WORKSPACE_COMPOSITOR_QUALIFICATION_PASS",profile,flush=True)
 
 if __name__=="__main__":main()

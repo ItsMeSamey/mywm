@@ -1,3 +1,4 @@
+use crate::resource_identity::{same_object,same_optional};
 use crate::state::{PanelDrag, SettingDragOwner};
 use smithay::{
     backend::input::{
@@ -9,14 +10,15 @@ use smithay::{
         keyboard::FilterResult,
         pointer::{self as pt, AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
     },
-    reexports::wayland_server::{protocol::wl_surface::WlSurface, backend::ObjectId, Resource},
+    reexports::wayland_server::{protocol::wl_surface::WlSurface, Resource},
     utils::{Serial, SERIAL_COUNTER},
+    wayland::input_method::InputMethodSeat,
 };
 
 use crate::state::MyWm;
 use crate::pointer_protocol::ClientGesture;
 
-type ImplicitPress = crate::focus_policy::ImplicitPopupPress<Serial, ObjectId>;
+type ImplicitPress = crate::focus_policy::ImplicitPopupPress<Serial, crate::session_domain::DomainObjectId>;
 
 // The public handle only exposes its first implicit-grab serial. Validate
 // the exact current ClickGrab, live start surface and actual focused
@@ -29,8 +31,9 @@ pub(crate) fn implicit_popup_owner(pointer: &pt::PointerHandle<MyWm>,
         grab.downcast_ref::<pt::ClickGrab<MyWm>>()?;
         let start = grab.start_data();
         let (owner, _) = start.focus.as_ref()?;
-        (owner == &focus && owner.is_alive()
-            && press.owns_click(serial, &owner.id(), start.button)).then(|| owner.clone())
+        let identity = crate::session_domain::object_id(owner)?;
+        (crate::session_domain::same_object(owner, &focus) && owner.is_alive()
+            && press.owns_click(serial, &identity, start.button)).then(|| owner.clone())
     }).flatten()
 }
 
@@ -223,40 +226,55 @@ fn ordinary_device_edges_keep_one_mapped_seat_press(){
 // The seat has one logical pressed state per button code. Do not change
 // compositor-gesture initiating device or deferred popup ownership.
 #[derive(Default)]
-pub(crate) struct WirePointerButtons { held: Vec<(String,u32)> }
+pub(crate) struct WirePointerButtons {
+    held:Vec<(String,u32,crate::session_domain::DomainId)>,
+    // A disconnected domain's actual physical down cannot be replayed on
+    // another client. Suppress only those matching later device releases.
+    retired:Vec<(String,u32)>,
+}
 impl WirePointerButtons {
+    pub(crate) fn owner(&self,button:u32)->Option<crate::session_domain::DomainId>{self.held.iter().find(|(_,b,_)|*b==button).map(|(_,_,owner)|*owner)}
     // Consume additional same-code owners locally, forwarding only the last
-    // exact held owner's release through the current real pointer/grab.
+    // exact held owner's release through its real pointer/grab.
     fn consume_existing(&mut self, device:&str, button:u32, pressed:bool)->bool {
-        if !self.held.iter().any(|(_,b)|*b==button) {return false;}
-        let exact=self.held.iter().position(|(d,b)|d==device&&*b==button);
+        if let Some(index)=self.retired.iter().position(|(d,b)|d==device&&*b==button){
+            if !pressed{self.retired.swap_remove(index);}return true;
+        }
+        let Some(owner)=self.owner(button)else{return false;};
+        let exact=self.held.iter().position(|(d,b,_)|d==device&&*b==button);
         if pressed {
-            if exact.is_none(){self.held.push((device.to_owned(),button));}
+            if exact.is_none(){self.held.push((device.to_owned(),button,owner));}
             return true;
         }
         let Some(index)=exact else{return true;};
         self.held.swap_remove(index);
-        self.held.iter().any(|(_,b)|*b==button)
+        self.owns(button)
     }
-    fn owns(&self,button:u32)->bool { self.held.iter().any(|(_,b)|*b==button) }
+    fn owns(&self,button:u32)->bool {self.owner(button).is_some()}
     fn remove_device(&mut self,device:&str)->Vec<u32> {
+        self.retired.retain(|(d,_)|d!=device);
         let mut retired=Vec::new();
-        self.held.retain(|(d,b)|if d==device {retired.push(*b);false}else{true});
-        retired.sort_unstable();retired.dedup();
-        retired.retain(|b|!self.owns(*b));
-        retired
+        self.held.retain(|(d,b,_)|if d==device {retired.push(*b);false}else{true});
+        retired.sort_unstable();retired.dedup();retired.retain(|b|!self.owns(*b));retired
     }
     fn drain(&mut self)->Vec<u32> {
-        let mut retired=std::mem::take(&mut self.held).into_iter().map(|(_,b)|b).collect::<Vec<_>>();
+        self.retired.clear();
+        let mut retired=std::mem::take(&mut self.held).into_iter().map(|(_,b,_)|b).collect::<Vec<_>>();
         retired.sort_unstable();retired.dedup();retired
     }
-    fn record_forwarded(&mut self,device:String,button:u32,state:ButtonState) {
+    #[cfg(test)]
+    fn record_forwarded(&mut self,device:String,button:u32,state:ButtonState){self.record_forwarded_domain(device,button,state,crate::session_domain::DomainId::INITIAL);}
+    fn record_forwarded_domain(&mut self,device:String,button:u32,state:ButtonState,domain:crate::session_domain::DomainId){
         if state==ButtonState::Pressed {
-            debug_assert!(self.held.iter().all(|(_,b)|*b!=button));
-            if self.held.iter().all(|(d,b)|*b!=button||d!=&device) {
-                self.held.push((device,button));
-            }
+            debug_assert!(self.held.iter().all(|(_,b,_)|*b!=button));
+            if self.held.iter().all(|(d,b,_)|*b!=button||d!=&device){self.held.push((device,button,domain));}
         }
+    }
+    pub(crate) fn suppress_press(&mut self,device:String,button:u32){if !self.retired.iter().any(|(d,b)|d==&device&&*b==button){self.retired.push((device,button));}}
+    pub(crate) fn retire_domain(&mut self,domain:crate::session_domain::DomainId)->Vec<u32>{
+        let mut buttons=Vec::new();let retired=&mut self.retired;
+        self.held.retain(|(device,button,owner)|if *owner==domain{buttons.push(*button);retired.push((device.clone(),*button));false}else{true});
+        buttons.sort_unstable();buttons.dedup();buttons
     }
 }
 #[test]
@@ -302,6 +320,18 @@ fn removed_wire_owner_retires_only_its_last_logical_button() {
     assert!(owners.consume_existing("b",272,true));
     owners.record_forwarded("b".into(),273,ButtonState::Pressed);
     assert_eq!(owners.drain(),vec![272,273]);
+}
+
+#[test]
+fn disconnected_wire_domain_swallows_only_its_real_held_releases(){
+    let mut ids=crate::session_domain::DomainIds::default();let one=ids.next().unwrap();let two=ids.next().unwrap();
+    let mut owners=WirePointerButtons::default();
+    owners.record_forwarded_domain("a".into(),272,ButtonState::Pressed,one);
+    assert!(owners.consume_existing("b",272,true));assert_eq!(owners.owner(272),Some(one));
+    owners.record_forwarded_domain("c".into(),273,ButtonState::Pressed,two);
+    assert_eq!(owners.retire_domain(one),vec![272]);assert_eq!(owners.owner(273),Some(two));
+    assert!(owners.consume_existing("a",272,false));assert!(owners.consume_existing("b",272,false));
+    assert!(!owners.consume_existing("c",272,true));assert!(!owners.consume_existing("c",273,false));
 }
 
 // A compositor-consumed press has never entered Smithay's physical
@@ -376,6 +406,44 @@ fn compositor_drag_press_lifetime_outlives_visual_and_other_devices() {
 }
 
 impl MyWm {
+    pub(crate) fn interpretation_keyboard(&self)->smithay::input::keyboard::KeyboardHandle<Self>{
+        self.physical_keyboard_seat.as_ref().and_then(|seat|seat.get_keyboard()).or_else(||self.seat.get_keyboard()).expect("physical keyboard")
+    }
+    /// Enable only when independent domains are admitted. Existing single
+    /// display remains one XKB state and incurs no extra hardware processing.
+    pub(crate) fn init_physical_keyboard(&mut self)->Result<(),smithay::input::keyboard::Error>{
+        let seat=self.physical_keyboard_seat.get_or_insert_with(||self.seat_state.new_seat("mywm-physical"));
+        if seat.get_keyboard().is_none(){
+            seat.add_keyboard(Default::default(),self.input_config.repeat_delay,self.input_config.repeat_rate)?;
+        }
+        Ok(())
+    }
+    /// The interpretation step already saw this physical key. In isolated
+    /// mode update XKB only on the exact receiving logical seat; hidden
+    /// domains never receive a new key. A matching old press release is the
+    /// only permitted old-domain edge. No synthetic modifier presses.
+    fn forward_interpreted_key(&mut self,domain:crate::session_domain::DomainId,mapped:u32,
+        state:smithay::backend::input::KeyState,serial:Serial,time:u32,physical_mods:bool){
+        let Some(keyboard)=self.domain_seats.seat(domain).and_then(|seat|seat.get_keyboard()) else {return;};
+        let mods=if self.physical_keyboard_seat.as_ref().is_some_and(|seat|seat.get_keyboard().is_some()){
+            keyboard.input_intercept(self,mapped.into(),state,|_,_,_|()).1
+        }else{physical_mods};
+        keyboard.input_forward(self,mapped.into(),state,serial,time,mods);
+    }
+    fn forward_owned_release(&mut self,mapped:u32,serial:Serial,time:u32,physical_mods:bool){
+        use smithay::backend::input::KeyState;
+        if let Some(domain)=self.forwarded_keys.take_owner(&mapped){
+            self.forward_interpreted_key(domain,mapped,KeyState::Released,serial,time,physical_mods);
+        }else if !self.physical_keyboard_seat.as_ref().is_some_and(|seat|seat.get_keyboard().is_some())&&physical_mods{
+            // Preserve legacy single-seat modifier receipt behavior. In
+            // isolated mode a physical-only modifier cannot leak into a new
+            // active domain that never received the original press.
+            self.forward_interpreted_key(self.domain_seats.active_domain(),mapped,KeyState::Released,serial,time,physical_mods);
+        }
+    }
+}
+
+impl MyWm {
     fn compositor_drag_active(&self) -> bool {
         self.drag.as_ref().is_some_and(|d| !d.client_drag)
     }
@@ -387,11 +455,9 @@ impl MyWm {
         else { self.drag = None; }
     }
     fn release_mic_seat_key(&mut self,mapped:u32){
-        if let Some(keyboard)=self.seat.get_keyboard(){
-            // Retire only XKB/Smithay's local pressed state. The mic press
-            // never went to a client, so neither may its matching release.
-            keyboard.input_intercept(self,mapped.into(),smithay::backend::input::KeyState::Released,|_,_,_|());
-        }
+        let keyboard=self.interpretation_keyboard();
+        // Retire only physical XKB state. This press never went to a client.
+        keyboard.input_intercept(self,mapped.into(),smithay::backend::input::KeyState::Released,|_,_,_|());
     }
     fn retire_ordinary_seat_key(&mut self,mapped:u32,time:u32){
         if self.held_control.is_some_and(|(key,_,_,_)|key==mapped){self.held_control=None;}
@@ -399,7 +465,7 @@ impl MyWm {
         if self.consumed_dnd_keys.remove(&mapped){
             self.release_mic_seat_key(mapped);return;
         }
-        let keyboard=self.seat.get_keyboard().unwrap();
+        let keyboard=self.interpretation_keyboard();
         let state=smithay::backend::input::KeyState::Released;
         let (_,mods)=keyboard.input_intercept(self,mapped.into(),state,|s,modifiers,_|{
             if s.dictating.is_some() && (s.dictating==Some(mapped)||!modifiers.logo){
@@ -407,17 +473,16 @@ impl MyWm {
                 if let Some(control)=&s.dictation{let _=control.send(b"x");}
             }
         });
-        if self.forwarded_keys.remove(&mapped)||mods{
-            keyboard.input_forward(self,mapped.into(),state,SERIAL_COUNTER.next_serial(),time,mods);
-        }
+        self.forward_owned_release(mapped,SERIAL_COUNTER.next_serial(),time,mods);
     }
     /// A removed device or suspended seat cannot produce another real
     /// release. Retire only the lost logical button codes, not every held
     /// button. A disappearing origin must never complete an accepted DnD
     /// drop, and cancellation must not forward an orphan release to a peer.
-    pub(crate) fn retire_lost_wire_buttons(&mut self,buttons:Vec<u32>,time:u32) {
+    pub(crate) fn retire_lost_wire_buttons(&mut self,mut buttons:Vec<u32>,time:u32) {
+        buttons.retain(|button|!self.retire_lost_bridged_button(*button,time));
         if buttons.is_empty(){return;}
-        let Some(pointer)=self.seat.get_pointer() else{return;};
+        let Some(pointer)=self.pointer_seat().get_pointer() else{return;};
         self.implicit_popup_press=None;
         let serial=SERIAL_COUNTER.next_serial();
         let dnd=crate::drag::pointer_grab_active(&pointer);
@@ -436,7 +501,7 @@ impl MyWm {
             && pointer.with_grab(|_,grab| {
                 grab.downcast_ref::<pt::ClickGrab<MyWm>>()?;
                 let (owner,_)=grab.start_data().focus.as_ref()?;
-                (owner.is_alive() && current_focus.as_ref()==Some(owner)).then_some(())
+                (owner.is_alive() && same_optional(current_focus.as_ref(),Some(owner))).then_some(())
             }).flatten().is_some();
         let preserve_grab=preserve_dnd || preserve_click;
         if !preserve_grab {
@@ -477,6 +542,7 @@ impl MyWm {
     /// missing later key-up must never leave the seat/client repeat armed.
     pub(crate) fn retire_suspended_keys(&mut self){
         self.popup_handoff_suspend();
+        self.keyboard_drag=None;
         let had_keys=!self.physical_keys.is_empty()
             || !self.dictation_keys.is_empty() || !self.consumed_mic_keys.is_empty();
         let time=self.start_time.elapsed().as_millis() as u32;
@@ -503,7 +569,7 @@ impl MyWm {
     fn reconcile_modal_client_click(&mut self) {
         if !self.modal_pointer_owner() { return; }
         self.cancel_popup_handoff();
-        let Some(pointer) = self.seat.get_pointer() else { return; };
+        let Some(pointer) = self.pointer_seat().get_pointer() else { return; };
         // A modal can open between a client press and its physical release.
         // A live explicit popup with a held button must be dismissed through
         // its exact tracked ownership path: modal routing cannot complete a
@@ -533,7 +599,7 @@ impl MyWm {
     /// remains responsible for frame/presentation/configure events.
     pub(crate) fn flush_keyboard_delivery(&mut self) {
         if std::mem::take(&mut self.keyboard_delivery_pending) {
-            let _=self.display_handle.flush_clients();
+            self.domain_displays.flush_all();
         }
     }
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
@@ -549,7 +615,7 @@ impl MyWm {
         self.reconcile_compositor_drag();
         self.reconcile_modal_client_click();
         if modal_before && !self.modal_pointer_owner()
-            && self.seat.get_pointer().is_some_and(|p|
+            && self.pointer_seat().get_pointer().is_some_and(|p|
                 !p.is_grabbed() || crate::drag::cancel_drain_active(&p)) {
             // The drain keeps focus local until the final held release; a
             // closed modal should otherwise restore the real stationary hit.
@@ -571,7 +637,8 @@ impl MyWm {
         // this receipt. The first grab remains entirely unchanged.
         let first = if button_state == ButtonState::Pressed && !pointer.is_grabbed() {
             pointer.current_focus().filter(|s| s.is_alive())
-                .map(|s| ImplicitPress::new(serial, s.id(), button))
+                .and_then(|s| crate::session_domain::object_id(&s))
+                .map(|identity| ImplicitPress::new(serial, identity, button))
         } else { None };
         let second_right = button_state == ButtonState::Pressed && button == 273
             && self.implicit_popup_press.as_ref().is_some_and(|press|
@@ -679,6 +746,7 @@ impl MyWm {
             self.implicit_popup_press = None;
             let id=device.id();
             self.popup_handoff_remove_device(&id);
+            self.cancel_keyboard_drag_device(&id);
             let dictation_retired=self.dictation_keys.remove_device(&id);
             if !dictation_retired.is_empty() && self.dictating.take().is_some(){
                 if let Some(control)=&self.dictation{let _=control.send(b"x");}
@@ -701,6 +769,9 @@ impl MyWm {
         // This precedes lock, selection, prompt and data-device routing:
         // Smithay must not see a release for a press it never received.
         if let InputEvent::PointerButton { event, .. } = &event {
+            if event.button_code()==272 && event.state()==ButtonState::Released {
+                self.cancel_keyboard_drag_device(&event.device().id());
+            }
             if self.wire_pointer_buttons.consume_existing(&event.device().id(),event.button_code(),
                 event.state()==ButtonState::Pressed) {return;}
             // Invalidate receipts even when the compositor owns this event.
@@ -709,6 +780,8 @@ impl MyWm {
                 self.implicit_popup_press = None;
             }
             if self.popup_handoff_button(&event.device().id(),event.button_code(),event.state(),event.time_msec()) {return;}
+            if event.state()==ButtonState::Released&&self.finish_bridged_drag_release(event.button_code(),event.time_msec()){return;}
+            if event.state()==ButtonState::Pressed&&self.cancel_bridged_extra_press(event.device().id(),event.button_code(),event.time_msec()){return;}
             let active = self.compositor_drag_active();
             let owned = self.compositor_drag_buttons.route(event.device().id(),
                 event.button_code(), event.state() == ButtonState::Pressed, active);
@@ -716,14 +789,12 @@ impl MyWm {
                 CompositorButton::Forward => {},
                 CompositorButton::Consume => return,
                 CompositorButton::Finish => {
-                    if let Some(pointer) = self.seat.get_pointer() {
+                    if let Some(pointer) = self.pointer_seat().get_pointer() {
                         let pos = pointer.current_location();
                         self.finish_drag(pos);
-                        if self.keyboard_drag.is_none() { self.focus_hovered_window(pos); }
+                        self.focus_hovered_window(pos);
                         let under = self.surface_under(pos);
-                        pointer.motion(self, under, &MotionEvent { location: pos,
-                            serial: SERIAL_COUNTER.next_serial(), time: event.time_msec() });
-                        pointer.frame(self);
+                        self.route_domain_pointer_motion(under,&MotionEvent{location:pos,serial:SERIAL_COUNTER.next_serial(),time:event.time_msec()});
                     } else { self.cancel_compositor_drag(); }
                     return;
                 }
@@ -733,12 +804,12 @@ impl MyWm {
             // An Escape cancellation can still have a physical press to
             // drain when the lock appears. Keep it local, never to a client.
             if let InputEvent::PointerButton { event, .. } = &event {
-                if let Some(pointer) = self.seat.get_pointer().filter(crate::drag::cancel_drain_active) {
+                if let Some(pointer) = self.pointer_seat().get_pointer().filter(crate::drag::cancel_drain_active) {
                     let serial = SERIAL_COUNTER.next_serial();
                     let time = event.time_msec();
                     let location = pointer.current_location();
                     pointer.motion(self, None, &MotionEvent { location, serial, time });
-                    self.wire_pointer_buttons.record_forwarded(event.device().id(),event.button_code(),event.state());
+                    self.wire_pointer_buttons.record_forwarded_domain(event.device().id(),event.button_code(),event.state(),self.domain_seats.pointer_domain());
                     pointer.button(self, &ButtonEvent {
                         button: event.button_code(), state: event.state(), serial, time,
                     });
@@ -771,17 +842,15 @@ impl MyWm {
                 return;
             }
             if let InputEvent::Keyboard { event, .. } = event {
-                let keyboard = self.seat.get_keyboard().unwrap();
+                let keyboard = self.interpretation_keyboard();
                 let mapped=physical_key.expect("normalized keyboard edge");
                 if self.internal_lock {
                     let (sym,mods)=keyboard.input_intercept(self,mapped.into(),event.state(),
                         |_,_,key|key.modified_sym().raw());
                     // An old ordinary press can outlive the lock boundary;
                     // retire its client stream after focus has been cleared.
-                    if event.state()==smithay::backend::input::KeyState::Released
-                        && self.forwarded_keys.remove(&mapped){
-                        keyboard.input_forward(self,mapped.into(),event.state(),
-                            SERIAL_COUNTER.next_serial(),event.time_msec(),mods);
+                    if event.state()==smithay::backend::input::KeyState::Released && self.forwarded_keys.contains(&mapped){
+                        self.forward_owned_release(mapped,SERIAL_COUNTER.next_serial(),event.time_msec(),mods);
                     }
                     let key=Some(sym);
                     if event.state() == smithay::backend::input::KeyState::Pressed
@@ -818,15 +887,20 @@ impl MyWm {
                     .as_ref()
                     .filter(|s| s.alive())
                     .map(|s| s.wl_surface().clone());
-                keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
+                // Bind the actual lock surface's home logical seat;
+                // foreign authentication focus may never enter another
+                // independent display's keyboard or editor stream.
+                let valid=self.activate_isolated_lock_surface(focus.as_ref());
+                if valid{self.seat.get_keyboard().unwrap().set_focus(self,focus.clone(),SERIAL_COUNTER.next_serial());}
                 let (_,mods)=keyboard.input_intercept(self,mapped.into(),event.state(),|_,_,_|());
-                let forward=if event.state()==smithay::backend::input::KeyState::Pressed{
-                    self.forwarded_keys.insert(mapped)
-                }else{self.forwarded_keys.remove(&mapped)};
-                if forward||mods{
-                    keyboard.input_forward(self,mapped.into(),event.state(),SERIAL_COUNTER.next_serial(),
-                        event.time_msec(),mods);
-                }
+                let serial=SERIAL_COUNTER.next_serial();
+                if !valid || focus.is_none(){return;}
+                if event.state()==smithay::backend::input::KeyState::Pressed{
+                    let domain=self.domain_seats.active_domain();
+                    if self.forwarded_keys.insert(mapped,domain)||mods{
+                        self.forward_interpreted_key(domain,mapped,event.state(),serial,event.time_msec(),mods);
+                    }
+                }else{self.forward_owned_release(mapped,serial,event.time_msec(),mods);}
             }
             return;
         }
@@ -843,7 +917,7 @@ impl MyWm {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time_msec(&event);
 
-                let keyboard = self.seat.get_keyboard().unwrap();
+                let keyboard = self.interpretation_keyboard();
                 use smithay::wayland::text_input::TextInputSeat;
                 let mut editor=false;
                 if self.dictation_key!=0 {
@@ -900,7 +974,7 @@ impl MyWm {
                                 // presses and the matching release stay consumed.
                                 return FilterResult::Intercept(0x20000008);
                             }
-                            if sym == 0xff1b && state.seat.get_pointer().is_some_and(|pointer|
+                            if sym == 0xff1b && state.pointer_seat().get_pointer().is_some_and(|pointer|
                                 crate::drag::pointer_grab_active(&pointer) || crate::drag::cancel_drain_active(&pointer)) {
                                 return FilterResult::Intercept(0x20000007);
                             }
@@ -989,37 +1063,25 @@ impl MyWm {
                     // A focus/auth boundary may have retired the key
                     // stream while XKB retained the real modifier hold.
                     // Forward the changed mask without an orphan key-up.
-                    if self.forwarded_keys.remove(&mapped) || mods_changed {
-                        keyboard.input_forward(
-                            self,
-                            mapped.into(),
-                            event.state(),
-                            serial,
-                            time,
-                            mods_changed,
-                        );
-                    }
+                    self.forward_owned_release(mapped,serial,time,mods_changed);
                     None
                 } else {
                     match decision {
                         FilterResult::Intercept(sym) => Some(sym),
                         FilterResult::Forward => {
-                            self.forwarded_keys.insert(mapped);
-                            keyboard.input_forward(
-                                self,
-                                mapped.into(),
-                                event.state(),
-                                serial,
-                                time,
-                                mods_changed,
-                            );
+                            let domain=self.domain_seats.active_domain();
+                            self.forwarded_keys.insert(mapped,domain);
+                            // If an already forwarded normalized press is
+                            // repeated, its original seat remains the owner.
+                            let owner=self.forwarded_keys.owner(&mapped).unwrap_or(domain);
+                            if owner==domain {self.forward_interpreted_key(owner,mapped,event.state(),serial,time,mods_changed);}
                             None
                         }
                     }
                 };
                 if event.state() == smithay::backend::input::KeyState::Released
                     && self.type_pending
-                    && self.seat.get_keyboard().unwrap().pressed_keys().is_empty()
+                    && self.interpretation_keyboard().pressed_keys().is_empty()
                 {
                     self.type_pending = false;
                     self.type_clipboard();
@@ -1042,7 +1104,7 @@ impl MyWm {
                         if !self.forwarded_keys.contains(&mapped) {
                             self.consumed_dnd_keys.insert(mapped);
                         }
-                        if let Some(pointer) = self.seat.get_pointer() {
+                        if let Some(pointer) = self.pointer_seat().get_pointer() {
                             crate::drag::cancel_pointer_dnd(self, &pointer, serial, time);
                         }
                         return;
@@ -1126,8 +1188,7 @@ impl MyWm {
                                 .elements()
                                 .find(|w| {
                                     w.toplevel().is_some_and(|t| {
-                                        self.seat.get_keyboard().unwrap().current_focus().as_ref()
-                                            == Some(t.wl_surface())
+                                        same_optional(self.seat.get_keyboard().unwrap().current_focus().as_ref(),Some(t.wl_surface()))
                                     })
                                 })
                                 .and_then(|w| self.space.element_geometry(w))
@@ -1407,7 +1468,7 @@ impl MyWm {
                 self.cancel_client_gesture();
                 self.swipe = crate::gesture::Swipe::begin(event.fingers());
                 if !crate::gesture::Swipe::reserved_fingers(event.fingers()) {
-                    if let Some(pointer)=self.seat.get_pointer() {
+                    if let Some(pointer)=self.pointer_seat().get_pointer() {
                         if self.protocol_focus(&pointer).is_some() {
                             self.client_gesture=Some(ClientGesture::Swipe);
                             pointer.gesture_swipe_begin(self,&pt::GestureSwipeBeginEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),fingers:event.fingers()});
@@ -1418,13 +1479,13 @@ impl MyWm {
             InputEvent::GestureSwipeUpdate { event, .. } => {
                 if crate::gesture::Swipe::reserved_fingers(self.swipe.fingers) {self.swipe.update(event.delta_x(), event.delta_y());}
                 else if self.client_gesture==Some(ClientGesture::Swipe) {
-                    if let Some(pointer)=self.seat.get_pointer() {if self.protocol_focus(&pointer).is_some(){pointer.gesture_swipe_update(self,&pt::GestureSwipeUpdateEvent{time:event.time_msec(),delta:(event.delta_x(),event.delta_y()).into()});}}
+                    if let Some(pointer)=self.pointer_seat().get_pointer() {if self.protocol_focus(&pointer).is_some(){pointer.gesture_swipe_update(self,&pt::GestureSwipeUpdateEvent{time:event.time_msec(),delta:(event.delta_x(),event.delta_y()).into()});}}
                 }
             }
             InputEvent::GestureSwipeEnd { event, .. } => {
                 if self.client_gesture==Some(ClientGesture::Swipe) {
                     self.client_gesture=None;
-                    if let Some(pointer)=self.seat.get_pointer() {let cancelled=event.cancelled()||self.protocol_focus(&pointer).is_none();pointer.gesture_swipe_end(self,&pt::GestureSwipeEndEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),cancelled});}
+                    if let Some(pointer)=self.pointer_seat().get_pointer() {let cancelled=event.cancelled()||self.protocol_focus(&pointer).is_none();pointer.gesture_swipe_end(self,&pt::GestureSwipeEndEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),cancelled});}
                 }
                 use crate::gesture::Action;
                 let action = std::mem::take(&mut self.swipe)
@@ -1454,20 +1515,20 @@ impl MyWm {
             }
             InputEvent::GesturePinchBegin { event, .. } => {
                 self.cancel_client_gesture();
-                if let Some(pointer)=self.seat.get_pointer() {if self.protocol_focus(&pointer).is_some(){self.client_gesture=Some(ClientGesture::Pinch);pointer.gesture_pinch_begin(self,&pt::GesturePinchBeginEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),fingers:event.fingers()});}}
+                if let Some(pointer)=self.pointer_seat().get_pointer() {if self.protocol_focus(&pointer).is_some(){self.client_gesture=Some(ClientGesture::Pinch);pointer.gesture_pinch_begin(self,&pt::GesturePinchBeginEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),fingers:event.fingers()});}}
             }
             InputEvent::GesturePinchUpdate { event, .. } => {
-                if self.client_gesture==Some(ClientGesture::Pinch) {if let Some(pointer)=self.seat.get_pointer() {if self.protocol_focus(&pointer).is_some(){pointer.gesture_pinch_update(self,&pt::GesturePinchUpdateEvent{time:event.time_msec(),delta:event.delta(),scale:event.scale(),rotation:event.rotation()});}}}
+                if self.client_gesture==Some(ClientGesture::Pinch) {if let Some(pointer)=self.pointer_seat().get_pointer() {if self.protocol_focus(&pointer).is_some(){pointer.gesture_pinch_update(self,&pt::GesturePinchUpdateEvent{time:event.time_msec(),delta:event.delta(),scale:event.scale(),rotation:event.rotation()});}}}
             }
             InputEvent::GesturePinchEnd { event, .. } => {
-                if self.client_gesture==Some(ClientGesture::Pinch) {self.client_gesture=None;if let Some(pointer)=self.seat.get_pointer(){let cancelled=event.cancelled()||self.protocol_focus(&pointer).is_none();pointer.gesture_pinch_end(self,&pt::GesturePinchEndEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),cancelled});}}
+                if self.client_gesture==Some(ClientGesture::Pinch) {self.client_gesture=None;if let Some(pointer)=self.pointer_seat().get_pointer(){let cancelled=event.cancelled()||self.protocol_focus(&pointer).is_none();pointer.gesture_pinch_end(self,&pt::GesturePinchEndEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),cancelled});}}
             }
             InputEvent::GestureHoldBegin { event, .. } => {
                 self.cancel_client_gesture();
-                if let Some(pointer)=self.seat.get_pointer() {if self.protocol_focus(&pointer).is_some(){self.client_gesture=Some(ClientGesture::Hold);pointer.gesture_hold_begin(self,&pt::GestureHoldBeginEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),fingers:event.fingers()});}}
+                if let Some(pointer)=self.pointer_seat().get_pointer() {if self.protocol_focus(&pointer).is_some(){self.client_gesture=Some(ClientGesture::Hold);pointer.gesture_hold_begin(self,&pt::GestureHoldBeginEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),fingers:event.fingers()});}}
             }
             InputEvent::GestureHoldEnd { event, .. } => {
-                if self.client_gesture==Some(ClientGesture::Hold) {self.client_gesture=None;if let Some(pointer)=self.seat.get_pointer(){let cancelled=event.cancelled()||self.protocol_focus(&pointer).is_none();pointer.gesture_hold_end(self,&pt::GestureHoldEndEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),cancelled});}}
+                if self.client_gesture==Some(ClientGesture::Hold) {self.client_gesture=None;if let Some(pointer)=self.pointer_seat().get_pointer(){let cancelled=event.cancelled()||self.protocol_focus(&pointer).is_none();pointer.gesture_hold_end(self,&pt::GestureHoldEndEvent{serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),cancelled});}}
             }
             InputEvent::PointerMotion { event, .. } => {
                 let Some(geo) = self
@@ -1478,7 +1539,7 @@ impl MyWm {
                 else {
                     return;
                 };
-                let pointer = self.seat.get_pointer().unwrap();
+                let pointer = self.pointer_seat().get_pointer().unwrap();
                 let mut pos = if self.selecting {
                     self.selection_pointer
                         .unwrap_or_else(|| pointer.current_location())
@@ -1526,17 +1587,8 @@ impl MyWm {
                 } else {
                     self.surface_under(pos)
                 };
-                if self.keyboard_drag.is_none() { self.focus_hovered_window(pos); }
-                pointer.motion(
-                    self,
-                    under,
-                    &MotionEvent {
-                        location: pos,
-                        serial: SERIAL_COUNTER.next_serial(),
-                        time: event.time_msec(),
-                    },
-                );
-                pointer.frame(self);
+                self.focus_hovered_window(pos);
+                self.route_domain_pointer_motion(under,&MotionEvent{location:pos,serial:SERIAL_COUNTER.next_serial(),time:event.time_msec()});
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
                 let output = self.space.outputs().next().unwrap();
@@ -1547,7 +1599,7 @@ impl MyWm {
 
                 let serial = SERIAL_COUNTER.next_serial();
 
-                let pointer = self.seat.get_pointer().unwrap();
+                let pointer = self.pointer_seat().get_pointer().unwrap();
 
                 if self.selecting {
                     self.update_capture_pointer(pos);
@@ -1578,20 +1630,11 @@ impl MyWm {
                     self.surface_under(pos)
                 };
 
-                if self.keyboard_drag.is_none() { self.focus_hovered_window(pos); }
-                pointer.motion(
-                    self,
-                    under,
-                    &MotionEvent {
-                        location: pos,
-                        serial,
-                        time: event.time_msec(),
-                    },
-                );
-                pointer.frame(self);
+                self.focus_hovered_window(pos);
+                self.route_domain_pointer_motion(under,&MotionEvent{location:pos,serial:serial,time:event.time_msec()});
             }
             InputEvent::PointerButton { event, .. } => {
-                let pointer = self.seat.get_pointer().unwrap();
+                let mut pointer = self.pointer_seat().get_pointer().unwrap();
                 let keyboard = self.seat.get_keyboard().unwrap();
 
                 let mut serial = SERIAL_COUNTER.next_serial();
@@ -1599,7 +1642,6 @@ impl MyWm {
                 let button = event.button_code();
 
                 let button_state = event.state();
-                if button==272 && button_state==ButtonState::Released {self.keyboard_drag=None;}
                 if crate::drag::pointer_grab_active(&pointer) || crate::drag::cancel_drain_active(&pointer) {
                     // The data-device grab and its cancellation drain own their button stream,
                     // even if a compositor prompt appeared after start_drag.
@@ -1609,8 +1651,12 @@ impl MyWm {
                     let pos=pointer.current_location();
                     let target=crate::drag::pointer_target(self,pos);
                     let time=event.time_msec();
+                    // Keep the established data-device grab on its own
+                    // domain until the explicit cross-display bridge moves
+                    // it. No foreign surface may reach the old backend.
+                    let target=if self.isolation_enabled(){target.filter(|(surface,_)|crate::session_domain::object_id(surface).is_some_and(|id|id.domain==self.domain_seats.pointer_domain()))}else{target};
                     pointer.motion(self,target,&MotionEvent{location:pos,serial,time});
-                    self.wire_pointer_buttons.record_forwarded(event.device().id(),button,button_state);
+                    self.wire_pointer_buttons.record_forwarded_domain(event.device().id(),button,button_state,self.domain_seats.pointer_domain());
                     pointer.button(self,&ButtonEvent{button,state:button_state,serial,time});
                     pointer.frame(self);
                     return;
@@ -1761,7 +1807,7 @@ impl MyWm {
                             );
                         }
                         self.finish_drag(pos);
-                        if self.keyboard_drag.is_none() { self.focus_hovered_window(pos); }
+                        self.focus_hovered_window(pos);
                         let under = self.surface_under(pos);
                         pointer.motion(
                             self,
@@ -1996,7 +2042,7 @@ impl MyWm {
                 // only a verified unheld popup grab before drag admission;
                 // regular data-device/client grabs were handled above.
                 let popup_compositor_press = button_state == ButtonState::Pressed
-                    && matches!(button, 272 | 273) && keyboard.modifier_state().logo
+                    && matches!(button, 272 | 273) && self.interpretation_keyboard().modifier_state().logo
                     && self.dismiss_popup_for_compositor_drag(&pointer);
                 if popup_compositor_press {
                     // Once our exact popup is dismissed for this gesture,
@@ -2014,13 +2060,13 @@ impl MyWm {
                 // locally so another client cannot receive unmatched releases.
                 if button_state == ButtonState::Pressed {
                     use crate::focus_policy::OutsidePopupPress;
-                    match self.route_outside_popup_press(&pointer, button,&event.device().id(),event.time_msec(),!keyboard.modifier_state().logo) {
+                    match self.route_outside_popup_press(&pointer, button,&event.device().id(),event.time_msec(),!self.interpretation_keyboard().modifier_state().logo) {
                         OutsidePopupPress::Ignore => {},
                         OutsidePopupPress::Deferred => return,
-                        OutsidePopupPress::Handoff => { serial = SERIAL_COUNTER.next_serial(); },
+                        OutsidePopupPress::Handoff => { pointer=self.pointer_seat().get_pointer().unwrap();serial = SERIAL_COUNTER.next_serial(); },
                         OutsidePopupPress::Drain => {
                             serial = SERIAL_COUNTER.next_serial();
-                            self.wire_pointer_buttons.record_forwarded(event.device().id(),button,button_state);
+                            self.wire_pointer_buttons.record_forwarded_domain(event.device().id(),button,button_state,self.domain_seats.pointer_domain());
                             pointer.button(self, &ButtonEvent { button, state: button_state,
                                 serial, time: event.time_msec() });
                             pointer.frame(self);
@@ -2030,7 +2076,7 @@ impl MyWm {
                 }
 
                 if button_state==ButtonState::Pressed && button==273
-                    && !keyboard.modifier_state().logo
+                    && !self.interpretation_keyboard().modifier_state().logo
                     && self.retry_popup_handoff(&pointer,&event.device().id(),button,event.time_msec()) {
                     return;
                 }
@@ -2039,11 +2085,14 @@ impl MyWm {
                     // Candidate surface owns ordinary pointer input even
                     // above an adjacent tile. Preserve the real text editor
                     // keyboard focus; do not activate the window below it.
-                    let ime_hit=if keyboard.modifier_state().logo{None}else{self.ime_popup_hit(pos)};
+                    let ime_hit=if self.interpretation_keyboard().modifier_state().logo{None}else{self.ime_popup_hit(pos)};
                     if let Some(hit)=ime_hit {
-                        if button==272 {self.begin_keyboard_drag(&hit.0,pos-hit.1);}
-                        if pointer.current_focus().as_ref()!=Some(&hit.0){
-                            pointer.motion(self,Some(hit),&MotionEvent{location:pos,serial,time:event.time_msec()});pointer.frame(self);serial=SERIAL_COUNTER.next_serial();
+                        if !same_optional(pointer.current_focus().as_ref(),Some(&hit.0)){
+                            if let Some(new)=self.route_domain_pointer_motion(Some(hit.clone()),&MotionEvent{location:pos,serial,time:event.time_msec()}){pointer=new;}
+                            serial=SERIAL_COUNTER.next_serial();
+                        }
+                        if button==272 && same_optional(pointer.current_focus().as_ref(),Some(&hit.0)) {
+                            self.begin_keyboard_drag(&hit.0,pos,event.device().id());
                         }
                     } else {
                     // An asynchronously closed modal may have left no
@@ -2052,10 +2101,7 @@ impl MyWm {
                     if pointer.current_focus().is_none() {
                         let pos = pointer.current_location();
                         if let Some(hit) = self.surface_under(pos) {
-                            pointer.motion(self, Some(hit), &MotionEvent {
-                                location: pos, serial, time: event.time_msec(),
-                            });
-                            pointer.frame(self);
+                            if let Some(new)=self.route_domain_pointer_motion(Some(hit),&MotionEvent{location:pos,serial,time:event.time_msec()}){pointer=new;}
                             serial = SERIAL_COUNTER.next_serial();
                         }
                     }
@@ -2077,7 +2123,7 @@ impl MyWm {
                         // The trusted input-method keyboard grab follows the actual editor.
                         // It does not own pointer focus or veto compositor gestures.
                         if click_drag_admitted(accepted, self.grab_owns_focus(), self.modal_focus(&window) == window) {
-                            let mods = keyboard.modifier_state();
+                            let mods = self.interpretation_keyboard().modifier_state();
                             use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
                             let expanded = window.toplevel().is_none_or(|t| t.with_pending_state(|s| {
                                 s.states.contains(State::Fullscreen)
@@ -2124,7 +2170,7 @@ impl MyWm {
                     // Unowned releases from other devices keep ordinary routing.
                     return;
                 }
-                self.wire_pointer_buttons.record_forwarded(event.device().id(),button,button_state);
+                self.wire_pointer_buttons.record_forwarded_domain(event.device().id(),button,button_state,self.domain_seats.pointer_domain());
                 self.dispatch_pointer_wire_button(&pointer,button,button_state,serial,event.time_msec());
             }
             InputEvent::PointerAxis { event, .. } => {
@@ -2201,7 +2247,7 @@ impl MyWm {
                         return;
                     };
                     let d = crate::panel::Drawer::new(g.size.w, g.size.h);
-                    let pos = self.seat.get_pointer().unwrap().current_location();
+                    let pos = self.pointer_seat().get_pointer().unwrap().current_location();
                     let x = pos.x - g.loc.x as f64;
                     if x >= d.right
                         && pos.y - (g.loc.y as f64) < d.top + mywm::ui::PANEL_HEIGHT as f64 * d.fit
@@ -2289,7 +2335,7 @@ impl MyWm {
                     }
                 }
 
-                let pointer = self.seat.get_pointer().unwrap();
+                let pointer = self.pointer_seat().get_pointer().unwrap();
                 pointer.axis(self, frame);
                 pointer.frame(self);
             }
@@ -2528,7 +2574,7 @@ impl MyWm {
         else {
             return;
         };
-        let p = self.seat.get_pointer().unwrap().current_location() - g.loc.to_f64();
+        let p = self.pointer_seat().get_pointer().unwrap().current_location() - g.loc.to_f64();
         if let Some(m) = self.wireless_menu.as_mut() {
             let v = crate::panel::HistoryView::new_scaled(g.size.w, g.size.h, true, crate::panel::space_raster(&self.space));
             let (x, y, w) = ((p.x - v.x) / v.fit, p.y / v.fit, v.width as f64);
@@ -2677,7 +2723,7 @@ impl MyWm {
         let focus = self.popup_keyboard_root().or_else(|| self.seat.get_keyboard()?.current_focus())?;
         self.space
             .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &focus))
+            .find(|w| w.toplevel().is_some_and(|t| same_object(t.wl_surface(),&focus)))
             .cloned()
     }
     fn cycle_window(&mut self) {
@@ -2777,7 +2823,7 @@ impl MyWm {
 
     pub(crate) fn refresh_hover_focus(&mut self) {
         self.refresh_pointer_protocol();
-        if let Some(pointer) = self.seat.get_pointer() {
+        if let Some(pointer) = self.pointer_seat().get_pointer() {
             self.focus_hovered_window(pointer.current_location());
         }
     }
@@ -2793,10 +2839,11 @@ impl MyWm {
             || self.drag.is_some()
             || self.dnd.is_some()
             || self.panel_drag.is_some()
+            || self.keyboard_drag.is_some()
             || self.menu.is_some()
             || self.settings_menu.is_some()
             || self.quick_panel.is_some()
-            || self.seat.get_pointer().is_some_and(|p| p.is_grabbed())
+            || self.pointer_seat().get_pointer().is_some_and(|p| p.is_grabbed())
         {
             return;
         }
@@ -2810,7 +2857,7 @@ impl MyWm {
             .toplevel()
             .filter(|t| t.alive())
             .map(|t| t.wl_surface().clone());
-        if focus.is_none() || self.grab_owns_focus() || keyboard.current_focus() == focus {
+        if focus.is_none() || self.grab_owns_focus() || same_optional(keyboard.current_focus().as_ref(),focus.as_ref()) {
             return;
         }
         self.focus_client(&window,SERIAL_COUNTER.next_serial(),false);
@@ -2873,7 +2920,7 @@ impl MyWm {
             let height = rect.size.h.saturating_add(dy).clamp(64, area.size.h.max(64));
             let _=self.resize_floating_group(&w,(rect.size.w,height).into(),false);
         } else if rect.size.w < area.size.w {
-            let start = self.seat.get_pointer().unwrap().current_location();
+            let start = self.pointer_seat().get_pointer().unwrap().current_location();
             let delta = if rect.size.h < area.size.h {
                 (0, dy)
             } else if rect.loc.x == area.loc.x {
@@ -2928,7 +2975,7 @@ impl MyWm {
             competing_owner: self.locked || self.type_pending || self.submenu_open() || self.history_expanded
                 || self.mode_list.is_some() || self.drag.is_some() || self.dnd.is_some()
                 || self.share.pressed || self.notice_buttons & 1 != 0 || self.space.outputs().next().is_none()
-                || self.seat.get_pointer().is_some_and(|p| crate::drag::pointer_grab_active(&p) || crate::drag::cancel_drain_active(&p)),
+                || self.pointer_seat().get_pointer().is_some_and(|p| crate::drag::pointer_grab_active(&p) || crate::drag::cancel_drain_active(&p)),
         }
     }
     fn reconcile_settings_drag(&mut self) {
@@ -2975,6 +3022,7 @@ impl MyWm {
             self.adjust_display(i - n, d);
             return;
         }
+        let old_repeat=(self.input_config.repeat_rate,self.input_config.repeat_delay);
         let mut cfg = self.input_config.clone();
         cfg.adjust(i, d);
         self.input_config = cfg;
@@ -2991,11 +3039,20 @@ impl MyWm {
                 n.set_limit(self.input_config.notification_history_limit);
             }
         }
-        if matches!(i, 7 | 8) {
-            self.seat.get_keyboard().unwrap().change_repeat_info(
-                self.input_config.repeat_rate,
-                self.input_config.repeat_delay,
-            );
+        let repeat=(self.input_config.repeat_rate,self.input_config.repeat_delay);
+        if repeat!=old_repeat {
+            // A settings change is global even while independent
+            // application seats are parked. No work added to key dispatch.
+            for domain in self.domain_seats.domains(){
+                if let Some(keyboard)=self.domain_seats.seat(domain).and_then(|seat|seat.get_keyboard()){
+                    keyboard.change_repeat_info(repeat.0,repeat.1);
+                    self.domain_displays.flush_domain(domain);
+                }
+            }
+            if let Some(keyboard)=self.physical_keyboard_seat.as_ref().and_then(|seat|seat.get_keyboard()){
+                keyboard.change_repeat_info(repeat.0,repeat.1);
+            }
+            self.seat.input_method().update_keyboard_grab_repeat_info(repeat.0,repeat.1);
         }
         let defer = matches!(self.panel_drag.as_ref(), Some(PanelDrag::Setting(index, _)) if *index == i);
         self.config_writer.submit(self.input_config.clone(), defer);
@@ -3373,7 +3430,7 @@ impl MyWm {
         else {
             return false;
         };
-        let p = self.seat.get_pointer().unwrap().current_location() - g.loc.to_f64();
+        let p = self.pointer_seat().get_pointer().unwrap().current_location() - g.loc.to_f64();
         let (id, dismiss) = if crate::render::drawer_open(self) {
             if self.quick_panel.is_none() || (self.history_expanded && !self.history_notifications)
             {
@@ -3466,7 +3523,7 @@ impl MyWm {
             return false;
         };
         let d = crate::panel::Drawer::new(g.size.w, g.size.h);
-        let p = self.seat.get_pointer().unwrap().current_location() - g.loc.to_f64();
+        let p = self.pointer_seat().get_pointer().unwrap().current_location() - g.loc.to_f64();
         if !self.history_expanded
             && scroll != 0
             && p.y < 64. * d.fit

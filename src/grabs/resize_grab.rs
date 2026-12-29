@@ -1,3 +1,4 @@
+use crate::resource_identity::{same_object};
 use crate::MyWm;
 use smithay::{
     desktop::Window,
@@ -334,7 +335,7 @@ pub fn handle_commit(data: &mut MyWm, surface: &WlSurface) -> Option<()> {
     let space = &data.space;
     let window = space
         .elements()
-        .find(|w| w.toplevel().unwrap().wl_surface() == surface)
+        .find(|w| same_object(w.toplevel().unwrap().wl_surface(),surface))
         .cloned()?;
 
     let mut window_loc = space.element_location(&window)?;

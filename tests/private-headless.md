@@ -166,6 +166,26 @@ bounded actual client wire logs and synthetic files. Never infer success
 from a process exit alone; validate `raw-workspace.result.json` and both
 successful output files, then retire the unit and namespace.
 
+## Ordinary release keyboard repeat across focus domains
+
+Compile `keyboard-repeat-qt.cpp` as an ordinary Qt Widgets executable without
+the timestamp fixture define. Bind it, the exact stripped MyWM executable,
+`keyboard-repeat-release-smoke.py`, and `private_headless.py` read-only into
+the same private nested session. Run each of `on` and `off` separately:
+
+```text
+python3 keyboard-repeat-release-smoke.py /work/run /weston /inputs/mywm /inputs/qt-keys on
+```
+
+The ordinary release compositor's private session input is routed to actual
+Qt Wayland key events, not a diagnostic IPC hook. The fixture requires
+native repeat before release, no repeat for two seconds afterward, a held
+key crossing the bank boundary without leaking to the other application,
+and another successful key/release on reacquisition. The isolated mode
+also requires release at the original hidden owner without keyboard leave;
+ordinary mode requires its legitimate keyboard leave. Both modes must use
+the exact same release ELF and must not expose a diagnostics socket.
+
 This covers the compositor's raw Wayland URI transfer and callback/ownership
 semantics under nested software GL. It does not establish stock Qt URL
 drag-and-drop through the document FileTransfer portal, browser/file-manager

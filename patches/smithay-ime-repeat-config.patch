@@ -1,0 +1,29 @@
+--- a/src/wayland/input_method/input_method_handle.rs
++++ b/src/wayland/input_method/input_method_handle.rs
+@@ -193,6 +193,26 @@
+             .grab
+             .as_ref()
+             .is_some_and(|g| keyboard.text_input_handle.active_generation() == Some(g.generation))
++    }
++
++    /// Update only the actual live grab for the current text-input
++    /// generation. Revoked/replaced grab objects must receive no new
++    /// repeat state, even if the trusted provider retains their proxies.
++    pub fn update_keyboard_grab_repeat_info(&self,rate:i32,delay:i32)->bool {
++        let resource={
++            let inner=self.inner.lock().unwrap();
++            if !inner.instance.as_ref().is_some_and(|instance|instance.active&&instance.object.is_alive()){return false;}
++            let keyboard=inner.keyboard_grab.inner.lock().unwrap();
++            let Some(owner)=keyboard.grab.as_ref().filter(|owner|
++                owner.resource.is_alive()&&keyboard.text_input_handle.active_generation()==Some(owner.generation))
++                else{return false;};
++            owner.resource.clone()
++        };
++        resource.repeat_info(rate,delay);
++        // A relocated provider belongs to its actual home backend, not
++        // necessarily to the editor display that changed its setting.
++        crate::wayland::flush_resource_client(&resource);
++        true
+     }
+ 
+     /// Return a real hardware event sent to this provider exactly once. A

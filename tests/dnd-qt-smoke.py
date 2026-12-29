@@ -41,6 +41,11 @@ def get(q,what,timeout=6):
     line=q.get(timeout=timeout)
     assert line and line.startswith(what),(what,line)
     return line.split()
+release_isolated=os.getenv("MYWM_DND_TEST_ISOLATED_RELEASE")=="1"
+if release_isolated:
+    assert os.getenv("MYWM_DND_TEST_WORKSPACE_ONLY")=="1"
+    config=root/"config"/"mywm";config.mkdir(mode=0o700)
+    (config/"focus.conf").write_text("retain_workspace_focus = true\n")
 try:
     # The only portal is the exact private bus and document mount from
     # the ordinary-user outer orchestrator. Child cannot access /dev/fuse.
@@ -88,9 +93,11 @@ try:
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
             s.settimeout(4);s.connect(str(runtime/f"mywm-{display}.stats"))
             return json.loads(s.makefile().read())
-    wait(lambda:(runtime/f"mywm-{display}.stats").is_socket())
+    if release_isolated:assert not (runtime/f"mywm-{display}.stats").exists()
+    else:wait(lambda:(runtime/f"mywm-{display}.stats").is_socket())
     def wait_drag(before):
-        wait(lambda:(v if (v:=stats())["drags"]==before+1 and v["drag_active"] else None))
+        if not release_isolated:
+            wait(lambda:(v if (v:=stats())["drags"]==before+1 and v["drag_active"] else None))
 
     payload=root/"payload.txt";payload.write_text("private dnd fixture\n")
     qt_env=dict(clientenv,QT_QPA_PLATFORM="wayland",QT_QPA_PLATFORMTHEME="",QT_STYLE_OVERRIDE="",WAYLAND_DEBUG="client")
@@ -233,7 +240,7 @@ try:
             assert width>50 and height>50,row
             return x+width//2,y+height//2
         def raw(label):return (root/f"{label}.err").read_text(errors="replace")
-        def live_offer(label):
+        def live_offer(label,action=1):
             # Multi-offer aware: only the current data-device enter/serial
             # after its last leave, and its own current accept/actions.
             body=raw(label)
@@ -245,7 +252,7 @@ try:
             actions=re.findall(offer+r'\.set_actions\((\d+), (\d+)\)',tail)
             chosen=re.findall(offer+r'\.action\((\d+)\)',tail)
             if not (accepted and accepted[-1] in ((serial,'"text/uri-list"'),(serial,'"application/vnd.portal.filetransfer"')) and
-                actions and int(actions[-1][0])&1 and int(actions[-1][1])==1 and chosen and int(chosen[-1])==1):
+                actions and int(actions[-1][0])&action and int(actions[-1][1])==action and chosen and int(chosen[-1])==action):
                 return None
             return serial,number,enter.start()
         def left_after(label,receipt):
@@ -289,16 +296,17 @@ try:
             return True
         def absent_output(path):
             return not path.exists() and not path.is_symlink()
-        def one_file_case(label,sbank,sslot,dbank,dslot,terminal="drop"):
+        def one_file_case(label,sbank,sslot,dbank,dslot,terminal="drop",action=1):
+            kind="copy" if action==1 else "move"
             src=root/f"{label}-payload.txt";old_path=root/f"{label}-old-copy";new_path=root/f"{label}-new-copy"
             body=(f"private unique workspace drag: {label}\n").encode()
             src.write_bytes(body)
             setup(sbank,sslot)
-            source=client("source","copy",label+"-source",src)
-            old_target=client("target","copy",label+"-old",src,old_path)
+            source=client("source",kind,label+"-source",src)
+            old_target=client("target",kind,label+"-old",src,old_path)
             sid,oid=source[2],old_target[2]
             setup(dbank,dslot)
-            target=client("target","copy",label+"-target",src,new_path)
+            target=client("target",kind,label+"-target",src,new_path)
             tid=target[2]
             setup(sbank,sslot)
             # The last visit to the receiving bank supplies the exact
@@ -306,29 +314,31 @@ try:
             wait(lambda:members(((sid,sbank,sslot,True),(oid,sbank,sslot,True),(tid,dbank,dslot,False))))
             sx,sy=visible_center(sid,sbank,sslot);ox,oy=visible_center(oid,sbank,sslot)
             assert (sx,sy)!=(ox,oy)
-            before=stats()["drags"]
+            before=None if release_isolated else stats()["drags"]
             move(sx,sy);button(True);held=True
             try:
                 expect(source[1],"PRESS")
                 move(sx+18,sy);expect(source[1],"START");wait_drag(before)
-                move(ox,oy);expect(old_target[1],"ENTER",1)
-                old_offer=wait(lambda:live_offer(label+"-old"))
+                move(ox,oy);expect(old_target[1],"ENTER",action)
+                old_offer=wait(lambda:live_offer(label+"-old",action))
                 source_receipt=wait(lambda:source_start(label+"-source"))
                 assert absent_output(old_path) and absent_output(new_path)
                 shortcut(31 if sbank!=dbank else dslot+1)
                 wait(lambda:active(dbank,dslot))
                 wait(lambda:members(((sid,sbank,sslot,False),(oid,sbank,sslot,False),(tid,dbank,dslot,True))))
                 wait(lambda:left_after(label+"-old",old_offer))
-                assert source[0].poll() is None and stats()["drag_active"] and stats()["drags"]==before+1
+                assert source[0].poll() is None
+                if not release_isolated:assert stats()["drag_active"] and stats()["drags"]==before+1
                 assert not re.search(r'wl_data_device[#@]\d+\.drop\(\)',raw(label+"-old")) and absent_output(old_path)
                 tx,ty=visible_center(tid,dbank,dslot);move(tx,ty)
-                expect(target[1],"ENTER",1)
-                new_offer=wait(lambda:live_offer(label+"-target"))
-                assert stats()["drag_active"] and stats()["drags"]==before+1 and absent_output(new_path) and src.read_bytes()==body
+                expect(target[1],"ENTER",action)
+                new_offer=wait(lambda:live_offer(label+"-target",action))
+                if not release_isolated:assert stats()["drag_active"] and stats()["drags"]==before+1
+                assert absent_output(new_path) and src.read_bytes()==body
                 if terminal=="drop":
                     # Capture the *latest* confirmed live generation at
                     # the release boundary, not an earlier reused ID.
-                    new_offer=live_offer(label+"-target")
+                    new_offer=live_offer(label+"-target",action)
                     assert new_offer and source_start(label+"-source")==source_receipt
                     button(False);held=False
                     # Qt may reenter once during workspace geometry change;
@@ -338,20 +348,35 @@ try:
                     while True:
                         left=until-time.monotonic();assert left>0,"missing target DROP"
                         event=target[1].get(timeout=left)
-                        if event=="ENTER 1":continue
-                        assert event=="DROP 1",event;break
-                    expect(source[1],"RESULT",1)
+                        if event==f"ENTER {action}":continue
+                        assert event==f"DROP {action}",event;break
+                    expect(source[1],"RESULT",action)
                     wait(lambda:wire_finish(label+"-source",label+"-target",new_offer,source_receipt))
+                    if release_isolated:
+                        offer=re.escape("wl_data_offer"+new_offer[1])
+                        target_tail=raw(label+"-target")[new_offer[2]:]
+                        source_ref=re.escape("wl_data_source"+source_receipt[0])
+                        source_tail=raw(label+"-source")[source_receipt[1]:]
+                        assert re.search(offer+r'\.receive\("application/vnd.portal.filetransfer",',target_tail),"actual document portal receive not exercised"
+                        assert re.search(source_ref+r'\.send\("application/vnd.portal.filetransfer",',source_tail),"actual document portal source not exercised"
                     assert new_path.read_bytes()==body
                 elif terminal=="cancel":
                     key(1,True);key(1,False);button(False);held=False
                     expect(source[1],"RESULT",0)
                 else:
                     assert terminal=="disconnect"
-                    stop_client(source[0]);wait(lambda:not stats()["drag_active"])
+                    stop_client(source[0])
+                    if release_isolated:wait(lambda:left_after(label+"-target",new_offer))
+                    else:wait(lambda:not stats()["drag_active"])
                     button(False);held=False
-                wait(lambda:not stats()["drag_active"])
-                assert stats()["drags"]==before+1 and src.read_bytes()==body and absent_output(old_path)
+                if not release_isolated:
+                    wait(lambda:not stats()["drag_active"])
+                    assert stats()["drags"]==before+1
+                assert src.read_bytes()==body and absent_output(old_path)
+                if release_isolated and terminal=="cancel":
+                    ref=re.escape("wl_data_source"+source_receipt[0])
+                    tail=raw(label+"-source")[source_receipt[1]:]
+                    assert len(re.findall(ref+r'\.cancelled\(\)',tail))==1 and not re.search(ref+r'\.dnd_finished\(\)',tail)
                 assert not re.search(r'wl_data_device[#@]\d+\.drop\(\)',raw(label+"-old"))
                 assert source_start(label+"-source")==source_receipt
                 if terminal!="drop":
@@ -377,6 +402,8 @@ try:
             ("normal",2,"special",1),("special",1,"normal",2)):
             label=f"{source_bank}{source_slot}-{dest_bank}{dest_slot}"
             one_file_case(label,source_bank,source_slot,dest_bank,dest_slot)
+        if release_isolated:
+            one_file_case("move-across","normal",2,"special",1,action=2)
         one_file_case("cancel-across","normal",2,"special",1,"cancel")
         one_file_case("disconnect-across","special",1,"normal",2,"disconnect")
         print("WORKSPACE_DND_QT_FILE_MATRIX_PASS",flush=True)
@@ -409,7 +436,7 @@ try:
         start=snapshot[mid]["rect"]
         assert snapshot[mid]["floating"] and snapshot[mid]["focused"],snapshot[mid]
         sx,sy=start[0]+start[2]//2,start[1]+start[3]//2
-        delta=(36,22);before=stats()["drags"]
+        delta=(36,22);before=None if release_isolated else stats()["drags"]
         held=False;super_held=False
         try:
             move(sx,sy);key(125,True);super_held=True
@@ -424,7 +451,7 @@ try:
                     (uid,"normal",2,bank=="normal"),(s1,"special",1,bank=="special" and slot==1),
                     (s2,"special",2,bank=="special" and slot==2))))
                 assert snapshot[mid]["rect"]==expected and snapshot[mid]["floating"],snapshot[mid]
-                assert not stats()["drag_active"] and stats()["drags"]==before
+                if not release_isolated:assert not stats()["drag_active"] and stats()["drags"]==before
                 # A further real motion proves the original window-move
                 # grab still owns the same cursor offset after the switch.
                 delta=(delta[0]+12,delta[1]+8)
@@ -437,7 +464,7 @@ try:
             assert active("normal",2)
             snapshot=windows();assert snapshot[mid]["rect"]==expected and snapshot[mid]["floating"]
             assert snapshot[uid]["bank"]=="normal" and snapshot[uid]["slot"]==2
-            assert not stats()["drag_active"] and stats()["drags"]==before
+            if not release_isolated:assert not stats()["drag_active"] and stats()["drags"]==before
             assert not re.search(r'wl_data_device[#@]\d+\.start_drag\(',raw("window-mover"))
             print("WORKSPACE_DND_WINDOW_RELOCATION_PASS same-window real Super-left across special slots and remembered normal2, release retired",flush=True)
         finally:

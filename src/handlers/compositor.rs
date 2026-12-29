@@ -1,3 +1,4 @@
+use crate::resource_identity::{same_object,same_optional};
 use crate::{grabs::resize_grab, state::ClientState, MyWm};
 use smithay::{
     backend::renderer::utils::{on_commit_buffer_handler_with,with_renderer_surface_state},
@@ -121,7 +122,7 @@ fn root_shm_release_retires_actual_owner_only() {
 
 impl CompositorHandler for MyWm {
     fn compositor_state(&mut self) -> &mut CompositorState {
-        &mut self.compositor_state
+        &mut self.protocols_mut().compositor_state
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
@@ -131,9 +132,10 @@ impl CompositorHandler for MyWm {
     fn destroyed(&mut self, surface: &WlSurface) {
         #[cfg(debug_assertions)]
         { self.stats.destroyed += 1; }
+        smithay::wayland::xdg_foreign::revoke_surface(self,surface);
         self.forget_protocol_surface(surface);
         self.lock_surface_retired(surface);
-        if let Some(icon) = self.dnd.as_mut().filter(|d| d.surface.as_ref() == Some(surface)) {
+        if let Some(icon) = self.dnd.as_mut().filter(|d| same_optional(d.surface.as_ref(),Some(surface))) {
             // The drag icon may disappear independently of the data-device
             // grab; preserve the drag and its fallback outline until drop.
             icon.surface = None;
@@ -174,7 +176,7 @@ impl CompositorHandler for MyWm {
         let mut attached = smallvec::SmallVec::<[_; 4]>::new();
         let mut direct_attachment_seen=false;
         let changes = on_commit_buffer_handler_with::<Self>(surface, |committed, buffer| {
-            if observe_idle_attachment&&committed==surface{direct_attachment_seen=true;}
+            if observe_idle_attachment&&same_object(committed,surface){direct_attachment_seen=true;}
             if let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(buffer) {
                 attached.push(dmabuf.weak());
             }
@@ -196,7 +198,7 @@ impl CompositorHandler for MyWm {
         if let Some(d) = self
             .dnd
             .as_mut()
-            .filter(|d| d.surface.as_ref() == Some(surface))
+            .filter(|d| same_optional(d.surface.as_ref(),Some(surface)))
         {
             d.committed(surface);
         }
@@ -206,7 +208,7 @@ impl CompositorHandler for MyWm {
                 root = parent;
             }
             let mut root_shm = false;
-            if surface == &root {
+            if same_object(surface,&root) {
                 use smithay::{
                     backend::renderer::utils::with_renderer_surface_state,
                     reexports::wayland_server::Resource, wayland::shm::ShmBufferUserData,
@@ -221,13 +223,13 @@ impl CompositorHandler for MyWm {
                     crate::shm::release(surface)
                 });
             }
-            if surface == &root {
+            if same_object(surface,&root) {
                 self.prepare_toplevel(&root);
             }
             let mapped = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().unwrap().wl_surface() == &root)
+                .find(|w| same_object(w.toplevel().unwrap().wl_surface(),&root))
                 .cloned();
             // A popup's root is separate from its toplevel; synchronized
             // subsurface attachments were collected with their parent commit.
@@ -236,17 +238,16 @@ impl CompositorHandler for MyWm {
                 .or_else(|| {
                     self.window_order
                         .iter()
-                        .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+                        .find(|w| w.toplevel().is_some_and(|t| same_object(t.wl_surface(),&root)))
                         .cloned()
                 })
                 .or_else(|| {
                     let top = self
-                        .popups
                         .find_popup(&root)
                         .and_then(|popup| smithay::desktop::find_popup_root_surface(&popup).ok())?;
                     self.window_order
                         .iter()
-                        .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &top))
+                        .find(|w| w.toplevel().is_some_and(|t| same_object(t.wl_surface(),&top)))
                         .cloned()
                 });
             if root_shm {
@@ -256,7 +257,7 @@ impl CompositorHandler for MyWm {
                 // Keep the old flag for ambiguous placement and all capture
                 // or special scene demand, including a parked stream.
                 let direct_owner = owner.as_ref().filter(|w| {
-                    w.toplevel().is_some_and(|t| t.wl_surface() == &root)
+                    w.toplevel().is_some_and(|t| same_object(t.wl_surface(),&root))
                 });
                 let known_placement = mapped.is_some() || direct_owner
                     .is_some_and(|w| self.window_workspace(w).is_some());
@@ -274,13 +275,13 @@ impl CompositorHandler for MyWm {
             if let Some(owner) = owner {
                 let hidden = self.space.element_location(&owner).is_none();
                 if hidden {
-                    if owner.toplevel().is_some_and(|t| t.wl_surface() == &root) {
+                    if owner.toplevel().is_some_and(|t| same_object(t.wl_surface(),&root)) {
                         let previous = owner.geometry();
                         owner.on_commit();
                         // Hidden owners may commit before they are revealed.
                         // Record the new effective rect without any input work.
                         let committed = owner.geometry();
-                        let root_mapped = (surface == &root).then(|| crate::transient::client_mapped(&owner));
+                        let root_mapped = (same_object(surface,&root)).then(|| crate::transient::client_mapped(&owner));
                         let (last_effective, root_changed) = remember_committed_geometry(&owner, committed, root_mapped);
                         // Geometry and root attachment are distinct. A
                         // same-bounds root attach/detach can change QoS too.
@@ -290,7 +291,7 @@ impl CompositorHandler for MyWm {
                         if root_mapped.is_some_and(|mapped| self.client_unmapped(&owner, previous, mapped)) {
                             // The pending toplevel will be configured on its
                             // next initial commit, not this null-buffer unmap.
-                            xdg_shell::handle_commit(&mut self.popups, surface);
+                            xdg_shell::handle_commit(&mut self.protocols_mut().popups, surface);
                             return;
                         }
                         self.center_transient_commit(&owner);
@@ -324,16 +325,16 @@ impl CompositorHandler for MyWm {
                 // Transient centering below changes only the Space location,
                 // not this surface-local rectangle. Reuse the one read.
                 let committed_geometry=window.geometry();
-                let root_mapped = (surface == &root).then(|| crate::transient::client_mapped(&window));
+                let root_mapped = (same_object(surface,&root)).then(|| crate::transient::client_mapped(&window));
                 let (last_effective, root_changed) = remember_committed_geometry(&window, committed_geometry, root_mapped);
                 if root_changed || last_effective.unwrap_or(previous_geometry).size.is_empty() != committed_geometry.size.is_empty() {
                     self.qos_changed();
                 }
                 if root_mapped.is_some_and(|mapped| self.client_unmapped(&window, previous_geometry, mapped)) {
-                    xdg_shell::handle_commit(&mut self.popups, surface);
+                    xdg_shell::handle_commit(&mut self.protocols_mut().popups, surface);
                     return;
                 }
-                if surface == &root {
+                if same_object(surface,&root) {
                     self.center_transient_commit(&window);
                 }
                 self.idle_inhibition_geometry(&root,empty,committed_geometry.size.is_empty());
@@ -359,14 +360,14 @@ impl CompositorHandler for MyWm {
             }
         };
 
-        xdg_shell::handle_commit(&mut self.popups, surface);
-        if let Some(smithay::desktop::PopupKind::InputMethod(popup))=self.popups.find_popup(surface){
+        xdg_shell::handle_commit(&mut self.protocols_mut().popups, surface);
+        if let Some(smithay::desktop::PopupKind::InputMethod(popup))=self.find_popup(surface){
             if !self.position_ime_popup(&popup){smithay::wayland::input_method::InputMethodHandler::dismiss_popup(self,popup);}else{self.refresh_ime_popup_pointer(Some(surface));}
         }
         resize_grab::handle_commit(self, surface);
         // Region/input changes are double buffered; refresh only if the
         // actual pointer-focus surface committed, not every video frame.
-        if self.seat.get_pointer().and_then(|p|p.current_focus()).as_ref()==Some(surface) {self.refresh_pointer_protocol();}
+        if same_optional(self.pointer_seat().get_pointer().and_then(|p|p.current_focus()).as_ref(),Some(surface)) {self.refresh_pointer_protocol();}
     }
 }
 
@@ -380,7 +381,7 @@ impl BufferHandler for MyWm {
 
 impl ShmHandler for MyWm {
     fn shm_state(&self) -> &ShmState {
-        &self.shm_state
+        &self.protocols().shm_state
     }
 }
 
@@ -438,7 +439,7 @@ smithay::delegate_single_pixel_buffer!(MyWm);
 
 impl smithay::wayland::dmabuf::DmabufHandler for MyWm {
     fn dmabuf_state(&mut self) -> &mut smithay::wayland::dmabuf::DmabufState {
-        &mut self.dmabuf_state
+        &mut self.protocols_mut().dmabuf_state
     }
     fn dmabuf_imported(
         &mut self,
@@ -457,7 +458,7 @@ smithay::delegate_dmabuf!(MyWm);
 use smithay::wayland::drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState};
 impl DrmSyncobjHandler for MyWm {
     fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
-        self.syncobj.as_mut()
+        self.protocols_mut().syncobj.as_mut()
     }
 }
 smithay::delegate_drm_syncobj!(MyWm);
@@ -487,7 +488,7 @@ fn wait_for_buffer(
     }) else {
         return;
     };
-    if state.syncobj.is_some() {
+    if state.protocols().syncobj.is_some() {
         let point = with_states(surface, |attrs| {
             attrs
                 .cached_state
@@ -527,6 +528,8 @@ where
     S: smithay::reexports::calloop::EventSource<Event=(), Ret=std::io::Result<()>> + 'static,
 {
     let Some(owner) = client.get_data::<ClientState>() else { return false; };
+    let domain=owner.domain;
+    let Some(handle)=state.domain_displays.handle(domain).cloned() else { return false; };
     let Some(slot) = owner.reserve_fence() else { return false; };
     // Insertion and callback dispatch share the compositor event thread.
     // The per-client slot avoids allocating an extra token cell per fence.
@@ -534,7 +537,9 @@ where
     let Ok(registration) = state.loop_handle.insert_source(source, move |_, _, data| {
         if let Some(owner) = callback_client.get_data::<ClientState>() {
             if owner.finish_fence(slot) {
-                owner.compositor_state.blocker_cleared(&mut data.state, &data.display_handle);
+                let before=data.state.dispatch_domain.replace(domain);
+                owner.compositor_state.blocker_cleared(&mut data.state, &handle);
+                data.state.dispatch_domain=before;
             }
         }
         Ok(())

@@ -93,8 +93,29 @@ try:
     childenv=dict(env,MYWM_DND_TEST_MINIMIZE_TARGET_ONLY=
         "1" if os.environ.get("MYWM_DND_TEST_MINIMIZE_TARGET_ONLY")=="1" else "0",
         MYWM_DND_TEST_WORKSPACE_ONLY="1" if os.environ.get("MYWM_DND_TEST_WORKSPACE_ONLY")=="1" else "0",
-        MYWM_DND_TEST_STALE_START_ONLY="1" if os.environ.get("MYWM_DND_TEST_STALE_START_ONLY")=="1" else "0")
+        MYWM_DND_TEST_STALE_START_ONLY="1" if os.environ.get("MYWM_DND_TEST_STALE_START_ONLY")=="1" else "0",
+        MYWM_DND_TEST_ISOLATED_RELEASE="1" if os.environ.get("MYWM_DND_TEST_ISOLATED_RELEASE")=="1" else "0")
     assert sum(childenv[k]=="1" for k in ("MYWM_DND_TEST_MINIMIZE_TARGET_ONLY","MYWM_DND_TEST_WORKSPACE_ONLY","MYWM_DND_TEST_STALE_START_ONLY"))<=1
+    if childenv["MYWM_DND_TEST_ISOLATED_RELEASE"]=="1":
+        assert childenv["MYWM_DND_TEST_WORKSPACE_ONLY"]=="1"
+        weston=pathlib.Path(env["MYWM_TEST_WESTON_PREFIX"]).resolve(strict=True)
+        script=pathlib.Path(__file__).with_name("dnd-qt-smoke.py").resolve(strict=True)
+        assert (root/"client").is_file() and (weston/"bin/weston").is_file()
+        command=["bwrap","--unshare-all","--cap-drop","ALL","--new-session","--die-with-parent","--clearenv",
+                 "--tmpfs","/","--ro-bind","/usr","/usr","--symlink","usr/bin","/bin","--symlink","usr/lib","/lib","--symlink","usr/lib","/lib64",
+                 "--dev","/dev","--proc","/proc","--tmpfs","/dev/shm","--tmpfs","/run","--tmpfs","/tmp","--dir","/etc","--ro-bind","/etc/fonts","/etc/fonts"]
+        for name in ("passwd","group","nsswitch.conf","machine-id"):
+            command.extend(["--ro-bind","/etc/"+name,"/etc/"+name])
+        for parent in reversed(root.parents):
+            if parent!=pathlib.Path("/"):command.extend(["--dir",str(parent)])
+        command.extend(["--bind",str(root),str(root),"--bind",str(doc),str(doc),
+                        "--dir","/inputs","--ro-bind",str(binary),"/inputs/mywm",
+                        "--ro-bind",str(script),"/inputs/driver.py","--ro-bind",str(weston),"/weston"])
+        childenv["MYWM_TEST_WESTON_PREFIX"]="/weston"
+        for key,value in childenv.items():command.extend(["--setenv",key,value])
+        command.extend(["--chdir",str(root),"--","/bin/bash","-ec",
+           'test ! -e /dev/fuse;test ! -e /dev/dri;test ! -e /dev/nvidiactl;test ! -e /dev/snd;exec python3 -B /inputs/driver.py /inputs/mywm "$1"',"bash",str(root)])
+        childenv={"PATH":"/usr/bin","LC_ALL":"C.UTF-8"}
     child=subprocess.Popen(command,env=childenv);processes.append(child)
     result=child.wait(timeout=90)
     if result: raise SystemExit(result)

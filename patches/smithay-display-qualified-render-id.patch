@@ -1,0 +1,58 @@
+--- a/src/backend/renderer/element/mod.rs
++++ b/src/backend/renderer/element/mod.rs
+@@ -52,8 +52,42 @@
+ #[derive(Debug, PartialEq, Eq, Hash, Clone)]
+ enum InnerId {
+     #[cfg(feature = "wayland_frontend")]
+-    WaylandResource(ObjectId),
++    WaylandResource(WaylandResourceId),
+     External(Arc<ExternalId>),
++}
++
++/// Wayland backend-local IDs can collide between independent Displays.
++/// Keep a weak pin on the actual generated resource-data allocation. It
++/// preserves allocation identity until the last render receipt is dropped,
++/// without retaining the surface/buffer data or allocating another object.
++#[cfg(feature = "wayland_frontend")]
++#[derive(Debug, Clone)]
++struct WaylandResourceId {
++    raw: ObjectId,
++    owner: Option<std::sync::Weak<dyn std::any::Any + Send + Sync>>,
++}
++
++#[cfg(feature = "wayland_frontend")]
++impl PartialEq for WaylandResourceId {
++    fn eq(&self, other: &Self) -> bool {
++        self.raw == other.raw && match (&self.owner, &other.owner) {
++            (Some(a), Some(b)) => a.ptr_eq(b),
++            // An unbacked synthetic/invalid resource has no live buffer to
++            // render. Preserve its existing ID semantics but never let it
++            // compare equal to a real backed resource.
++            (None, None) => true,
++            _ => false,
++        }
++    }
++}
++#[cfg(feature = "wayland_frontend")]
++impl Eq for WaylandResourceId {}
++#[cfg(feature = "wayland_frontend")]
++impl std::hash::Hash for WaylandResourceId {
++    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
++        self.raw.hash(state);
++        self.owner.as_ref().map(|owner| owner.as_ptr() as *const ()).hash(state);
++    }
+ }
+ 
+ #[derive(Debug, PartialEq, Eq, Hash, Clone)]
+@@ -78,7 +112,10 @@
+     /// multiple times will return the same id.
+     #[cfg(feature = "wayland_frontend")]
+     pub fn from_wayland_resource<R: Resource>(resource: &R) -> Self {
+-        Id(InnerId::WaylandResource(resource.id()))
++        Id(InnerId::WaylandResource(WaylandResourceId {
++            raw: resource.id(),
++            owner: resource.object_data().map(Arc::downgrade),
++        }))
+     }
+ 
+     /// Create a new unique id

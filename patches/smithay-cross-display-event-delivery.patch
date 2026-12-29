@@ -1,0 +1,181 @@
+--- a/src/wayland/mod.rs
++++ b/src/wayland/mod.rs
+@@ -89,3 +89,20 @@
+ pub mod xwayland_keyboard_grab;
+ #[cfg(feature = "xwayland")]
+ pub mod xwayland_shell;
++
++/// Flush only this genuine resource's live client, on its actual backend.
++/// Cross-display protocol bridges must not wait for the source desktop to
++/// repaint or dispatch another unrelated request.
++pub(crate) fn flush_resource_client<R:wayland_server::Resource>(resource:&R){
++    let Some(client)=resource.client()else{return;};
++    let Some(mut backend)=resource.handle().upgrade()else{return;};
++    let _=backend.flush(Some(client.id()));
++}
++
++/// Same backend detection requires actual object allocation identity;
++/// backend-local ObjectId equality is insufficient across Displays.
++pub(crate) fn flush_foreign_resource<A:wayland_server::Resource,B:wayland_server::Resource>(origin:&A,target:&B){
++    let local=origin.handle().upgrade().and_then(|backend|backend.get_object_data_any(target.id()).ok())
++        .zip(target.object_data()).is_some_and(|(found,actual)|std::sync::Arc::ptr_eq(&found,actual));
++    if !local{flush_resource_client(target);}
++}
+--- a/src/wayland/selection/data_device/dnd_grab.rs
++++ b/src/wayland/selection/data_device/dnd_grab.rs
+@@ -32,6 +32,7 @@
+ };
+ 
+ use super::{with_source_metadata, ClientDndGrabHandler, DataDeviceHandler};
++use crate::wayland::flush_resource_client;
+ 
+ // Retire only the original physical release; never emit a client input
+ // event or keep a source/client capability here. The owner identifies a
+@@ -98,6 +99,7 @@
+     fn drop(&mut self) {
+         if let Some(source) = self.source.take().filter(|source| source.alive()) {
+             source.cancelled();
++            flush_resource_client(&source);
+         }
+     }
+ }
+@@ -357,12 +359,11 @@
+                         if let Some(source) = self.data_source.as_ref().filter(|s|s.alive()) {
+                             // A previous destination must not keep the
+                             // source cursor/action accepted after leave.
+-                            if offer_data.accepted_mime.take().is_some() {
+-                                source.target(None);
+-                            }
+-                            if !offer_data.chosen_action.is_empty() && source.version() >= 3 {
+-                                source.action(DndAction::empty());
+-                            }
++                            let accepted=offer_data.accepted_mime.take().is_some();
++                            let action=!offer_data.chosen_action.is_empty() && source.version()>=3;
++                            if accepted {source.target(None);}
++                            if action {source.action(DndAction::empty());}
++                            if self.cross_display&&(accepted||action){flush_resource_client(source);}
+                         }
+                     }
+                 }
+@@ -410,6 +411,7 @@
+                                 Arc::new(DndDataOffer {
+                                     offer_data: offer_data.clone(),
+                                     source: source.clone(),
++                                    cross_display:self.cross_display,
+                                 }),
+                             )
+                             .unwrap();
+@@ -440,7 +442,7 @@
+                             data.legacy_target = true;
+                             if source_actions(source).contains(DndAction::Copy) {
+                                 data.chosen_action = DndAction::Copy;
+-                                if source.version() >= 3 { source.action(DndAction::Copy); }
++                                if source.version() >= 3 { source.action(DndAction::Copy); if self.cross_display{flush_resource_client(source);} }
+                             }
+                         }
+                         self.offer_data = Some(offer_data);
+@@ -508,8 +510,10 @@
+         if let Some(source) = self.data_source.as_ref().filter(|s| s.alive()) {
+             if !validated {
+                 source.cancelled();
++                if self.cross_display{flush_resource_client(source);}
+             } else if source.version() >= wl_data_source::EVT_DND_DROP_PERFORMED_SINCE {
+                 source.dnd_drop_performed();
++                if self.cross_display{flush_resource_client(source);}
+             }
+         }
+ 
+@@ -846,6 +850,7 @@
+ struct DndDataOffer {
+     offer_data: Arc<Mutex<OfferData>>,
+     source: WlDataSource,
++    cross_display:bool,
+ }
+ 
+ impl<D> ObjectData<D> for DndDataOffer
+@@ -889,12 +894,14 @@
+                 // only receive the implicit Copy action.
+                 if data.legacy_target { source.dnd_finished(); }
+                 else { source.cancelled(); }
++                if self.cross_display{flush_resource_client(source);}
+             }
+         } else {
+-            if data.accepted_mime.take().is_some() { source.target(None); }
+-            if !data.chosen_action.is_empty() && source.version() >= 3 {
+-                source.action(DndAction::empty());
+-            }
++            let accepted=data.accepted_mime.take().is_some();
++            let action=!data.chosen_action.is_empty()&&source.version()>=3;
++            if accepted{source.target(None);}
++            if action{source.action(DndAction::empty());}
++            if self.cross_display&&(accepted||action){flush_resource_client(source);}
+         }
+     }
+ }
+@@ -917,6 +924,7 @@
+ {
+     use self::wl_data_offer::Request;
+     let source = &data.source;
++    let cross_display=data.cross_display;
+     let mut data = data.offer_data.lock().unwrap();
+     match request {
+         Request::Accept { mime_type, .. } => {
+@@ -931,6 +939,7 @@
+                 // Qt (and other clients) require target feedback as well
+                 // as action feedback to recognize a successful drag.
+                 source.target(feedback);
++                if cross_display{flush_resource_client(source);}
+             }
+         }
+         Request::Receive { mime_type, fd } => {
+@@ -941,6 +950,7 @@
+                 && data.active;
+             if valid {
+                 source.send(mime_type, fd.as_fd());
++                if cross_display{flush_resource_client(source);}
+             }
+         }
+         Request::Destroy => {
+@@ -979,6 +989,7 @@
+             if source.version() >= 3 && source.alive() {
+                 if data.dropped_ask { source.action(data.chosen_action); }
+                 source.dnd_finished();
++                if cross_display{flush_resource_client(source);}
+             }
+             data.active = false;
+             data.finished = true;
+@@ -1033,7 +1044,7 @@
+                 // already knows its own chosen final action.
+                 if !data.dropped {
+                     offer.action(chosen_action);
+-                    if source.version() >= 3 { source.action(chosen_action); }
++                    if source.version() >= 3 { source.action(chosen_action); if cross_display{flush_resource_client(source);} }
+                 }
+             }
+         }
+--- a/src/wayland/xdg_foreign/handlers.rs
++++ b/src/wayland/xdg_foreign/handlers.rs
+@@ -9,7 +9,7 @@
+ };
+ 
+ use crate::wayland::{
+-    compositor,
++    compositor,flush_foreign_resource,
+     shell::{
+         is_valid_parent,is_toplevel_equivalent,same_shell_resource,
+         xdg::{XdgShellHandler, XdgToplevelSurfaceData},
+@@ -252,12 +252,12 @@
+             data.parent=None;changed=true;
+         }
+     });
+-    if changed{notify_parent_changed(state,child);}
++    if changed{notify_parent_changed(state,child);flush_foreign_resource(parent,child);}
+ }
+ fn invalidate_all_relationships<D:XdgForeignHandler+XdgShellHandler>(state:&mut D,handle:&XdgForeignHandle){
+     let Some(entry)=state.xdg_foreign_state().exported.remove(handle)else{return;};
+     for (child,_) in entry.requested_children{clear_relationship(state,&entry.exported_surface,&child);}
+-    for imported in entry.imported_by{if imported.is_alive(){imported.destroyed();}}
++    for imported in entry.imported_by{if imported.is_alive(){imported.destroyed();flush_foreign_resource(&entry.exported_surface,&imported);}}
+ }
+ 
+ /// Revoke actual exported handles when a toplevel role or underlying
