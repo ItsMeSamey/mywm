@@ -525,13 +525,36 @@ mod clipboard_menu_cache_tests {
             }
         });
         assert_eq!(cached, [0; 3]);
+        // Exact former cold scan, retained as a test-only baseline.
+        let previous = || {
+            let q = "MIXED".to_lowercase();
+            clipboard.history.iter().enumerate().filter(|(i,b)| {
+                q.is_empty() || if clipboard.is_image(*i) {
+                    "image png".contains(&q)
+                } else {
+                    b.with_hot(|bytes| String::from_utf8_lossy(bytes).to_lowercase().contains(&q)).unwrap_or(false)
+                }
+            }).map(|(i,_)| i).collect::<Vec<_>>()
+        };
         let baseline = crate::render::cache_tests::count_allocations(|| {
+            drop(std::hint::black_box(previous()));
+        });
+        let cold = crate::render::cache_tests::count_allocations(|| {
             drop(std::hint::black_box(clipboard.matching("MIXED")));
         });
         assert!(baseline[0] >= 10_000, "{baseline:?}");
+        assert!(cold[0] <= 3, "{cold:?}");
+        assert_eq!(clipboard.matching("MIXED"),previous());
+        let start=std::time::Instant::now();
+        for _ in 0..20 { drop(std::hint::black_box(previous())); }
+        let previous_time=start.elapsed();
+        let start=std::time::Instant::now();
+        for _ in 0..20 { drop(std::hint::black_box(clipboard.matching("MIXED"))); }
+        let cold_time=start.elapsed();
+        eprintln!("20 synthetic cold scans: previous={previous_time:?}, optimized={cold_time:?}");
         assert_eq!(cache.matches(&clipboard, 1, "MIXED").window(9997, 10).collect::<Vec<_>>(),
             vec![9997, 9998, 9999]);
-        eprintln!("clipboard menu identity={empty:?}, filtered hit={cached:?}, one old scan={baseline:?}");
+        eprintln!("clipboard menu identity={empty:?}, filtered hit={cached:?}, one old scan={baseline:?}, optimized cold={cold:?}");
     }
 
     #[test]

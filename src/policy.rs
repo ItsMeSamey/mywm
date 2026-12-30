@@ -568,9 +568,84 @@ mod retention_tests {
     }
 }
 
+// The ASCII path lowers the needle once. Prefix links are shared across all
+// hot text rows and bound repeated-pattern matching to linear comparisons.
+// Non-ASCII/invalid UTF-8 retains the exact original Unicode/lossy semantics.
+struct AsciiNeedle<'a> {
+    lower: &'a [u8],
+    short_prefix: [usize; 64],
+    long_prefix: Vec<usize>,
+    #[cfg(test)]
+    comparisons: std::cell::Cell<usize>,
+}
+impl<'a> AsciiNeedle<'a> {
+    fn new(lower: &'a [u8]) -> Self {
+        debug_assert!(!lower.is_empty() && lower.is_ascii());
+        let mut short_prefix = [0; 64];
+        let mut long_prefix = if lower.len() > short_prefix.len() {
+            vec![0; lower.len()]
+        } else {
+            Vec::new()
+        };
+        let prefix = if long_prefix.is_empty() {
+            &mut short_prefix[..lower.len()]
+        } else {
+            long_prefix.as_mut_slice()
+        };
+        let mut matched = 0;
+        for i in 1..lower.len() {
+            while matched > 0 && lower[i] != lower[matched] {
+                matched = prefix[matched - 1];
+            }
+            if lower[i] == lower[matched] {
+                matched += 1;
+            }
+            prefix[i] = matched;
+        }
+        Self { lower, short_prefix, long_prefix,
+            #[cfg(test)]
+            comparisons: std::cell::Cell::new(0),
+        }
+    }
+    fn contains(&self, ascii: &[u8]) -> bool {
+        self.find::<false>(ascii)
+    }
+    fn find<const COUNT: bool>(&self, ascii: &[u8]) -> bool {
+        if ascii.len() < self.lower.len() {
+            return false;
+        }
+        let prefix = if self.long_prefix.is_empty() {
+            &self.short_prefix[..self.lower.len()]
+        } else {
+            self.long_prefix.as_slice()
+        };
+        let mut matched = 0;
+        for &byte in ascii {
+            let byte = byte.to_ascii_lowercase();
+            loop {
+                #[cfg(test)]
+                if COUNT { self.comparisons.set(self.comparisons.get() + 1); }
+                if byte == self.lower[matched] {
+                    matched += 1;
+                    if matched == self.lower.len() {
+                        return true;
+                    }
+                    break;
+                }
+                if matched == 0 {
+                    break;
+                }
+                matched = prefix[matched - 1];
+            }
+        }
+        false
+    }
+}
+
 impl Clipboard {
     pub fn matching(&self, q: &str) -> Vec<usize> {
         let q = q.to_lowercase();
+        let ascii = (!q.is_empty() && q.is_ascii()).then(|| AsciiNeedle::new(q.as_bytes()));
         self.history
             .iter()
             .enumerate()
@@ -579,13 +654,92 @@ impl Clipboard {
                     || if self.is_image(*i) {
                         "image png".contains(&q)
                     } else {
-                        b.with_hot(|bytes|String::from_utf8_lossy(bytes).to_lowercase().contains(&q)).unwrap_or(false)
+                        b.with_hot(|bytes| {
+                            if let Some(needle) = ascii.as_ref().filter(|_| bytes.is_ascii()) {
+                                needle.contains(bytes)
+                            } else {
+                                String::from_utf8_lossy(bytes).to_lowercase().contains(&q)
+                            }
+                        }).unwrap_or(false)
                     }
             })
             .map(|(i, _)| i)
             .collect()
     }
 }
+#[cfg(test)]
+mod clipboard_cold_query_tests {
+    use super::*;
+    use crate::clipboard_blob::ClipboardBlob;
+    use std::sync::Arc;
+
+    fn previous(c: &Clipboard, q: &str) -> Vec<usize> {
+        let q=q.to_lowercase();
+        c.history.iter().enumerate().filter(|(i,b)| {
+            q.is_empty() || if c.is_image(*i) {
+                "image png".contains(&q)
+            } else {
+                b.with_hot(|bytes| String::from_utf8_lossy(bytes).to_lowercase().contains(&q)).unwrap_or(false)
+            }
+        }).map(|(i,_)|i).collect()
+    }
+
+    #[test]
+    fn clipboard_cold_query_exact_lossy_unicode_ascii_and_image_parity() {
+        let rows: &[(&[u8],bool)] = &[
+            (b"",false), (b"Alpha ALPHA aLpHa",false), (b"ababABABaba",false),
+            (b"\0a\0B\n",false), ("Café CAFÉ Σ ΟΣ Ι İ K".as_bytes(),false),
+            (b"f\xffOO\xf0\x80\x80bar",false), (b"\xed\xa0\x80\x80",false),
+            (b"not image text",true), (b"PNG image bytes",false),
+        ];
+        let mut c=Clipboard::default();
+        for &(bytes,image) in rows {
+            c.history.push_back(ClipboardBlob::owned(Arc::new(bytes.to_vec())));
+            c.images.push_back(image);
+        }
+        for q in ["","a","ALPHA","aba","ababABABA","\0","\0B\n","Café","CAFÉ",
+            "Σ","Ος","İ","i\u{307}","K","K","�","�bar","foo","F�OO","IMAGE","png",
+            "not image","image png","missing","alpha alpha alpha alpha"] {
+            assert_eq!(c.matching(q),previous(&c,q),"query={q:?}");
+        }
+        // Deterministic small-pattern differential, including overlapping
+        // repeated borders, ASCII case and embedded zero bytes.
+        let alphabet=[b'a',b'A',b'b',b'B',0];
+        let mut rows=Vec::new();
+        for n in 0..625 {
+            let mut value=n;
+            let h=(0..4).map(|_|{let byte=alphabet[value%5];value/=5;byte}).collect::<Vec<_>>();
+            rows.push(h);
+        }
+        for n in 0..125 {
+            let mut value=n;
+            let q=(0..3).map(|_|{let byte=alphabet[value%5];value/=5;byte}).collect::<Vec<_>>();
+            let q=String::from_utf8(q).unwrap().to_lowercase();
+            let needle=AsciiNeedle::new(q.as_bytes());
+            for row in &rows {
+                assert_eq!(needle.contains(row),String::from_utf8_lossy(row).to_lowercase().contains(&q));
+            }
+        }
+    }
+
+    #[test]
+    fn clipboard_cold_query_repeated_prefix_is_linear_and_exact() {
+        let mut haystack=vec![b'A';1_048_576];
+        let mut pattern=vec![b'a';4096];pattern.push(b'b');
+        let needle=AsciiNeedle::new(&pattern);
+        let q=std::str::from_utf8(&pattern).unwrap();
+        assert_eq!(needle.find::<true>(&haystack),String::from_utf8_lossy(&haystack).to_lowercase().contains(q));
+        let missed=needle.comparisons.get();
+        assert!(missed <= 2*haystack.len(),"{missed}");
+        *haystack.last_mut().unwrap()=b'B';
+        needle.comparisons.set(0);
+        assert_eq!(needle.find::<true>(&haystack),String::from_utf8_lossy(&haystack).to_lowercase().contains(q));
+        let hit=needle.comparisons.get();
+        assert!(hit <= 2*haystack.len(),"{hit}");
+        eprintln!("clipboard ASCII adversarial bytes={}, needle={}, comparisons miss={missed}, hit={hit}",haystack.len(),pattern.len());
+    }
+}
+
 #[test]
 fn history_search() {
     let mut c = Clipboard::default();
