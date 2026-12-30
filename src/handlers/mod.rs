@@ -82,13 +82,12 @@ smithay::delegate_cursor_shape!(MyWm);
 
 impl MyWm{
     fn record_selection(&mut self,ty:smithay::wayland::selection::SelectionTarget,source:Option<smithay::wayland::selection::SelectionSource>,seat:Seat<Self>,scoped:bool){
-        use std::io::Read;
         if self.isolation_enabled(){self.observe_domain_selection(&seat,ty,source.as_ref(),scoped);}
         if self.locked || (!scoped&&crate::domain_seats::DomainSeats::owner(&seat)!=Some(self.domain_seats.active_domain()))
             || ty != smithay::wayland::selection::SelectionTarget::Clipboard {
             return;
         }
-        self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
+        self.advance_clipboard_generation();
         // Do not defer invalidation until capture succeeds: a newer
         // unsupported selection, a failed history load, lock or orderly
         // shutdown can prevent the worker result from ever arriving.
@@ -96,7 +95,6 @@ impl MyWm{
         if self.clipboard.invalidate_current(){
             if let Some(w)=&self.clipboard_writer{w.submit(&self.clipboard);}
         }
-        self.pending_clipboard = None;
         let generation = self.clipboard_generation;
         let Some(source) = source else {return;};
         let types = source.mime_types();
@@ -110,25 +108,19 @@ impl MyWm{
         .find(|m| types.iter().any(|t| t == m)) else {
             return;
         };
-        let Ok((reader, writer)) = std::os::unix::net::UnixStream::pair() else {
+        let Ok((owner, reader, writer)) = crate::clipboard_capture::CaptureOwner::pair() else {
             return;
         };
-        let _ = reader.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-        // Defer until Smithay has installed the new selection.
+        let origin = crate::domain_seats::DomainSeats::owner(&seat);
         let tx = self.clipboard_tx.clone();
-        self.pending_clipboard = Some((seat, mime.to_string(), writer.into()));
         let image = mime == "image/png";
-        mywm::worker::spawn(move || {
-            let mut bytes = Vec::new();
-            let valid=reader
-                .take(mywm::policy::HISTORY_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .is_ok()
-                && !bytes.is_empty()
-                && bytes.len() <= mywm::policy::HISTORY_BYTES
-                && (image || std::str::from_utf8(&bytes).is_ok());
-            let _ = tx.send(crate::state::ClipboardInput::External(valid.then_some((bytes,image)),generation));
-        });
+        if mywm::worker::spawn_named("mywm-clipboard-history", move || {
+            let (token, capture) = reader.read(image,mywm::policy::HISTORY_BYTES);
+            let _ = tx.send(crate::state::ClipboardInput::External(capture,generation,token));
+        }).is_err() { return; }
+        // Defer until Smithay has installed the new selection.
+        self.clipboard_capture = Some((origin,owner));
+        self.pending_clipboard = Some((seat, mime.to_string(), writer.into()));
     }
     fn transfer_selection(&mut self,ty:smithay::wayland::selection::SelectionTarget,mime:String,fd:std::os::fd::OwnedFd,seat:Seat<Self>,data:&crate::domain_selection::SelectionPayload,scoped:bool){
         if self.locked || (!scoped&&crate::domain_seats::DomainSeats::owner(&seat)!=Some(self.domain_seats.active_domain())) {

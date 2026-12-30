@@ -160,11 +160,11 @@ impl MyWm {
         };
         if t == Target::Clipboard
             && self
-                .pending_clipboard
+                .clipboard_capture
                 .as_ref()
-                .is_some_and(|(pending, _, _)| DomainSeats::owner(pending) == Some(domain))
+                .is_some_and(|(origin, _)| *origin == Some(domain))
         {
-            self.pending_clipboard = None;
+            self.cancel_clipboard_capture();
         }
         self.domain_selection.observe(
             domain,

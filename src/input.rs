@@ -2388,7 +2388,7 @@ impl MyWm {
                         .get(*selected)
                     {
                         if let Some(blob)=self.clipboard.history.get(index).cloned(){
-                            self.clipboard_generation=self.clipboard_generation.wrapping_add(1);
+                            self.advance_clipboard_generation();
                             if let Some(bytes)=blob.hot(){
                                 if self.clipboard.select_loaded(&blob,bytes).is_ok(){
                                     self.history_cache=Default::default();
@@ -3632,7 +3632,7 @@ impl MyWm {
                         self.history_cache = Default::default();
                         self.clipboard.history.remove(id as usize);
                         self.clipboard.images.remove(id as usize);
-                        self.clipboard_generation=self.clipboard_generation.wrapping_add(1);
+                        self.advance_clipboard_generation();
                         if let Some(w) = &self.clipboard_writer {
                             w.submit(&self.clipboard);
                         }

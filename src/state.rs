@@ -104,7 +104,7 @@ fn settings_drag_rejects_stale_release_and_motion_after_modal_or_row_change() {
     assert!(PanelDrag::Control(2).setting_valid(active));
 }
 pub enum ClipboardInput {
-    External(Option<(Vec<u8>,bool)>,u64),
+    External(Option<(Vec<u8>,bool)>,u64,crate::clipboard_capture::CaptureToken),
     Prepared(mywm::policy::PreparedClipboardCopy,u64,bool),
     History(mywm::clipboard_blob::Blob,std::io::Result<mywm::clipboard_blob::Bytes>,u64),
 }
@@ -401,6 +401,7 @@ pub struct MyWm {
     pub clipboard: mywm::policy::Clipboard,
     pub clipboard_menu: Option<usize>,
     pub pending_clipboard: Option<(Seat<Self>, String, std::os::fd::OwnedFd)>,
+    pub(crate) clipboard_capture: Option<(Option<crate::session_domain::DomainId>, crate::clipboard_capture::CaptureOwner)>,
     pub clipboard_tx: smithay::reexports::calloop::channel::Sender<ClipboardInput>,
     pub clipboard_loader: mywm::storage::SnapshotWriter<ClipboardWork>,
     pub clipboard_generation: u64,
@@ -477,6 +478,14 @@ impl MyWm {
 }
 
 impl MyWm {
+    pub(crate) fn cancel_clipboard_capture(&mut self) {
+        self.pending_clipboard = None;
+        self.clipboard_capture = None;
+    }
+    pub(crate) fn advance_clipboard_generation(&mut self) {
+        self.cancel_clipboard_capture();
+        self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
+    }
     /// Called exactly when entering either real lock mode, never on mere
     /// clipboard focus changes or on lock-owner recovery.
     pub(crate) fn fence_clipboard_lock(&mut self) {
@@ -487,7 +496,7 @@ impl MyWm {
         lock_clipboard_generations(&mut self.clipboard_generation,&mut self.clipboard_lock_epoch);
         self.clipboard_menu_cache.clear();
         self.selection_writes.cancel();
-        self.pending_clipboard=None;
+        self.cancel_clipboard_capture();
     }
     pub fn publish_clipboard(&mut self) {
         if self.locked {
@@ -610,7 +619,7 @@ impl MyWm {
                         // Invalid PNG payloads must not supersede an already
                         // admitted external copy or history load.
                         if let Some(job)=state.clipboard.copy_job(std::sync::Arc::new(png),true) {
-                            state.clipboard_generation=state.clipboard_generation.wrapping_add(1);
+                            state.advance_clipboard_generation();
                             state.clipboard_loader.submit_owned(ClipboardWork::Copy(job,state.clipboard_generation,true));
                         }
                     }
@@ -687,8 +696,9 @@ impl MyWm {
             if let smithay::reexports::calloop::channel::Event::Msg(input)=event{
                 let state=&mut data.state;
                 let publish=match input {
-                    ClipboardInput::External(capture,generation)=>{
-                        if generation!=state.clipboard_generation{return;}
+                    ClipboardInput::External(capture,generation,token)=>{
+                        if generation!=state.clipboard_generation || !state.clipboard_capture.as_ref().is_some_and(|(_,owner)|owner.matches(&token)){return;}
+                        state.cancel_clipboard_capture();
                         if !state.locked {
                             if let Some((bytes,image))=capture {
                                 if let Some(job)=state.clipboard.copy_job(std::sync::Arc::new(bytes),image) {
@@ -717,7 +727,7 @@ impl MyWm {
                         true
                     }
                 };
-                state.clipboard_generation=state.clipboard_generation.wrapping_add(1);
+                state.advance_clipboard_generation();
                 if publish{state.publish_clipboard();}
                 state.history_cache=Default::default();
                 if let Some(writer)=&writer{writer.submit(&state.clipboard);}
@@ -1157,6 +1167,7 @@ impl MyWm {
 
             clipboard_menu: None,
             pending_clipboard: None,
+            clipboard_capture: None,
             start_time,
             domain_displays: crate::session_domain::DomainDisplays::initial(dh.clone(),display_registration),
             domain_outputs:Default::default(),

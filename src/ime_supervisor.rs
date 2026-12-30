@@ -133,8 +133,7 @@ impl MyWm {
                                         .clipboard
                                         .copy_job(Arc::new(buf[9..n].to_vec()), false)
                                     {
-                                        state.clipboard_generation =
-                                            state.clipboard_generation.wrapping_add(1);
+                                        state.advance_clipboard_generation();
                                         state.clipboard_loader.submit_owned(ClipboardWork::Copy(
                                             job,
                                             state.clipboard_generation,

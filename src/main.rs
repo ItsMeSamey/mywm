@@ -5,6 +5,7 @@ mod background;
 mod blur_compute;
 mod cast;
 mod clipboard_access;
+mod clipboard_capture;
 mod selection_transfer;
 mod config;
 mod ddc;
@@ -454,7 +455,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| e.error)?;
     }
     if std::env::args().any(|a| a == "--native") { scheduler::prioritize_event_loop(); }
-    event_loop.run(None, &mut data, move |data| {
+    let run_result = event_loop.run(None, &mut data, move |data| {
         #[cfg(debug_assertions)]
         { data.state.stats.wakeups += 1; }
         // Broker closure must release its exact producer and optional
@@ -472,9 +473,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Smithay has now installed the selection. Queue the source's send
         // event before flushing so the reader needn't wait for another wake.
         let requested = data.state.pending_clipboard.take().is_some_and(|(seat, mime, fd)| {
-            smithay::wayland::selection::data_device::request_data_device_client_selection(
+            let requested = smithay::wayland::selection::data_device::request_data_device_client_selection(
                 &seat, mime, fd,
-            ).is_ok()
+            ).is_ok();
+            if !requested { data.state.cancel_clipboard_capture(); }
+            requested
         });
         data.state.sync_domain_selection();
         if native || configured || requested {
@@ -483,7 +486,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if data.state.isolation_enabled(){data.state.retire_disconnected_domains();}
         data.state.sync_foreground_qos();
         ipc::publish(&mut data.state);
-    })?;
+    });
+    data.state.cancel_clipboard_capture();
+    run_result?;
 
     Ok(())
 }
