@@ -299,8 +299,7 @@ impl MyWm {
             if self.locked{
                 // Leave already ends repetition on old clients. Do not
                 // advertise their still-held keys to a credential surface.
-                keyboard.forget_unfocused_client_keys();
-                self.forwarded_keys.clear();
+                self.retire_unfocused_auth_keys(self.domain_seats.active_domain());
             }
         }
         self.retired_buffers=true;
@@ -412,8 +411,7 @@ impl MyWm {
         // stream before restoring the ordinary workspace; held auth keys
         // remain physically tracked and their eventual release stays local.
         keyboard.set_focus(self,None,SERIAL_COUNTER.next_serial());
-        keyboard.forget_unfocused_client_keys();
-        self.forwarded_keys.clear();
+        self.retire_unfocused_auth_keys(self.domain_seats.active_domain());
         let serial=SERIAL_COUNTER.next_serial();
         if self.select_isolated_keyboard_focus(focus.as_ref(),serial){
             self.seat.get_keyboard().unwrap().set_focus(self,focus,serial);

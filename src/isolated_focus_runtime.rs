@@ -80,6 +80,25 @@ impl MyWm {
         if let Some(k)=seat.get_keyboard(){k.set_focus(self,None,serial);}
         self.revoke_domain_noncore(&seat);
     }
+    /// Authentication has already removed the client's real focus. Retire
+    /// its exact logical presses, not the independent physical XKB state.
+    /// A later hardware release must not reach the credential/new editor.
+    pub(crate) fn retire_unfocused_auth_keys(&mut self,domain:DomainId){
+        let Some(keyboard)=self.domain_seats.seat(domain).and_then(|seat|seat.get_keyboard())else{return;};
+        if keyboard.current_focus().is_some(){return;}
+        keyboard.forget_unfocused_client_keys();
+        if self.physical_keyboard_seat.as_ref().is_some_and(|seat|seat.get_keyboard().is_some()){
+            for mapped in self.forwarded_keys.retire_domain(domain){
+                // Update XKB only; no wire event or grab forwarding occurs.
+                keyboard.input_intercept(self,mapped.into(),smithay::backend::input::KeyState::Released,|_,_,_|());
+            }
+        }else{
+            // The legacy logical keyboard IS the physical interpreter.
+            // Preserve its actual held modifier until hardware release.
+            self.forwarded_keys.clear();
+        }
+    }
+
     /// Authentication is a genuine global input barrier, unlike a bank
     /// switch. Hidden editors/popups must lose actual focus and held keys.
     pub(crate) fn revoke_isolated_lock_focus(&mut self){
@@ -97,7 +116,8 @@ impl MyWm {
             // drain. Other hidden seats cannot retain a credential stream.
             if domain!=active {
                 self.retire_domain_core_focus(domain,serial);
-                if let Some(k)=seat.get_keyboard(){if k.is_grabbed(){k.unset_grab(self);}k.forget_unfocused_client_keys();}
+                if let Some(k)=seat.get_keyboard(){if k.is_grabbed(){k.unset_grab(self);}k.set_focus(self,None,serial);}
+                self.retire_unfocused_auth_keys(domain);
             }
             if domain!=pointer_owner {
                 if let Some(p)=seat.get_pointer(){
@@ -113,9 +133,10 @@ impl MyWm {
         if !self.isolation_enabled(){return true;}
         let wanted=match surface{Some(s)=>{let Some(id)=object_id(s)else{return false;};id.domain},None=>DomainId::INITIAL};
         if wanted==self.domain_seats.active_domain(){return true;}
+        let old_domain=self.domain_seats.active_domain();
         let old=self.seat.clone();let serial=SERIAL_COUNTER.next_serial();
-        if let Some(k)=old.get_keyboard(){if k.is_grabbed(){k.unset_grab(self);}k.set_focus(self,None,serial);k.forget_unfocused_client_keys();}
-        self.forwarded_keys.clear();self.revoke_domain_noncore(&old);
+        if let Some(k)=old.get_keyboard(){if k.is_grabbed(){k.unset_grab(self);}k.set_focus(self,None,serial);}
+        self.retire_unfocused_auth_keys(old_domain);self.revoke_domain_noncore(&old);
         let Some(seat)=self.domain_seats.activate(wanted)else{return false;};self.seat=seat;self.route_ime_provider(wanted);true
     }
     /// Last backend client has already died. Retire its real streams and

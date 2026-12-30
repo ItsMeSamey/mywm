@@ -405,9 +405,67 @@ fn compositor_drag_press_lifetime_outlives_visual_and_other_devices() {
     assert_eq!(b.route(key("mouse"),272,true,false), Forward);
 }
 
+// The native LED owner and shortcut interpretation must choose the same
+// physical keyboard. Without independent domains the existing seat owns both.
+fn interpretation_keyboard_for<D:smithay::input::SeatHandler+'static>(
+    physical:Option<&smithay::input::Seat<D>>,active:&smithay::input::Seat<D>,
+)->smithay::input::keyboard::KeyboardHandle<D>{
+    physical.and_then(|seat|seat.get_keyboard()).or_else(||active.get_keyboard()).expect("physical keyboard")
+}
+
+#[cfg(test)]
+mod interpretation_led_tests {
+    use super::interpretation_keyboard_for;
+    use smithay::{input::{SeatHandler,SeatState,keyboard::KeyboardHandle},
+        backend::input::KeyState,reexports::wayland_server::protocol::wl_surface::WlSurface};
+    struct TestState{seats:SeatState<Self>}
+    impl SeatHandler for TestState{
+        type KeyboardFocus=WlSurface;
+        type PointerFocus=WlSurface;
+        type TouchFocus=WlSurface;
+        fn seat_state(&mut self)->&mut SeatState<Self>{&mut self.seats}
+    }
+    fn caps(state:&mut TestState,k:&KeyboardHandle<TestState>){
+        // XKB keycode 66 is evdev KEY_CAPSLOCK (58) + 8.
+        for edge in [KeyState::Pressed,KeyState::Released]{
+            k.input_intercept(state,66u32.into(),edge,|_,_,_|());
+        }
+    }
+    #[test]
+    fn physical_leds_do_not_follow_an_independent_logical_bank(){
+        let mut state=TestState{seats:SeatState::new()};
+        let mut physical=state.seats.new_seat("physical");
+        let mut normal=state.seats.new_seat("normal");
+        let mut special=state.seats.new_seat("special");
+        let pk=physical.add_keyboard(Default::default(),190,40).unwrap();
+        let nk=normal.add_keyboard(Default::default(),190,40).unwrap();
+        let sk=special.add_keyboard(Default::default(),190,40).unwrap();
+        let initially=pk.led_state();
+        assert_eq!(initially,nk.led_state());
+        assert_eq!(initially,sk.led_state());
+        caps(&mut state,&pk);caps(&mut state,&nk);
+        let on=pk.led_state();
+        assert_ne!(initially,on);
+        assert_eq!(on,nk.led_state());
+        assert_eq!(initially,sk.led_state());
+        assert_eq!(on,interpretation_keyboard_for(Some(&physical),&normal).led_state());
+        assert_eq!(on,interpretation_keyboard_for(Some(&physical),&special).led_state());
+        // A physical toggle in the other logical bank produces opposite
+        // historical logical LEDs without moving the physical authority.
+        caps(&mut state,&pk);caps(&mut state,&sk);
+        assert_eq!(initially,pk.led_state());
+        assert_eq!(on,sk.led_state());
+        assert_eq!(initially,interpretation_keyboard_for(Some(&physical),&special).led_state());
+        assert_eq!(initially,interpretation_keyboard_for(Some(&physical),&normal).led_state());
+        // Legacy mode has no separate physical seat and is unchanged.
+        assert_eq!(on,interpretation_keyboard_for(None,&special).led_state());
+        assert_eq!(on,interpretation_keyboard_for(None,&normal).led_state());
+    }
+}
+
 impl MyWm {
     pub(crate) fn interpretation_keyboard(&self)->smithay::input::keyboard::KeyboardHandle<Self>{
-        self.physical_keyboard_seat.as_ref().and_then(|seat|seat.get_keyboard()).or_else(||self.seat.get_keyboard()).expect("physical keyboard")
+        interpretation_keyboard_for(self.physical_keyboard_seat.as_ref(),&self.seat)
     }
     /// Enable only when independent domains are admitted. Existing single
     /// display remains one XKB state and incurs no extra hardware processing.

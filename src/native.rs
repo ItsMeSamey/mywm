@@ -1991,7 +1991,7 @@ pub fn init(
                     _ => {}
                 }
                 data.state.process_input_event(event);
-                let leds = data.state.seat.get_keyboard().unwrap().led_state();
+                let leds = data.state.interpretation_keyboard().led_state();
                 if applied.is_none() || last_leds != Some(leds) {
                     for device in &mut devices {
                         if device
