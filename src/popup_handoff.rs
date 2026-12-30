@@ -16,12 +16,48 @@ type Owner = (String, u32);
 // Bounded by input edges rather than time: an unresponsive client never
 // owns an unbounded backlog. A fresh unrelated target remains independent.
 const MAX_EDGES: usize = 32;
-#[derive(Clone, Copy)]
+struct PressTarget {
+    surface: WlSurface,
+    origin: Pos,
+}
+impl PressTarget {
+    fn matches(&self, hit: Option<&(WlSurface,Pos)>) -> bool {
+        self.surface.is_alive() && hit.is_some_and(|(surface,origin)|
+            same_object(surface,&self.surface) && *origin==self.origin)
+    }
+    fn wire_hit(&self) -> (WlSurface,Pos) { (self.surface.clone(),self.origin) }
+}
 struct Edge {
     button: u32,
     state: ButtonState,
     time: u32,
     pos: Pos,
+    // The first logical down of each independent physical aggregate owns
+    // the exact surface and origin. Overlapping downs and their ups inherit
+    // that receipt: ordinary Smithay ClickGrab pins focus until all ups.
+    start: Option<PressTarget>,
+}
+#[derive(Default)]
+struct ReplayGroup {
+    held: usize,
+    admitted: bool,
+}
+impl ReplayGroup {
+    fn starts(&self,down:bool)->bool { down && self.held==0 }
+    fn suppress(&mut self) { self.admitted=false; }
+    fn edge(&mut self,down:bool,admit_start:bool)->bool {
+        if down {
+            if self.held==0 {self.admitted=admit_start;}
+            self.held+=1;
+            self.admitted
+        } else {
+            if self.held==0 {return false;}
+            let admitted=self.admitted;
+            self.held-=1;
+            if self.held==0 {self.admitted=false;}
+            admitted
+        }
+    }
 }
 struct Pending {
     root: WlSurface,
@@ -93,8 +129,9 @@ impl MyWm {
         roles.extend(self.popup_handoff.take_roles(&target));
         if roles.is_empty() {return false;}
         self.popup_handoff.pending=Some(Pending {
-            root,target,target_root,origin,workspace:self.active_workspace,roles,
-            edges:vec![Edge{button,state:ButtonState::Pressed,time,pos}],
+            root,target:target.clone(),target_root,origin,workspace:self.active_workspace,roles,
+            edges:vec![Edge{button,state:ButtonState::Pressed,time,pos,
+                start:Some(PressTarget{surface:target,origin})}],
             held:vec![(device.to_owned(),button)],latest_motion:None,
         });
         // Send the dismissal now, before rendering or another hardware
@@ -144,8 +181,10 @@ impl MyWm {
         let Some(p)=self.popup_handoff.pending.as_ref() else{return false;};
         let Some(pointer)=self.pointer_seat().get_pointer() else {self.cancel_popup_handoff();return false;};
         let pos=pointer.current_location();
-        let same=self.surface_under(pos).is_some_and(|(hit,_)|crate::session_domain::same_client(&hit,&p.target));
-        if down && !same && p.held.is_empty() {
+        let starts=down && p.held.is_empty();
+        let hit=if starts {self.surface_under(pos)}else{None};
+        let same=hit.as_ref().is_some_and(|(surface,_)|crate::session_domain::same_client(surface,&p.target));
+        if starts && !same {
             // A later genuine action on an independent target need not
             // wait for this old client. It also retires the obsolete click.
             self.cancel_popup_handoff();
@@ -162,7 +201,10 @@ impl MyWm {
             self.refresh_workspace_pointer();
             return true;
         }
-        if edge {p.edges.push(Edge{button,state,time,pos});}
+        if edge {
+            let start=if starts {hit.map(|(surface,origin)|PressTarget{surface,origin})}else{None};
+            p.edges.push(Edge{button,state,time,pos,start});
+        }
         true
     }
     // Keep the cursor's actual location current without delivering
@@ -245,22 +287,68 @@ impl MyWm {
         // Allocate serials at the normal wire dispatch boundary, after any
         // newer focus/enter serial. Preserve actual hardware times/positions.
         let mut last_pos=None;
-        for edge in p.edges {
-            if last_pos!=Some(edge.pos) {
-                let hit=self.surface_under(edge.pos);
-                pointer.motion(self,hit,&MotionEvent{location:edge.pos,serial:SERIAL_COUNTER.next_serial(),time:edge.time});
-                pointer.frame(self);
-                last_pos=Some(edge.pos);
+        let mut replay=ReplayGroup::default();
+        let mut owner:Option<&PressTarget>=None;
+        let mut wire_held=Vec::new();
+        for edge in &p.edges {
+            let down=edge.state==ButtonState::Pressed;
+            let starts=replay.starts(down);
+            let mut admit_start=false;
+            if starts {
+                owner=edge.start.as_ref();
+                if let Some(target)=owner.filter(|target| !pointer.is_grabbed()
+                    && target.matches(self.surface_under(edge.pos).as_ref())) {
+                    // A new click requires its own exact receipt even at a
+                    // repeated coordinate. Never send a stale press to a
+                    // replacement surface or to a moved surface's new origin.
+                    pointer.motion(self,Some(target.wire_hit()),&MotionEvent{
+                        location:edge.pos,serial:SERIAL_COUNTER.next_serial(),time:edge.time});
+                    pointer.frame(self);
+                    last_pos=Some(edge.pos);
+                    admit_start=target.surface.is_alive() && !pointer.is_grabbed()
+                        && pointer.current_focus().as_ref().is_some_and(|s|same_object(s,&target.surface));
+                }
+            } else if replay.admitted {
+                // During an admitted aggregate normal ClickGrab owns all
+                // overlapping downs and releases. Motion cannot retarget.
+                // If that exact logical grab unexpectedly ended, retire
+                // only already wired buttons locally and suppress the rest.
+                let owns=|target:&PressTarget| target.surface.is_alive()
+                    && pointer.current_focus().as_ref().is_some_and(|s|same_object(s,&target.surface))
+                    && pointer.with_grab(|_,grab| {
+                        grab.downcast_ref::<smithay::input::pointer::ClickGrab<MyWm>>()?;
+                        Some(target.matches(grab.start_data().focus.as_ref()))
+                    }).flatten().unwrap_or(false);
+                if let Some(target)=owner.filter(|target|owns(target)) {
+                    if last_pos!=Some(edge.pos) {
+                        pointer.motion(self,Some(target.wire_hit()),&MotionEvent{
+                            location:edge.pos,serial:SERIAL_COUNTER.next_serial(),time:edge.time});
+                        pointer.frame(self);
+                        last_pos=Some(edge.pos);
+                    }
+                }
+                if !owner.is_some_and(owns) {
+                    self.retire_lost_wire_buttons(std::mem::take(&mut wire_held),edge.time);
+                    replay.suppress();
+                    last_pos=None;
+                }
             }
-            if self.implicit_popup_press.as_mut().is_some_and(|press| !press.observe_button(edge.button,edge.state==ButtonState::Pressed)) {
+            if !replay.edge(down,admit_start) {continue;}
+            if self.implicit_popup_press.as_mut().is_some_and(|press| !press.observe_button(edge.button,down)) {
                 self.implicit_popup_press=None;
             }
             self.dispatch_pointer_wire_button(&pointer,edge.button,edge.state,SERIAL_COUNTER.next_serial(),edge.time);
+            if down {wire_held.push(edge.button);}else{wire_held.retain(|b|*b!=edge.button);}
         }
-        self.popup_handoff.delivered.extend(p.held);
-        if last_pos!=Some(actual_pos) {
+        // Only the final aggregate can still own physical holds. A stale
+        // one never entered Smithay: drain its exact device ups, no synthetic
+        // release or ownership transfer. Earlier healthy groups survive.
+        if replay.admitted {self.popup_handoff.delivered.extend(p.held);}
+        else {self.popup_handoff.drain.extend(p.held);}
+        let hit=self.surface_under(actual_pos);
+        if last_pos!=Some(actual_pos) || (!pointer.is_grabbed()
+            && !crate::resource_identity::same_optional(pointer.current_focus().as_ref(),hit.as_ref().map(|(surface,_)|surface))) {
             let time=p.latest_motion.map(|(_,t)|t).unwrap_or_else(||self.start_time.elapsed().as_millis() as u32);
-            let hit=self.surface_under(actual_pos);
             pointer.motion(self,hit,&MotionEvent{location:actual_pos,serial:SERIAL_COUNTER.next_serial(),time});
             pointer.frame(self);
         }
@@ -280,4 +368,73 @@ fn deferred_button_owners_keep_last_physical_release_and_no_duplicates() {
     assert!(update_owners(&mut held,"b",273,false));
     assert!(update_owners(&mut held,"a",272,false));
     assert!(held.is_empty());
+}
+
+#[test]
+fn independent_stale_group_drops_only_its_edges() {
+    let mut replay=ReplayGroup::default();
+    assert!(replay.starts(true));
+    assert!(replay.edge(true,true));
+    assert!(replay.edge(false,false));
+    assert!(replay.starts(true));
+    assert!(!replay.edge(true,false));
+    assert!(!replay.edge(false,true));
+    assert!(replay.starts(true));
+    assert!(replay.edge(true,true));
+    assert!(replay.edge(false,false));
+    assert_eq!(replay.held,0);
+    assert!(!replay.admitted);
+}
+#[test]
+fn overlapping_click_grab_edges_keep_first_group_disposition() {
+    for first in [false,true] {
+        let mut replay=ReplayGroup::default();
+        assert_eq!(replay.edge(true,first),first);
+        // Another physical button down over a different hit is not an
+        // independent click while the first is held.
+        assert!(!replay.starts(true));
+        assert_eq!(replay.edge(true,!first),first);
+        assert_eq!(replay.edge(false,!first),first);
+        assert_eq!(replay.held,1);
+        assert_eq!(replay.admitted,first);
+        assert_eq!(replay.edge(false,!first),first);
+        assert!(replay.starts(true));
+        assert!(!replay.admitted);
+        assert!(!replay.edge(false,true));
+    }
+}
+#[test]
+fn stale_shared_button_holds_are_drained_not_delivered() {
+    let mut owners=Vec::new();
+    let mut replay=ReplayGroup::default();
+    assert!(update_owners(&mut owners,"a",273,true));
+    assert!(!replay.edge(true,false));
+    assert!(!update_owners(&mut owners,"b",273,true));
+    assert!(update_owners(&mut owners,"a",272,true));
+    assert!(!replay.edge(true,true));
+    assert!(!update_owners(&mut owners,"a",273,false));
+    assert!(update_owners(&mut owners,"a",272,false));
+    assert!(!replay.edge(false,true));
+    // Only the exact remaining device owner needs a local drain.
+    assert_eq!(owners,vec![(String::from("b"),273)]);
+    assert_eq!(replay.held,1);
+    assert!(!replay.admitted);
+    assert!(update_owners(&mut owners,"b",273,false));
+    assert!(!replay.edge(false,true));
+    assert!(owners.is_empty());
+    assert!(replay.starts(true));
+}
+#[test]
+fn lost_admitted_group_suppresses_remaining_edges_and_next_group_is_independent() {
+    let mut replay=ReplayGroup::default();
+    assert!(replay.edge(true,true));
+    assert!(replay.edge(true,false));
+    replay.suppress();
+    assert!(!replay.edge(false,true));
+    assert_eq!(replay.held,1);
+    assert!(!replay.admitted);
+    assert!(!replay.edge(false,true));
+    assert!(replay.edge(true,true));
+    assert!(replay.admitted);
+    assert_eq!(replay.held,1);
 }

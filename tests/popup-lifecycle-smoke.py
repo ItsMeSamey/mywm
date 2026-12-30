@@ -62,6 +62,12 @@ try:
         return m.group(1) if m and (runtime/f"mywm-{m.group(1)}.ctl").is_socket() else None
     display=wait(ctl_ready,12);clientenv=dict(env,WAYLAND_DISPLAY=display)
     ctl=runtime/f"mywm-{display}.ctl"
+    replaced_queued_hit=os.environ.get("MYWM_POPUP_TEST_REPLACED_QUEUED_HIT")=="1"
+    wire_focus_receipts=replaced_queued_hit or os.environ.get("MYWM_POPUP_TEST_DOMAINS")=="1"
+    # The already qualified raw C client implements this flag solely to
+    # print actual wl_keyboard enter/leave counts. Set it only in the
+    # clients' environment, not in the compositor/Python scenario flags.
+    if replaced_queued_hit:clientenv["MYWM_POPUP_TEST_DOMAINS"]="1"
     def ipc_reply(action,**args):
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
             s.settimeout(3);s.connect(str(ctl));s.sendall(json.dumps(dict(action=action,**args)).encode()+b"\n")
@@ -78,7 +84,9 @@ try:
         return p,q,new.pop()
     def command(pair,action):
         p,q,_=pair;p.stdin.write(action+"\n");p.stdin.flush();values=get(q,"DONE "+action.split()[0],8);result=list(map(int,values[2:]))
-        if os.environ.get("MYWM_POPUP_TEST_DOMAINS")=="1":result.extend(map(int,get(q,"FOCUS_WIRE")[1:]))
+        if wire_focus_receipts:
+            focus_wire=get(q,"FOCUS_WIRE")[1:];assert len(focus_wire)==2,focus_wire
+            result.extend(map(int,focus_wire))
         return result
     def click(w,pressed,code=272):
         x,y,a,b=windows()[w]["rect"]
@@ -190,6 +198,254 @@ try:
         print("DOMAIN_GLOBAL_LOCK_RETIRES_HIDDEN_POPUP_PASS",flush=True)
         sys.exit(0)
     a=client();b=client();aid=a[2];bid=b[2]
+    if os.environ.get("MYWM_POPUP_TEST_REPLACED_QUEUED_HIT") == "1":
+        variant=os.environ.get("MYWM_POPUP_TEST_REPLACED_QUEUED_VARIANT","complete")
+        assert variant in ("complete","held","overlap","healthy-after","restored"),variant
+        assert not baseline_negative or variant=="complete"
+        # One ordinary display is deliberate: test exact client/surface
+        # ownership separately from cross-display routing. Every button and
+        # motion uses the existing normal private compositor IPC entry point.
+        assert configured_focus == "0", "fixture needs explicitly ordinary focus configuration"
+        assert not ipc("status")["retain_workspace_focus"]
+        # Keep A tiled and put a higher floating B over only the later click.
+        # Establish the two actual hit identities before opening the popup.
+        ipc("geometry",id=bid,x=850,y=260,width=240,height=160)
+        command(b,"status");command(a,"status")
+        def placed():
+            ws=windows()
+            ar,br=ws[aid]["rect"],ws[bid]["rect"]
+            if not ar or not br or not ws[bid]["floating"] or ws[aid]["floating"]:
+                return None
+            if br!=[850,260,240,160]:
+                return None
+            return ar,br
+        ar,br=wait(placed)
+        ax,ay,aw,ah=ar;bx,by,bw,bh=br
+        first=(ax+max(1,aw//3),ay+max(1,ah//3))
+        later=(bx+bw//2,by+bh//2)
+        def contains(rect,point):
+            x,y,w,h=rect; px,py=point
+            return x<=px<x+w and y<=py<y+h
+        assert contains(ar,first) and contains(ar,later)
+        assert not contains(br,first) and contains(br,later), (ar,br,first,later)
+
+        def move(point):
+            ipc("pointer",x=point[0],y=point[1])
+            pos=ipc("pointer_position")
+            assert (pos["x"],pos["y"])==point,(pos,point)
+        def down(): ipc("button",code=273,pressed=True)
+        def up(): ipc("button",code=273,pressed=False)
+        def pair(): down();up()
+        def right(pair_state): return pair_state[10:12]
+
+        # A floating B with its ordinary full region really owns the later
+        # point; when B commits an empty input region, the same point really
+        # belongs to A's root, without changing either window geometry.
+        move(later)
+        wait(lambda:command(b,"status")[1]==0 and command(a,"status")[1]==-1)
+        # MyWM focus-follows-pointer uses Smithay Space::element_under,
+        # which filters the committed surface input region. Clearing B's
+        # region makes A the actual hit even at the same geometry point.
+        def wire_current(state,target):
+            assert len(state)==20 and state[0]==target,state
+            assert state[18]>=state[19]>=0, state
+            assert state[18]-state[19]==int(target!=-1),state
+        def focus_delta(old,new,target):
+            wire_current(old,old[0]);wire_current(new,target)
+            enters=new[18]-old[18];leaves=new[19]-old[19]
+            assert enters>=0 and leaves>=0,(old,new)
+            assert enters-leaves==int(target!=-1)-int(old[0]!=-1),(old,new)
+        def root_focus(owner,other,owner_id,other_id):
+            ws=windows()
+            assert ws[owner_id]["focused"] and not ws[other_id]["focused"],ws
+            wire_current(owner,0);wire_current(other,-1)
+        b_left=command(b,"status");a_left=command(a,"status")
+        root_focus(b_left,a_left,bid,aid)
+        assert b_left[1]==0 and a_left[1]==-1,(a_left,b_left)
+        ipc("button",code=272,pressed=True);ipc("button",code=272,pressed=False)
+        b_focus=wait(lambda:v if (v:=command(b,"status"))[0]==0 and v[1]==0
+                     and v[8:10]==[b_left[8]+1,b_left[9]+1] else None)
+        a_unfocused=command(a,"status")
+        root_focus(b_focus,a_unfocused,bid,aid)
+        focus_delta(b_left,b_focus,0);focus_delta(a_left,a_unfocused,-1)
+        assert a_unfocused[8:12]==a_left[8:12],a_unfocused
+        assert right(b_focus)==right(b_left)
+        # Capture real B-root ownership and complete positive-control
+        # left delivery before changing the region, without assuming an
+        # intermediate keyboard state during commit dispatch.
+        a_region_before=command(a,"status");b_region_before=command(b,"status")
+        root_focus(b_region_before,a_region_before,bid,aid)
+        assert a_region_before[1]==-1 and b_region_before[1]==0,(a_region_before,b_region_before)
+        assert a_region_before[8:12]==a_unfocused[8:12] and b_region_before[8:12]==b_focus[8:12]
+        focus_delta(a_unfocused,a_region_before,-1);focus_delta(b_focus,b_region_before,0)
+        command(b,"emptyinput")
+        move(later)
+        a_hover=wait(lambda:v if (v:=command(a,"status"))[0]==0 and v[1]==0 else None)
+        b_hover=command(b,"status")
+        root_focus(a_hover,b_hover,aid,bid)
+        assert b_hover[1]==-1,b_hover
+        focus_delta(a_region_before,a_hover,0);focus_delta(b_region_before,b_hover,-1)
+        assert a_hover[18]>a_region_before[18] and b_hover[19]>b_region_before[19],(a_hover,b_hover)
+        assert a_hover[8:12]==a_region_before[8:12] and b_hover[8:12]==b_region_before[8:12]
+        assert placed()==(ar,br)
+        move(first)
+        a_before=wait(lambda:v if (v:=command(a,"status"))[0]==0 and v[1]==0 else None)
+        b_before=command(b,"status")
+        root_focus(a_before,b_before,aid,bid)
+        assert b_before[1]==-1,b_before
+        focus_delta(a_hover,a_before,0);focus_delta(b_hover,b_before,-1)
+        assert a_before[8:12]==a_hover[8:12] and b_before[8:12]==b_hover[8:12]
+        ipc("button",code=272,pressed=True);ipc("button",code=272,pressed=False)
+        before=wait(lambda:v if (v:=command(a,"status"))[0]==0 and v[1]==0
+                    and v[8:10]==[a_before[8]+1,a_before[9]+1] else None)
+        b_after=command(b,"status")
+        root_focus(before,b_after,aid,bid)
+        focus_delta(a_before,before,0);focus_delta(b_before,b_after,-1)
+        assert right(before)==right(a_before) and b_after[8:12]==b_before[8:12]
+        assert placed()==(ar,br)
+        print("QUEUED_HIT_PREFLIGHT_ACTUAL_B_FULL_AND_A_EMPTY_REGION_HITS",first,later,flush=True)
+        print("QUEUED_HIT_EMPTY_REGION_HOVER_ROOT_WIRE_FOCUS_A_FROM_B_THEN_LEFT_CLICK",a_region_before[18:20],a_hover[18:20],b_region_before[18:20],b_hover[18:20],flush=True)
+
+        # Open real raw-client xdg_popup, release its opening button, then
+        # withhold two completed right-clicks behind the original live role.
+        down()
+        opening=wait(lambda:v if (v:=command(a,"status"))[10]==before[10]+1 else None)
+        opening_peer=command(b,"status")
+        root_focus(opening,opening_peer,aid,bid)
+        focus_delta(before,opening,0);focus_delta(b_after,opening_peer,-1)
+        assert opening[4]>0 and opening[11]==before[11]
+        assert opening_peer[8:12]==b_after[8:12]
+        opened=command(a,"popup 1 0");assert opened[0]==1 and opened[12]>0,opened
+        up()
+        old=command(a,"status");peer=command(b,"status")
+        wire_current(opened,1);wire_current(old,1)
+        assert old[1]==0 and right(old)==[before[10]+1,before[11]+1],old
+        assert opened[18:20]==[opening[18]+1,opening[19]+1],(opening,opened)
+        assert old[18:20]==opened[18:20],(opened,old)
+        assert peer[0]==-1 and peer[18:20]==opening_peer[18:20],(opening_peer,peer)
+        pair()
+        queued=wait(lambda:v if (v:=command(a,"status"))[5]==old[5]+1 and v[0]==-1 else None)
+        assert right(queued)==right(old),queued
+        # Dismissal deliberately releases keyboard ownership with
+        # restore=false, so pending input waits with no keyboard focus.
+        # The exact native popup leave (no root enter) must be observed.
+        assert queued[18:20]==[old[18],old[19]+1],(old,queued)
+        assert not windows()[aid]["focused"] and not windows()[bid]["focused"],windows()
+        queued_peer=command(b,"status")
+        assert queued_peer[0]==-1 and queued_peer[18:20]==peer[18:20]
+        assert right(queued_peer)==right(peer)
+        print("QUEUED_HIT_POPUP_DISMISS_ACTUAL_WIRE_LEAVE_NO_RESTORE",queued[18:20],queued_peer[18:20],flush=True)
+        move(later)
+        if variant=="held":
+            down()
+        elif variant=="overlap":
+            down();ipc("button",code=272,pressed=True)
+            up();ipc("button",code=272,pressed=False)
+        else:pair()
+        held_a=command(a,"status");held_b=command(b,"status")
+        assert right(held_a)==right(old) and right(held_b)==right(peer),(held_a,held_b)
+        assert held_a[5]==old[5]+1
+        assert held_a[0]==held_b[0]==-1 and held_a[18:20]==queued[18:20] and held_b[18:20]==queued_peer[18:20],(held_a,held_b)
+        # Park the actual cursor on the first original target before B
+        # commits the replacement region. Moving to B after this commit
+        # would be a fresh independent action and would legitimately cancel
+        # the pending sequence; do not do that.
+        move(first)
+        if variant=="healthy-after":
+            # Independent third click still targets A and must not be
+            # discarded merely because the middle group became stale.
+            pair()
+        command(b,"normalinput")
+        if variant=="restored":
+            # A replacement that disappears before actual retirement does
+            # not invalidate the exact original A surface/origin receipt.
+            command(b,"emptyinput")
+        assert placed()==(ar,br),placed()
+        # No new activation or ownership change during this genuine
+        # independent region commit. The no-focus interval is expected
+        # after popup dismissal until the original receipt retires.
+        assert not windows()[aid]["focused"] and not windows()[bid]["focused"],windows()
+        fenced_a=command(a,"status");fenced_b=command(b,"status")
+        assert fenced_a[5]==old[5]+1 and right(fenced_a)==right(old)
+        assert right(fenced_b)==right(peer),fenced_b
+        assert fenced_a[8:10]==old[8:10] and fenced_b[8:10]==peer[8:10],(fenced_a,fenced_b)
+        assert fenced_a[0]==fenced_b[0]==-1 and fenced_a[18:20]==held_a[18:20] and fenced_b[18:20]==held_b[18:20],(fenced_a,fenced_b)
+        print("QUEUED_HIT_B_REGION_COMMIT_WIRE_FOCUS_UNCHANGED",fenced_a[18:20],fenced_b[18:20],flush=True)
+        if variant=="complete":
+            print("QUEUED_HIT_TWO_COMPLETED_CLICKS_HELD_REGION_REPLACED_WITHOUT_FOCUS",flush=True)
+        else:
+            print("QUEUED_HIT_VARIANT_HELD_REGION_RECEIPTS",variant,flush=True)
+
+        # Acknowledge actual original popup destruction. The first click
+        # remains valid and must complete; the second captured click did not
+        # belong to the newly exposed B. Baseline-negative mode deliberately
+        # requires the precise misdelivery, never an arbitrary failure.
+        command(a,"clear")
+        expected_a=[old[10]+1,old[11]+1]
+        if variant in ("healthy-after","restored"):
+            expected_a=[old[10]+2,old[11]+2]
+        delivered=wait(lambda:v if right(v:=command(a,"status"))==expected_a else None)
+        assert right(delivered)==expected_a,delivered
+        assert delivered[8:10]==old[8:10],delivered
+        assert delivered[0]==0 and delivered[18:20]==[fenced_a[18]+1,fenced_a[19]],(fenced_a,delivered)
+        assert windows()[aid]["focused"] and not windows()[bid]["focused"],windows()
+        restored_b=command(b,"status")
+        assert restored_b[0]==-1 and restored_b[18:20]==fenced_b[18:20],(fenced_b,restored_b)
+        print("QUEUED_HIT_RETIREMENT_ACTUAL_WIRE_ROOT_FOCUS_RESTORED",delivered[18:20],restored_b[18:20],flush=True)
+        # Both client round trips run after exact retirement; repeat the
+        # readback across a bounded settling window to reject late delivery.
+        expected_b=[peer[10]+1,peer[11]+1] if baseline_negative else right(peer)
+        if baseline_negative:
+            wait(lambda:right(command(b,"status"))==expected_b)
+        deadline=time.monotonic()+.25
+        settling_reads=0
+        while time.monotonic()<deadline:
+            settled_a=command(a,"status");settled_b=command(b,"status")
+            assert right(settled_a)==expected_a
+            assert right(settled_b)==expected_b,(peer,settled_b)
+            assert settled_a[8:10]==old[8:10] and settled_b[8:10]==peer[8:10],(settled_a,settled_b)
+            assert settled_a[0]==0 and settled_a[18:20]==delivered[18:20]
+            assert settled_b[0]==-1 and settled_b[18:20]==restored_b[18:20]
+            settling_reads+=1
+            time.sleep(.02)
+        assert settling_reads>=1, "no actual repeated peer readback in settling window"
+        if variant=="complete":
+            print("QUEUED_HIT_BASELINE_REPLACEMENT_RECEIVED_STALE_CLICK" if baseline_negative
+                  else "QUEUED_HIT_REPLACEMENT_ZERO_DELIVERIES_FIRST_ORIGINAL_EXACT",flush=True)
+        else:
+            print("QUEUED_HIT_VARIANT_EXACT_DELIVERIES",variant,expected_a,expected_b,flush=True)
+        if variant=="restored":
+            command(b,"normalinput")
+            assert windows()[aid]["focused"] and not windows()[bid]["focused"],windows()
+
+        # Fresh ordinary B click at the unchanged later position must still
+        # be admitted, proving this is not disabled input or failed hit.
+        move(later)
+        wait(lambda:command(b,"status")[1]==0 and command(a,"status")[1]==-1)
+        fresh_b=wait(lambda:v if (v:=command(b,"status"))[0]==0 and v[1]==0 else None)
+        fresh_a=command(a,"status")
+        assert right(fresh_b)==expected_b
+        assert right(fresh_a)==expected_a,(old,fresh_a)
+        root_focus(fresh_b,fresh_a,bid,aid)
+        focus_delta(delivered,fresh_a,-1);focus_delta(restored_b,fresh_b,0)
+        assert fresh_b[18]>restored_b[18] and fresh_a[19]>delivered[19],(fresh_a,fresh_b)
+        if variant=="held":
+            # Actual physical up occurs over B after role retirement.
+            # It must drain to neither client, then a fresh B click works.
+            up()
+            drained_a=command(a,"status");drained_b=command(b,"status")
+            assert right(drained_a)==right(fresh_a) and right(drained_b)==right(fresh_b),(drained_a,drained_b)
+            root_focus(drained_b,drained_a,bid,aid)
+            assert drained_a[18:20]==fresh_a[18:20] and drained_b[18:20]==fresh_b[18:20]
+            print("QUEUED_HIT_STALE_HELD_UP_DRAINED_EXACT",flush=True)
+        pair()
+        new_b=wait(lambda:v if right(v:=command(b,"status"))==[fresh_b[10]+1,fresh_b[11]+1] else None)
+        fresh_done_a=command(a,"status")
+        assert right(fresh_done_a)==right(fresh_a),(fresh_a,new_b)
+        root_focus(new_b,fresh_done_a,bid,aid)
+        focus_delta(fresh_b,new_b,0);focus_delta(fresh_a,fresh_done_a,-1)
+        print("QUEUED_HIT_FRESH_REPLACEMENT_CLICK_EXACT_CONTROL",flush=True)
+        sys.exit(0)
     if os.environ.get("MYWM_POPUP_TEST_RETIREMENT") == "1":
         def open_menu(pair,nested=False):
             ipc("focus",id=pair[2]);prior=command(pair,"status")
