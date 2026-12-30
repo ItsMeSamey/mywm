@@ -2,7 +2,7 @@ pkgname=itsmesamey.mywm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('mywm')
 pkgver=0.1.0
-pkgrel=116
+pkgrel=117
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 # First-party MIT plus exact selected Linux dependency grants.
@@ -86,6 +86,9 @@ EOF
       install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   fi
   python3 packaging/collect-release-notices.py "$pkgdir/usr/share/licenses/$pkgname"
+  # Notice collectors use private staging modes; installed notices must be readable.
+  find "$pkgdir/usr/share/licenses/$pkgname" -type d -exec chmod 0755 {} +
+  find "$pkgdir/usr/share/licenses/$pkgname" -type f -exec chmod 0644 {} +
   if [[ "${MY_LOCAL_PACKAGE:-0}" == 1 && -n "${MY_LOCAL_NOTICE_DIR:-}" ]]; then
       python3 packaging/local_notice_store.py \
           --stage-root "$pkgdir" --notice-root "$pkgdir/usr/share/licenses/$pkgname" \
