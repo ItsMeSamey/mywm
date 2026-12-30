@@ -587,7 +587,7 @@ impl MyWm {
         // Outputs become views of a part of the Space and can be rendered via Space::render_output.
         let space = Space::default();
 
-        let (socket_name,ime,_keyboard_fixture,display_registration) = Self::init_wayland_listener(display, event_loop);
+        let (socket_name,ime,_keyboard_fixture,display_registration,initial_internal) = Self::init_wayland_listener(display, event_loop);
 
         // Get the loop signal, used to stop the event loop
         let loop_signal = event_loop.get_signal();
@@ -1169,7 +1169,7 @@ impl MyWm {
             pending_clipboard: None,
             clipboard_capture: None,
             start_time,
-            domain_displays: crate::session_domain::DomainDisplays::initial(dh.clone(),display_registration),
+            domain_displays: crate::session_domain::DomainDisplays::initial(dh.clone(),display_registration,event_loop.handle(),initial_internal),
             domain_outputs:Default::default(),
             domain_admission:Default::default(),
             domain_clients:Default::default(),
@@ -1282,7 +1282,7 @@ impl MyWm {
     fn init_wayland_listener(
         display: Display<MyWm>,
         event_loop: &mut EventLoop<'static, CalloopData>,
-    ) -> (OsString,Option<ImeSupervisor>,bool,smithay::reexports::calloop::RegistrationToken) {
+    ) -> (OsString,Option<ImeSupervisor>,bool,smithay::reexports::calloop::RegistrationToken,Option<ClientId>) {
         // Creates a new listening socket, automatically choosing the next available `wayland` socket name.
         let listening_socket = ListeningSocketSource::new_auto().unwrap();
 
@@ -1310,11 +1310,16 @@ impl MyWm {
         loop_handle.insert_source(domain_disconnect_rx,|event,_,data|{
             if let smithay::reexports::calloop::channel::Event::Msg(receipt)=event{
                 for (_,token) in receipt.fences{data.state.loop_handle.remove(token);}
+                data.state.domain_displays.disconnected(&receipt.owner);
                 data.state.domain_clients.disconnected(&receipt.owner);
             }
         }).expect("Failed to init independent domain disconnect source");
 
         let mut ime = None;
+        #[cfg(debug_assertions)]
+        let mut initial_internal=None;
+        #[cfg(not(debug_assertions))]
+        let initial_internal=None;
         #[cfg(debug_assertions)]
         let mut keyboard_fixture = false;
         #[cfg(not(debug_assertions))]
@@ -1338,14 +1343,16 @@ impl MyWm {
                     Ok(stream) => {
                         let mut client = ClientState::new(fence_cancel_tx.clone());
                         client.trusted_ime = true;
-                        dh.insert_client(stream, Arc::new(client)).expect("private test IME");
+                        client.domain_disconnect=Some(domain_disconnect_tx.clone());
+                        let admitted=dh.insert_client(stream, Arc::new(client)).expect("private test IME");
+                        initial_internal=Some(admitted.id());
                         keyboard_fixture = true;
                     }
                     Err(e) => eprintln!("private test IME unavailable: {e}"),
                 }
             }
             if !wants_fixture {
-                ime = Some(ImeSupervisor::new(fence_cancel_tx.clone()));
+                ime = Some(ImeSupervisor::new(fence_cancel_tx.clone(),domain_disconnect_tx.clone()));
                 loop_handle.insert_idle(|data| data.state.start_ime());
             }
         }
@@ -1361,15 +1368,19 @@ impl MyWm {
                         eprintln!("Wayland independent domain admission: {e}");
                     }
                 }else{
-                    let mut client=ClientState::new(fence_cancel_tx.clone());client.qos_peer=peer;
-                    if let Err(e)=state.display_handle.insert_client(client_stream,Arc::new(client)){eprintln!("Wayland client admission: {e}");}
+                    let watch=client_stream.try_clone();
+                    let mut client=ClientState::new(fence_cancel_tx.clone());client.qos_peer=peer;client.domain_disconnect=Some(domain_disconnect_tx.clone());
+                    match state.display_handle.insert_client(client_stream,Arc::new(client)){
+                        Ok(client)=>state.state.domain_displays.register_app(crate::session_domain::DomainClientId{domain:crate::session_domain::DomainId::INITIAL,client:client.id()},watch),
+                        Err(e)=>eprintln!("Wayland client admission: {e}"),
+                    }
                 }
             })
             .expect("Failed to init the wayland event source.");
 
         let registration=Self::register_domain_display(crate::session_domain::DomainId::INITIAL,display,&loop_handle)
             .expect("Failed to init Wayland display source");
-        (socket_name,ime,keyboard_fixture,registration)
+        (socket_name,ime,keyboard_fixture,registration,initial_internal)
     }
 
     /// Register a backend's actual poll fd in the existing event loop. Never
@@ -1377,7 +1388,7 @@ impl MyWm {
     pub(crate) fn register_domain_display(domain: crate::session_domain::DomainId,
         display: Display<MyWm>, loop_handle: &smithay::reexports::calloop::LoopHandle<'static,CalloopData>)
         -> Result<smithay::reexports::calloop::RegistrationToken, smithay::reexports::calloop::InsertError<Generic<Display<MyWm>>>> {
-        let mut handle=display.handle();
+        let handle=display.handle();
         loop_handle.insert_source(Generic::new(display, Interest::READ, Mode::Level), move |_, display, data| {
             // Registration owns Display until the source is retired. The
             // callback runs on this event thread; no recursive dispatch.
@@ -1403,7 +1414,7 @@ impl MyWm {
             data.state.flush_keyboard_delivery();
             crate::drag::retire_dead_client_pointer_dnd(&mut data.state);
             data.state.dmabuf_imports.reap_disconnected(domain,&handle);
-            if domain!=crate::session_domain::DomainId::INITIAL{handle.flush_clients()?;}
+            if domain!=crate::session_domain::DomainId::INITIAL{data.state.domain_displays.flush_domain(domain);}
             Ok(PostAction::Continue)
         })
     }

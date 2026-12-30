@@ -75,7 +75,6 @@ pub fn init_winit(
     event_loop
         .handle()
         .insert_source(winit, move |event, _, data| {
-            let display = &mut data.display_handle;
             let state = &mut data.state;
 
             match event {
@@ -319,13 +318,13 @@ pub fn init_winit(
                                 |_, _| Some(output.clone()),
                             );
                         }
-                        if state.isolation_enabled(){state.domain_displays.flush_all();}else{let _=display.flush_clients();}
+                        state.domain_displays.flush_all();
                         backend.window().request_redraw();
                         return;
                     }
 
                     if state.screen_off_due() {
-                        if state.isolation_enabled(){state.domain_displays.flush_all();}else{let _=display.flush_clients();}
+                        state.domain_displays.flush_all();
                         backend.window().request_redraw();
                         return;
                     }
@@ -341,7 +340,7 @@ pub fn init_winit(
 
                     state.space.refresh();
                     state.cleanup_domain_popups();
-                    if state.isolation_enabled(){state.domain_displays.flush_all();}else{let _=display.flush_clients();}
+                    state.domain_displays.flush_all();
 
                     // Ask for redraw to schedule new frame.
                     backend.window().request_redraw();

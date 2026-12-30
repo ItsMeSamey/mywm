@@ -44,6 +44,10 @@ mod hidden_imports;
 mod pending_imports;
 mod state;
 mod session_domain;
+mod client_writes;
+// Also lets the exact helper be exercised against direct retained backend
+// and calloop libraries without linking the compositor.
+mod write_deps { pub(crate) use smithay::reexports::{calloop,wayland_server}; }
 mod resource_identity;
 mod domain_focus;
 mod domain_seats;

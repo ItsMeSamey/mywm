@@ -81,12 +81,14 @@ impl MyWm {
     fn insert_domain_client(&mut self,domain:DomainId,stream:UnixStream,peer:Option<Arc<Peer>>,fences:FenceSender,disconnect:DisconnectSender)->Result<(),String>{
         let mut dh=self.domain_displays.handle(domain).cloned().ok_or("independent display retired")?;
         let mut data=ClientState::new_for_domain(domain,fences);data.qos_peer=peer.clone();data.domain_disconnect=Some(disconnect);
+        let watch=stream.try_clone();
         let client=dh.insert_client(stream,Arc::new(data)).map_err(|e|format!("insert independent Wayland client: {e}"))?;
         let owner=session_domain::client_id(&client).ok_or("missing admitted client domain")?;
         assert_eq!(owner.domain,domain);
         // No event dispatch can happen reentrantly between insertion and
         // registration; an exact duplicate is an internal invariant failure.
-        assert!(self.domain_clients.connected(owner));
+        assert!(self.domain_clients.connected(owner.clone()));
+        self.domain_displays.register_app(owner,watch);
         self.domain_admission.commit(domain,peer.as_ref());
         Ok(())
     }

@@ -66,46 +66,72 @@ pub(crate) fn same_client<A: Resource, B: Resource>(a: &A, b: &B) -> bool {
     }
 }
 
-/// Display descriptors remain event-loop owned. The registry contains only
-/// handles and their registration tokens, never a thread or renderer.
+/// Display descriptors remain event-loop owned. Each actual backend also owns
+/// its exact admitted application write-readiness registry.
+struct DomainDisplay {
+    handle:smithay::reexports::wayland_server::DisplayHandle,
+    token:smithay::reexports::calloop::RegistrationToken,
+    writes:crate::client_writes::ClientWrites,
+}
 pub(crate) struct DomainDisplays {
-    entries: std::collections::BTreeMap<DomainId, (smithay::reexports::wayland_server::DisplayHandle,
-        smithay::reexports::calloop::RegistrationToken)>,
+    entries: std::collections::BTreeMap<DomainId,DomainDisplay>,
+    loop_handle:smithay::reexports::calloop::LoopHandle<'static,crate::CalloopData>,
 }
 impl DomainDisplays {
     pub(crate) fn initial(handle: smithay::reexports::wayland_server::DisplayHandle,
-        token: smithay::reexports::calloop::RegistrationToken) -> Self {
-        Self { entries: [(DomainId::INITIAL, (handle, token))].into() }
+        token: smithay::reexports::calloop::RegistrationToken,
+        loop_handle:smithay::reexports::calloop::LoopHandle<'static,crate::CalloopData>,
+        internal:Option<ClientId>) -> Self {
+        let mut writes=crate::client_writes::ClientWrites::new(&handle);
+        if let Some(id)=internal{writes.register(id,None);}
+        Self { entries: [(DomainId::INITIAL,DomainDisplay{handle,token,writes})].into(),loop_handle }
     }
     pub(crate) fn handle(&self, domain: DomainId) -> Option<&smithay::reexports::wayland_server::DisplayHandle> {
-        self.entries.get(&domain).map(|(handle, _)| handle)
+        self.entries.get(&domain).map(|entry|&entry.handle)
     }
     pub(crate) fn insert(&mut self, domain: DomainId,
         handle: smithay::reexports::wayland_server::DisplayHandle,
         token: smithay::reexports::calloop::RegistrationToken) -> bool {
         use std::collections::btree_map::Entry;
         match self.entries.entry(domain) {
-            Entry::Vacant(e) => { e.insert((handle, token)); true },
+            Entry::Vacant(e) => { let writes=crate::client_writes::ClientWrites::new(&handle);e.insert(DomainDisplay{handle,token,writes});true },
             Entry::Occupied(_) => false,
         }
+    }
+    pub(crate) fn register_app(&mut self,owner:DomainClientId,watch:std::io::Result<std::os::unix::net::UnixStream>){
+        let entry=self.entries.get_mut(&owner.domain).expect("admitted Wayland display");
+        // If the system cannot allocate even a single descriptor, preserve
+        // the ordinary connection and report the readiness failure explicitly.
+        let watch=match watch{Ok(watch)=>Some(watch),Err(error)=>{eprintln!("Wayland app write readiness FD: {error}");None}};
+        entry.writes.register(owner.client,watch);
+    }
+    pub(crate) fn register_internal(&mut self,owner:DomainClientId){
+        self.entries.get_mut(&owner.domain).expect("internal Wayland display").writes.register(owner.client,None);
+    }
+    pub(crate) fn disconnected(&mut self,owner:&DomainClientId){
+        if let Some(entry)=self.entries.get_mut(&owner.domain){entry.writes.disconnect(&owner.client,&self.loop_handle);}
     }
     pub(crate) fn retire(&mut self, domain: DomainId,
         event_loop: &smithay::reexports::calloop::LoopHandle<'static, crate::CalloopData>) -> bool {
         if domain == DomainId::INITIAL { return false; }
-        let Some((_, token)) = self.entries.remove(&domain) else { return false; };
-        event_loop.remove(token);
+        let Some(mut entry) = self.entries.remove(&domain) else { return false; };
+        entry.writes.retire(&self.loop_handle);
+        event_loop.remove(entry.token);
         true
     }
+    fn write_ready(data:&mut crate::CalloopData,domain:DomainId,id:&ClientId,generation:u64)->smithay::reexports::calloop::PostAction{
+        let Some(entry)=data.state.domain_displays.entries.get_mut(&domain) else{return smithay::reexports::calloop::PostAction::Remove;};
+        entry.writes.ready(id,generation)
+    }
     pub(crate) fn flush_domain(&mut self,domain:DomainId){
-        if let Some((handle,_))=self.entries.get_mut(&domain){
-            if let Err(e)=handle.flush_clients(){eprintln!("Wayland flush {:?}: {e}",domain);}
-        }
+        if let Some(entry)=self.entries.get_mut(&domain){entry.writes.flush(&self.loop_handle,domain,Self::write_ready);}
     }
     pub(crate) fn flush_all(&mut self) {
-        for (id, (handle, _)) in &mut self.entries {
-            if let Err(e) = handle.flush_clients() { eprintln!("Wayland flush {:?}: {e}", id); }
-        }
+        for (&domain,entry) in &mut self.entries{entry.writes.flush(&self.loop_handle,domain,Self::write_ready);}
     }
+}
+impl Drop for DomainDisplays {
+    fn drop(&mut self){for entry in self.entries.values_mut(){entry.writes.retire(&self.loop_handle);}}
 }
 
 /// Admission index for multiple connections from one verified live process.

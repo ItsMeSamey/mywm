@@ -18,6 +18,7 @@ use std::{
 pub(super) struct ImeSupervisor {
     program: PathBuf,
     fences: Arc<Sender<Vec<(u64, FenceToken)>>>,
+    disconnect:Arc<Sender<crate::session_domain::DomainDisconnect>>,
     child: Option<Child>,
     reader: Option<FenceToken>,
     timer: Option<FenceToken>,
@@ -30,10 +31,11 @@ fn backoff(failures: u32) -> Duration {
 }
 
 impl ImeSupervisor {
-    pub(super) fn new(fences: Arc<Sender<Vec<(u64, FenceToken)>>>) -> Self {
+    pub(super) fn new(fences: Arc<Sender<Vec<(u64, FenceToken)>>>,disconnect:Arc<Sender<crate::session_domain::DomainDisconnect>>) -> Self {
         Self {
             program: std::env::var_os("MYWM_IME_EXEC").unwrap().into(),
             fences,
+            disconnect,
             child: None,
             reader: None,
             timer: None,
@@ -106,8 +108,9 @@ impl MyWm {
             let reader = control.try_clone()?;
             let mut client = ClientState::new(ime.fences.clone());
             client.trusted_ime = true;
-            self.display_handle
-                .insert_client(stream, Arc::new(client))?;
+            client.domain_disconnect=Some(ime.disconnect.clone());
+            let admitted=self.display_handle.insert_client(stream, Arc::new(client))?;
+            self.domain_displays.register_internal(crate::session_domain::DomainClientId{domain:crate::session_domain::DomainId::INITIAL,client:admitted.id()});
             let mut buf = vec![0u8; 65536];
             ime.reader = Some(
                 self.loop_handle
