@@ -204,17 +204,19 @@ fn data_dirs() -> Vec<PathBuf> {
     roots.retain(|p| seen.insert(p.clone()));
     roots
 }
-fn scan_apps(roots: &[PathBuf], desktop: &str) -> Vec<App> {
+fn scan_apps_while(roots: &[PathBuf], desktop: &str, current: impl Fn() -> bool) -> Option<Vec<App>> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for root in roots {
         let base = root.join("applications");
         let mut dirs = vec![base.clone()];
         while let Some(dir) = dirs.pop() {
+            if !current() { return None; }
             let Ok(entries) = std::fs::read_dir(dir) else {
                 continue;
             };
             for entry in entries.flatten() {
+                if !current() { return None; }
                 let path = entry.path();
                 if entry.file_type().is_ok_and(|t| t.is_dir()) {
                     dirs.push(path);
@@ -240,11 +242,43 @@ fn scan_apps(roots: &[PathBuf], desktop: &str) -> Vec<App> {
             }
         }
     }
+    if !current() { return None; }
     out.sort_by_cached_key(|a| (a.name.to_lowercase(), a.file.clone()));
-    out
+    current().then_some(out)
 }
+
+fn scan_apps(roots: &[PathBuf], desktop: &str) -> Vec<App> {
+    scan_apps_while(roots, desktop, || true).unwrap()
+}
+
 pub fn apps() -> Vec<App> {
     scan_apps(&data_dirs(), &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default())
+}
+
+/// Cancel between directory entries. Partial scans cannot establish desktop
+/// override precedence and must never replace the published catalog.
+pub fn apps_while(current: impl Fn() -> bool) -> Option<Vec<App>> {
+    scan_apps_while(&data_dirs(), &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(), current)
+}
+
+#[test]
+fn superseded_catalog_scan_stops_without_publishing_partial_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let roots = [tmp.path().to_owned()];
+    let dir = tmp.path().join("applications");
+    std::fs::create_dir(&dir).unwrap();
+    for name in ["One", "Two", "Three"] {
+        std::fs::write(dir.join(format!("{name}.desktop")),
+            format!("[Desktop Entry]\nType=Application\nName={name}\nExec=true\n")).unwrap();
+    }
+    let checks = std::cell::Cell::new(0);
+    let partial = scan_apps_while(&roots, "mywm", || {
+        checks.set(checks.get() + 1);
+        checks.get() < 3
+    });
+    assert!(partial.is_none());
+    assert_eq!(checks.get(), 3);
+    assert_eq!(scan_apps(&roots, "mywm").len(), 3);
 }
 #[test]
 fn nested_apps_and_overrides() {

@@ -1006,7 +1006,6 @@ impl MyWm {
                 }
             })
             .unwrap();
-        let apps = mywm::launcher::apps();
         let (boot_refresh, boot_requests) = std::sync::mpsc::sync_channel::<()>(1);
         let (boot_tx, boot_rx) = smithay::reexports::calloop::channel::channel();
         mywm::worker::spawn(move || {
@@ -1076,7 +1075,9 @@ impl MyWm {
             while requests.recv().is_ok() {
                 let generation = requested.load(Ordering::Acquire);
                 if last_scan == Some(generation) { continue; }
-                let apps = mywm::launcher::apps();
+                let Some(apps) = mywm::launcher::apps_while(
+                    || requested.load(Ordering::Acquire) == generation,
+                ) else { continue; };
                 last_scan = Some(generation);
                 // Publish even an unchanged catalog: each new opening has
                 // its own fence. Do not delay actionable rows for decoding.
@@ -1247,7 +1248,9 @@ impl MyWm {
             capture_region: None,
             menu: None,
             osd: None,
-            apps,
+            // Nested startup and native unlock already queue the first
+            // refresh. Do not read every desktop file on the event thread.
+            apps: Vec::new(),
             refresh_apps,
             app_refresh,
             app_revision: 0,
@@ -1395,7 +1398,7 @@ impl MyWm {
             let before=data.state.dispatch_domain.replace(domain);
             let result=unsafe { display.get_mut().dispatch_clients(&mut data.state) };
             data.state.dispatch_domain=before;
-            result?;
+            let dispatched = result?;
             if domain==crate::session_domain::DomainId::INITIAL{data.state.route_started_ime_provider();}
             if data.state.isolation_enabled(){
                 let initial=crate::session_domain::DomainId::INITIAL;
@@ -1414,7 +1417,15 @@ impl MyWm {
             data.state.flush_keyboard_delivery();
             crate::drag::retire_dead_client_pointer_dnd(&mut data.state);
             data.state.dmabuf_imports.reap_disconnected(domain,&handle);
-            if domain!=crate::session_domain::DomainId::INITIAL{data.state.domain_displays.flush_domain(domain);}
+            // Nested redraws depend on the parent compositor. It may withhold
+            // frame callbacks indefinitely, but sync and data offers must
+            // still reach clients. Native flushes the initial display at the
+            // end of the event-loop batch, independently of presentation.
+            if domain != crate::session_domain::DomainId::INITIAL
+                || (dispatched != 0 && data.state.native_wakeup.is_none())
+            {
+                data.state.domain_displays.flush_domain(domain);
+            }
             Ok(PostAction::Continue)
         })
     }

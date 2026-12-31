@@ -133,6 +133,9 @@ An independent Super-left window move crosses banks and workspace slots
 while preserving its held pointer offset. Callback-only commits test an
 unfocused visible window, hidden suppression and the pending callback on
 reveal without replacing attachment content.
+An unmapped client also requires four pairs of Wayland round trips while
+the fixture pauses its own private Weston child. This verifies protocol
+replies can reach the client without a parent redraw.
 
 The outer runner supplies the same authenticated private session, exact
 verified product and Weston runtime, and isolated resource guard described
@@ -290,3 +293,15 @@ focuses a second client, waits 350 ms after the acknowledged request and
 then resumes the first client over its stdin pipe. Each of four pairs
 must deliver exactly one expected stop with no extra Qt press. This
 controlled client delay is separate from the loaded timing runs.
+
+## Launcher responsiveness during disk reads
+
+Run `run-private-drag-frame-smoke.sh --launcher-stall` with the usual
+five arguments. Use the default light theme, a
+1280×720 synthetic output and a filesystem supporting Linux file leases.
+The fixture holds a write lease on its own new desktop entry. A SIGIO
+notification proves discovery reached the file. Startup, Super+A and
+typing must work before the lease is released. Four bounded scene probes
+check desktop, search bar, changed query and populated results. Timings
+include IPC and pixel readback, so they bound observed feedback and do
+not measure physical display latency.

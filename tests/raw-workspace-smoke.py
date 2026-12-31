@@ -163,6 +163,32 @@ def create_payload(root, tag, evidence):
     return path, content
 
 
+def paused_parent_case(s, exe, evidence):
+    # This unmapped client performs two real wl_display round trips per
+    # status. Only the private Weston child stops, never the compositor.
+    log = s.root / "sync.log"
+    evidence.append(log)
+    proc = s.launch_client([exe, "source", s.root/"sync-src", s.root/"sync-dst"],
+                           "sync", command_pipe=True)
+    wait_for(lambda: b"READY" in log.read_bytes(), "sync client registration")
+    require(s.outer.poll() is None, "private parent exited")
+    try:
+        s.outer.send_signal(signal.SIGSTOP)
+        # Allow any frame already in flight to finish.
+        time.sleep(.5)
+        s.ipc("status")
+        for n in range(1, 5):
+            proc.stdin.write(b"status\n")
+            proc.stdin.flush()
+            wait_for(lambda: log.read_bytes().count(b"DONE status") == n,
+                     "display sync without parent redraw", 3)
+    finally:
+        s.outer.send_signal(signal.SIGCONT)
+        proc.stdin.close()
+    require(proc.wait(timeout=4) == 0, "sync client exit")
+    print("RAW_PAUSED_PARENT_SYNC_PASS", flush=True)
+
+
 def frame_case(s, exe, evidence):
     setup(s, "normal", 2)
     path, _ = create_payload(s.root, "frame-payload", evidence)
@@ -408,6 +434,7 @@ def main():
     with PrivateHeadlessSession(root,weston,wm,parent_mnt=os.environ["MYWM_TEST_PARENT_MNT_NS"],parent_pid=os.environ["MYWM_TEST_PARENT_PID_NS"],executables=[exe],size=(1280,720),isolated_domains=fixture,focus_config=None if configured is None else configured=="1") as s:
         instrumentation_case(s,wm,instrumented);checks["instrumentation-profile"]=True
         require(s.ipc("status")["retain_workspace_focus"]==isolated,"ordinary startup focus selection was not loaded")
+        paused_parent_case(s,exe,evidence)
         frame_case(s,exe,evidence);checks["visible-callback"]=True
         for label,sbank,sslot,dbank,dslot,terminal in (("normal-to-special","normal",2,"special",1,"drop"),("special-to-normal","special",1,"normal",2,"drop"),("cancel","normal",2,"special",1,"cancel"),("disconnect","special",1,"normal",2,"disconnect")):
             drag_case(s,exe,label,sbank,sslot,dbank,dslot,terminal,evidence,instrumented=instrumented);checks[label]=True
