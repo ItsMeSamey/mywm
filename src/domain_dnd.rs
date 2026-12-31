@@ -108,11 +108,11 @@ impl MyWm {
         self.mark_bridged_drag_cancelled();self.finish_bridged_drag_release(button,time)
     }
 
-    pub(crate) fn cancel_bridged_extra_press(&mut self,device:String,button:u32,time:u32)->bool{
+    pub(crate) fn cancel_bridged_extra_press(&mut self,device:&str,button:u32,time:u32)->bool{
         let Some(drag)=self.cross_domain_drag.as_ref()else{return false;};
         if button==drag.button{return false;}
         let current=drag.current;
-        self.wire_pointer_buttons.suppress_press(device,button);
+        self.wire_pointer_buttons.suppress_press(device.to_owned(),button);
         if let Some(pointer)=self.domain_seats.seat(current).and_then(|seat|seat.get_pointer()){
             crate::drag::cancel_pointer_dnd(self,&pointer,SERIAL_COUNTER.next_serial(),time);
         }

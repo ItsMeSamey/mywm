@@ -350,12 +350,11 @@ impl CompositorDragButtons {
         if !self.held.contains(&key) { self.held.push(key.clone()); }
         self.owner = Some(key);
     }
-    fn route(&mut self, device: String, button: u32, press: bool, active: bool) -> CompositorButton {
-        let key = (device, button);
+    fn route(&mut self, device: &str, button: u32, press: bool, active: bool) -> CompositorButton {
         if !active { self.owner = None; }
-        if let Some(i) = self.held.iter().position(|k| k == &key) {
+        if let Some(i) = self.held.iter().position(|(id, code)| id == device && *code == button) {
             if !press {
-                self.held.swap_remove(i);
+                let key = self.held.swap_remove(i);
                 if self.owner.as_ref() == Some(&key) {
                     self.owner = None;
                     return CompositorButton::Finish;
@@ -366,7 +365,7 @@ impl CompositorDragButtons {
         if press && active {
             // Secondary presses suppressed during the move need their own
             // paired releases, even after the initiating button finishes.
-            self.held.push(key);
+            self.held.push((device.to_owned(), button));
             return CompositorButton::Consume;
         }
         CompositorButton::Forward
@@ -380,29 +379,45 @@ impl CompositorDragButtons {
     }
 }
 #[test]
+fn ordinary_button_routing_borrows_the_backend_id() {
+    let mut drag = CompositorDragButtons::default();
+    let mut wire = WirePointerButtons::default();
+    let device = std::hint::black_box("event12");
+    let counts = crate::render::cache_tests::count_allocations(|| {
+        for _ in 0..100 {
+            for pressed in [true, false] {
+                assert!(!wire.consume_existing(device, 273, pressed));
+                assert_eq!(drag.route(device, 273, pressed, false), CompositorButton::Forward);
+            }
+        }
+    });
+    assert_eq!(counts, [0; 3]);
+}
+
+#[test]
 fn compositor_drag_press_lifetime_outlives_visual_and_other_devices() {
     use CompositorButton::*;
     let mut b = CompositorDragButtons::default();
     let key = |id: &str| id.to_string();
     b.begin(key("mouse"), 272);
-    assert_eq!(b.route(key("mouse"),273,true,true), Consume);
-    assert_eq!(b.route(key("different"),272,false,true), Forward);
-    assert_eq!(b.route(key("mouse"),272,false,true), Finish);
-    assert_eq!(b.route(key("different"),273,false,false), Forward);
-    assert_eq!(b.route(key("mouse"),273,false,false), Consume);
-    assert_eq!(b.route(key("mouse"),272,true,false), Forward);
-    assert_eq!(b.route(key("mouse"),272,false,false), Forward);
+    assert_eq!(b.route("mouse",273,true,true), Consume);
+    assert_eq!(b.route("different",272,false,true), Forward);
+    assert_eq!(b.route("mouse",272,false,true), Finish);
+    assert_eq!(b.route("different",273,false,false), Forward);
+    assert_eq!(b.route("mouse",273,false,false), Consume);
+    assert_eq!(b.route("mouse",272,true,false), Forward);
+    assert_eq!(b.route("mouse",272,false,false), Forward);
     b.begin(key("mouse"),273);
     // A workspace/modal clears the visual before releasing. A different
     // client grab or new compositor owner cannot inherit that release.
-    assert_eq!(b.route(key("different"),272,true,false), Forward);
+    assert_eq!(b.route("different",272,true,false), Forward);
     b.begin(key("different"),272);
-    assert_eq!(b.route(key("mouse"),273,false,true), Consume);
-    assert_eq!(b.route(key("different"),272,false,true), Finish);
+    assert_eq!(b.route("mouse",273,false,true), Consume);
+    assert_eq!(b.route("different",272,false,true), Finish);
     b.begin(key("mouse"),272);
     assert!(!b.remove_device("different"));
     assert!(b.remove_device("mouse"));
-    assert_eq!(b.route(key("mouse"),272,true,false), Forward);
+    assert_eq!(b.route("mouse",272,true,false), Forward);
 }
 
 // The native LED owner and shortcut interpretation must choose the same
@@ -828,9 +843,12 @@ impl MyWm {
         let mut unwired_release = false;
         // This precedes lock, selection, prompt and data-device routing:
         // Smithay must not see a release for a press it never received.
-        if let InputEvent::PointerButton { event, .. } = &event {
+        // Device::id allocates an owned string. Resolve it once per edge,
+        // then move it into the wire ledger only when the press is sent.
+        let button_device = if let InputEvent::PointerButton { event, .. } = &event {
+            let device = event.device().id();
             if event.button_code()==272 && event.state()==ButtonState::Released {
-                self.cancel_keyboard_drag_device(&event.device().id());
+                self.cancel_keyboard_drag_device(&device);
             }
             // Snapshot before either ledger consumes its final physical up.
             // Each rejects a foreign device or an intermediate release below.
@@ -838,22 +856,22 @@ impl MyWm {
             unwired_release = event.state() == ButtonState::Released
                 && !self.wire_pointer_buttons.owns(event.button_code())
                 && !self.popup_handoff.delivered_button_owned(event.button_code());
-            if self.wire_pointer_buttons.consume_existing(&event.device().id(),event.button_code(),
+            if self.wire_pointer_buttons.consume_existing(&device,event.button_code(),
                 event.state()==ButtonState::Pressed) {return;}
             // Invalidate receipts even when the compositor owns this event.
             if self.implicit_popup_press.as_mut().is_some_and(|press|
                 !press.observe_button(event.button_code(),event.state()==ButtonState::Pressed)) {
                 self.implicit_popup_press = None;
             }
-            match self.popup_handoff_button(&event.device().id(),event.button_code(),event.state(),event.time_msec()) {
+            match self.popup_handoff_button(&device,event.button_code(),event.state(),event.time_msec()) {
                 crate::popup_handoff::PendingButtonRoute::Forward => {},
                 crate::popup_handoff::PendingButtonRoute::Consumed => return,
                 crate::popup_handoff::PendingButtonRoute::CompositorGesture => pending_popup_compositor_press=true,
             }
             if event.state()==ButtonState::Released&&self.finish_bridged_drag_release(event.button_code(),event.time_msec()){return;}
-            if event.state()==ButtonState::Pressed&&self.cancel_bridged_extra_press(event.device().id(),event.button_code(),event.time_msec()){return;}
+            if event.state()==ButtonState::Pressed&&self.cancel_bridged_extra_press(&device,event.button_code(),event.time_msec()){return;}
             let active = self.compositor_drag_active();
-            let owned = self.compositor_drag_buttons.route(event.device().id(),
+            let owned = self.compositor_drag_buttons.route(&device,
                 event.button_code(), event.state() == ButtonState::Pressed, active);
             match owned {
                 CompositorButton::Forward => {},
@@ -869,7 +887,8 @@ impl MyWm {
                     return;
                 }
             }
-        }
+            Some(device)
+        } else { None };
         if self.locked {
             // An Escape cancellation can still have a physical press to
             // drain when the lock appears. Keep it local, never to a client.
@@ -879,7 +898,7 @@ impl MyWm {
                     let time = event.time_msec();
                     let location = pointer.current_location();
                     pointer.motion(self, None, &MotionEvent { location, serial, time });
-                    self.wire_pointer_buttons.record_forwarded_domain(event.device().id(),event.button_code(),event.state(),self.domain_seats.pointer_domain());
+                    self.wire_pointer_buttons.record_forwarded_domain(button_device.expect("pointer button device"),event.button_code(),event.state(),self.domain_seats.pointer_domain());
                     pointer.button(self, &ButtonEvent {
                         button: event.button_code(), state: event.state(), serial, time,
                     });
@@ -1704,6 +1723,7 @@ impl MyWm {
                 self.route_domain_pointer_motion(under,&MotionEvent{location:pos,serial:serial,time:event.time_msec()});
             }
             InputEvent::PointerButton { event, .. } => {
+                let device = button_device.expect("pointer button device");
                 let mut pointer = self.pointer_seat().get_pointer().unwrap();
                 let keyboard = self.seat.get_keyboard().unwrap();
 
@@ -1726,7 +1746,7 @@ impl MyWm {
                     // it. No foreign surface may reach the old backend.
                     let target=if self.isolation_enabled(){target.filter(|(surface,_)|crate::session_domain::object_id(surface).is_some_and(|id|id.domain==self.domain_seats.pointer_domain()))}else{target};
                     pointer.motion(self,target,&MotionEvent{location:pos,serial,time});
-                    self.wire_pointer_buttons.record_forwarded_domain(event.device().id(),button,button_state,self.domain_seats.pointer_domain());
+                    self.wire_pointer_buttons.record_forwarded_domain(device,button,button_state,self.domain_seats.pointer_domain());
                     pointer.button(self,&ButtonEvent{button,state:button_state,serial,time});
                     pointer.frame(self);
                     return;
@@ -2131,7 +2151,7 @@ impl MyWm {
                     // Once our exact popup is dismissed for this gesture,
                     // the initiating edge stays owned even if the target
                     // disappears or focus admission fails before drag start.
-                    self.compositor_drag_buttons.begin(event.device().id(), button);
+                    self.compositor_drag_buttons.begin(device.clone(), button);
                     serial = SERIAL_COUNTER.next_serial();
                 }
 
@@ -2143,13 +2163,13 @@ impl MyWm {
                 // locally so another client cannot receive unmatched releases.
                 if button_state == ButtonState::Pressed {
                     use crate::focus_policy::OutsidePopupPress;
-                    match self.route_outside_popup_press(&pointer, button,&event.device().id(),event.time_msec(),!self.interpretation_keyboard().modifier_state().logo) {
+                    match self.route_outside_popup_press(&pointer, button,&device,event.time_msec(),!self.interpretation_keyboard().modifier_state().logo) {
                         OutsidePopupPress::Ignore => {},
                         OutsidePopupPress::Deferred => return,
                         OutsidePopupPress::Handoff => { pointer=self.pointer_seat().get_pointer().unwrap();serial = SERIAL_COUNTER.next_serial(); },
                         OutsidePopupPress::Drain => {
                             serial = SERIAL_COUNTER.next_serial();
-                            self.wire_pointer_buttons.record_forwarded_domain(event.device().id(),button,button_state,self.domain_seats.pointer_domain());
+                            self.wire_pointer_buttons.record_forwarded_domain(device,button,button_state,self.domain_seats.pointer_domain());
                             pointer.button(self, &ButtonEvent { button, state: button_state,
                                 serial, time: event.time_msec() });
                             pointer.frame(self);
@@ -2160,7 +2180,7 @@ impl MyWm {
 
                 if button_state==ButtonState::Pressed && button==273
                     && !self.interpretation_keyboard().modifier_state().logo
-                    && self.retry_popup_handoff(&pointer,&event.device().id(),button,event.time_msec()) {
+                    && self.retry_popup_handoff(&pointer,&device,button,event.time_msec()) {
                     return;
                 }
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
@@ -2175,7 +2195,7 @@ impl MyWm {
                             serial=SERIAL_COUNTER.next_serial();
                         }
                         if button==272 && same_optional(pointer.current_focus().as_ref(),Some(&hit.0)) {
-                            self.begin_keyboard_drag(&hit.0,pos,event.device().id());
+                            self.begin_keyboard_drag(&hit.0,pos,device.clone());
                         }
                     } else {
                     // An asynchronously closed modal may have left no
@@ -2215,7 +2235,7 @@ impl MyWm {
                             if mods.logo && matches!(button, 272 | 273) {
                                 if let Some(rect) = self.space.element_geometry(&window) {
                                     if !popup_compositor_press {
-                                        self.compositor_drag_buttons.begin(event.device().id(), button);
+                                        self.compositor_drag_buttons.begin(device.clone(), button);
                                     }
                                     let resize = button == 273 || mods.shift;
                                     // Expanded windows may move or cross workspaces; resizing
@@ -2256,7 +2276,7 @@ impl MyWm {
                 // Local selection, panel and gesture owners above still need
                 // their releases. Only a matching wired down may reach clients.
                 if unwired_release { return; }
-                self.wire_pointer_buttons.record_forwarded_domain(event.device().id(),button,button_state,self.domain_seats.pointer_domain());
+                self.wire_pointer_buttons.record_forwarded_domain(device,button,button_state,self.domain_seats.pointer_domain());
                 self.dispatch_pointer_wire_button(&pointer,button,button_state,serial,event.time_msec());
             }
             InputEvent::PointerAxis { event, .. } => {
