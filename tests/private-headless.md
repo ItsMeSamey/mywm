@@ -310,6 +310,23 @@ ordinary observer records a sibling binding, not Qt's internal keyboard
 handler. Keep post-ack and post-dispatch assertions enabled. A repeat after
 receipt does not establish that the compositor sent another key-down.
 
+For a private synthetic editor only, add `MYWM_TEST_KEYBOARD_NATIVE=1`
+to a latency run with Qt's public Wayland application interface and
+libwayland client debugging available. The runner enables the sibling
+observer and restricts `WAYLAND_DEBUG=client` to that editor. No host
+keyboard or session should be accessible. Keep its temporary log private.
+
+The test matches the Qt-owned keyboard proxy to the observer serials.
+It requires one wire press and reports whether a repeat reached the widget
+after the actual keyboard's terminal dispatch began. This measures dispatch
+order in the shared log, without replacing any listener. It also reports
+whether the repeat kept the original key timestamp, widget focus and the
+nearest 190 or 25 ms Qt timer before the callback. A matching interval
+does not identify a timer by itself. A queued repeat can precede the
+keyboard stop in timer order but follow it in widget order. All three
+timing assertions remain enabled. Use separate untraced runs for performance
+comparisons because protocol logging perturbs event scheduling.
+
 ## Nested keyboard focus loss under render load
 
 With Xvfb, libXtst and the Qt Wayland plugin installed, run the following

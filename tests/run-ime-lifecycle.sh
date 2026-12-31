@@ -38,7 +38,7 @@ case "${MYWM_TEST_KEYBOARD_REPEAT:-}" in
     test -z "${MYWM_TEST_XVFB:-}" # real 2560x1600 nested Wayland rendering
   fi
   observer=()
-  if [[ ${MYWM_TEST_KEYBOARD_QUEUE:-0} == 1 ]]; then
+  if [[ ${MYWM_TEST_KEYBOARD_QUEUE:-0} == 1 || ${MYWM_TEST_KEYBOARD_NATIVE:-0} == 1 ]]; then
     export MYWM_TEST_KEYBOARD_OBSERVER=1
   fi
   if [[ $MYWM_TEST_KEYBOARD_REPEAT == delivery || ${MYWM_TEST_KEYBOARD_OBSERVER:-0} == 1 ]]; then

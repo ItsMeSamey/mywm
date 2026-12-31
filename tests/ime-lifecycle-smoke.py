@@ -394,6 +394,10 @@ try:
     if render_latency:
         old=windows()
         qtenv=dict(clientenv,QT_QPA_PLATFORM="wayland")
+        native_trace=os.getenv("MYWM_TEST_KEYBOARD_NATIVE")=="1"
+        if native_trace:
+            assert os.getenv("MYWM_TEST_KEYBOARD_OBSERVER")=="1" and not parent_loss
+            qtenv.update(WAYLAND_DEBUG="client",MYWM_TEST_KEYBOARD_NATIVE="1")
         qt=launch([root/"qt-keys"],qtenv,stdout=subprocess.PIPE,stderr=open(root/"qt.err","w"),text=True,bufsize=1)
         q=lines(qt);id=newwin(old)
         n=3
@@ -553,6 +557,57 @@ try:
                           "ack_to_queue_us",stamp-row[event+"_ack"],
                           "queue_to_dispatch_us",int(main)-stamp,
                           "repeats_after_queue",sum(t>=stamp for t in row["repeat_timestamps"]),flush=True)
+            if native_trace:
+                # stderr records libwayland dispatch and widget delivery in
+                # order. Do not compare its wrapping clock with monotonic_ns.
+                trace=(root/"qt.err").read_text().splitlines()
+                widgets={}
+                timers=[]
+                for i,line in enumerate(trace):
+                    if line.startswith("CLIENT_TIMER "):
+                        _,interval,stamp=line.split()
+                        if interval in ("190","25"):
+                            timers.append((i,int(stamp)))
+                    if line.startswith("NATIVE "):
+                        _,kind,stamp,proxy,auto,focused,keytime=line.split()
+                        widgets[int(stamp)]=(i,kind,proxy,auto,focused,keytime)
+                def wire(proxy,method,serial):
+                    pattern=rf"\bwl_keyboard[#@]{proxy}\.{method}\({serial},"
+                    hit=[i for i,line in enumerate(trace) if re.search(pattern,line)]
+                    assert len(hit)==1,(proxy,method,serial,hit)
+                    return hit[0]
+                after_native=0
+                for row,(_,start,_),(_,stop,_) in zip(out,edges[::2],edges[1::2]):
+                    index,kind,proxy,auto,focused,keytime=widgets[row["down"]]
+                    assert (kind,auto,focused)==("down","0","1") and proxy!="0"
+                    begin=wire(proxy,"key",start)
+                    end=wire(proxy,"leave" if event=="focus" else "key",stop)
+                    assert begin<index and begin<end
+                    # Distinguish Qt auto-repeat from a second wire press.
+                    keys=[line for line in trace[begin:end]
+                          if re.search(rf"\bwl_keyboard[#@]{proxy}\.key\(",line)]
+                    assert len(keys)==1,keys
+                    if event=="up":
+                        up=widgets[row["up"]]
+                        assert end<up[0] and up[1:4]==("up",proxy,"0")
+                    for stamp in row["repeat_timestamps"]:
+                        at,kind,owner,auto,focused,repeat_time=widgets[stamp]
+                        assert (kind,owner,auto)==("down",proxy,"1")
+                        after_native+=int(at>end)
+                        if stamp>=row[event+"_ack"] or at>end:
+                            # The controlled fixture negotiates 190 ms then 25 ms.
+                            # Report the nearest matching timer without assuming
+                            # that a timer interval alone proves its identity.
+                            timer=next(((idx,t) for idx,t in reversed(timers)
+                                        if index<idx<at),None)
+                            print("QT_NATIVE_REPEAT",row["trial"],terminal,stop,
+                                  "after_ack_us",stamp-row[event+"_ack"],
+                                  "after_native_dispatch",int(at>end),
+                                  "timer_to_widget_us",stamp-timer[1] if timer else None,
+                                  "timer_before_terminal",int(timer[0]<end) if timer else None,
+                                  "widget_focused",focused,
+                                  "same_press_time",int(keytime==repeat_time),flush=True)
+                print("QT_NATIVE_KEYBOARD",terminal,len(out),"post_native_repeats",after_native,flush=True)
             post_dispatch=0
             for row,(_,serial,stamp) in zip(out,edges[1::2]):
                 stamp=int(stamp)
@@ -566,6 +621,7 @@ try:
         max_ack=max(x[event+"_ack"]-x[event+"_send"] for x in out)/1000
         print("KEYBOARD_RENDER_LATENCY",keyboard_repeat,"elapsed",elapsed,"max_queued_ms",lag,
               "post_ack_repeats",repeats,"post_send_repeats",after_send,"max_send_to_ack_ms",max_ack,flush=True)
+        if native_trace:assert after_native==0,after_native
         if post_dispatch is not None:assert post_dispatch==0,post_dispatch
         assert repeats==0,(keyboard_repeat,repeats,lag)
         sys.exit(0)

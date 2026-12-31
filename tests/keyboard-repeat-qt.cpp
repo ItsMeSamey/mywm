@@ -23,6 +23,28 @@ static void observe(void *queue, const char *event, uint32_t serial) {
     std::fprintf(stderr,"%s %s %u %llu\n",queue?"INDEPENDENT":"OBSERVER",event,serial,(unsigned long long)now_us());
     std::fflush(stderr);
 }
+// Trace only the synthetic editor. Qt's own keyboard can dispatch at a
+// different time than either observer. Use the public native interface,
+// leaving the actual listener and its queue untouched.
+class TimerTrace final : public QObject {
+    bool eventFilter(QObject *object, QEvent *event) override {
+        if (event->type()==QEvent::Timer) {
+            if (auto *timer=qobject_cast<QTimer *>(object))
+                std::fprintf(stderr,"CLIENT_TIMER %d %llu\n",timer->interval(),(unsigned long long)now_us());
+        }
+        return false;
+    }
+};
+static void recordNativeKey(const char *edge, QKeyEvent *event, uint64_t stamp) {
+    static const bool trace=qEnvironmentVariableIntValue("MYWM_TEST_KEYBOARD_NATIVE")==1;
+    if(!trace) return;
+    auto *app=qGuiApp->nativeInterface<QNativeInterface::QWaylandApplication>();
+    auto *proxy=reinterpret_cast<wl_proxy*>(app->keyboard());
+    std::fprintf(stderr,"NATIVE %s %llu %u %d %d %lu\n",edge,
+        (unsigned long long)stamp,proxy?wl_proxy_get_id(proxy):0,
+        event && event->isAutoRepeat(),!!QApplication::focusWidget(),
+        event?event->timestamp():0ul);
+}
 static const wl_keyboard_listener listener = {
     [](void*,wl_keyboard*,uint32_t,int fd,uint32_t){close(fd);},
     [](void *queue,wl_keyboard*,uint32_t serial,wl_surface*,wl_array*){observe(queue,"enter",serial);},
@@ -45,7 +67,11 @@ protected:
     void keyPressEvent(QKeyEvent *event) override {
         if(event->key()==Qt::Key_A) {
 #ifdef MYWM_KEYBOARD_TIMESTAMPS
-            std::printf("A_DOWN %d %llu\n",event->isAutoRepeat(),(unsigned long long)now_us());
+            const auto stamp=now_us();
+#ifdef MYWM_KEYBOARD_OBSERVER
+            recordNativeKey("down",event,stamp);
+#endif
+            std::printf("A_DOWN %d %llu\n",event->isAutoRepeat(),(unsigned long long)stamp);
 #else
             std::printf("A_DOWN %d\n", event->isAutoRepeat());
 #endif
@@ -66,7 +92,11 @@ protected:
     void keyReleaseEvent(QKeyEvent *event) override {
         if(event->key()==Qt::Key_A) {
 #ifdef MYWM_KEYBOARD_TIMESTAMPS
-            std::printf("A_UP %d %llu\n",event->isAutoRepeat(),(unsigned long long)now_us());
+            const auto stamp=now_us();
+#ifdef MYWM_KEYBOARD_OBSERVER
+            recordNativeKey("up",event,stamp);
+#endif
+            std::printf("A_UP %d %llu\n",event->isAutoRepeat(),(unsigned long long)stamp);
 #else
             std::printf("A_UP %d\n",event->isAutoRepeat());
 #endif
@@ -78,6 +108,9 @@ protected:
 int main(int argc,char **argv){
     QApplication app(argc,argv);
 #ifdef MYWM_KEYBOARD_OBSERVER
+    TimerTrace timerTrace;
+    if(qEnvironmentVariableIntValue("MYWM_TEST_KEYBOARD_NATIVE")==1)
+        app.installEventFilter(&timerTrace);
     auto *native=app.nativeInterface<QNativeInterface::QWaylandApplication>();
     if(!native || !native->seat())return 8;
     auto *observer=wl_seat_get_keyboard(native->seat());
