@@ -129,6 +129,11 @@ press serial and an ordinary SHM drag icon. Both Normal-to-Special and the
 reverse transfers require the old offer's leave, an accepted current offer,
 one drop, actual URI-list fd transfer, byte equality and the same offer's
 finish. Escape cancellation and source disconnection must not deliver a drop.
+For a client drag from Normal 1 to Normal 2, test both direct workspace
+IPC and Super+2. Also test direct IPC from Normal 1 to Special 1. Each
+path must retain the original source and deliver the same bytes once.
+Only shortcuts can carry a compositor-owned window move. Automatic
+workspace changes still retire active grabs.
 An independent Super-left window move crosses banks and workspace slots
 while preserving its held pointer offset. Callback-only commits test an
 unfocused visible window, hidden suppression and the pending callback on
@@ -293,6 +298,16 @@ focuses a second client, waits 350 ms after the acknowledged request and
 then resumes the first client over its stdin pipe. Each of four pairs
 must deliver exactly one expected stop with no extra Qt press. This
 controlled client delay is separate from the loaded timing runs.
+
+Add `MYWM_TEST_KEYBOARD_QUEUE=1` to delivery or either latency run to
+compare two keyboard bindings by event and serial. An independent queue
+dispatches only events Qt already read on the same connection. It never
+reads the socket itself. In the gated case the stop must reach that queue
+before the widget thread resumes. A queue timestamp bounds receipt from
+above and can be later than the ordinary observer due to scheduling. The
+ordinary observer records a sibling binding, not Qt's internal keyboard
+handler. Keep post-ack and post-dispatch assertions enabled. A repeat after
+receipt does not establish that the compositor sent another key-down.
 
 ## Launcher responsiveness during disk reads
 

@@ -126,7 +126,7 @@ fn only_dead_exact_client_pointer_drag_owner_retires() {
 }
 
 /// Only a real client pointer DnD with its original live press surface
-/// can be carried by an explicit user workspace shortcut.
+/// can be carried by an explicit workspace command or shortcut.
 pub(crate) fn live_client_pointer_dnd(pointer: &pt::PointerHandle<MyWm>) -> bool {
     use smithay::wayland::selection::data_device::DnDGrab;
     pointer.with_grab(|_, grab| grab.downcast_ref::<DnDGrab<MyWm>>().is_some())
@@ -137,22 +137,34 @@ pub(crate) fn live_client_pointer_dnd(pointer: &pt::PointerHandle<MyWm>) -> bool
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WorkspaceTransfer { None, File, Window }
-pub(crate) fn workspace_transfer(explicit: bool, live_file: bool, explicit_move: bool) -> WorkspaceTransfer {
-    match (explicit, live_file, explicit_move) {
-        (true, true, false) => WorkspaceTransfer::File,
-        (true, false, true) => WorkspaceTransfer::Window,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WorkspaceSwitch { Ordinary, Command, Shortcut }
+
+pub(crate) fn workspace_transfer(
+    via: WorkspaceSwitch, live_file: bool, explicit_move: bool,
+) -> WorkspaceTransfer {
+    use WorkspaceSwitch::{Command, Shortcut};
+    match (via, live_file, explicit_move) {
+        (Command | Shortcut, true, false) => WorkspaceTransfer::File,
+        (Shortcut, false, true) => WorkspaceTransfer::Window,
         _ => WorkspaceTransfer::None,
     }
 }
+
 #[test]
-fn only_explicit_workspace_shortcut_can_carry_one_live_drag_owner() {
+fn workspace_command_preserves_only_a_single_live_client_drag() {
+    use WorkspaceSwitch::*;
     use WorkspaceTransfer::*;
-    for (explicit, file, window, expected) in [
-        (false,true,false,None), (false,false,true,None), (true,false,false,None),
-        (true,true,true,None), (true,true,false,File), (true,false,true,Window),
-    ] {
-        assert_eq!(workspace_transfer(explicit,file,window),expected);
+    for via in [Ordinary, Command, Shortcut] {
+        assert_eq!(workspace_transfer(via, false, false), None);
+        assert_eq!(workspace_transfer(via, true, true), None);
     }
+    assert_eq!(workspace_transfer(Ordinary, true, false), None);
+    assert_eq!(workspace_transfer(Ordinary, false, true), None);
+    assert_eq!(workspace_transfer(Command, true, false), File);
+    assert_eq!(workspace_transfer(Command, false, true), None);
+    assert_eq!(workspace_transfer(Shortcut, true, false), File);
+    assert_eq!(workspace_transfer(Shortcut, false, true), Window);
 }
 
 /// After compositor cancellation, absorb the remaining physical button

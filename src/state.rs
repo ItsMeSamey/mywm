@@ -1458,30 +1458,33 @@ impl MyWm {
         self.share.update_window_bank(bank);
     }
     pub fn switch_workspace(&mut self, index: usize) {
-        self.switch_workspace_inner(index, false);
+        self.switch_workspace_inner(index, crate::drag::WorkspaceSwitch::Ordinary);
+    }
+    pub(crate) fn switch_workspace_by_command(&mut self, index: usize) {
+        self.switch_workspace_inner(index, crate::drag::WorkspaceSwitch::Command);
     }
     pub(crate) fn switch_workspace_by_shortcut(&mut self, index: usize) {
-        self.switch_workspace_inner(index, true);
+        self.switch_workspace_inner(index, crate::drag::WorkspaceSwitch::Shortcut);
     }
-    fn switch_workspace_inner(&mut self, index: usize, explicit: bool) {
+    fn switch_workspace_inner(&mut self, index: usize, via: crate::drag::WorkspaceSwitch) {
         if self.locked || index == self.active_workspace || index >= self.workspaces.len()
             || mywm::policy::WorkspaceBank::of(index).is_none() {
             return;
         }
         self.cancel_popup_handoff();
         // Select a single genuine user drag before changing workspace
-        // membership. No ordinary click, server grab, resize, capture or
-        // non-shortcut workspace change earns this exception.
-        use crate::drag::WorkspaceTransfer;
-        let carry_allowed = explicit && !self.selecting && !self.screenshot
+        // membership. A direct command can keep a client drag alive.
+        // Only a shortcut can move the window family with the pointer.
+        use crate::drag::{WorkspaceSwitch, WorkspaceTransfer};
+        let carry_allowed = via != WorkspaceSwitch::Ordinary && !self.selecting && !self.screenshot
             && self.frozen.is_none() && self.full_shots == 0 && self.ipc_capture.is_none()
             && !self.ipc_capture_inflight && self.pending_frame.is_none()
             && self.share.prompt().is_none() && !crate::render::drawer_open(self)
             && !self.submenu_open() && self.panel_drag.is_none();
-        let live_file = self.drag.is_none() && self.dnd.is_some() && self.pointer_seat().get_pointer()
+        let live_file = carry_allowed && self.drag.is_none() && self.dnd.is_some() && self.pointer_seat().get_pointer()
             .is_some_and(|p| crate::drag::live_client_pointer_dnd(&p)||self.bridged_drag_live());
         let window_move = self.drag.as_ref().filter(|d|
-            !d.client_drag && !d.resize && d.button == 272 && self.dnd.is_none()
+            carry_allowed && via == WorkspaceSwitch::Shortcut && !d.client_drag && !d.resize && d.button == 272 && self.dnd.is_none()
             && self.pointer_seat().get_pointer().is_some_and(|p| !p.is_grabbed())
             && self.space.element_location(&d.window).is_some()
             && d.window.toplevel().is_some_and(|t| t.alive()));
@@ -1491,7 +1494,7 @@ impl MyWm {
         // source workspace, not any unrelated or elsewhere-hidden window.
         let carry_members = carried_owner.is_some() && !members.is_empty()
             && members.iter().all(|w| self.window_workspace(w)==Some(self.active_workspace));
-        let transfer = crate::drag::workspace_transfer(carry_allowed, live_file, carry_members);
+        let transfer = crate::drag::workspace_transfer(via, live_file, carry_members);
         let carry_file = transfer == WorkspaceTransfer::File;
         let mut carry_window = transfer == WorkspaceTransfer::Window;
         if !carry_window { members.clear(); }

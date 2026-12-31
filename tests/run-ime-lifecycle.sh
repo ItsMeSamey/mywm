@@ -32,8 +32,11 @@ case "${MYWM_TEST_KEYBOARD_REPEAT:-}" in
  delivery|latency|focus-latency)
   test -z "${MYWM_TEST_XVFB:-}" # real 2560x1600 nested Wayland rendering
   observer=()
+  if [[ ${MYWM_TEST_KEYBOARD_QUEUE:-0} == 1 ]]; then
+    export MYWM_TEST_KEYBOARD_OBSERVER=1
+  fi
   if [[ $MYWM_TEST_KEYBOARD_REPEAT == delivery || ${MYWM_TEST_KEYBOARD_OBSERVER:-0} == 1 ]]; then
-    observer=(-DMYWM_KEYBOARD_OBSERVER $(pkg-config --cflags --libs wayland-client))
+    observer=(-pthread -DMYWM_KEYBOARD_OBSERVER $(pkg-config --cflags --libs wayland-client))
   fi
   c++ -O2 -std=c++17 -DMYWM_KEYBOARD_TIMESTAMPS tests/keyboard-repeat-qt.cpp "${observer[@]}" $(pkg-config --cflags --libs Qt6Widgets) -o "$work/qt-keys"
   if [[ $MYWM_TEST_KEYBOARD_REPEAT != delivery ]]; then

@@ -442,7 +442,7 @@ pub fn dispatch(s: &mut MyWm, v: &Value) -> Result<Value, String> {
         }
         "workspace" => {
             let ws = workspace(s, v)?;
-            s.switch_workspace(ws);
+            s.switch_workspace_by_command(ws);
         }
         "focus" => {
             let w = window(s, v, "id")?;

@@ -13,19 +13,22 @@ static uint64_t now_us(){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);ret
 #include <QTimer>
 #include <wayland-client.h>
 #include <unistd.h>
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 // A second binding on Qt's connection. This timestamps dispatch on the
 // client event loop, which may trail compositor flush and socket arrival.
-static void observe(const char *event, uint32_t serial) {
-    std::fprintf(stderr,"OBSERVER %s %u %llu\n",event,serial,(unsigned long long)now_us());
+static void observe(void *queue, const char *event, uint32_t serial) {
+    std::fprintf(stderr,"%s %s %u %llu\n",queue?"INDEPENDENT":"OBSERVER",event,serial,(unsigned long long)now_us());
     std::fflush(stderr);
 }
 static const wl_keyboard_listener listener = {
     [](void*,wl_keyboard*,uint32_t,int fd,uint32_t){close(fd);},
-    [](void*,wl_keyboard*,uint32_t serial,wl_surface*,wl_array*){observe("enter",serial);},
-    [](void*,wl_keyboard*,uint32_t serial,wl_surface*){observe("leave",serial);},
-    [](void*,wl_keyboard*,uint32_t serial,uint32_t,uint32_t key,uint32_t state){
-        if(key==30)observe(state==WL_KEYBOARD_KEY_STATE_PRESSED?"down":"up",serial);
+    [](void *queue,wl_keyboard*,uint32_t serial,wl_surface*,wl_array*){observe(queue,"enter",serial);},
+    [](void *queue,wl_keyboard*,uint32_t serial,wl_surface*){observe(queue,"leave",serial);},
+    [](void *queue,wl_keyboard*,uint32_t serial,uint32_t,uint32_t key,uint32_t state){
+        if(key==30)observe(queue,state==WL_KEYBOARD_KEY_STATE_PRESSED?"down":"up",serial);
     },
     [](void*,wl_keyboard*,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t){},
     [](void*,wl_keyboard*,int32_t,int32_t){}
@@ -79,9 +82,44 @@ int main(int argc,char **argv){
     if(!native || !native->seat())return 8;
     auto *observer=wl_seat_get_keyboard(native->seat());
     if(!observer || wl_keyboard_add_listener(observer,&listener,nullptr))return 9;
+
+    // Optional private measurement. Bind through a wrapper to keep Qt's
+    // seat and all of its proxies on their original queues. The independent
+    // observer only drains events already read by Qt. It never takes over
+    // socket reads or polls the connection on behalf of the application.
+    auto *display=native->display();
+    wl_event_queue *queue=nullptr;
+    wl_keyboard *independent=nullptr;
+    std::atomic_bool stop{false};
+    std::thread reader;
+    if(qEnvironmentVariableIntValue("MYWM_TEST_KEYBOARD_QUEUE")==1) {
+        queue=wl_display_create_queue(display);
+        auto *seat=static_cast<wl_seat*>(wl_proxy_create_wrapper(native->seat()));
+        if(!queue || !seat)return 10;
+        wl_proxy_set_queue(reinterpret_cast<wl_proxy*>(seat),queue);
+        independent=wl_seat_get_keyboard(seat);
+        wl_proxy_wrapper_destroy(seat);
+        if(!independent || wl_keyboard_add_listener(independent,&listener,queue))return 11;
+        reader=std::thread([&]{
+            while(!stop.load()) {
+                if(wl_display_dispatch_queue_pending(display,queue)<0)break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+    }
 #endif
     Edit edit;
     edit.setWindowTitle("Private key-repeat test");
     edit.resize(350,80);edit.show();edit.setFocus();
-    return app.exec();
+    const int code=app.exec();
+#ifdef MYWM_KEYBOARD_OBSERVER
+    if(reader.joinable()) {
+        stop.store(true);
+        reader.join();
+        wl_keyboard_destroy(independent);
+        wl_event_queue_destroy(queue);
+    }
+    wl_keyboard_destroy(observer);
+#endif
+    return code;
 }

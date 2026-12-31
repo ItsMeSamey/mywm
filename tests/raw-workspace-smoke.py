@@ -253,7 +253,7 @@ def no_output(path):
     return not path.exists() and not path.is_symlink()
 
 
-def drag_case(s, exe, label, sbank, sslot, dbank, dslot, terminal, evidence, *, instrumented=True):
+def drag_case(s, exe, label, sbank, sslot, dbank, dslot, terminal, evidence, *, instrumented=True, direct=False):
     path, content=create_payload(s.root,label,evidence)
     old_out=s.root/(label+"-old");new_out=s.root/(label+"-new")
     setup(s,sbank,sslot)
@@ -283,8 +283,15 @@ def drag_case(s, exe, label, sbank, sslot, dbank, dslot, terminal, evidence, *, 
         old_live=wait_for(lambda:v if (v:=old.command("status"))["live_generation"] and v["live_action"]==1 else None,"old target accepted")
         old_wire=wire_target(old)
         require(no_output(old_out) and no_output(new_out),"premature file output")
-        shortcut(s,KEY_S)
-        wait_for(lambda:active(s,dbank,dslot),"real cross-bank shortcut")
+        if direct:
+            s.ipc("workspace",bank=dbank,slot=dslot)
+        elif sbank==dbank:
+            require(dslot==2,"expected Super+2 destination")
+            shortcut(s,KEY_2)
+        else:
+            shortcut(s,KEY_S)
+        wait_for(lambda:active(s,dbank,dslot),"workspace change during drag")
+        require(source.command("status")["cancelled"]==0,"workspace switch cancelled original drag")
         wait_for(lambda:members(s,((source.id,sbank,sslot,False),(old.id,sbank,sslot,False),(target.id,dbank,dslot,True))),"cross-bank membership")
         old_left=wait_for(lambda:v if (v:=old.command("status"))["last_leave"]==old_live["live_generation"] and not v["live_generation"] else None,"old exact offer leave")
         require(old_left["drops"]==0 and no_output(old_out) and source.p.poll() is None,"wrong old-target or drag ownership")
@@ -435,6 +442,12 @@ def main():
         instrumentation_case(s,wm,instrumented);checks["instrumentation-profile"]=True
         require(s.ipc("status")["retain_workspace_focus"]==isolated,"ordinary startup focus selection was not loaded")
         paused_parent_case(s,exe,evidence)
+        for label,bank,slot,direct in (("ipc-slot","normal",2,True),
+                                       ("key-slot","normal",2,False),
+                                       ("ipc-bank","special",1,True)):
+            drag_case(s,exe,label,"normal",1,bank,slot,"drop",evidence,
+                      instrumented=instrumented,direct=direct)
+            checks[label]=True
         frame_case(s,exe,evidence);checks["visible-callback"]=True
         for label,sbank,sslot,dbank,dslot,terminal in (("normal-to-special","normal",2,"special",1,"drop"),("special-to-normal","special",1,"normal",2,"drop"),("cancel","normal",2,"special",1,"cancel"),("disconnect","special",1,"normal",2,"disconnect")):
             drag_case(s,exe,label,sbank,sslot,dbank,dslot,terminal,evidence,instrumented=instrumented);checks[label]=True

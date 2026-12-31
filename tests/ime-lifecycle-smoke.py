@@ -39,6 +39,7 @@ def get(q,prefix,timeout=6):
     return line
 try:
     keyboard_repeat=os.getenv("MYWM_TEST_KEYBOARD_REPEAT")
+    independent_queue=os.getenv("MYWM_TEST_KEYBOARD_QUEUE")=="1"
     render_latency=keyboard_repeat in ("latency","focus-latency")
     release_latency=keyboard_repeat=="delivery" or (render_latency and os.getenv("MYWM_TEST_RELEASE_LATENCY")=="1")
     if keyboard_repeat=="dual-qt":
@@ -304,14 +305,23 @@ try:
                         stdout=open(path,"w"),stderr=subprocess.STDOUT)
             return proc,newwin(old),path
         client,source,log=probe("source",True)
+        def settled(path, expected):
+            text=path.read_text()
+            edges=re.findall(r"^OBSERVER (enter|leave) (\d+) ",text,re.M)
+            if not edges or edges[-1][0]!=expected:return False
+            if independent_queue:
+                other=re.findall(r"^INDEPENDENT (enter|leave) (\d+) ",text,re.M)
+                if other!=edges:return False
+            return True
+        # A peer can report enter while the original widget still has its
+        # first enter outstanding. Complete both edges before taking offsets.
+        wait(lambda:settled(log,"enter"))
         peer,target,peer_log=probe("peer",False)
-        # Window IDs can appear before the first mapped focus transfer.
-        # Complete that transfer before the gated client takes focus.
-        wait(lambda:"OBSERVER enter" in peer_log.read_text())
+        wait(lambda:settled(peer_log,"enter") and settled(log,"leave"))
         for i,edge in enumerate(("up","leave")*4):
             ipc("focus",id=source)
             wait(lambda:windows()[source]["focused"])
-            wait(lambda:log.read_text().count("OBSERVER enter")>log.read_text().count("OBSERVER leave"))
+            wait(lambda:settled(log,"enter"))
             offset=log.stat().st_size
             def trace():
                 assert client.poll() is None and peer.poll() is None
@@ -323,6 +333,10 @@ try:
             ack=time.monotonic_ns()//1000
             time.sleep(.35)
             assert "OBSERVER "+edge not in trace(),trace()
+            if independent_queue:
+                # The main loop is still gated. Only Qt reads the socket.
+                # The independent queue can dispatch what Qt already read.
+                assert "INDEPENDENT "+edge+" " in trace(),trace()
             client.stdin.write(b"x");client.stdin.flush()
             wait(lambda:("A_UP 0" if edge=="up" else "FOCUS_OUT") in trace())
             if edge=="leave":ipc("key",code=30,pressed=False)
@@ -333,6 +347,12 @@ try:
             assert int(edges[1][1])>=ack+350000,result
             assert result.count("A_DOWN 0")==1 and "A_DOWN 1" not in result,result
             assert result.count("A_UP 0")==int(edge=="up"),result
+            if independent_queue:
+                receipts=re.findall(r"^INDEPENDENT (down|up|leave) (\d+) (\d+)$",result,re.M)
+                widgets=re.findall(r"^OBSERVER (down|up|leave) (\d+) (\d+)$",result,re.M)
+                assert [x[:2] for x in receipts]==[x[:2] for x in widgets],result
+                print("GATED_QUEUE",i,edge,"ack_to_queue_us",int(receipts[-1][2])-ack,
+                      "queue_to_dispatch_us",int(widgets[-1][2])-int(receipts[-1][2]),flush=True)
             print("GATED_RELEASE_CLIENT_PASS",i,edge,flush=True)
         sys.exit(0)
     if render_latency:
@@ -430,17 +450,28 @@ try:
             repeats=sum(x["after_ack"] for x in out)
             lag=max(x["up"]-x["up_ack"] for x in out)/1000
         event="focus" if keyboard_repeat=="focus-latency" else "up"
+        post_dispatch=None
         if os.getenv("MYWM_TEST_KEYBOARD_OBSERVER")=="1":
             # Ignore startup focus transitions before the first A press.
             # The second binding must dispatch one matching stop per down.
             terminal="leave" if event=="focus" else "up"
-            def receipts():
-                rows=re.findall(r"^OBSERVER (\w+) (\d+) (\d+)$",(root/"qt.err").read_text(),re.M)
+            def receipts(prefix="OBSERVER"):
+                rows=re.findall("^"+prefix+r" (\w+) (\d+) (\d+)$",(root/"qt.err").read_text(),re.M)
                 first=next((i for i,row in enumerate(rows) if row[0]=="down"),len(rows))
                 edges=[row for row in rows[first:] if row[0]!="enter"]
                 return edges if len(edges)>=2*len(out) else None
             edges=wait(receipts)
             assert [e[0] for e in edges]==["down",terminal]*len(out),edges
+            if independent_queue:
+                independent=wait(lambda:receipts("INDEPENDENT"))
+                assert [x[:2] for x in independent]==[x[:2] for x in edges],(independent,edges)
+                for row,(_,serial,stamp),(_,_,main) in zip(out,independent[1::2],edges[1::2]):
+                    stamp=int(stamp)
+                    assert stamp>=row[event+"_send"],(stamp,row)
+                    print("KEYBOARD_QUEUE",row["trial"],terminal,serial,stamp,
+                          "ack_to_queue_us",stamp-row[event+"_ack"],
+                          "queue_to_dispatch_us",int(main)-stamp,
+                          "repeats_after_queue",sum(t>=stamp for t in row["repeat_timestamps"]),flush=True)
             post_dispatch=0
             for row,(_,serial,stamp) in zip(out,edges[1::2]):
                 stamp=int(stamp)
@@ -450,11 +481,11 @@ try:
                       "ack_to_dispatch_us",stamp-row[event+"_ack"],
                       "dispatch_to_widget_us",row[terminal]-stamp,flush=True)
             print("KEYBOARD_OBSERVER",terminal,"pairs",len(out),"post_dispatch_repeats",post_dispatch,flush=True)
-            assert post_dispatch==0,post_dispatch
         after_send=sum(t>=x[event+"_send"] for x in out for t in x["repeat_timestamps"])
         max_ack=max(x[event+"_ack"]-x[event+"_send"] for x in out)/1000
         print("KEYBOARD_RENDER_LATENCY",keyboard_repeat,"elapsed",elapsed,"max_queued_ms",lag,
               "post_ack_repeats",repeats,"post_send_repeats",after_send,"max_send_to_ack_ms",max_ack,flush=True)
+        if post_dispatch is not None:assert post_dispatch==0,post_dispatch
         assert repeats==0,(keyboard_repeat,repeats,lag)
         sys.exit(0)
     if keyboard_repeat=="external-lock":
