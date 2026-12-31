@@ -76,6 +76,30 @@ with PrivateHeadlessSession(
     wait_for(lambda: events(s, "normal")["up"] > initial["up"], "real Qt A release", 5)
     no_further_repeats(s, "normal")
 
+    s.ipc("workspace", bank="normal", slot=2)
+    peer = app(s, "peer")
+    s.ipc("workspace", bank="normal", slot=1)
+    wait_for(lambda: s.windows().get(normal, {}).get("focused"), "first slot restored")
+    before = events(s, "normal")
+    other = events(s, "peer")
+    s.key(30, True)
+    try:
+        wait_repeat(s, "normal", before)
+        s.ipc("workspace", bank="normal", slot=2)
+        wait_for(lambda: s.windows().get(peer, {}).get("focused"), "second slot restored")
+    finally:
+        s.key(30, False)
+    if isolated:
+        wait_for(lambda: events(s, "normal")["up"] == before["up"] + 1, "hidden slot release")
+        assert events(s, "normal")["leave"] == before["leave"]
+    else:
+        wait_for(lambda: events(s, "normal")["leave"] > before["leave"], "ordinary slot leave")
+    no_further_repeats(s, "normal")
+    assert all(events(s, "peer")[k] == other[k] for k in ("down", "repeat"))
+    s.ipc("workspace", bank="normal", slot=1)
+    wait_for(lambda: s.windows().get(normal, {}).get("focused"), "normal slot reacquired")
+    print("REAL_RELEASE_QT_SLOT_REPEAT_PASS", mode, flush=True)
+
     switch(s, "special")
     special = app(s, "special")
     switch(s, "normal")

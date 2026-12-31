@@ -219,21 +219,24 @@ impl MyWm {
     /// particular an implicit click/DnD grab could otherwise keep delivering
     /// motion, scroll and button events to a now invisible client.
     /// Remembering logical workspace focus is the caller's responsibility.
-    pub(crate) fn prepare_universe_switch(&mut self, bank_changed: bool) {
-        self.prepare_workspace_switch(bank_changed, false, false);
+    pub(crate) fn prepare_window_departure(&mut self) {
+        self.prepare_workspace_switch(None, false, false);
     }
-    pub(crate) fn prepare_workspace_switch(&mut self, bank_changed: bool,
+    pub(crate) fn prepare_workspace_switch(&mut self, destination: Option<usize>,
         carry_file: bool, carry_window: bool) {
         // A bank boundary revokes all outstanding activation capabilities.
         // Only an explicitly carried live file/window drag is exceptional;
         // all ordinary held clicks and non-user transfers retire as before.
-        if bank_changed { self.clear_activation_tokens(); }
+        if destination.is_some_and(|index| mywm::policy::WorkspaceBank::of(index)
+            != mywm::policy::WorkspaceBank::of(self.active_workspace)) {
+            self.clear_activation_tokens();
+        }
         self.keyboard_drag=None;
         self.type_pending = false;
         self.cancel_text_repeat();
         if !carry_window { self.drag = None; }
         self.cancel_panel_drag();
-        if bank_changed&&((!carry_file&&self.park_isolated_bank_focus())||(carry_file&&self.park_isolated_dnd_keyboard())){return;}
+        if destination.is_some()&&((!carry_file&&self.park_isolated_workspace_focus())||(carry_file&&self.park_isolated_dnd_keyboard())){return;}
         if self.isolation_enabled(){self.isolated_focus.forget_active();}
         self.dismiss_tracked_popup_grab(None);
         // A cancelled resize must never leave its root waiting for a final

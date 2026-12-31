@@ -448,7 +448,7 @@ pub struct MyWm {
     pub(crate) ime_provider_domain:crate::session_domain::DomainId,
     // No advertised wl_seat; only physical XKB shortcut interpretation.
     pub(crate) physical_keyboard_seat:Option<Seat<Self>>,
-    pub(crate) isolated_focus:crate::domain_focus::BankFocus<crate::session_domain::DomainId,crate::resource_identity::ScopedResource<WlSurface>>,
+    pub(crate) isolated_focus:crate::domain_focus::WorkspaceFocus<crate::session_domain::DomainId,crate::resource_identity::ScopedResource<WlSurface>>,
     pub seat: Seat<Self>,
 }
 
@@ -1277,7 +1277,7 @@ impl MyWm {
             domain_selection:Default::default(),
             ime_provider_domain:crate::session_domain::DomainId::INITIAL,
             physical_keyboard_seat:None,
-            isolated_focus:crate::domain_focus::BankFocus::new(crate::domain_focus::Bank::Normal),
+            isolated_focus:crate::domain_focus::WorkspaceFocus::new(),
             seat,
         }
     }
@@ -1519,7 +1519,7 @@ impl MyWm {
         // user-carried drag. Its ordinary last focus remains remembered.
         let bank_changed = mywm::policy::WorkspaceBank::of(self.active_workspace)
             != mywm::policy::WorkspaceBank::of(index);
-        self.prepare_workspace_switch(bank_changed, carry_file, carry_window);
+        self.prepare_workspace_switch(Some(index), carry_file, carry_window);
         // The old focus/popup/grab cleanup must not have invalidated this
         // exact compositor drag. Otherwise make an ordinary switch.
         if carry_window && !self.drag.as_ref().is_some_and(|d| {

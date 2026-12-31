@@ -1,18 +1,15 @@
-//! Real independent logical focus handoff. Only the visible bank's policy
-//! selects physical keyboard input; retaining another bank's focus does not
+//! Real independent logical focus handoff. Only the visible workspace's policy
+//! selects physical keyboard input; retaining another workspace's focus does not
 //! retain clipboard/IME access or route fresh hardware events there.
-use crate::{MyWm,domain_focus::{Bank,Owner},session_domain::{DomainId,object_id},resource_identity::ScopedResource};
+use crate::{MyWm,domain_focus::Owner,session_domain::{DomainId,object_id},resource_identity::ScopedResource};
 use smithay::{input::Seat,reexports::wayland_server::{Resource,protocol::wl_surface::WlSurface},
     utils::{Serial,SERIAL_COUNTER},wayland::{input_method::InputMethodSeat,text_input::TextInputSeat,selection::{data_device::set_data_device_focus,primary_selection::set_primary_focus}}};
 
 impl MyWm {
-    fn current_focus_bank(&self)->Option<Bank>{match mywm::policy::WorkspaceBank::of(self.active_workspace)?{
-        mywm::policy::WorkspaceBank::Normal=>Some(Bank::Normal),mywm::policy::WorkspaceBank::Special=>Some(Bank::Special),
-    }}
-    /// Genuine bank switches may preserve an ordinary focus or popup stack
+    /// Genuine workspace switches may preserve an ordinary focus or popup stack
     /// only when there is no held ordinary click, DnD, resize or unrelated
     /// grab. Those streams have explicit cancellation/transfer policies.
-    pub(crate) fn park_isolated_bank_focus(&mut self)->bool{
+    pub(crate) fn park_isolated_workspace_focus(&mut self)->bool{
         if !self.isolation_enabled(){return false;}
         let pointer=self.pointer_seat().get_pointer();
         if pointer.as_ref().is_some_and(|p|p.has_pressed_buttons()||p.is_grabbed()&&!self.active_popup_grab.as_ref().is_some_and(|g|g.owns_pointer_grab(p))){return false;}
@@ -62,7 +59,7 @@ impl MyWm {
         }
     }
     /// Retire an actual old root on the given seat, including its saved
-    /// popup grab if this is a genuine same-bank/same-connection focus loss.
+    /// popup grab if this is a genuine same-workspace/same-connection focus loss.
     /// No ordinary pointer/keyboard press is sent to another domain.
     fn retire_domain_core_focus(&mut self,domain:DomainId,serial:Serial){
         let Some(seat)=self.domain_seats.seat(domain).cloned()else{return;};
@@ -99,7 +96,7 @@ impl MyWm {
         }
     }
 
-    /// Authentication is a genuine global input barrier, unlike a bank
+    /// Authentication is a genuine global input barrier, unlike a workspace
     /// switch. Hidden editors/popups must lose actual focus and held keys.
     pub(crate) fn revoke_isolated_lock_focus(&mut self){
         self.keyboard_drag=None;
@@ -183,7 +180,7 @@ impl MyWm {
 
     pub(crate) fn select_isolated_keyboard_focus(&mut self,surface:Option<&WlSurface>,serial:Serial)->bool{
         if !self.isolation_enabled(){return true;}
-        let Some(bank)=self.current_focus_bank()else{return false;};
+        let workspace=self.active_workspace;
         let target=match surface{
             Some(s)=>{let Some(id)=object_id(s)else{return false;};let Some(surface)=ScopedResource::new(s.clone())else{return false;};Some(Owner{domain:id.domain,surface})},
             None=>None,
@@ -191,16 +188,16 @@ impl MyWm {
         let wanted=target.as_ref().map(|owner|owner.domain).unwrap_or(DomainId::INITIAL);
         if self.domain_seats.seat(wanted).is_none(){return false;}
         let old=self.domain_seats.active_domain();
-        // Same visible-bank keyboard selection obeys existing real-grab
-        // policy. A parked other-bank popup is not the new bank's grab.
-        if old!=wanted&&self.isolated_focus.active_bank()==bank&&self.grab_owns_focus(){
+        // Same visible-workspace keyboard selection obeys existing real-grab
+        // policy. A parked other-workspace popup is not the new workspace's grab.
+        if old!=wanted&&self.isolated_focus.active_workspace()==workspace&&self.grab_owns_focus(){
             if self.current_popup_keyboard_root().is_none(){return false;}
             // Existing active popup dismissal handles any actual held stream.
             self.dismiss_tracked_popup_grab(None);
             if self.grab_owns_focus(){return false;}
         }
-        let transition=self.isolated_focus.select(bank,target);
-        for owner in transition.leave.into_iter().flatten(){
+        let leave=self.isolated_focus.select(workspace,target);
+        for owner in leave.into_iter().flatten(){
             // Normal focus_client below performs same-seat leave/reentry
             // and popup semantics when the current seat is itself the target.
             if owner.domain!=wanted||old!=wanted{self.retire_domain_core_focus(owner.domain,serial);}

@@ -187,13 +187,24 @@ try:
         assert a2[0]==a0[0] and a2[5]==a0[5] and a2[19]==a0[19]
         assert b2[0]==b0[0] and b2[5]==b0[5] and b2[19]==b0[19]
         print("DOMAIN_REAL_SUPER_S_BOTH_POPUPS_AND_WIRE_FOCUS_RETAINED_PASS",flush=True)
-        # Ordinary focus change in the same bank still genuinely dismisses
+        ipc("workspace",bank="normal",slot=2)
+        other=client();other0=open_menu(other)
+        ipc("input_sequence",events=[{"action":"key","code":30,"pressed":True},{"action":"key","code":30,"pressed":False}])
+        assert command(other,"status")[3]==other0[3]+1
+        ipc("workspace",bank="normal",slot=1)
+        for pair,prior in ((a,a2),(b,b2),(other,other0)):
+            current=command(pair,"status")
+            assert all(current[i]==prior[i] for i in (0,5,19)),(prior,current)
+        assert command(a,"status")[3]==a2[3] and command(b,"status")[3]==b2[3]
+        print("DOMAIN_SAME_BANK_WORKSPACE_POPUP_RETENTION_PASS",flush=True)
+        # Ordinary focus change in the same workspace still genuinely dismisses
         # its own popup; the independent hidden special popup remains live.
         c=client();ipc("focus",id=c[2]);lost=wait(lambda:(v if (v:=command(a,"status"))[5]>a2[5] else None))
         assert lost[19]>a2[19] and command(b,"status")[5]==b2[5],lost
         print("DOMAIN_ORDINARY_SAME_BANK_LEAVE_AND_INDEPENDENT_POPUP_PASS",flush=True)
         command(a,"clear")
         ipc("lock");wait(lambda:ipc("status")["locked"])
+        retired=command(other,"status");assert retired[5]>other0[5] and retired[19]>other0[19],retired
         locked=command(b,"status");assert locked[5]>b2[5] and locked[19]>b2[19],locked
         print("DOMAIN_GLOBAL_LOCK_RETIRES_HIDDEN_POPUP_PASS",flush=True)
         sys.exit(0)
