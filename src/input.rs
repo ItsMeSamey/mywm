@@ -1502,10 +1502,10 @@ impl MyWm {
                             Some(0xff52) => *selected = selected.saturating_sub(cols),
                             Some(0xff51) => *selected = selected.saturating_sub(1),
                             Some(0xff54) | Some(0xff53) => {
-                                let n = mywm::launcher::matching(self.app_refresh.items(&self.apps), query).count();
-                                *selected = (*selected
-                                    + if shortcut == Some(0xff54) { cols } else { 1 })
-                                .min(n.saturating_sub(1));
+                                let target = *selected + if shortcut == Some(0xff54) { cols } else { 1 };
+                                *selected = mywm::launcher::match_count_up_to(
+                                    self.app_refresh.items(&self.apps), query, target + 1,
+                                ).saturating_sub(1);
                             }
                             Some(0xff0d) => {
                                 self.activate_launcher();
@@ -2139,7 +2139,9 @@ impl MyWm {
                     } else if let Some(row) = drawer.app_hit(px, p.y - g.loc.y as f64) {
                         if let Some((q, selected)) = self.menu.as_mut() {
                             let offset = drawer.offset(*selected);
-                            let count = mywm::launcher::matching(self.app_refresh.items(&self.apps), q).count();
+                            let count = mywm::launcher::match_count_up_to(
+                                self.app_refresh.items(&self.apps), q, offset + row + 1,
+                            );
                             if offset + row < count {
                                 *selected = offset + row;
                                 self.activate_launcher();
@@ -2398,10 +2400,11 @@ impl MyWm {
                             i.saturating_sub(1)
                         });
                     } else if let Some((q, i)) = self.menu.as_mut() {
-                        let count = mywm::launcher::matching(self.app_refresh.items(&self.apps), q).count();
                         let page = d.rows * d.cols;
                         let start = d.offset(*i);
-                        if dy > 0. && start + page < count {
+                        if dy > 0. && start + page < mywm::launcher::match_count_up_to(
+                            self.app_refresh.items(&self.apps), q, start + page + 1,
+                        ) {
                             *i = start + page;
                         } else if dy < 0. && start > 0 {
                             *i = start - page;

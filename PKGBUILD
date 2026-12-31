@@ -21,7 +21,7 @@ prepare() {
 }
 build() {
   cd "$startdir"
-  CARGO_TARGET_DIR="$startdir/target" ./scripts/build-qt-menu.sh --release
+  ./scripts/build-qt-menu.sh --release > "$startdir/.tmp/release-executable"
 }
 check() {
   cd "$startdir"
@@ -47,8 +47,10 @@ check() {
 }
 package() {
   cd "$startdir"
-  install -Dm755 target/release/mywm "$pkgdir/usr/bin/mywm"
-  install -Dm755 -t "$pkgdir/usr/lib" target/release/libmywm_{menu,stream}.so
+  local exe
+  read -r exe < "$startdir/.tmp/release-executable" || return 1
+  install -Dm755 "$exe" "$pkgdir/usr/bin/mywm"
+  install -Dm755 -t "$pkgdir/usr/lib" "${exe%/*}"/libmywm_{menu,stream}.so
   install -Dm644 packaging/mywm-display.service "$pkgdir/usr/lib/systemd/system/mywm-display.service"
   install -Dm644 packaging/mywm-keyboard.service "$pkgdir/usr/lib/systemd/user/mywm-keyboard.service"
   install -Dm644 packaging/focus.conf "$pkgdir/usr/share/mywm/focus.conf"

@@ -90,8 +90,63 @@ fn native_application_shortcuts() {
 
 pub fn matching<'a>(apps: &'a [App], query: &str) -> impl Iterator<Item = &'a App> {
     let needle = query.to_lowercase();
-    apps.iter()
-        .filter(move |a| needle.is_empty() || a.name.to_lowercase().contains(&needle))
+    apps.iter().filter(move |a| {
+        if needle.is_empty() { return true; }
+        // Unicode lowercasing may expand a character or depend on its neighbours.
+        if !a.name.is_ascii() { return a.name.to_lowercase().contains(&needle); }
+        a.name.as_bytes().windows(needle.len()).any(|part| {
+            part[0].to_ascii_lowercase() == needle.as_bytes()[0]
+                && part[1..].eq_ignore_ascii_case(&needle.as_bytes()[1..])
+        })
+    })
+}
+
+// Navigation only needs to know whether the requested index exists.
+pub fn match_count_up_to(apps: &[App], query: &str, limit: usize) -> usize {
+    if query.is_empty() { return apps.len().min(limit); }
+    matching(apps, query).take(limit).count()
+}
+
+#[test]
+fn search_preserves_unicode_case_and_catalog_order() {
+    let apps = ["ViEw", "Viewer", "V!ew", "ΣΟΣ", "İmage", "Key", "VIEW", "écran"]
+        .map(|name| App { name: name.into(), file: PathBuf::new(), icon: String::new() });
+    for query in ["", "v", "VIEW", "eW", "!", "ος", "οσ", "i", "i\u{307}", "K", "K", "É", "longer than any name"] {
+        let needle = query.to_lowercase();
+        let expected = apps.iter().filter(|app| app.name.to_lowercase().contains(&needle));
+        let count = expected.clone().count();
+        assert!(matching(&apps, query).eq(expected), "{query:?}");
+        for limit in 0..=apps.len()+1 {
+            assert_eq!(match_count_up_to(&apps, query, limit), count.min(limit));
+        }
+    }
+}
+
+#[test]
+#[ignore = "release launcher search benchmark"]
+fn launcher_search_benchmark() {
+    use std::{hint::black_box, time::Instant};
+    let apps: Vec<_> = (0..1000).map(|i| App {
+        name: format!("{} {i}", ["File Viewer", "Terminal", "Settings", "Photo Editor", "Écran"][i % 5]),
+        file: PathBuf::new(), icon: String::new(),
+    }).collect();
+    let measure = |search: fn(&[App], &str) -> usize| {
+        let start = Instant::now();
+        let mut hits = 0;
+        for _ in 0..200 {
+            for q in ["v", "VIEW", "term", "zz", "é"] {
+                hits += search(black_box(&apps), black_box(q));
+            }
+        }
+        (hits, start.elapsed())
+    };
+    let old = measure(|apps, q| {
+        let needle = q.to_lowercase();
+        apps.iter().filter(|a| needle.is_empty() || a.name.to_lowercase().contains(&needle)).count()
+    });
+    let new = measure(|apps, q| matching(apps, q).count());
+    assert_eq!(old.0, new.0);
+    eprintln!("1M launcher name checks: baseline {:?}, optimized {:?}", old.1, new.1);
 }
 
 #[test]

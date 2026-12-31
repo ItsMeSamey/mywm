@@ -5,6 +5,7 @@ mod shared;
 pub use shared::{PANEL_HEIGHT,SPEAKER_BUTTON_X,MIC_BUTTON_X,control_row,tile_x,audio_button_rect,audio_button_contains,quick_slider_geometry,quick_slider_y,quick_slider_hit};
 use shared::CROSS_PATHS;
 use crate::policy::Theme;
+use std::borrow::Cow;
 use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
 use widgets::card as surface;
 
@@ -1893,57 +1894,82 @@ pub fn app_cell(
     p
 }
 
-fn short(font: &fontdue::Font, s: &str, size: f32, limit: f32) -> String {
-    let mut out = String::new();
+fn short<'a>(font: &fontdue::Font, s: &'a str, size: f32, limit: f32) -> Cow<'a, str> {
+    let mut out = Cow::Borrowed("");
     let mut width = 0.;
     let advance = |ch| font.metrics(ch, size).advance_width;
-    for ch in s.chars() {
-        let ch = if ch.is_control() { ' ' } else { ch };
-        let next = width + advance(ch);
+    for (i, ch) in s.char_indices() {
+        let clean = if ch.is_control() { ' ' } else { ch };
+        let next = width + advance(clean);
         if next > limit {
             let dots = advance('…');
-            if dots > limit { return String::new(); }
+            if dots > limit { return Cow::Borrowed(""); }
+            let label = out.to_mut();
             while width + dots > limit {
-                let Some(last) = out.pop() else { break };
+                let Some(last) = label.pop() else { break };
                 width -= advance(last);
             }
-            out.push('…');
+            label.push('…');
             break;
         }
         width = next;
-        out.push(ch);
+        if clean == ch && matches!(out, Cow::Borrowed(_)) {
+            out = Cow::Borrowed(&s[..i + ch.len_utf8()]);
+        } else {
+            out.to_mut().push(clean);
+        }
     }
     out
 }
-fn history_lines(s: &str, expanded: bool) -> Vec<String> {
+
+// Measurement only needs line boundaries. Defer edits until the line is visible.
+struct HistoryLine<'a> {
+    text: &'a str,
+    truncated: bool,
+}
+impl HistoryLine<'_> {
+    fn display(&self) -> Cow<'_, str> {
+        let mut text = if self.text.contains('\r') {
+            Cow::Owned(self.text.replace('\r', ""))
+        } else {
+            Cow::Borrowed(self.text)
+        };
+        if self.truncated {
+            text.to_mut().pop();
+            text.to_mut().push('…');
+        }
+        text
+    }
+}
+fn history_lines(s: &str, expanded: bool) -> smallvec::SmallVec<[HistoryLine<'_>; 3]> {
     let cols = if expanded { 70 } else { 34 };
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    let mut n = 0;
-    for ch in s.chars().filter(|&c| c != '\r') {
+    let mut lines = smallvec::SmallVec::new();
+    let (mut start, mut n) = (0, 0);
+    for (i, ch) in s.char_indices() {
+        if ch == '\r' { continue; }
         if n == cols || ch == '\n' {
-            if lines.len() == 2 {
-                line.pop();
-                line.push('…');
-                lines.push(line);
-                return lines;
-            }
-            lines.push(std::mem::take(&mut line));
+            let truncated = lines.len() == 2;
+            lines.push(HistoryLine { text: &s[start..i], truncated });
+            if truncated { return lines; }
             n = 0;
+            start = i;
             if ch == '\n' {
+                start += 1;
                 continue;
             }
         }
-        line.push(ch);
         n += 1;
     }
-    if !line.is_empty() {
-        lines.push(line)
+    if n != 0 {
+        lines.push(HistoryLine { text: &s[start..], truncated: false });
     }
     lines
 }
+fn history_height(label: &[HistoryLine<'_>], body: &[HistoryLine<'_>]) -> usize {
+    24 + 19 * (label.len().max(1) + body.len())
+}
 pub fn history_row_height(label: &str, body: &str, expanded: bool) -> usize {
-    24 + 19 * (history_lines(label, expanded).len().max(1) + history_lines(body, expanded).len())
+    history_height(&history_lines(label, expanded), &history_lines(body, expanded))
 }
 pub const CLIP_HEIGHT: u32 = 124;
 fn section_title(p: &mut Pixmap, font: &fontdue::Font, notifications: bool) {
@@ -1999,7 +2025,7 @@ pub fn clipboard_section(
             text(
                 &mut p,
                 font,
-                &short(font, line, 15., 348.),
+                &short(font, &line.display(), 15., 348.),
                 25,
                 68 + 19 * i as i32,
                 15.,
@@ -2068,11 +2094,13 @@ pub fn history_panel(
                 &c,
             );
         }
-        let height = history_row_height(label, body, expanded) as i32;
+        let label = history_lines(label, expanded);
+        let body = history_lines(body, expanded);
+        let height = history_height(&label, &body) as i32;
         if y + height > header as i32 && y < h as i32 {
             let mut baseline = y + 21;
-            for (value, color) in [(label, c.text), (body, c.muted)] {
-                for line in history_lines(value, expanded) {
+            for (lines, color) in [(&label, c.text), (&body, c.muted)] {
+                for line in lines {
                     if baseline > h as i32 + 18 {
                         break;
                     }
@@ -2083,7 +2111,7 @@ pub fn history_panel(
                     text(
                         &mut p,
                         font,
-                        &short(font, &line, 15., w - if notifications { 120. } else { 90. }),
+                        &short(font, &line.display(), 15., w - if notifications { 120. } else { 90. }),
                         if notifications { 56 } else { 20 },
                         baseline,
                         15.,
@@ -2588,7 +2616,8 @@ fn short_labels_include_the_ellipsis_in_the_width() {
     let Some(font) = font() else { return };
     let width = |s: &str| s.chars().map(|ch| font.metrics(ch, 15.).advance_width).sum::<f32>();
     let limit = width("WWWW");
-    assert_eq!(short(&font, "WWWW", 15., limit), "WWWW");
+    assert!(matches!(short(&font, "WWWW", 15., limit), Cow::Borrowed("WWWW")));
+    assert_eq!(short(&font, "a\tb", 15., 100.), "a b");
     let label = short(&font, "WWWWW", 15., limit);
     assert!(label.ends_with('…') && width(&label) <= limit);
     assert!(short(&font, "W", 15., 0.).is_empty());
@@ -2608,12 +2637,28 @@ fn scrolling_does_not_change_the_notification_header() {
 }
 
 #[test]
+fn history_borrows_plain_lines_and_preserves_wrapping() {
+    for (expanded, cols) in [(false, 34), (true, 70)] {
+        let full = "界".repeat(cols);
+        let input = format!("{full}\r\nA\rB\n界X\nignored");
+        let lines = history_lines(&input, expanded);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].display(), full);
+        assert_eq!(lines[1].display(), "AB");
+        assert_eq!(lines[2].display(), "界…");
+        assert!(matches!(history_lines("plain", expanded)[0].display(), Cow::Borrowed("plain")));
+        assert_eq!(history_row_height("\r", "\r", expanded), 43);
+    }
+}
+
+#[test]
 fn history_measure_matches_wrapping() {
     for expanded in [false, true] {
         for s in ["a\nb".repeat(1000), "宽".repeat(10000), "\n".repeat(1000)] {
             let lines = history_lines(&s, expanded);
             assert_eq!(lines.len(), 3);
-            assert!(lines[2].ends_with('…'));
+            assert!(lines[2].display().ends_with('…'));
+            assert!(!lines.spilled());
             assert_eq!(history_row_height(&s, "", expanded), 81);
         }
         assert_eq!(history_row_height("short", "", expanded), 43);
