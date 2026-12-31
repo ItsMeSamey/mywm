@@ -207,16 +207,23 @@ try:
         # motion uses the existing normal private compositor IPC entry point.
         assert configured_focus == "0", "fixture needs explicitly ordinary focus configuration"
         assert not ipc("status")["retain_workspace_focus"]
-        # Keep A tiled and put a higher floating B over only the later click.
-        # Establish the two actual hit identities before opening the popup.
+        # Original stale-hit fixture deliberately tiles A. A tiled drop
+        # without a target retiles; persistent floating movement/resize
+        # therefore needs a separately verified real floating A.
+        super_pending=os.environ.get("MYWM_SUPER_PENDING_EXPECT")
+        floating_a=super_pending in ("candidate","candidate-right","candidate-retained","held-control")
+        float_rect=[40,40,1100,600]
+        if floating_a:
+            ipc("geometry",id=aid,x=float_rect[0],y=float_rect[1],width=float_rect[2],height=float_rect[3])
+        # Higher floating B covers only the later point, as before.
         ipc("geometry",id=bid,x=850,y=260,width=240,height=160)
         command(b,"status");command(a,"status")
         def placed():
             ws=windows()
             ar,br=ws[aid]["rect"],ws[bid]["rect"]
-            if not ar or not br or not ws[bid]["floating"] or ws[aid]["floating"]:
+            if not ar or not br or not ws[bid]["floating"] or ws[aid]["floating"]!=floating_a:
                 return None
-            if br!=[850,260,240,160]:
+            if br!=[850,260,240,160] or (floating_a and ar!=float_rect):
                 return None
             return ar,br
         ar,br=wait(placed)
@@ -306,6 +313,34 @@ try:
         print("QUEUED_HIT_PREFLIGHT_ACTUAL_B_FULL_AND_A_EMPTY_REGION_HITS",first,later,flush=True)
         print("QUEUED_HIT_EMPTY_REGION_HOVER_ROOT_WIRE_FOCUS_A_FROM_B_THEN_LEFT_CLICK",a_region_before[18:20],a_hover[18:20],b_region_before[18:20],b_hover[18:20],flush=True)
 
+        if super_pending is not None:
+            print("SUPER_PENDING_EXACT_LAYOUT_MODE",floating_a,ar,br,flush=True)
+        if super_pending=="baseline-tiled-control":
+            # Genuine ordinary no-role baseline: tiled A translates while
+            # held, then original tiling is restored on non-target release.
+            # The candidate's normal finish_drag must follow this policy.
+            dx,dy=36,22;dest=(first[0]+dx,first[1]+dy)
+            assert not floating_a and contains(ar,dest) and not contains(br,dest)
+            assert placed()==(ar,br)
+            changed=[ar[0]+dx,ar[1]+dy,*ar[2:]]
+            ipc("key",code=125,pressed=True);ipc("button",code=272,pressed=True)
+            try:
+                move(dest)
+                wait(lambda:windows()[aid]["rect"]==changed)
+                wr=windows();assert wr[aid]["rect"]==changed and wr[bid]["rect"]==br,(wr,changed,br)
+                assert command(a,"status")[8:12]==before[8:12] and command(b,"status")[8:12]==b_after[8:12]
+                print("SUPER_PENDING_BASELINE_TILED_HELD_MOVE",wr[aid]["rect"],wr[bid]["rect"],flush=True)
+            finally:
+                ipc("button",code=272,pressed=False);ipc("key",code=125,pressed=False)
+            deadline=time.monotonic()+.25;reads=0
+            while time.monotonic()<deadline:
+                assert command(a,"status")[8:12]==before[8:12] and command(b,"status")[8:12]==b_after[8:12]
+                wr=windows();assert wr[aid]["rect"]==ar and wr[bid]["rect"]==br and not wr[aid]["floating"],(wr,ar,br)
+                reads+=1;time.sleep(.01)
+            assert reads>0
+            print("SUPER_PENDING_BASELINE_TILED_RELEASE_RETILES",ar,br,reads,flush=True)
+            sys.exit(0)
+
         # Open real raw-client xdg_popup, release its opening button, then
         # withhold two completed right-clicks behind the original live role.
         down()
@@ -323,7 +358,8 @@ try:
         assert opened[18:20]==[opening[18]+1,opening[19]+1],(opening,opened)
         assert old[18:20]==opened[18:20],(opened,old)
         assert peer[0]==-1 and peer[18:20]==opening_peer[18:20],(opening_peer,peer)
-        pair()
+        if super_pending=="held-control":down()
+        else:pair()
         queued=wait(lambda:v if (v:=command(a,"status"))[5]==old[5]+1 and v[0]==-1 else None)
         assert right(queued)==right(old),queued
         # Dismissal deliberately releases keyboard ownership with
@@ -335,6 +371,121 @@ try:
         assert queued_peer[0]==-1 and queued_peer[18:20]==peer[18:20]
         assert right(queued_peer)==right(peer)
         print("QUEUED_HIT_POPUP_DISMISS_ACTUAL_WIRE_LEAVE_NO_RESTORE",queued[18:20],queued_peer[18:20],flush=True)
+        # Distinct causal check only: the first completed ordinary right
+        # click is genuinely waiting on the raw client's still-live popup.
+        # A fresh independent Logo+left should belong to compositor, not
+        # the withheld queue. The preflight above proves exact real root
+        # keyboard/pointer hit and actual popup_done before this branch.
+        if super_pending is not None:
+            assert super_pending in ("baseline","candidate-tiled","candidate","candidate-right","candidate-retained","held-control")
+            assert variant=="complete" and not baseline_negative
+            dx,dy=36,22
+            dest=(first[0]+dx,first[1]+dy)
+            assert contains(ar,dest) and not contains(br,dest)
+            assert placed()==(ar,br)
+            assert queued[8:12]==old[8:12] and queued_peer[8:12]==peer[8:12]
+            assert queued[5]==old[5]+1 and queued[0]==queued_peer[0]==-1
+            candidate=super_pending.startswith("candidate")
+            resize=super_pending=="candidate-right"
+            button=273 if resize else 272
+            expected=([*ar[:2],ar[2]+dx,ar[3]+dy] if resize else [ar[0]+dx,ar[1]+dy,*ar[2:]]) if candidate else ar
+            ipc("key",code=125,pressed=True)
+            ipc("button",code=button,pressed=True)
+            try:
+                move(dest)
+                if candidate:
+                    wait(lambda:windows()[aid]["rect"]==expected)
+                deadline=time.monotonic()+.25
+                reads=0
+                while time.monotonic()<deadline:
+                    sa=command(a,"status");sb=command(b,"status")
+                    assert sa[8:12]==old[8:12] and sb[8:12]==peer[8:12],(sa,sb)
+                    assert sa[5]==old[5]+1
+                    wr=windows()
+                    assert wr[aid]["rect"]==expected and wr[bid]["rect"]==br,(wr,expected)
+                    reads+=1
+                    time.sleep(.01)
+                assert reads>0
+            finally:
+                ipc("button",code=button,pressed=False)
+                ipc("key",code=125,pressed=False)
+                if super_pending=="held-control":up()
+            # Both real client roundtrips before explicit role destruction:
+            # no wire button leaked from the fresh Super-left sequence.
+            sa=command(a,"status");sb=command(b,"status")
+            assert sa[8:12]==old[8:12] and sb[8:12]==peer[8:12]
+            assert sa[5]==old[5]+1
+            print("SUPER_PENDING_LIVE_ROLE_WIRE_HELD",super_pending,reads,flush=True)
+            final_expected=ar if not floating_a else expected
+            wr=windows()
+            print("SUPER_PENDING_POST_RELEASE_GEOMETRY",super_pending,wr[aid]["rect"],wr[bid]["rect"],final_expected,br,flush=True)
+            assert wr[aid]["rect"]==final_expected and wr[bid]["rect"]==br and wr[aid]["floating"]==floating_a,(wr,final_expected,br)
+            if super_pending=="candidate-tiled":
+                print("SUPER_PENDING_CANDIDATE_TILED_RELEASE_RETILES",final_expected,br,flush=True)
+            if super_pending=="candidate-retained":
+                # The live old role must still gate the next real ordinary
+                # same-client right action. It is not the canceled old click.
+                # Actual moved A still contains dest, outside B. A normal
+                # real movement re-establishes exact pointer root first.
+                rect=windows()[aid]["rect"];point=(rect[0]+rect[2]//3,rect[1]+rect[3]//3)
+                assert contains(rect,point) and not contains(br,point)
+                move(point)
+                sa=wait(lambda:v if (v:=command(a,"status"))[1]==0 else None)
+                assert sa[8:12]==old[8:12] and sa[5]==old[5]+1
+                pair()
+                deadline=time.monotonic()+.25;reads=0
+                while time.monotonic()<deadline:
+                    sa=command(a,"status");sb=command(b,"status")
+                    assert sa[8:12]==old[8:12] and sb[8:12]==peer[8:12]
+                    assert sa[5]==old[5]+1
+                    reads+=1;time.sleep(.01)
+                assert reads>0
+                print("SUPER_PENDING_CANDIDATE_RETIREMENT_STILL_GATES_FRESH_RIGHT",reads,flush=True)
+            command(a,"clear")
+            if super_pending in ("baseline","held-control"):
+                # The predicted bug must be positively demonstrated: no
+                # compositor movement and the withheld Super-left pair
+                # is now delivered to original A as an ordinary click.
+                wanted=[old[8]+1,old[9]+1,old[10]+1,old[11]+1]
+                after=wait(lambda:v if (v:=command(a,"status"))[8:12]==wanted else None)
+                assert windows()[aid]["rect"]==ar
+                print("SUPER_PENDING_BASELINE_BLOCKED_DRAG_AND_REPLAYED_LEFT" if super_pending=="baseline" else "SUPER_PENDING_OVERLAP_HELD_STREAM_PRESERVED",after[8:12],flush=True)
+            else:
+                # Root-approved policy cancels obsolete queued ordinary
+                # click when a new compositor gesture takes precedence.
+                wanted=old[8:12]
+                if super_pending=="candidate-retained":wanted=[old[8],old[9],old[10]+1,old[11]+1]
+                after=wait(lambda:v if (v:=command(a,"status"))[8:12]==wanted else None)
+                deadline=time.monotonic()+.25;reads=0
+                while time.monotonic()<deadline:
+                    assert command(a,"status")[8:12]==wanted
+                    assert command(b,"status")[8:12]==peer[8:12]
+                    reads+=1;time.sleep(.01)
+                assert reads>0
+                print("SUPER_PENDING_CANDIDATE_COMPOSITOR_RESIZE_NO_REPLAY" if resize else "SUPER_PENDING_CANDIDATE_COMPOSITOR_MOVE_NO_REPLAY",after[8:12],flush=True)
+                if super_pending=="candidate-retained":
+                    print("SUPER_PENDING_CANDIDATE_ONLY_NEW_RIGHT_ON_ROLE_RETIREMENT",after[8:12],flush=True)
+            assert command(b,"status")[8:12]==peer[8:12]
+            # Positive control, same raw client now has no old role:
+            # genuine normal Super-left moves while held with no wire click.
+            rect=windows()[aid]["rect"];x,y,w,h=rect
+            start=(x+w//3,y+h//3);control=(start[0]+dx,start[1]+dy)
+            assert contains(rect,control) and not contains(br,start) and not contains(br,control)
+            move(start);before_control=wait(lambda:v if (v:=command(a,"status"))[1]==0 else None)
+            ipc("key",code=125,pressed=True);ipc("button",code=272,pressed=True)
+            try:
+                move(control)
+                target=[rect[0]+dx,rect[1]+dy,*rect[2:]]
+                wait(lambda:windows()[aid]["rect"]==target)
+            finally:
+                ipc("button",code=272,pressed=False);ipc("key",code=125,pressed=False)
+            assert command(a,"status")[8:12]==before_control[8:12]
+            assert command(b,"status")[8:12]==peer[8:12]
+            final_control=target if floating_a else rect
+            wr=windows()
+            assert wr[aid]["rect"]==final_control and wr[bid]["rect"]==br and wr[aid]["floating"]==floating_a,(wr,final_control,br)
+            print("SUPER_PENDING_NO_ROLE_CONTROL_REAL_MOVE_NO_WIRE_BUTTON",flush=True)
+            sys.exit(0)
         move(later)
         if variant=="held":
             down()

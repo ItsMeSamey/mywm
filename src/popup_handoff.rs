@@ -95,6 +95,19 @@ fn update_owners(owners: &mut Vec<Owner>, device: &str, button: u32, down: bool)
         !owners.iter().any(|(_,b)| *b == button)
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PendingButtonRoute {
+    Forward,
+    Consumed,
+    CompositorGesture,
+}
+
+#[inline]
+fn fresh_compositor_gesture(down:bool, held_empty:bool, button:u32,
+    authorize:impl FnOnce()->bool) -> bool {
+    down && held_empty && matches!(button,272|273) && authorize()
+}
+
 impl PopupHandoff {
     pub(crate) fn waiting(&self) -> bool { self.pending.is_some() }
     pub(crate) fn delivered_button_owned(&self,button:u32)->bool {
@@ -167,19 +180,20 @@ impl MyWm {
     pub(crate) fn popup_handoff_modal(&mut self) {
         if self.modal_pointer_owner() { self.cancel_popup_handoff(); }
     }
-    pub(crate) fn popup_handoff_button(&mut self, device:&str,button:u32,state:ButtonState,time:u32)->bool {
+    pub(crate) fn popup_handoff_button(&mut self, device:&str,button:u32,state:ButtonState,time:u32)->PendingButtonRoute {
+        use PendingButtonRoute::*;
         let down=state==ButtonState::Pressed;
         if let Some(i)=self.popup_handoff.drain.iter().position(|(d,b)| d==device && *b==button) {
             if !down {self.popup_handoff.drain.swap_remove(i);}
-            return true;
+            return Consumed;
         }
         if self.popup_handoff.delivered.iter().any(|(_,b)|*b==button) {
             // Physical aggregate is already admitted to the normal pointer
             // grab, including releases after the retirement acknowledgement.
-            return !update_owners(&mut self.popup_handoff.delivered,device,button,down);
+            return if update_owners(&mut self.popup_handoff.delivered,device,button,down) {Forward}else{Consumed};
         }
-        let Some(p)=self.popup_handoff.pending.as_ref() else{return false;};
-        let Some(pointer)=self.pointer_seat().get_pointer() else {self.cancel_popup_handoff();return false;};
+        let Some(p)=self.popup_handoff.pending.as_ref() else{return Forward;};
+        let Some(pointer)=self.pointer_seat().get_pointer() else {self.cancel_popup_handoff();return Forward;};
         let pos=pointer.current_location();
         let starts=down && p.held.is_empty();
         let hit=if starts {self.surface_under(pos)}else{None};
@@ -189,23 +203,36 @@ impl MyWm {
             // wait for this old client. It also retires the obsolete click.
             self.cancel_popup_handoff();
             self.refresh_workspace_pointer();
-            return false;
+            return Forward;
+        }
+        // A completed withheld click has no physical owner left. A fresh
+        // Super gesture on its client is a compositor action, not another
+        // click to replay after popup destruction. Preserve every older
+        // drain/delivered owner and do not steal an existing pointer grab.
+        // Keep the queue intact until the ordinary compositor admission
+        // point, after other established input owners have had their turn.
+        if fresh_compositor_gesture(down,p.held.is_empty(),button,||
+            self.interpretation_keyboard().modifier_state().logo
+                && !pointer.is_grabbed() && !pointer.has_pressed_buttons()
+                && !self.modal_pointer_owner() && !self.grab_owns_focus()
+                && self.space.element_under(pos).is_some_and(|(w,_)|self.modal_focus(w)==*w)) {
+            return CompositorGesture;
         }
         let p=self.popup_handoff.pending.as_mut().unwrap();
-        if !down && !p.held.iter().any(|(d,b)|d==device&&*b==button) {return false;}
+        if !down && !p.held.iter().any(|(d,b)|d==device&&*b==button) {return Forward;}
         let edge=update_owners(&mut p.held,device,button,down);
         if edge && p.edges.len()==MAX_EDGES {
             // Keep all currently physical holds as drains, no fabricated
             // down/up or queue growth behind a client that refuses retirement.
             self.cancel_popup_handoff();
             self.refresh_workspace_pointer();
-            return true;
+            return Consumed;
         }
         if edge {
             let start=if starts {hit.map(|(surface,origin)|PressTarget{surface,origin})}else{None};
             p.edges.push(Edge{button,state,time,pos,start});
         }
-        true
+        Consumed
     }
     // Keep the cursor's actual location current without delivering
     // movement ahead of its withheld press. Consecutive motion can be
@@ -437,4 +464,24 @@ fn lost_admitted_group_suppresses_remaining_edges_and_next_group_is_independent(
     assert!(replay.edge(true,true));
     assert!(replay.admitted);
     assert_eq!(replay.held,1);
+}
+
+#[test]
+fn pending_super_preemption_requires_fresh_unheld_compositor_button() {
+    for down in [false,true] {
+        for empty in [false,true] {
+            for button in [272,273,274,275,0] {
+                for logo in [false,true] {
+                    for free in [false,true] {
+                        let mut checked=false;
+                        assert_eq!(fresh_compositor_gesture(down,empty,button,|| {
+                            checked=true;
+                            logo && free
+                        }),down && empty && (button==272||button==273) && logo && free);
+                        assert_eq!(checked,down && empty && (button==272||button==273));
+                    }
+                }
+            }
+        }
+    }
 }

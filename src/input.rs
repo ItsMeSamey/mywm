@@ -824,6 +824,7 @@ impl MyWm {
                 self.release_mic_seat_key(mapped);
             }
         }
+        let mut pending_popup_compositor_press=false;
         // This precedes lock, selection, prompt and data-device routing:
         // Smithay must not see a release for a press it never received.
         if let InputEvent::PointerButton { event, .. } = &event {
@@ -837,7 +838,11 @@ impl MyWm {
                 !press.observe_button(event.button_code(),event.state()==ButtonState::Pressed)) {
                 self.implicit_popup_press = None;
             }
-            if self.popup_handoff_button(&event.device().id(),event.button_code(),event.state(),event.time_msec()) {return;}
+            match self.popup_handoff_button(&event.device().id(),event.button_code(),event.state(),event.time_msec()) {
+                crate::popup_handoff::PendingButtonRoute::Forward => {},
+                crate::popup_handoff::PendingButtonRoute::Consumed => return,
+                crate::popup_handoff::PendingButtonRoute::CompositorGesture => pending_popup_compositor_press=true,
+            }
             if event.state()==ButtonState::Released&&self.finish_bridged_drag_release(event.button_code(),event.time_msec()){return;}
             if event.state()==ButtonState::Pressed&&self.cancel_bridged_extra_press(event.device().id(),event.button_code(),event.time_msec()){return;}
             let active = self.compositor_drag_active();
@@ -2101,9 +2106,20 @@ impl MyWm {
                 // Super's fresh window gesture has no client click. Release
                 // only a verified unheld popup grab before drag admission;
                 // regular data-device/client grabs were handled above.
-                let popup_compositor_press = button_state == ButtonState::Pressed
-                    && matches!(button, 272 | 273) && self.interpretation_keyboard().modifier_state().logo
-                    && self.dismiss_popup_for_compositor_drag(&pointer);
+                let popup_compositor_press = if pending_popup_compositor_press {
+                    // This fresh edge reached the regular compositor
+                    // gesture path. Cancel only the obsolete withheld
+                    // clicks; retain live retirement receipts for later
+                    // ordinary presses. Never replay this initiating edge.
+                    self.cancel_popup_handoff();
+                    self.refresh_workspace_pointer();
+                    pointer=self.pointer_seat().get_pointer().unwrap();
+                    true
+                } else {
+                    button_state == ButtonState::Pressed
+                        && matches!(button, 272 | 273) && self.interpretation_keyboard().modifier_state().logo
+                        && self.dismiss_popup_for_compositor_drag(&pointer)
+                };
                 if popup_compositor_press {
                     // Once our exact popup is dismissed for this gesture,
                     // the initiating edge stays owned even if the target
