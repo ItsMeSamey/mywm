@@ -400,7 +400,7 @@ fn start_scope(unit: &str) -> zbus::Result<()> {
         "org.freedesktop.systemd1.Manager",
     )?;
     let props = vec![
-        ("Description", Value::new("MyWM application")),
+        ("Description", Value::new("MyWm application")),
         ("Slice", Value::new("app.slice")),
         ("PIDFDs", Value::new(vec![Fd::from(pidfd)])),
         ("CPUWeight", Value::new(BASE)),

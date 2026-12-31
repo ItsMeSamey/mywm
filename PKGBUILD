@@ -2,7 +2,7 @@ pkgname=itsmesamey.mywm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('mywm')
 pkgver=0.1.0
-pkgrel=126
+pkgrel=127
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 # First-party MIT plus exact selected Linux dependency grants.
@@ -54,7 +54,7 @@ package() {
   install -Dm644 packaging/focus.conf "$pkgdir/usr/share/mywm/focus.conf"
   install -Dm644 /dev/stdin "$pkgdir/usr/share/wayland-sessions/mywm.desktop" <<'EOF'
 [Desktop Entry]
-Name=MyWM
+Name=MyWm
 Comment=Minimal Wayland compositor
 Exec=/usr/bin/mywm --native
 TryExec=/usr/bin/mywm

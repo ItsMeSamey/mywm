@@ -1,5 +1,5 @@
 [Unit]
-Description=Restart the MyWM keyboard provider
+Description=Restart the MyWm keyboard provider
 
 [Service]
 Type=oneshot

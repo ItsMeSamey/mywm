@@ -26,7 +26,13 @@ pub fn init_winit(
 
     #[cfg(debug_assertions)]
     let mut drag_frame_probe=crate::debug_drag_frame::Probe::admit_if_requested()?;
-    let (mut backend, winit) = winit::init::<GlesRenderer>()?;
+    use smithay::reexports::winit::{dpi::LogicalSize, window::Window};
+    let (mut backend, winit) = winit::init_from_attributes::<GlesRenderer>(
+        Window::default_attributes()
+            .with_inner_size(LogicalSize::new(1280.0, 800.0))
+            .with_title("MyWm")
+            .with_visible(true),
+    )?;
     backend.window().set_cursor_visible(false);
 
     let formats = backend.renderer().dmabuf_formats();
@@ -224,17 +230,21 @@ pub fn init_winit(
                             } else {
                                 sampled_desktop=true;
                                 let client_cursor=crate::cursor::client_elements(state,renderer,&output);
-                                let index=crate::drag::below_cursor(&overlays)+client_cursor.len();
-                                let mut overlays:Vec<_>=client_cursor.into_iter().map(crate::drag::Overlay::Surface)
-                                    .chain(overlays.into_iter().map(crate::drag::Overlay::Memory)).collect();
+                                let cursor_first = crate::drag::cursor_first(&overlays);
                                 let preview=crate::drag::preview(state, renderer, &output);
                                 #[cfg(debug_assertions)]
                                 let real_drag_elements=preview.iter().filter(|e|matches!(e,crate::drag::Overlay::Surface(_))).count();
-                                overlays.splice(index..index,preview);
+                                let layers = crate::drag::front_layers(
+                                    client_cursor.into_iter().map(crate::drag::Overlay::Surface),
+                                    overlays.into_iter().map(crate::drag::Overlay::Memory),
+                                    cursor_first,
+                                    preview.into_iter(),
+                                );
                                 let mut desktop=smithay::desktop::space::space_render_elements(renderer,[&state.space],&output,1.).unwrap();
                                 state.promote_ime_scene(&mut desktop);
-                                let mut elements:Vec<_>=overlays.into_iter().map(NestedDesktopElement::Overlay).collect();
-                                elements.extend(desktop.into_iter().map(NestedDesktopElement::Space));
+                                let elements: Vec<_> = layers.map(NestedDesktopElement::Overlay)
+                                    .chain(desktop.into_iter().map(NestedDesktopElement::Space))
+                                    .collect();
                                 let _composed=damage_tracker.render_output(renderer,&mut framebuffer,0,&elements,mywm::theme::snapshot().background()).unwrap();
                                 // Private debug oracle reads the actual normal render target,
                                 // after the real overlay and scene are composed. Do not set

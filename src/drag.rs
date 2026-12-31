@@ -357,6 +357,36 @@ pub fn preview(state: &mut MyWm, renderer: &mut GlesRenderer, output: &Output) -
         scale,
     )
 }
-pub fn below_cursor(ui: &[MemoryRenderBufferRenderElement<GlesRenderer>]) -> usize {
-    usize::from(ui.first().is_some_and(|e| e.kind() == Kind::Cursor))
+
+// Front to back. Keep an exact size hint so native Vec::splice can shift
+// the desktop once and the nested renderer can collect straight into its scene.
+pub fn front_layers<T>(
+    client: impl Iterator<Item = T>,
+    mut ui: impl Iterator<Item = T>,
+    cursor_first: bool,
+    preview: impl Iterator<Item = T>,
+) -> impl Iterator<Item = T> {
+    let cursor = if cursor_first { ui.next() } else { None };
+    client.chain(cursor).chain(preview).chain(ui)
+}
+
+pub fn cursor_first(ui: &[MemoryRenderBufferRenderElement<GlesRenderer>]) -> bool {
+    ui.first().is_some_and(|e| e.kind() == Kind::Cursor)
+}
+
+#[test]
+fn front_layers_move_scene_once_without_temporary_allocations() {
+    use crate::render::cache_tests::count_allocations;
+    for (cursor, expected) in [
+        (true, [1, 2, 3, 4, 5, 6, 7]),
+        (false, [1, 2, 4, 5, 3, 6, 7]),
+    ] {
+        let mut scene = Vec::with_capacity(7);
+        scene.push(7);
+        let layers = front_layers([1, 2].into_iter(), [3, 6].into_iter(), cursor, [4, 5].into_iter());
+        assert_eq!(layers.size_hint(), (6, Some(6)));
+        let allocations = count_allocations(|| drop(scene.splice(..0, layers)));
+        assert_eq!(allocations, [0; 3]);
+        assert_eq!(scene, expected);
+    }
 }

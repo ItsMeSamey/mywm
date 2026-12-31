@@ -1,6 +1,6 @@
 [Unit]
 ConditionPathExists=/etc/systemd/system/mywm-display.service.d/user.conf
-Description=MyWM graphical session
+Description=MyWm graphical session
 After=systemd-user-sessions.service systemd-logind.service getty@tty1.service
 Conflicts=getty@tty1.service
 PartOf=graphical.target

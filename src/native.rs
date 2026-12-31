@@ -1370,16 +1370,14 @@ impl Native {
                 self.frost.is_empty(),
             );
             let client_cursor=crate::cursor::client_elements(state,&mut self.renderer,&self.output);
-            let index=crate::drag::below_cursor(&ui)+client_cursor.len();
-            elements.splice(0..0,ui.into_iter().map(NativeElement::Memory));
-            elements.splice(0..0,client_cursor.into_iter().map(NativeElement::Surface));
-            if state.dnd.is_some() || state.drag.is_some() {
-                let preview = crate::drag::preview(state, &mut self.renderer, &self.output);
-                elements.splice(
-                    index..index,
-                    preview.into_iter().map(NativeElement::Preview),
-                );
-            }
+            let cursor_first = crate::drag::cursor_first(&ui);
+            let preview = crate::drag::preview(state, &mut self.renderer, &self.output);
+            elements.splice(..0, crate::drag::front_layers(
+                client_cursor.into_iter().map(NativeElement::Surface),
+                ui.into_iter().map(NativeElement::Memory),
+                cursor_first,
+                preview.into_iter().map(NativeElement::Preview),
+            ));
         }
         if state
             .share
