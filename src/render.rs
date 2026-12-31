@@ -87,6 +87,67 @@ fn launcher_matches(
     (old.0.as_str(), old.1, old.2, old.3, old.4, old.5) ==
         (query, selected, raster, cols, rows, revision)
 }
+// Selection does not affect the query, result count or loading state.
+// Catalog and loading transitions advance the revision. On a selection
+// change keep the search texture and stop matching at the page boundary.
+fn launcher_page<T, B: Clone>(
+    key: &LauncherKey, previous: Option<(&LauncherKey, &[B])>,
+    matches: impl Iterator<Item = T>, search: impl FnOnce(usize) -> B,
+    mut cell: impl FnMut(T, bool) -> B,
+) -> Vec<B> {
+    let (query, selected, raster, cols, rows, revision) = key;
+    let page = cols * rows;
+    let offset = selected / page * page;
+    let reusable = previous.filter(|(old, buffers)| {
+        !buffers.is_empty() && launcher_matches(old, query, old.1, *raster, *cols, *rows, *revision)
+    });
+    let mut matches = matches.enumerate();
+    let mut cells = Vec::new();
+    if let Some((_, buffers)) = reusable {
+        cells.push(buffers[0].clone());
+    }
+    let mut count = 0;
+    for (i, item) in matches.by_ref().take(offset.saturating_add(page)) {
+        count = i + 1;
+        if i < offset { continue; }
+        if let Some((old, buffers)) = reusable {
+            if old.1 / page == selected / page && i != old.1 && i != *selected {
+                if let Some(buffer) = buffers.get(cells.len()) {
+                    cells.push(buffer.clone());
+                    continue;
+                }
+            }
+        }
+        cells.push(cell(item, i == *selected));
+    }
+    if reusable.is_none() {
+        cells.insert(0, search(count + matches.count()));
+    }
+    cells
+}
+
+#[test]
+fn launcher_selection_reuses_header_and_only_redraws_changed_cells() {
+    let key = ("q".to_owned(), 0, 2, 2, 2, 7);
+    let draw = |i: usize, selected: bool| (i, selected);
+    let header = |n| (n, false);
+    let first = launcher_page(&key, None, 0..7, header, draw);
+    assert_eq!(first, [(7,false),(0,true),(1,false),(2,false),(3,false)]);
+    let mut next = key.clone();
+    next.1 = 2;
+    let mut draws = 0;
+    let same = launcher_page(&next, Some((&key, &first)),
+        (0..7).inspect(|i| assert!(*i < 4)), |_| panic!("rerendered header"),
+        |i, selected| { draws += 1; draw(i, selected) });
+    assert_eq!(draws, 2);
+    assert_eq!(same, launcher_page(&next, None, 0..7, header, draw));
+    next.1 = 5;
+    let last = launcher_page(&next, Some((&key, &first)), 0..7, |_| panic!("rerendered header"), draw);
+    assert_eq!(last, [(7,false),(4,false),(5,true),(6,false)]);
+    next.5 += 1;
+    assert_eq!(launcher_page(&next, Some((&key, &first)), 0..0, header, draw), [(0,false)]);
+}
+
 #[cfg(test)]
 pub(crate) mod cache_tests {
     use super::*;
@@ -523,15 +584,39 @@ fn update_pixels(
     }
     buffer
 }
+// Both tiny-skia and decoded XCursor frames already own tightly packed
+// premultiplied RGBA. Give Smithay that allocation with a single owner so
+// subsequent row updates can still mutate it in place.
+pub(crate) fn owned_rgba(bytes: Vec<u8>, size: (i32, i32), raster: u32) -> MemoryRenderBuffer {
+    use smithay::backend::renderer::element::memory::MemoryBuffer;
+    let memory = MemoryBuffer::from_shared_rgba(std::sync::Arc::new(bytes), size)
+        .expect("validated RGBA dimensions");
+    MemoryRenderBuffer::from_memory(memory, raster as i32, Transform::Normal, None)
+}
+
 fn pixels(pix: tiny_skia::Pixmap, raster: u32) -> MemoryRenderBuffer {
-    MemoryRenderBuffer::from_slice(
-        pix.data(),
-        smithay::backend::allocator::Fourcc::Abgr8888,
-        (pix.width() as i32, pix.height() as i32),
-        raster as i32,
-        Transform::Normal,
-        None,
-    )
+    let size = (pix.width() as i32, pix.height() as i32);
+    owned_rgba(pix.take(), size, raster)
+}
+
+#[test]
+fn raster_storage_transfers_once_and_remains_writable() {
+    let mut pix = tiny_skia::Pixmap::new(13, 7).unwrap();
+    pix.fill(tiny_skia::Color::from_rgba8(231, 100, 27, 160));
+    let original = pix.data().as_ptr();
+    let mut expected = pix.clone();
+    let mut buffer = pixels(pix, 2);
+    for row in [None, Some(0), Some(6)] {
+        if let Some(y) = row {
+            expected.data_mut()[y * 13 * 4..(y + 1) * 13 * 4].fill(0);
+            buffer = update_pixels(Some(buffer), expected.clone(), 2);
+        }
+        buffer.render().draw(|bytes| {
+            assert_eq!(bytes.as_ptr(), original);
+            assert_eq!(bytes, expected.data());
+            Ok::<_, std::convert::Infallible>(vec![])
+        }).unwrap();
+    }
 }
 // The cached raster already owns its exact title/rows. A warm clipboard
 // menu can compare the borrowed query and immutable matching revision before
@@ -1167,56 +1252,18 @@ pub fn overlays(
                     drawer.rows,
                     state.app_revision,
                 );
-                let items: Vec<_> = mywm::launcher::matching(state.app_refresh.items(&state.apps), query)
-                    .map(|a| (a.name.as_str(), state.app_icons.get(&a.icon).map(|icon|icon.as_ref())))
-                    .collect();
-                let buffer = |pix: tiny_skia::Pixmap| {
-                    MemoryRenderBuffer::from_slice(
-                        pix.data(),
-                        smithay::backend::allocator::Fourcc::Abgr8888,
-                        (pix.width() as i32, pix.height() as i32),
-                        raster as i32,
-                        Transform::Normal,
-                        None,
-                    )
-                };
-                let mut cells = vec![buffer(mywm::ui::app_search(
-                    query,
-                    items.len(),
-                    !state.app_refresh.ready(),
-                    font,
-                    raster,
-                ))];
-                for (i, (name, icon)) in items
-                    .into_iter()
-                    .enumerate()
-                    .skip(drawer.offset(*selected))
-                    .take(drawer.cols * drawer.rows)
-                {
-                    if let Some(((q, prev, r, cols, rows, count), buffers)) = cache.as_ref() {
-                        if q == query
-                            && *prev != i
-                            && i != *selected
-                            && *r == raster
-                            && *cols == drawer.cols
-                            && *rows == drawer.rows
-                            && *count == state.app_revision
-                            && drawer.offset(*prev) == drawer.offset(*selected)
-                        {
-                            if let Some(cell) = buffers.get(cells.len()) {
-                                cells.push(cell.clone());
-                                continue;
-                            }
-                        }
-                    }
-                    cells.push(buffer(mywm::ui::app_cell(
-                        name,
-                        icon,
-                        i == *selected,
-                        font,
-                        raster,
-                    )));
-                }
+                let cells = launcher_page(
+                    &key,
+                    cache.as_ref().map(|(old, buffers)| (old, buffers.as_ref())),
+                    mywm::launcher::matching(state.app_refresh.items(&state.apps), query),
+                    |count| pixels(mywm::ui::app_search(
+                        query, count, !state.app_refresh.ready(), font, raster,
+                    ), raster),
+                    |app, selected| pixels(mywm::ui::app_cell(
+                        &app.name, state.app_icons.get(&app.icon).map(|icon| icon.as_ref()),
+                        selected, font, raster,
+                    ), raster),
+                );
                 let cells: LauncherCells = cells.into();
                 *cache = Some((key, cells.clone()));
                 cells
@@ -1367,14 +1414,7 @@ pub fn overlays(
                         }
                     }
                     let pix = mywm::ui::slider(theme, kind, value, font.as_ref(), raster);
-                    let buffer = MemoryRenderBuffer::from_slice(
-                        pix.data(),
-                        smithay::backend::allocator::Fourcc::Abgr8888,
-                        (240 * raster as i32, 36 * raster as i32),
-                        raster as i32,
-                        Transform::Normal,
-                        None,
-                    );
+                    let buffer = pixels(pix, raster);
                     *cache = Some((key, buffer.clone()));
                     buffer
                 });
@@ -1428,14 +1468,7 @@ pub fn overlays(
                 .map(|(_, _, w, h)| (w, h))
                 .unwrap_or_default();
             let pix = mywm::ui::capture_label(font, w, h, raster);
-            let buffer = MemoryRenderBuffer::from_slice(
-                pix.data(),
-                smithay::backend::allocator::Fourcc::Abgr8888,
-                (pix.width() as i32, pix.height() as i32),
-                raster as i32,
-                Transform::Normal,
-                None,
-            );
+            let buffer = pixels(pix, raster);
             let (x, y) = mywm::ui::capture_label_origin(l, t, r, b, size.w, size.h);
             if let Ok(e) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
@@ -1893,14 +1926,7 @@ fn make_cursor(raster: u32) -> MemoryRenderBuffer {
         transform,
         None,
     );
-    MemoryRenderBuffer::from_slice(
-        pix.data(),
-        smithay::backend::allocator::Fourcc::Abgr8888,
-        (pix.width() as i32, pix.height() as i32),
-        raster as i32,
-        Transform::Normal,
-        None,
-    )
+    pixels(pix, raster)
 }
 
 struct LockKey {time:crate::panel::TimeText,count:usize,pending:bool,failed:bool,raster:u32,senders:Vec<String>,players:Vec<String>}

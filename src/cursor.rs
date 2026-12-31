@@ -2,11 +2,11 @@
 //! surfaces; named cursors use actual installed premultiplied raster images.
 use crate::MyWm;
 use smithay::{
-    backend::{allocator::Fourcc,renderer::{element::{memory::{MemoryRenderBuffer,MemoryRenderBufferRenderElement},surface::{render_elements_from_surface_tree,WaylandSurfaceRenderElement},Kind},gles::GlesRenderer}},
+    backend::{renderer::{element::{memory::{MemoryRenderBuffer,MemoryRenderBufferRenderElement},surface::{render_elements_from_surface_tree,WaylandSurfaceRenderElement},Kind},gles::GlesRenderer}},
     input::pointer::{CursorIcon,CursorImageStatus,CursorImageSurfaceData},
     output::Output,
     reexports::wayland_server::Resource,
-    utils::{Logical,Point,Rectangle,Size,Transform},
+    utils::{Logical,Point,Rectangle,Size},
 };
 use std::{cell::RefCell,time::{Duration,Instant}};
 use xcursor::{CursorTheme,parser::{Image,parse_xcursor}};
@@ -49,11 +49,12 @@ impl Cache{
             used=used.saturating_add(im.pixels_rgba.len());used<=1024*1024
         }).map(|im|{
             let ratio=f64::from(self.size)/f64::from(im.size);
-            Frame{buffer:MemoryRenderBuffer::from_slice(&im.pixels_rgba,Fourcc::Abgr8888,(im.width as i32,im.height as i32),raster as i32,Transform::Normal,None),
+            let bytes=im.pixels_rgba.len();
+            Frame{buffer:crate::render::owned_rgba(im.pixels_rgba,(im.width as i32,im.height as i32),raster),
             hotspot:(f64::from(im.xhot)*ratio,f64::from(im.yhot)*ratio).into(),
             source:Rectangle::from_size((f64::from(im.width)/f64::from(raster),f64::from(im.height)/f64::from(raster)).into()),
             size:((f64::from(im.width)*ratio).round().max(1.) as i32,(f64::from(im.height)*ratio).round().max(1.) as i32).into(),
-            delay:u64::from(im.delay.max(16)),bytes:im.pixels_rgba.len()}
+            delay:u64::from(im.delay.max(16)),bytes}
         }).collect()
     }
 }
