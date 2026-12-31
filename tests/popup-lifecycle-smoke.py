@@ -198,6 +198,41 @@ try:
         print("DOMAIN_GLOBAL_LOCK_RETIRES_HIDDEN_POPUP_PASS",flush=True)
         sys.exit(0)
     a=client();b=client();aid=a[2];bid=b[2]
+    if os.getenv("MYWM_POPUP_TEST_DRAWER_RELEASE")=="1":
+        def drawer():
+            ipc("input_sequence",events=[dict(action="key",code=code,pressed=pressed)
+                for code,pressed in ((125,True),(30,True),(30,False),(125,False))])
+        def point(pair):
+            x,y,w,h=windows()[pair[2]]["rect"]
+            ipc("pointer",x=x+w//3,y=y+h//3)
+            wait(lambda:command(pair,"status")[1]==0)
+        # The drawer takes the press. Close it by keyboard while the
+        # mouse is still down, then release over the same or a new client.
+        for target in (a,b):
+            ipc("focus",id=aid)
+            point(a)
+            before=[command(p,"status")[8:12] for p in (a,b)]
+            drawer()
+            ipc("button",code=273,pressed=True)
+            assert [command(p,"status")[8:12] for p in (a,b)]==before
+            drawer()
+            point(target)
+            ipc("button",code=273,pressed=False)
+            after=[command(p,"status")[8:12] for p in (a,b)]
+            assert after==before,(target[2],before,after)
+            # No recovery click. The next press must have a usable serial.
+            old=before[int(target is b)]
+            click(target[2],True,273)
+            press=wait(lambda:v if (v:=command(target,"status"))[10]==old[2]+1 else None)
+            assert press[4] and press[11]==old[3],press
+            popup=command(target,"popup 1 0")
+            assert popup[0]==1 and popup[12]>0,popup
+            ipc("button",code=273,pressed=False)
+            end=command(target,"status")
+            assert end[10:12]==[old[2]+1,old[3]+1],(old,end)
+            command(target,"clear")
+        print("DRAWER_RELEASE_SAME_AND_PEER_NO_ORPHAN_FRESH_POPUP_PASS",flush=True)
+        sys.exit(0)
     if os.environ.get("MYWM_POPUP_TEST_REPLACED_QUEUED_HIT") == "1":
         variant=os.environ.get("MYWM_POPUP_TEST_REPLACED_QUEUED_VARIANT","complete")
         assert variant in ("complete","held","overlap","healthy-after","restored"),variant

@@ -825,12 +825,19 @@ impl MyWm {
             }
         }
         let mut pending_popup_compositor_press=false;
+        let mut unwired_release = false;
         // This precedes lock, selection, prompt and data-device routing:
         // Smithay must not see a release for a press it never received.
         if let InputEvent::PointerButton { event, .. } = &event {
             if event.button_code()==272 && event.state()==ButtonState::Released {
                 self.cancel_keyboard_drag_device(&event.device().id());
             }
+            // Snapshot before either ledger consumes its final physical up.
+            // Each rejects a foreign device or an intermediate release below.
+            // A local UI press can outlive its drawer, even over a new client.
+            unwired_release = event.state() == ButtonState::Released
+                && !self.wire_pointer_buttons.owns(event.button_code())
+                && !self.popup_handoff.delivered_button_owned(event.button_code());
             if self.wire_pointer_buttons.consume_existing(&event.device().id(),event.button_code(),
                 event.state()==ButtonState::Pressed) {return;}
             // Invalidate receipts even when the compositor owns this event.
@@ -2246,6 +2253,9 @@ impl MyWm {
                     // Unowned releases from other devices keep ordinary routing.
                     return;
                 }
+                // Local selection, panel and gesture owners above still need
+                // their releases. Only a matching wired down may reach clients.
+                if unwired_release { return; }
                 self.wire_pointer_buttons.record_forwarded_domain(event.device().id(),button,button_state,self.domain_seats.pointer_domain());
                 self.dispatch_pointer_wire_button(&pointer,button,button_state,serial,event.time_msec());
             }
