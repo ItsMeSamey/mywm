@@ -1131,6 +1131,7 @@ dependencies = [
  "libc",
  "pkg-config",
  "png",
+ "qt-menu",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -1575,6 +1576,17 @@ checksum = "4488a4a36b9a4ba6b9334a32a39971f77c1436ec82c38707bce707699cc3bbcb"
 dependencies = [
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "qt-menu"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "smallvec",
+ "tiny-skia",
+ "tiny-skia-path",
 ]
 
 [[package]]

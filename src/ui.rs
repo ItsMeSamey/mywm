@@ -1,3 +1,5 @@
+#[cfg(all(test, feature = "qt-menu"))]
+mod qt_tests;
 mod widgets;
 mod shared;
 pub use shared::{PANEL_HEIGHT,SPEAKER_BUTTON_X,MIC_BUTTON_X,control_row,tile_x,audio_button_rect,audio_button_contains,quick_slider_geometry,quick_slider_y,quick_slider_hit};
@@ -93,11 +95,45 @@ fn raster_scale(p: &Pixmap) -> f32 {
         .get()
         .unwrap_or_else(|| p.width() as f32 / logical_width(p))
 }
+// Only drawer rasterization uses Qt. Shared helpers also paint the lock screen and OSD.
+#[cfg(feature = "qt-menu")]
+thread_local! { static IN_MENU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(feature = "qt-menu")]
+struct MenuPaint(bool);
+#[cfg(feature = "qt-menu")]
+impl MenuPaint {
+    fn enter() -> Self { Self(IN_MENU.replace(true)) }
+}
+#[cfg(feature = "qt-menu")]
+impl Drop for MenuPaint {
+    fn drop(&mut self) { IN_MENU.set(self.0); }
+}
+
+fn draw_stroke(p: &mut Pixmap, path: tiny_skia::Path, color: [u8; 4], style: &Stroke, m: Transform) {
+    #[cfg(feature = "qt-menu")]
+    if IN_MENU.get() {
+        return qt_menu::stroke(p, &path, m, style.width, color);
+    }
+    p.stroke_path(&path, &paint(color), style, m, None);
+}
+
+fn draw_image(p: &mut Pixmap, src: &Pixmap, m: Transform, quality: tiny_skia::FilterQuality) {
+    #[cfg(feature = "qt-menu")]
+    if IN_MENU.get() {
+        return qt_menu::image(p, src, m);
+    }
+    p.draw_pixmap(0, 0, src.as_ref(), &tiny_skia::PixmapPaint { quality, ..Default::default() }, m, None);
+}
+
 fn round(p: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, c: [u8; 4]) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }
     let r = r.min(w / 2.0).min(h / 2.0);
+    #[cfg(feature = "qt-menu")]
+    if IN_MENU.get() {
+        return qt_menu::rect(p, [x, y, w, h, r], raster_scale(p), c);
+    }
     let mut b = PathBuilder::new();
     b.move_to(x + r, y);
     b.line_to(x + w - r, y);
@@ -159,9 +195,9 @@ fn icon(p: &mut Pixmap, kind: Control, c: [u8; 4], x: f32, y: f32) {
         }
     }
     let scale = raster_scale(p);
-    p.stroke_path(
-        &b.finish().unwrap(),
-        &paint(c),
+    draw_stroke(p,
+        b.finish().unwrap(),
+        c,
         &Stroke {
             width: 2.,
             line_cap: tiny_skia::LineCap::Round,
@@ -171,9 +207,7 @@ fn icon(p: &mut Pixmap, kind: Control, c: [u8; 4], x: f32, y: f32) {
         Transform::from_scale(scale, scale)
             .pre_translate(x, y)
             .pre_scale(0.67, 0.67)
-            .pre_translate(-38., -44.),
-        None,
-    );
+            .pre_translate(-38., -44.));
 }
 pub fn font() -> Option<fontdue::Font> {
     [
@@ -317,6 +351,8 @@ pub fn menu(
     font: &fontdue::Font,
     scale: u32,
 ) -> Pixmap {
+    #[cfg(feature = "qt-menu")]
+    let _menu = MenuPaint::enter();
     let _scale = panel_scale(scale);
     let h = if query.starts_with("Clock:") {
         clock_height(items.len())
@@ -522,17 +558,7 @@ fn notice_icon(p: &mut Pixmap, img: Option<&Pixmap>, x: f32, y: f32, scale: u32,
         let factor = 30. * scale as f32 / img.width().max(img.height()) as f32;
         let dx = (x + 15.) * scale as f32 - img.width() as f32 * factor / 2.;
         let dy = (y + 15.) * scale as f32 - img.height() as f32 * factor / 2.;
-        p.draw_pixmap(
-            0,
-            0,
-            img.as_ref(),
-            &tiny_skia::PixmapPaint {
-                quality: tiny_skia::FilterQuality::Bilinear,
-                ..Default::default()
-            },
-            Transform::from_scale(factor, factor).post_translate(dx, dy),
-            None,
-        );
+        draw_image(p, img, Transform::from_scale(factor, factor).post_translate(dx, dy), tiny_skia::FilterQuality::Bilinear);
     } else {
         symbol(p, "Notification history", x + 15., y + 15., c.accent);
     }
@@ -616,13 +642,11 @@ fn stroke_icon(p: &mut Pixmap, path: PathBuilder, color: [u8; 4]) {
         line_join: tiny_skia::LineJoin::Round,
         ..Default::default()
     };
-    p.stroke_path(
-        &path.finish().unwrap(),
-        &paint(color),
+    draw_stroke(p,
+        path.finish().unwrap(),
+        color,
         &stroke,
-        Transform::from_scale(scale, scale),
-        None,
-    );
+        Transform::from_scale(scale, scale));
 }
 fn cross_icon(p: &mut Pixmap, x: f32, y: f32, r: f32, color: [u8; 4]) {
     let mut path = PathBuilder::new();
@@ -832,6 +856,8 @@ pub fn settings(
     width: u32,
     height: u32,
 ) -> Pixmap {
+    #[cfg(feature = "qt-menu")]
+    let _menu = MenuPaint::enter();
     let mut p = Pixmap::new(width, height).unwrap();
     let c = Palette::new(crate::theme::system_theme());
     let (fg, muted, accent, border) = (c.text, c.muted, c.accent, role(|theme|theme.edge()));
@@ -1167,18 +1193,16 @@ fn symbol(p: &mut Pixmap, id: &str, x: f32, y: f32, c: [u8; 4]) {
         }
     }
     let r = raster_scale(p);
-    p.stroke_path(
-        &b.finish().unwrap(),
-        &paint(c),
+    draw_stroke(p,
+        b.finish().unwrap(),
+        c,
         &Stroke {
             width: 1.65,
             line_cap: tiny_skia::LineCap::Round,
             line_join: tiny_skia::LineJoin::Round,
             ..Default::default()
         },
-        Transform::from_scale(r, r).pre_translate(x - 10., y - 10.),
-        None,
-    );
+        Transform::from_scale(r, r).pre_translate(x - 10., y - 10.));
 }
 pub fn quick_panel(
     rows: &[&str],
@@ -1195,6 +1219,8 @@ pub fn quick_panel(
     scale: u32,
     media: Option<(&str, &str, &str, bool, i64, i64, Option<&Pixmap>)>,
 ) -> Pixmap {
+    #[cfg(feature = "qt-menu")]
+    let _menu = MenuPaint::enter();
     let mut p = Pixmap::new(400 * scale, PANEL_HEIGHT * scale).unwrap();
     let c = Palette::new(crate::theme::system_theme());
     // Header and body share the same opacity and the same raster surface.
@@ -1251,8 +1277,8 @@ pub fn quick_panel(
                     icon(&mut p,kind,color,x+width/2.,top+height/2.);
                     if muted==Some(true){
                         let mut b=PathBuilder::new();b.move_to(x+9.,y+10.);b.line_to(x+25.,y+28.);
-                        let r=raster_scale(&p);p.stroke_path(&b.finish().unwrap(),&paint(color),&Stroke{width:1.8,..Default::default()},
-                            Transform::from_scale(r,r),None);
+                        let r=raster_scale(&p);draw_stroke(&mut p,b.finish().unwrap(),color,&Stroke{width:1.8,..Default::default()},
+                            Transform::from_scale(r,r));
                     }
                 }
             }else{icon(&mut p,kind,c.text,30.,y+19.);}
@@ -1302,7 +1328,7 @@ pub fn quick_panel(
                     x as i32 + 38,
                     y as i32 + 35,
                     12.,
-                    if *on { role(|theme|theme.accent) } else { c.muted },
+                    if *on { if cfg!(feature = "qt-menu") { c.text } else { c.accent } } else { c.muted },
                 );
                 round(&mut p, x + 145., y + 7., 1., 31., 0., role(|theme|theme.edge()));
                 symbol(&mut p, "chevron", x + 165., y + 22., c.text);
@@ -1369,20 +1395,10 @@ pub fn quick_panel(
     if let Some(art) = art {
         let size = 62. * scale as f32;
         let f = size / art.width().max(art.height()) as f32;
-        p.draw_pixmap(
-            0,
-            0,
-            art.as_ref(),
-            &tiny_skia::PixmapPaint {
-                quality: tiny_skia::FilterQuality::Bicubic,
-                ..Default::default()
-            },
-            Transform::from_scale(f, f).post_translate(
+        draw_image(&mut p, art, Transform::from_scale(f, f).post_translate(
                 57. * scale as f32 - art.width() as f32 * f * 0.5,
                 314. * scale as f32 - art.height() as f32 * f * 0.5,
-            ),
-            None,
-        );
+            ), tiny_skia::FilterQuality::Bicubic);
     } else {
         symbol(&mut p, "music", 57., 314., c.accent);
     }
@@ -1665,53 +1681,72 @@ fn launcher_thumbnail_bounds_before_rgba_conversion(){
 }
 
 pub fn menu_icons(p: &mut Pixmap, icons: &[Option<&Pixmap>], scale: u32) {
+    #[cfg(feature = "qt-menu")]
+    let _menu = MenuPaint::enter();
     for (i, icon) in icons.iter().take(10).enumerate() {
         if let Some(icon) = icon {
-            p.draw_pixmap(
-                (18 * scale) as i32,
-                ((70 + i as u32 * 35) * scale) as i32,
-                icon.as_ref(),
-                &tiny_skia::PixmapPaint {
-                    quality: tiny_skia::FilterQuality::Bicubic,
-                    ..Default::default()
-                },
-                Transform::identity(),
-                None,
-            );
+            let m = Transform::from_translate((18 * scale) as f32, ((70 + i as u32 * 35) * scale) as f32);
+            draw_image(p, icon, m, tiny_skia::FilterQuality::Bicubic);
         }
     }
 }
 
 pub fn app_search(query: &str, count: usize, loading: bool, font: &fontdue::Font, scale: u32) -> Pixmap {
+    #[cfg(feature = "qt-menu")]
+    let _menu = MenuPaint::enter();
     let mut p = Pixmap::new(640 * scale, 64 * scale).unwrap();
     let c = Palette::new(crate::theme::system_theme());
-    surface(&mut p, [2., 7., 636., 50.], true);
-    symbol(&mut p, "search", 29., 32., c.muted);
-    let q = if query.is_empty() {
-        "Search apps".to_string()
-    } else {
-        query
-            .chars()
-            .rev()
-            .take(42)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect()
-    };
-    text(
-        &mut p,
-        font,
-        &q,
-        52,
-        38,
-        17.,
-        if query.is_empty() { c.muted } else { c.text },
-    );
-    if loading {
-        text(&mut p, font, "Loading…", 557, 37, 14., c.muted);
-    } else {
-        text(&mut p, font, &count.to_string(), 577, 37, 14., c.muted);
+    #[cfg(feature = "qt-menu")]
+    {
+        round(&mut p, 2., 7., 636., 50., 25., c.accent);
+        round(&mut p, 4., 9., 632., 46., 23., c.roles.view);
+        symbol(&mut p, "search", 30., 32., c.accent);
+        let status = if loading { "Loading…".to_owned() } else { count.to_string() };
+        let width = status.chars().map(|ch| font.metrics(ch, 14.).advance_width).sum::<f32>();
+        let left = 625. - width.max(20.) - 24.;
+        round(&mut p, left, 17., 625. - left, 30., 15., c.roles.mix(c.roles.view, c.accent, 50));
+        text(&mut p, font, &status, ((left + 625. - width) / 2.).round() as i32, 37, 14., c.text);
+
+        let mut remaining = left - 66.;
+        let mut start = query.len();
+        for (i, ch) in query.char_indices().rev().take(42) {
+            remaining -= font.metrics(ch, 17.).advance_width;
+            if remaining < 0. { break; }
+            start = i;
+        }
+        let (label, color) = if query.is_empty() { ("Search apps", c.muted) } else { (&query[start..], c.text) };
+        text_clipped(&mut p, font, label, 52, 38, 17., color, Some((48, 10, left as i32 - 8, 54)));
+    }
+    #[cfg(not(feature = "qt-menu"))]
+    {
+        surface(&mut p, [2., 7., 636., 50.], true);
+        symbol(&mut p, "search", 29., 32., c.muted);
+        let q = if query.is_empty() {
+            "Search apps".to_string()
+        } else {
+            query
+                .chars()
+                .rev()
+                .take(42)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        };
+        text(
+            &mut p,
+            font,
+            &q,
+            52,
+            38,
+            17.,
+            if query.is_empty() { c.muted } else { c.text },
+        );
+        if loading {
+            text(&mut p, font, "Loading…", 557, 37, 14., c.muted);
+        } else {
+            text(&mut p, font, &count.to_string(), 577, 37, 14., c.muted);
+        }
     }
     p
 }
@@ -1808,6 +1843,8 @@ pub fn app_cell(
     font: &fontdue::Font,
     scale: u32,
 ) -> Pixmap {
+    #[cfg(feature = "qt-menu")]
+    let _menu = MenuPaint::enter();
     let mut p = Pixmap::new(136 * scale, 110 * scale).unwrap();
     let c = Palette::new(crate::theme::system_theme());
     if selected {
@@ -1815,17 +1852,7 @@ pub fn app_cell(
     }
     if let Some(icon) = icon {
         let f = 56. * scale as f32 / icon.width() as f32;
-        p.draw_pixmap(
-            0,
-            0,
-            icon.as_ref(),
-            &tiny_skia::PixmapPaint {
-                quality: tiny_skia::FilterQuality::Bicubic,
-                ..Default::default()
-            },
-            Transform::from_scale(f, f).post_translate(40. * scale as f32, 11. * scale as f32),
-            None,
-        );
+        draw_image(&mut p, icon, Transform::from_scale(f, f).post_translate(40. * scale as f32, 11. * scale as f32), tiny_skia::FilterQuality::Bicubic);
     } else {
         round(&mut p, 42., 13., 52., 52., 14., role(|theme|theme.selected()));
         symbol(&mut p, "app", 68., 39., c.text);
@@ -1917,6 +1944,8 @@ pub fn clipboard_section(
     label: &str,
     image: Option<&Pixmap>,
 ) -> Pixmap {
+    #[cfg(feature = "qt-menu")]
+    let _menu = MenuPaint::enter();
     let mut p = Pixmap::new(400 * scale, CLIP_HEIGHT * scale).unwrap();
     let c = Palette::new(crate::theme::system_theme());
     round(&mut p, 0., 0., 400., CLIP_HEIGHT as f32, 0., c.panel);
@@ -1924,17 +1953,7 @@ pub fn clipboard_section(
     surface(&mut p, [12., 45., 376., 74.], false);
     if let Some(image) = image {
         let f = 60. * scale as f32 / image.width().max(image.height()) as f32;
-        p.draw_pixmap(
-            0,
-            0,
-            image.as_ref(),
-            &tiny_skia::PixmapPaint {
-                quality: tiny_skia::FilterQuality::Bilinear,
-                ..Default::default()
-            },
-            Transform::from_scale(f, f).post_translate(24. * scale as f32, 52. * scale as f32),
-            None,
-        );
+        draw_image(&mut p, image, Transform::from_scale(f, f).post_translate(24. * scale as f32, 52. * scale as f32), tiny_skia::FilterQuality::Bilinear);
         text(&mut p, font, label, 102, 87, 15., c.text);
     } else if label.trim().is_empty() {
         text(&mut p, font, "Clipboard empty", 25, 87, 15., c.muted);
@@ -1974,6 +1993,8 @@ pub fn history_panel(
     top: usize,
     total: usize,
 ) -> Pixmap {
+    #[cfg(feature = "qt-menu")]
+    let _menu = MenuPaint::enter();
     let _restore = panel_scale(scale);
     let w = width as f32;
     let mut p = Pixmap::new(width * scale, h * scale).unwrap();
@@ -2159,6 +2180,8 @@ pub fn history_panel(
     p
 }
 pub fn header(font: &fontdue::Font, scale: u32, items: &[String], clock: bool) -> Pixmap {
+    #[cfg(feature = "qt-menu")]
+    let _menu = MenuPaint::enter();
     let mut p = Pixmap::new(400 * scale, 64 * scale).unwrap();
     let c = Palette::new(crate::theme::system_theme());
     if clock {
@@ -2188,6 +2211,8 @@ pub fn header(font: &fontdue::Font, scale: u32, items: &[String], clock: bool) -
 
 // Empty is informational, not an underlined/clickable launcher entry.
 pub fn background_empty_header(font:&fontdue::Font,scale:u32)->Pixmap{
+    #[cfg(feature = "qt-menu")]
+    let _menu = MenuPaint::enter();
     let mut p=Pixmap::new(400*scale,64*scale).unwrap();
     let c=Palette::new(crate::theme::system_theme());
     text(&mut p,font,"No background items",12,37,15.,c.muted);
@@ -2241,6 +2266,8 @@ fn workspace_number(mut value:usize,storage:&mut[u8;3])->&str{
 }
 
 pub fn workspace_header(font:&fontdue::Font,scale:u32,clock:&str,workspace:usize,page:usize)->Pixmap{
+    #[cfg(feature = "qt-menu")]
+    let _menu = MenuPaint::enter();
     use crate::policy::{WorkspaceBank,workspaces_per_bank};
     let mut p=Pixmap::new(400*scale,64*scale).unwrap();let c=Palette::new(crate::theme::system_theme());
     let width=clock.chars().map(|ch|font.metrics(ch,18.).advance_width).sum::<f32>();
@@ -2423,13 +2450,11 @@ fn clock_face(p: &mut Pixmap, font: &fontdue::Font, page: usize, field: usize, r
                     ..Default::default()
                 };
                 let scale = raster_scale(p);
-                p.stroke_path(
-                    &b.finish().unwrap(),
-                    &paint(color),
+                draw_stroke(p,
+                    b.finish().unwrap(),
+                    color,
                     &stroke,
-                    tiny_skia::Transform::from_scale(scale, scale),
-                    None,
-                );
+                    tiny_skia::Transform::from_scale(scale, scale));
             }
             round(p, 184., 173., 10., 10., 5., c.accent);
             center(p, rows[0], 189, 321, 36., c.text);
@@ -2608,6 +2633,8 @@ pub fn wireless_panel(
     entry: bool,
     busy: bool,
 ) -> Pixmap {
+    #[cfg(feature = "qt-menu")]
+    let _menu = MenuPaint::enter();
     let _restore = panel_scale(scale);
     let mut p = Pixmap::new(width * scale, height * scale).unwrap();
     let w = width as f32;

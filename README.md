@@ -38,6 +38,17 @@ cargo build --release --locked
 target/release/mywm --gpu-info
 ```
 
+### Optional Qt 6 Super+A renderer
+
+Install Qt 6 Gui development files (Arch `qt6-base`, Debian `qt6-base-dev`) and a C++17 compiler. Prepare Smithay as shown above, then build with the optional feature.
+
+```sh
+cargo test --locked --features qt-menu
+cargo build --release --locked --features qt-menu
+```
+
+QPainter draws the drawer shapes and images directly into MyWM’s RGBA buffers. MyWM keeps text rendering, input, layout, caching and native backdrop blur. The default build and package do not link Qt.
+
 To test large shared-memory windows on NVIDIA, set `MYWM_TEST_RENDER_NODE` to the GPU’s render node under `/dev/dri` and run `cargo test --locked --bin mywm shared_texture_readback -- --ignored`. The test checks repeated pixel updates at three sizes, including 4K. The compositor falls back to standard texture uploads if it cannot map a linear buffer.
 
 ## Run
