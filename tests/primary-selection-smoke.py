@@ -101,6 +101,13 @@ try:
         line=get(q,"DONE "+action.split()[0])
         if action.startswith("read"):return line.split(" ",2)[2]
         vals=list(map(int,line.split()[2:]));return dict(zip(["focus","p","c","pnull","cnull","psend","csend","pcancel","ccancel"],vals))
+    def rejected(p,q,request):
+        counter="ccancel" if request.startswith("setc") else "pcancel"
+        before=cmd(p,q,"status")
+        cmd(p,q,request)
+        after=cmd(p,q,"status")
+        assert after[counter]==before[counter]+1,(request,counter,before,after)
+        print("FRESH_REJECTION_PASS",request,flush=True)
     if os.environ.get("MYWM_TEST_DOMAIN_SELECTION")=="1":
         a,qa,aid=client({});ipc("focus",id=aid);cmd(a,qa,"bindp")
         cmd(a,qa,"setc-raw private-mime-A");cmd(a,qa,"save-source-c")
@@ -118,7 +125,7 @@ try:
         assert cmd(b,qb,"readc-raw")=="private-mime-A" and cmd(b,qb,"readp")=="primary-A"
         after=cmd(a,qa,"status");assert after["csend"]==sent["csend"]+1 and after["psend"]==sent["psend"]+1
         assert cmd(b,qb,"readc")=="-" and cmd(a,qa,"status")["csend"]==after["csend"]
-        cmd(a,qa,"setc-raw hidden-attempt");cmd(a,qa,"setp hidden-attempt")
+        rejected(a,qa,"setc-raw hidden-attempt");rejected(a,qa,"setp hidden-attempt")
         assert cmd(b,qb,"readc-raw")=="private-mime-A" and cmd(b,qb,"readp")=="primary-A"
         print("DOMAIN_RAW_CLIPBOARD_PRIMARY_FD_AND_HIDDEN_WRITE_DENIED_PASS",flush=True)
         cmd(b,qb,"save-c");cmd(b,qb,"save");before=cmd(b,qb,"status")
@@ -147,7 +154,7 @@ try:
             c.stdin.write("lock-status\n");c.stdin.flush();return get(qc,"DONE lock-status").split()[2:]
         wait(lambda:lock_state()[:2]==["1","1"]);assert ipc("status")["locked"]
         assert cmd(c,qc,"read-stale-c")=="-" and not cmd(a,qa,"status")["focus"]
-        cmd(c,qc,"setc-raw locked-attempt");cmd(c,qc,"setp locked-attempt")
+        rejected(c,qc,"setc-raw locked-attempt");rejected(c,qc,"setp locked-attempt")
         cmd(c,qc,"drop-lock");wait(lambda:not ipc("status")["locked"])
         ipc("focus",id=aid);assert cmd(a,qa,"readc-raw")=="before-lock" and cmd(a,qa,"readp")=="before-primary-lock"
         assert cmd(c,qc,"read-stale-c")=="-"
@@ -218,7 +225,7 @@ try:
     ipc("focus",id=aid);wait(lambda: not cmd(b,qb,"status")["focus"])
     sent=cmd(a,qa,"status")["csend"]
     assert cmd(b,qb,"read-stale-c")=="-" and cmd(a,qa,"status")["csend"]==sent
-    cmd(b,qb,"setc-raw background-attempt")
+    rejected(b,qb,"setc-raw background-attempt")
     ipc("focus",id=bid);wait(lambda:cmd(b,qb,"status")["focus"])
     assert cmd(b,qb,"readc-raw")=="core-A"
     sent=cmd(a,qa,"status")["csend"]
@@ -310,7 +317,7 @@ try:
     sent=cmd(a,qa,"status")["psend"]
     assert cmd(b,qb,"read-stale")=="-" and cmd(a,qa,"status")["psend"]==sent
     # A nonfocused client cannot replace primary state.
-    cmd(b,qb,"setp background-attempt")
+    rejected(b,qb,"setp background-attempt")
     ipc("focus",id=bid);wait(lambda:cmd(b,qb,"status")["focus"])
     assert cmd(b,qb,"readp")=="primary-A"
     sent=cmd(a,qa,"status")["psend"]

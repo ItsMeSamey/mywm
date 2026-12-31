@@ -40,7 +40,8 @@ selection_domain_retirement="$root/patches/smithay-selection-domain-retirement.p
 scoped_domain_route="$root/patches/smithay-scoped-selection-domain-route.patch"
 ime_repeat_config="$root/patches/smithay-ime-repeat-config.patch"
 late_pointer="$root/patches/smithay-late-pointer-enter.patch"
-key=$(sha256sum "$patch" "$accounting" "$popup" "$primary" "$lock" "$clipboard" "$sampling" "$idle" "$dpms" "$retired" "$scoped" "$gui_scoped" "$passive_owner" "$pointer" "$ime" "$dnd" "$key_release" "$subsurface" "$primary_fence" "$readback" "$role_retirement" "$readback_pbo" "$release_instrumentation" "$cross_display_dnd" "$display_render_id" "$seat_retirement" "$selection_liveness" "$ime_domain_route" "$xdg_foreign_identity" "$cross_display_delivery" "$selection_domain_retirement" "$scoped_domain_route" "$ime_repeat_config" "$late_pointer" | cut -d' ' -f1 | sha256sum | cut -d' ' -f1)
+rejected_selection="$root/patches/smithay-rejected-selection.patch"
+key=$(sha256sum "$patch" "$accounting" "$popup" "$primary" "$lock" "$clipboard" "$sampling" "$idle" "$dpms" "$retired" "$scoped" "$gui_scoped" "$passive_owner" "$pointer" "$ime" "$dnd" "$key_release" "$subsurface" "$primary_fence" "$readback" "$role_retirement" "$readback_pbo" "$release_instrumentation" "$cross_display_dnd" "$display_render_id" "$seat_retirement" "$selection_liveness" "$ime_domain_route" "$xdg_foreign_identity" "$cross_display_delivery" "$selection_domain_retirement" "$scoped_domain_route" "$ime_repeat_config" "$late_pointer" "$rejected_selection" | cut -d' ' -f1 | sha256sum | cut -d' ' -f1)
 mkdir -p "$work"
 if [ -f "$work/$crate/.mywm-patch" ] && [ "$(cat "$work/$crate/.mywm-patch")" = "$key" ]; then exit 0; fi
 valid() { [ -f "$1" ] && printf '%s  %s\n' "$sha" "$1" | sha256sum -c --status -; }
@@ -90,6 +91,7 @@ patch -d "$stage/$crate" --batch -p1 < "$selection_domain_retirement"
 patch -d "$stage/$crate" --batch -p1 < "$scoped_domain_route"
 patch -d "$stage/$crate" --batch -p1 < "$ime_repeat_config"
 patch -d "$stage/$crate" --batch -p1 < "$late_pointer"
+patch -d "$stage/$crate" --batch -p1 < "$rejected_selection"
 printf '%s\n' "$key" > "$stage/$crate/.mywm-patch"
 if [ -e "$work/$crate" ]; then mv "$work/$crate" "$work/$crate.old.$$"; fi
 mv "$stage/$crate" "$work/$crate"

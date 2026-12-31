@@ -1,0 +1,93 @@
+--- a/src/wayland/selection/data_device/device.rs
++++ b/src/wayland/selection/data_device/device.rs
+@@ -129,9 +129,12 @@
+                 }
+             }
+             wl_data_device::Request::SetSelection { source, .. } => {
+-                if let Some(data) = source.as_ref().and_then(|s| s.data::<DataSourceUserData>()) {
+-                    data.mark_submitted();
+-                }
++                // A focus handoff may race a pending selection publication.
++                // Retire a fresh rejected source so the client can accept
++                // the next owner's offer. Never cancel a prior submission.
++                let rejected = source.as_ref().filter(|s| {
++                    s.data::<DataSourceUserData>().is_some_and(|data| data.mark_submitted())
++                });
+                 let seat_data = match seat.get_keyboard() {
+                     Some(keyboard) if keyboard.client_of_object_has_focus(&resource.id()) => seat
+                         .user_data()
+@@ -142,12 +145,14 @@
+                             client = ?client,
+                             "denying setting selection by a non-focused client"
+                         );
++                        if let Some(s) = rejected { s.cancelled(); }
+                         return;
+                     }
+                 };
+                 // Lock/other compositor policy may suppress clipboard
+                 // independently of the keyboard-focused surface.
+                 if !seat_data.borrow().clipboard_focused(client) {
++                    if let Some(s) = rejected { s.cancelled(); }
+                     return;
+                 }
+                 let source = source.map(SelectionSourceProvider::DataDevice);
+--- a/src/wayland/selection/primary_selection/source.rs
++++ b/src/wayland/selection/primary_selection/source.rs
+@@ -1,5 +1,5 @@
+ use std::cell::RefCell;
+-use std::sync::Mutex;
++use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+
+ use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::{
+     self as primary_source, ZwpPrimarySelectionSourceV1 as PrimarySource,
+@@ -23,13 +23,19 @@
+ pub struct PrimarySourceUserData {
+     pub(crate) inner: Mutex<SourceMetadata>,
+     alive_tracker: AliveTracker,
++    submitted: AtomicBool,
+ }
+
+ impl PrimarySourceUserData {
++    pub(super) fn mark_submitted(&self) -> bool {
++        !self.submitted.swap(true, Ordering::Relaxed)
++    }
++
+     pub(super) fn new() -> Self {
+         Self {
+             inner: Default::default(),
+             alive_tracker: Default::default(),
++            submitted: AtomicBool::new(false),
+         }
+     }
+ }
+--- a/src/wayland/selection/primary_selection/device.rs
++++ b/src/wayland/selection/primary_selection/device.rs
+@@ -54,6 +54,12 @@
+
+         match request {
+             primary_device::Request::SetSelection { source, .. } => {
++                // A focus handoff may race a pending selection publication.
++                // Retire a fresh rejected source so the client can accept
++                // the next owner's offer. Never cancel a prior submission.
++                let rejected = source.as_ref().filter(|s| {
++                    s.data::<super::source::PrimarySourceUserData>().is_some_and(|data| data.mark_submitted())
++                });
+                 let seat_data = match seat.get_keyboard() {
+                     Some(keyboard) if keyboard.client_of_object_has_focus(&resource.id()) => seat
+                         .user_data()
+@@ -64,6 +70,7 @@
+                             client = ?client,
+                             "denying setting selection by a non-focused client"
+                         );
++                        if let Some(s) = rejected { s.cancelled(); }
+                         return;
+                     }
+                 };
+@@ -72,6 +79,7 @@
+                 // of a keyboard's focused lock surface. Never allow that
+                 // client to replace the desktop primary selection.
+                 if !seat_data.borrow().primary_focused(client) {
++                    if let Some(s) = rejected { s.cancelled(); }
+                     return;
+                 }
+                 let source = source.map(SelectionSourceProvider::Primary);
