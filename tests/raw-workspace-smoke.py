@@ -347,6 +347,7 @@ def instrumentation_case(s, wm, instrumented):
     markers = (b"MYWM_LOG_STATS", b"gpu_resource_accounting", b"gl_storage_requests",
                b"peak_known_bytes", b"--diagnostics", b"private keyboard fixture required",
                b"--test-data-control", b"--test-ime-private", b"--test-isolated-domains", b"--test-render-node", b"--status-notifier-test-host",
+               b"--test-drag-frame", b"MYWM_TEST_DRAG_FRAME_FD", b"fixture-keyboard-remove",
                b"MYWM_PRIVATE_IME_SERVER_FD", b"MYWM_PRIVATE_IME_FIXTURE")
     with wm.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as elf:
         for marker in markers:
@@ -369,12 +370,14 @@ def instrumentation_case(s, wm, instrumented):
         original=set(s.runtime.iterdir())
         env=dict(s.client_env(),MYWM_PRIVATE_IME_FIXTURE="1",MYWM_PRIVATE_IME_SERVER_FD="99")
         for arg in ("--diagnostics","--test-data-control","--test-ime-private","--test-cursor",
+                    "--test-drag-frame","--preview-panel","--preview-settings","--preview-capture",
                     "--test-capture","--test-isolated-domains","--test-render-node","--preview-ui","--preview-lock","--status-notifier-test-host"):
             result=subprocess.run([wm,arg],env=env,capture_output=True,timeout=5)
             require(result.returncode!=0 and b"unsupported startup option" in result.stderr and arg.encode() in result.stderr,(arg,result.returncode,result.stderr))
         require(set(s.runtime.iterdir())==original,"disabled flags started another socket")
         for action,fields in (("resources",{}),("fixture-key",{"device":1,"code":30,"pressed":True}),
                               ("fixture-button",{"device":1,"code":272,"pressed":True}),
+                              ("fixture-keyboard-remove",{"device":1}),
                               ("fixture-pointer-remove",{"device":1}),("fixture-keyboard-pause",{})):
             try:
                 s.ipc(action,**fields)

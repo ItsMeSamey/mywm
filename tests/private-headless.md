@@ -244,3 +244,34 @@ Both variants exercise actual client frame delivery, cross-bank URI drag/drop,
 cancel/disconnect and multi-hop physical window movement. Release assertions
 use actual client protocol receipts rather than private instrumentation.
 Debug retains the additional internal counter/lifetime observations.
+
+## Synthetic repeat and render latency
+
+Run these with a private test home and the nested Weston fixture. The debug
+test uses two independent Qt clients, two synthetic device IDs and the
+private IME endpoint. It covers duplicate downs, removing a nonfinal owner,
+switching workspaces while held, final up/removal/seat pause, and a fresh
+press in the other bank. Run both focus settings.
+
+```sh
+for mode in 1 0; do
+  MYWM_TEST_KEYBOARD_REPEAT=dual-qt MYWM_TEST_FOCUS_CONFIG=$mode \
+    tests/run-ime-lifecycle.sh target/debug/mywm
+done
+```
+
+The release stress test drives ordinary IPC with three continuously updating
+SHM clients. No private input endpoint is required.
+
+```sh
+for mode in latency focus-latency; do
+  MYWM_TEST_KEYBOARD_REPEAT=$mode MYWM_TEST_RELEASE_LATENCY=1 \
+    tests/run-ime-lifecycle.sh target/release/mywm
+done
+```
+
+The hold starts at the Qt key-down callback. The test logs repeats after
+sending the key-up or focus request and separately after its IPC acknowledgment.
+The first count includes the second. Acknowledgment does not establish when
+Qt processed keyboard leave. These timings describe synthetic IPC and Qt
+delivery under load and cannot establish physical input latency.

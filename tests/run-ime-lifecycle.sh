@@ -28,7 +28,7 @@ if [ "${MYWM_TEST_KEYBOARD_REPEAT:-}" = external-lock ]; then
  cc -O2 -DMYWM_LOCK_KEYBOARD_PROBE -I"$work" $(pkg-config --cflags wayland-client) tests/session-lock-owner-wayland.c "$work/ext-session-lock.c" $(pkg-config --libs wayland-client) -o "$work/lock"
 fi
 case "${MYWM_TEST_KEYBOARD_REPEAT:-}" in
- qt) c++ -O2 -std=c++17 tests/keyboard-repeat-qt.cpp $(pkg-config --cflags --libs Qt6Widgets) -o "$work/qt-keys" ;;
+ qt|dual-qt) c++ -O2 -std=c++17 tests/keyboard-repeat-qt.cpp $(pkg-config --cflags --libs Qt6Widgets) -o "$work/qt-keys" ;;
  latency|focus-latency)
   test -z "${MYWM_TEST_XVFB:-}" # real 2560x1600 nested Wayland rendering
   c++ -O2 -std=c++17 -DMYWM_KEYBOARD_TIMESTAMPS tests/keyboard-repeat-qt.cpp $(pkg-config --cflags --libs Qt6Widgets) -o "$work/qt-keys"

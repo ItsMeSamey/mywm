@@ -40,6 +40,13 @@ def get(q,prefix,timeout=6):
 try:
     keyboard_repeat=os.getenv("MYWM_TEST_KEYBOARD_REPEAT")
     render_latency=keyboard_repeat in ("latency","focus-latency")
+    release_latency=render_latency and os.getenv("MYWM_TEST_RELEASE_LATENCY")=="1"
+    if keyboard_repeat=="dual-qt":
+        focus_config=os.environ["MYWM_TEST_FOCUS_CONFIG"]
+        assert focus_config in ("0","1")
+        config=root/"config"/"mywm"
+        config.mkdir(mode=0o700)
+        (config/"focus.conf").write_text(f"retain_workspace_focus = {'true' if focus_config=='1' else 'false'}\n")
     we=dict(env)
     if private_xvfb:
         # Separate X server with no device/audio access. XTest is used only
@@ -72,7 +79,7 @@ try:
         private_generation.parent.mkdir(parents=True,exist_ok=True)
         private_generation.symlink_to(generation,target_is_directory=True)
         wm=launch([binary],outer,stdout=open(root/"wm.log","w"),stderr=subprocess.STDOUT)
-    elif keyboard_repeat=="denial":
+    elif keyboard_repeat=="denial" or release_latency:
         outer.pop("MYWM_IME_EXEC",None)
         outer.pop("MYWM_PRIVATE_IME_SERVER_FD",None)
         outer.pop("MYWM_PRIVATE_IME_FIXTURE",None)
@@ -176,7 +183,11 @@ try:
             assert result=={"ok":False,"error":"private keyboard fixture required"},result
         print("KEYBOARD_PRIVATE_ACTIONS_DENIED_NORMAL_SESSION",flush=True)
         sys.exit(0)
-    m=raw("METHOD");provider_socket.close()
+    # Release can run the same Qt load through public IPC without test hooks.
+    if release_latency:
+        assert not (runtime/f"mywm-{display}.stats").exists(),"expected release binary"
+    else:
+        m=raw("METHOD");provider_socket.close()
     def repeat_config(a,b):
         one,two,grab=(cmd(a,"round")[-3:],cmd(b,"round")[-3:],cmd(m,"round")[-3:])
         assert one[1:]==two[1:]==grab[1:]==[40,190],(one,two,grab)
@@ -348,7 +359,7 @@ try:
                     bits=row.split()
                     if bits[:2]==["A_DOWN","0"]:break
                 down=int(bits[2])
-                # Deliberate physical hold shorter than 190ms negotiated repeat.
+                # Synthetic hold shorter than 190ms negotiated repeat.
                 time.sleep(0.15)
                 upsend=time.monotonic_ns()//1000
                 ipc("key",code=30,pressed=False)
@@ -375,7 +386,11 @@ try:
         else:
             repeats=sum(x["after_ack"] for x in out)
             lag=max(x["up"]-x["up_ack"] for x in out)/1000
-        print("KEYBOARD_RENDER_LATENCY",keyboard_repeat,"elapsed",elapsed,"max_queued_ms",lag,"post_ack_repeats",repeats,flush=True)
+        event="focus" if keyboard_repeat=="focus-latency" else "up"
+        after_send=sum(t>=x[event+"_send"] for x in out for t in x["repeat_timestamps"])
+        max_ack=max(x[event+"_ack"]-x[event+"_send"] for x in out)/1000
+        print("KEYBOARD_RENDER_LATENCY",keyboard_repeat,"elapsed",elapsed,"max_queued_ms",lag,
+              "post_ack_repeats",repeats,"post_send_repeats",after_send,"max_send_to_ack_ms",max_ack,flush=True)
         assert repeats==0,(keyboard_repeat,repeats,lag)
         sys.exit(0)
     if keyboard_repeat=="external-lock":
@@ -423,6 +438,78 @@ try:
         fk(30,False)
         fresh=cmd(a,"round");assert fresh[19]==0 and fresh[15:17]==[after[15]+1,after[16]+1],fresh
         print("LOCK_MODIFIER_AND_FRESH_INPUT_PASS",flush=True)
+        sys.exit(0)
+    if keyboard_repeat=="dual-qt":
+        # Two synthetic devices, two independent Qt event loops. Count actual
+        # repeats in the clients, including after ownership changes.
+        retained=ipc("status")["retain_workspace_focus"]
+        assert retained==bool(int(focus_config))
+        def switch(bank):
+            for code,pressed in ((125,True),(31,True),(31,False),(125,False)):
+                ipc("key",code=code,pressed=pressed)
+            wait(lambda:ipc("status")["bank"]==bank)
+        def app(tag):
+            old=windows()
+            log=root/(tag+".log")
+            proc=launch([root/"qt-keys"],dict(clientenv,QT_QPA_PLATFORM="wayland",WAYLAND_DEBUG="client"),
+                        stdout=open(log,"w"),stderr=subprocess.STDOUT)
+            ident=newwin(old)
+            ipc("focus",id=ident)
+            wait(lambda:windows()[ident]["focused"])
+            def events():
+                assert proc.poll() is None,tag
+                text=log.read_text(errors="replace")
+                return dict(down=text.count("A_DOWN 0"),repeat=text.count("A_DOWN 1"),up=text.count("A_UP 0"),
+                            leave=len(re.findall(r"wl_keyboard[#@]\d+\.leave\(",text)))
+            return ident,events
+        def key(device,pressed):
+            ipc("fixture-key",device=device,code=30,pressed=pressed)
+        normal,a=app("normal")
+        switch("special")
+        special,b=app("special")
+        for terminal in ("up","remove","pause"):
+            switch("normal")
+            ipc("focus",id=normal)
+            wait(lambda:windows()[normal]["focused"])
+            before,other=a(),b()
+            key(1,True)
+            wait(lambda:a()["repeat"]>before["repeat"])
+            key(1,True)
+            key(2,True)
+            ipc("fixture-keyboard-remove",device=1)
+            key(1,False)
+            middle=a()
+            wait(lambda:a()["repeat"]>middle["repeat"])
+            held=a()
+            assert held["down"]==before["down"]+1 and held["up"]==before["up"],(before,held)
+            switch("special")
+            wait(lambda:windows()[special]["focused"])
+            if terminal=="up":key(2,False)
+            elif terminal=="remove":ipc("fixture-keyboard-remove",device=2)
+            else:ipc("fixture-keyboard-pause")
+            key(2,False)
+            if retained:
+                wait(lambda:a()["up"]==before["up"]+1)
+                assert a()["leave"]==before["leave"]
+            else:
+                wait(lambda:a()["leave"]>before["leave"])
+            time.sleep(.2)
+            stopped=a()
+            time.sleep(2)
+            assert a()==stopped,(terminal,stopped,a())
+            assert b()["down"]==other["down"] and b()["repeat"]==other["repeat"],(terminal,other,b())
+            # Ordinary focus transfers the held key in wl_keyboard.enter.
+            # Its matching release precedes the fresh press in this bank.
+            fresh=b()
+            assert fresh["up"]==other["up"]+int(not retained),(terminal,other,fresh)
+            key(2,True)
+            wait(lambda:b()["repeat"]>fresh["repeat"])
+            key(2,False)
+            wait(lambda:b()["up"]==fresh["up"]+1)
+            stopped=b()
+            time.sleep(2)
+            assert b()==stopped and stopped["down"]==other["down"]+1,(terminal,stopped,b())
+            print("DUAL_KEYBOARD_QT_PASS",retained,terminal,flush=True)
         sys.exit(0)
     if keyboard_repeat=="qt":
         old=windows()
