@@ -35,7 +35,7 @@ extern "C" {
 
 // Pixmap owns tightly packed premultiplied RGBA. Qt borrows each slice only
 // for the duration of the call, with exclusive access to the destination.
-pub fn rect(dst: &mut Pixmap, rect: [f32; 5], scale: f32, color: [u8; 4]) {
+pub fn rect(dst: &mut Pixmap, rect: [f32; 4], scale: f32, color: [u8; 4]) {
     unsafe { menu_rect(Image::target(dst), rect.as_ptr(), scale, color.as_ptr()) }
 }
 

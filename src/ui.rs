@@ -132,7 +132,7 @@ fn round(p: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, c: [u8; 4]) {
     let r = r.min(w / 2.0).min(h / 2.0);
     #[cfg(feature = "qt-menu")]
     if IN_MENU.get() {
-        return qt_menu::rect(p, [x, y, w, h, r], raster_scale(p), c);
+        return qt_menu::rect(p, [x, y, w, h], raster_scale(p), c);
     }
     let mut b = PathBuilder::new();
     b.move_to(x + r, y);
@@ -1204,6 +1204,24 @@ fn symbol(p: &mut Pixmap, id: &str, x: f32, y: f32, c: [u8; 4]) {
         },
         Transform::from_scale(r, r).pre_translate(x - 10., y - 10.));
 }
+// The Qt grid meets the slider rows above and the media area below.
+pub fn quick_tile(i: usize, sharing: bool) -> [f32; 4] {
+    let x = tile_x(i) as f32;
+    let y = control_row(i) as f32;
+    if cfg!(feature = "qt-menu") {
+        let left = if i % 2 == 0 { 200. } else { 12. };
+        let width = if i == 5 && !sharing { 376. } else { 188. };
+        if i < 5 { [left, 158., width, 56.] } else { [left, 214., width, 54.] }
+    } else {
+        [x, y, 185., 45.]
+    }
+}
+
+pub fn quick_tile_hit(i: usize, x: f64, y: f64, sharing: bool) -> bool {
+    let [left, top, w, h] = quick_tile(i, sharing).map(f64::from);
+    (left..left+w).contains(&x) && (top..top+h).contains(&y)
+}
+
 pub fn quick_panel(
     rows: &[&str],
     battery: &str,
@@ -1261,6 +1279,20 @@ pub fn quick_panel(
     }
     symbol(&mut p, "Lock session", 326., 23., c.text);
     symbol(&mut p, "Log off", 370., 23., c.text);
+    #[cfg(feature = "qt-menu")]
+    {
+        // One frame and one divider per seam, including the three pairs of steppers.
+        let edge = c.roles.edge();
+        round(&mut p, 12., 44., 1., 114., 0., edge);
+        round(&mut p, 296., 44., 92., 114., 0., edge);
+        round(&mut p, 12., 158., 376., 110., 0., edge);
+        for row in 0..3 {
+            let top = control_row(row) as f32 + 1.;
+            round(&mut p, 13., top - 1., 283., 1., 0., edge);
+            round(&mut p, 297., top, 47., 37., 0., c.roles.button);
+            round(&mut p, 345., top, 42., 37., 0., c.roles.button);
+        }
+    }
     for (i, label) in rows.iter().enumerate() {
         if (6..=10).contains(&i) {
             continue;
@@ -1273,6 +1305,10 @@ pub fn quick_panel(
                     (true,Control::Microphone,mic_muted)]{
                     let [x,top,width,height]=audio_button_rect(mic);
                     let color=match muted{Some(true)=>role(|theme|theme.negative),Some(false)=>c.text,None=>c.muted};
+                    #[cfg(feature = "qt-menu")]
+                    if !mic {
+                        round(&mut p, MIC_BUTTON_X - 1., top, 1., height, 0., c.roles.tinted(c.roles.edge(), 140));
+                    }
                     round(&mut p,x,top,width,height,height/2.,role(|theme|theme.button));
                     icon(&mut p,kind,color,x+width/2.,top+height/2.);
                     if muted==Some(true){
@@ -1301,15 +1337,30 @@ pub fn quick_panel(
                 14.,
                 c.text,
             );
+            #[cfg(feature = "qt-menu")]
+            for (x, name) in [(320., "less"), (366., "add")] {
+                symbol(&mut p, name, x, y + 19., c.text);
+            }
+            #[cfg(not(feature = "qt-menu"))]
             for (x, name) in [(316., "less"), (364., "add")] {
                 round(&mut p, x - 17., y + 4., 34., 30., 15., role(|theme|theme.button));
                 symbol(&mut p, name, x, y + 19., c.text);
             }
         } else if i < 11 {
             let x = tile_x(i) as f32;
+            let active = if i < 5 { radios[i - 3].0 } else { i == selected };
+            #[cfg(feature = "qt-menu")]
+            {
+                let [l, t, w, h] = quick_tile(i, sharing);
+                let fill = if active { c.roles.mix(c.roles.view, c.accent, 48) } else { c.roles.button };
+                let right = if l + w == 388. { 2. } else { 1. };
+                round(&mut p, l + 1., t + 1., w - right, h - 1., 0., fill);
+                if active { round(&mut p, l + 1., t + 1., 3., h - 1., 0., c.accent); }
+            }
+            #[cfg(not(feature = "qt-menu"))]
+            surface(&mut p, quick_tile(i, sharing), active);
             if i == 3 || i == 4 {
                 let (on, detail) = &radios[i - 3];
-                surface(&mut p, [x, y, 185., 45.], *on);
 
                 symbol(&mut p, label, x + 20., y + 22., c.text);
                 text(
@@ -1334,8 +1385,7 @@ pub fn quick_panel(
                 symbol(&mut p, "chevron", x + 165., y + 22., c.text);
                 continue;
             }
-            let active = i == selected;
-            surface(&mut p, [x, y, 185., 45.], active);
+
 
             let color = if i == 10 {
                 role(|theme|theme.negative)
@@ -1355,6 +1405,12 @@ pub fn quick_panel(
     }
     if sharing {
         let (x, y) = stop_sharing_origin();
+        #[cfg(feature = "qt-menu")]
+        {
+            let [l, t, w, h] = quick_tile(6, true);
+            round(&mut p, l + 1., t + 1., w - 2., h - 1., 0., c.roles.mix(c.roles.window, c.roles.negative, 180));
+        }
+        #[cfg(not(feature = "qt-menu"))]
         round(&mut p, x, y, 185., 45., 6., role(|theme|theme.mix(theme.window,theme.negative,180)));
         round(&mut p, x + 15., y + 16., 13., 13., 3., c.text);
         text(
@@ -1379,7 +1435,8 @@ pub fn quick_panel(
         text(&mut p,font,label,(x+6.) as i32,(y+16.) as i32,11.,c.text);
     }
     let Some((bus, title, artist, playing, position, duration, art)) = media else {
-        surface(&mut p, [12., 271., 376., 109.], false);
+        let rect = if cfg!(feature = "qt-menu") { [12., 268., 376., 115.] } else { [12., 271., 376., 109.] };
+        surface(&mut p, rect, false);
         symbol(&mut p, "music", 43., 325., c.muted);
         text(&mut p, font, "No media playing", 68, 331, 15., c.muted);
         return p;
@@ -1698,14 +1755,15 @@ pub fn app_search(query: &str, count: usize, loading: bool, font: &fontdue::Font
     let c = Palette::new(crate::theme::system_theme());
     #[cfg(feature = "qt-menu")]
     {
-        round(&mut p, 2., 7., 636., 50., 25., c.accent);
-        round(&mut p, 4., 9., 632., 46., 23., c.roles.view);
+        round(&mut p, 2., 7., 636., 50., 0., c.accent);
+        round(&mut p, 4., 9., 632., 46., 0., c.roles.view);
         symbol(&mut p, "search", 30., 32., c.accent);
         let status = if loading { "Loading…".to_owned() } else { count.to_string() };
         let width = status.chars().map(|ch| font.metrics(ch, 14.).advance_width).sum::<f32>();
-        let left = 625. - width.max(20.) - 24.;
-        round(&mut p, left, 17., 625. - left, 30., 15., c.roles.mix(c.roles.view, c.accent, 50));
-        text(&mut p, font, &status, ((left + 625. - width) / 2.).round() as i32, 37, 14., c.text);
+        let left = 636. - width.max(20.) - 32.;
+        round(&mut p, left - 1., 9., 1., 46., 0., c.accent);
+        round(&mut p, left, 9., 636. - left, 46., 0., c.roles.mix(c.roles.view, c.accent, 50));
+        text(&mut p, font, &status, ((left + 636. - width) / 2.).round() as i32, 37, 14., c.text);
 
         let mut remaining = left - 66.;
         let mut start = query.len();

@@ -44,8 +44,10 @@ Install Qt 6 Gui development files (Arch `qt6-base`, Debian `qt6-base-dev`) and 
 
 ```sh
 cargo test --locked --features qt-menu
-cargo build --release --locked --features qt-menu
+./scripts/build-qt-menu.sh --release
 ```
+
+Keep the staged `libmywm_menu.so` and `libmywm_stream.so` beside `mywm` when moving this build. The loader searches the executable directory. Qt, PipeWire and other system libraries are dynamically linked.
 
 QPainter draws the drawer shapes and images directly into MyWM’s RGBA buffers. MyWM keeps text rendering, input, layout, caching and native backdrop blur. The default build and package do not link Qt.
 

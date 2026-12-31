@@ -273,7 +273,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os("QT_NO_GUI_THREADPOOL").is_none() {
         std::env::set_var("QT_NO_GUI_THREADPOOL", "1");
         let mut probe = tiny_skia::Pixmap::new(8, 128).unwrap();
-        qt_menu::rect(&mut probe, [0., 0., 8., 128., 3.], 1., [0, 0, 0, 128]);
+        qt_menu::rect(&mut probe, [0., 0., 8., 128.], 1., [0, 0, 0, 128]);
         std::env::remove_var("QT_NO_GUI_THREADPOOL");
     }
 

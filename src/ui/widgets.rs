@@ -4,14 +4,13 @@ pub(super) fn card(p: &mut Pixmap, [x, y, w, h]: [f32; 4], selected: bool) {
     let roles=crate::theme::snapshot();
     #[cfg(feature = "qt-menu")]
     if super::IN_MENU.get() {
-        let r = (h * 0.34).min(21.);
         let (edge, fill, inset) = if selected {
             (roles.accent, roles.mix(roles.view, roles.accent, 48), 2.)
         } else {
             (roles.edge(), roles.button, 1.)
         };
-        round(p, x, y, w, h, r, edge);
-        round(p, x + inset, y + inset, w - 2. * inset, h - 2. * inset, r - inset, fill);
+        round(p, x, y, w, h, 0., edge);
+        round(p, x + inset, y + inset, w - 2. * inset, h - 2. * inset, 0., fill);
         return;
     }
     let r = (h * 0.3).min(12.);

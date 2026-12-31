@@ -1858,15 +1858,12 @@ impl MyWm {
                     };
                     let p = pointer.current_location() - g.loc.to_f64();
                     let drawer = crate::panel::Drawer::new(g.size.w, g.size.h);
-                    let (sx, sy) = mywm::ui::stop_sharing_origin();
-                    let stop_x = (p.x - drawer.right) / drawer.fit - sx as f64;
-                    let stop_y = p.y / drawer.fit - sy as f64;
+                    let stop = mywm::ui::quick_tile_hit(6, (p.x - drawer.right) / drawer.fit, p.y / drawer.fit, true);
                     let (ox, oy) = crate::cast::origin(g.size);
                     let (x, y) = (p.x - ox, p.y - oy);
                     if button == 272
                         && button_state == ButtonState::Pressed
-                        && (prompt
-                            || ((0.0..185.).contains(&stop_x) && (0.0..45.).contains(&stop_y)))
+                        && (prompt || stop)
                     {
                         self.share.pressed = true;
                         if prompt && (76.0..306.).contains(&y) && (14.0..386.).contains(&x) {
@@ -3374,7 +3371,7 @@ impl MyWm {
         if y >= 268. && (y < 304. || x < 250. || self.media.is_none()) {
             return;
         }
-        if let Some((i, d)) = crate::panel::hit(x, y) {
+        if let Some((i, d)) = crate::panel::hit(x, y, self.share.active()) {
             if matches!(i, 3 | 4) && x - (mywm::ui::tile_x(i) as f64) < 145. {
                 let j = i - 3;
                 if !self.radio_pending[j] {

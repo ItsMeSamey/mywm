@@ -17,14 +17,7 @@ extern "C" void menu_rect(Image dst, const float *r, float scale, const uchar *c
     QPainter p(&image);
     p.scale(scale, scale);
     QRectF box(r[0], r[1], r[2], r[3]);
-    if (r[4] == 0) {
-        p.fillRect(box, rgba(color));
-        return;
-    }
-    p.setRenderHint(QPainter::Antialiasing);
-    p.setPen(Qt::NoPen);
-    p.setBrush(rgba(color));
-    p.drawRoundedRect(box, r[4], r[4]);
+    p.fillRect(box, rgba(color));
 }
 
 extern "C" void menu_path(Image dst, const uchar *verbs, size_t len, const Point *v,

@@ -12,6 +12,18 @@ fn menu_paint_restores_nested_scopes() {
 }
 
 #[test]
+fn menu_rectangles_keep_square_corners() {
+    let _menu = MenuPaint::enter();
+    let _scale = panel_scale(1);
+    let mut p = Pixmap::new(12, 10).unwrap();
+    round(&mut p, 1., 1., 10., 8., 4., [255; 4]);
+    for (x, y) in [(1, 1), (10, 1), (1, 8), (10, 8)] {
+        assert_eq!(p.pixel(x, y).unwrap().alpha(), 255);
+    }
+    assert_eq!(p.pixel(0, 1).unwrap().alpha(), 0);
+}
+
+#[test]
 fn scaled_icon_keeps_premultiplied_rgba_and_position() {
     let _menu = MenuPaint::enter();
     let _scale = panel_scale(2);

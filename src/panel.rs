@@ -52,7 +52,7 @@ pub const ROWS: [&str; 12] = [
     "Log off",
     "Media playback",
 ];
-pub fn hit(x: f64, y: f64) -> Option<(usize, i8)> {
+pub fn hit(x: f64, y: f64, sharing: bool) -> Option<(usize, i8)> {
     if (5.0..40.).contains(&y) {
         return match x {
             160.0..196.0 => Some((15, 0)),
@@ -69,9 +69,7 @@ pub fn hit(x: f64, y: f64) -> Option<(usize, i8)> {
     }
     if (158.0..272.).contains(&y) {
         for i in 3..6 {
-            let dx = x - mywm::ui::tile_x(i) as f64;
-            let dy = y - mywm::ui::control_row(i) as f64;
-            if (0.0..185.).contains(&dx) && (0.0..45.).contains(&dy) {
+            if mywm::ui::quick_tile_hit(i, x, y, sharing) {
                 return Some((i, 0));
             }
         }
@@ -102,14 +100,24 @@ pub fn hit(x: f64, y: f64) -> Option<(usize, i8)> {
         },
     ))
 }
+#[cfg(feature = "qt-menu")]
+#[test]
+fn shared_tile_seams() {
+    assert_eq!(hit(199., 213., false), Some((3, 0)));
+    assert_eq!(hit(200., 213., false), Some((4, 0)));
+    assert_eq!(hit(199., 214., false), Some((5, 0)));
+    assert_eq!(hit(200., 214., false), Some((5, 0)));
+    assert_eq!(hit(200., 214., true), None);
+    assert!(mywm::ui::quick_tile_hit(6, 200., 214., true));
+}
 #[test]
 fn hit_bounds() {
-    assert_eq!(hit(350., 80.), Some((0, 1)));
-    assert_eq!(hit(20., 270.), None);
-    assert_eq!(hit(326., 23.), Some((9, 0)));
-    assert_eq!(hit(370., 23.), Some((10, 0)));
-    assert_eq!(hit(20., 278.), Some((11, 0)));
-    assert_eq!(hit(20., 354.), None);
+    assert_eq!(hit(350., 80., false), Some((0, 1)));
+    assert_eq!(hit(20., 270., false), None);
+    assert_eq!(hit(326., 23., false), Some((9, 0)));
+    assert_eq!(hit(370., 23., false), Some((10, 0)));
+    assert_eq!(hit(20., 278., false), Some((11, 0)));
+    assert_eq!(hit(20., 354., false), None);
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -351,7 +359,7 @@ fn drawer_geometry() {
                     } else {
                         25.
                     },
-                    mywm::ui::control_row(i) as f64 + 10.
+                    mywm::ui::control_row(i) as f64 + 10., false
                 )
                 .unwrap()
                 .0,
