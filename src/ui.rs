@@ -1715,6 +1715,92 @@ pub fn app_search(query: &str, count: usize, loading: bool, font: &fontdue::Font
     }
     p
 }
+// A desktop entry may contain a very long name. Keep the exact two-line
+// wrap and centering rules without repeatedly measuring a shrinking label.
+fn app_labels(name: &str, advance: impl Fn(char) -> f32) -> [(String, f32); 2] {
+    let mut lines: [(String, f32); 2] = Default::default();
+    let mut row = 0;
+    let mut prefix = (0, 0.0);
+    for word in name.split_whitespace() {
+        if row == 0 && !lines[0].0.is_empty() {
+            // The original wrapping threshold excludes the separator.
+            let mut word_width = 0.0;
+            for ch in word.chars() {
+                word_width += advance(ch);
+                if lines[0].1 + word_width > 115.0 {
+                    row = 1;
+                    prefix = (0, 0.0);
+                    break;
+                }
+            }
+        }
+        let (label, width) = &mut lines[row];
+        let separator = (!label.is_empty()).then_some(' ');
+        for ch in separator.into_iter().chain(word.chars()) {
+            *width += advance(ch);
+            if *width > 123.0 {
+                label.truncate(prefix.0);
+                label.push('…');
+                *width = prefix.1 + advance('…');
+                if row == 1 {
+                    return lines;
+                }
+                row = 1;
+                prefix = (0, 0.0);
+                break;
+            }
+            label.push(ch);
+            if *width <= 108.0 {
+                prefix = (label.len(), *width);
+            }
+        }
+    }
+    lines
+}
+
+#[test]
+fn app_label_wrap_and_ellipsis_match_original_metrics() {
+    let advance = |ch| match ch {
+        ' ' => 3.25, 'W' => 13.75, '…' => 12.0, '界' => 15.25, '\u{301}' => 0.0, _ => 8.0,
+    };
+    let measure = |s: &str| s.chars().map(advance).sum::<f32>();
+    for size in 0..36 {
+        for stem in ["", "A", "WW", "界", "e\u{301}", "A\t"] {
+            let name = format!("{}  App\n  Wi界  {} {}", stem.repeat(size), stem.repeat(size), "W".repeat(size));
+            let mut labels = [String::new(), String::new()];
+            let mut row = 0;
+            for word in name.split_whitespace() {
+                if row == 0 && !labels[0].is_empty() && measure(&labels[0]) + measure(word) > 115.0 {
+                    row = 1;
+                }
+                if !labels[row].is_empty() { labels[row].push(' '); }
+                labels[row].push_str(word);
+            }
+            let expected = labels.map(|mut label| {
+                if measure(&label) > 123.0 {
+                    while measure(&label) > 108.0 { label.pop(); }
+                    label.push('…');
+                }
+                let width = measure(&label);
+                (label, width)
+            });
+            assert_eq!(app_labels(&name, advance), expected, "{name}");
+        }
+    }
+}
+
+#[test]
+fn app_labels_stop_measuring_after_visible_lines() {
+    let calls = std::cell::Cell::new(0);
+    let name = "界".repeat(10000) + " " + &"界".repeat(10000);
+    let lines = app_labels(&name, |_| {
+        calls.set(calls.get() + 1);
+        10.0
+    });
+    assert_eq!(lines, [("界".repeat(10)+"…", 110.0), ("界".repeat(10)+"…", 110.0)]);
+    assert_eq!(calls.get(), 28);
+}
+
 pub fn app_cell(
     name: &str,
     icon: Option<&Pixmap>,
@@ -1744,30 +1830,9 @@ pub fn app_cell(
         round(&mut p, 42., 13., 52., 52., 14., role(|theme|theme.selected()));
         symbol(&mut p, "app", 68., 39., c.text);
     }
-    let mut lines = [String::new(), String::new()];
-    let mut row = 0;
-    let measure = |s: &str| {
-        s.chars()
-            .map(|ch| font.metrics(ch, 13.).advance_width)
-            .sum::<f32>()
-    };
-    for word in name.split_whitespace() {
-        if row == 0 && !lines[0].is_empty() && measure(&lines[0]) + measure(word) > 115. {
-            row = 1;
-        }
-        if !lines[row].is_empty() {
-            lines[row].push(' ');
-        }
-        lines[row].push_str(word);
-    }
-    for (i, label) in lines.iter_mut().enumerate() {
-        if measure(label) > 123. {
-            while measure(label) > 108. {
-                label.pop();
-            }
-            label.push('…');
-        }
-        let x = (68. - measure(label) * 0.5).round() as i32;
+    let lines = app_labels(name, |ch| font.metrics(ch, 13.).advance_width);
+    for (i, (label, width)) in lines.iter().enumerate() {
+        let x = (68. - width * 0.5).round() as i32;
         text(&mut p, font, label, x, 85 + i as i32 * 16, 13., c.text);
     }
     p
