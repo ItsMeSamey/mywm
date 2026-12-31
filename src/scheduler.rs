@@ -40,9 +40,26 @@ fn reset_worker() {
     let _ = reset_inherited();
 }
 
+// Qt reads this on its first fill. Configure it before workers start without
+// loading Qt or overriding the user's own setting in child applications.
+#[cfg(feature = "qt-menu")]
+static QT_ENV_ADDED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "qt-menu")]
+pub(crate) fn configure_qt_raster() {
+    if std::env::var_os("QT_NO_GUI_THREADPOOL").is_none() {
+        std::env::set_var("QT_NO_GUI_THREADPOOL", "1");
+        QT_ENV_ADDED.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Never give an application the compositor's elevated priority. Run this
 /// after fork, not before: RTKit can complete between spawn and actual fork.
 pub(crate) fn normalize_client(cmd: &mut Command) {
+    #[cfg(feature = "qt-menu")]
+    if QT_ENV_ADDED.load(Ordering::Relaxed) {
+        cmd.env_remove("QT_NO_GUI_THREADPOOL");
+    }
     if RESET_INHERITED.load(Ordering::Relaxed) {
         // SAFETY: the hook uses only atomics and scalar Linux syscalls on this
         // child, with no allocations, locks, logging or access to parent state.

@@ -267,15 +267,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Reject unknown and disabled developer options before opening any display,
     // registering IPC or evaluating provider startup.
     let startup = startup_mode(std::env::args().skip(1))?;
-    // Qt 6 reads this once on its first raster fill. Prime it before workers
-    // start, then restore the environment so launched Qt apps keep their defaults.
     #[cfg(feature = "qt-menu")]
-    if std::env::var_os("QT_NO_GUI_THREADPOOL").is_none() {
-        std::env::set_var("QT_NO_GUI_THREADPOOL", "1");
-        let mut probe = tiny_skia::Pixmap::new(8, 128).unwrap();
-        qt_menu::rect(&mut probe, [0., 0., 8., 128.], 1., [0, 0, 0, 128]);
-        std::env::remove_var("QT_NO_GUI_THREADPOOL");
-    }
+    scheduler::configure_qt_raster();
 
     if std::env::args().any(|a| a == "--native") {
         // Avoid loading Mesa and LLVM alongside the proprietary NVIDIA EGL driver.
@@ -482,6 +475,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             wake(data);
             data.state.native_wakeup = Some(wake);
             data.state.sync_visibility();
+        }
+        if let Some(mut wake) = data.state.winit_wakeup.take() {
+            wake(data);
+            data.state.winit_wakeup = Some(wake);
         }
         // Smithay has now installed the selection. Queue the source's send
         // event before flushing so the reader needn't wait for another wake.

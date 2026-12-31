@@ -28,7 +28,6 @@ pub fn shared(name: &str, files: &[&str], config: &pkg_config::Library, cpp: boo
     // Never truncate a library mapped by a running compositor.
     std::fs::rename(tmp, out.join(&soname)).expect("publish native library");
     println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=dylib={name}");
 
     // Cargo uses both build/crate-hash/out and build/crate/hash/out.
     let build = out

@@ -3,6 +3,7 @@
 mod shared;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=MYWM_PROFILE");
     println!("cargo:rerun-if-changed=src/stream.c");
     println!("cargo:rerun-if-changed=src/audio_observer.c");
     println!("cargo:rerun-if-changed=src/audio_observer_state.h");
@@ -19,6 +20,7 @@ fn main() {
             &pw,
             false,
         );
+        println!("cargo:rustc-link-lib=dylib=mywm_stream");
         let menu = std::env::var("DEP_MYWM_MENU_LIBDIR").expect("Qt bridge directory");
         // Prefer this build's libraries over any previously staged copies.
         println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/{menu}:$ORIGIN/{stream}:$ORIGIN");

@@ -40,7 +40,14 @@ target/release/mywm --gpu-info
 
 The build script stages `libmywm_menu.so` and `libmywm_stream.so` beside `mywm`. Keep them together when moving a local build. The Arch package installs the libraries in `/usr/lib`.
 
-QPainter draws the Super+A controls and images into MyWM’s RGBA buffers. MyWM handles text, input, layout, caching and native backdrop blur. To build the original renderer without Qt, use `cargo build --release --locked --no-default-features`.
+The first drawer paint loads Qt. If the bridge cannot load, MyWM logs the failure once and uses tiny-skia. QPainter draws the Super+A controls and images into MyWM’s RGBA buffers. MyWM handles text, input, layout, caching and native backdrop blur. To build the original renderer without Qt, use `cargo build --release --locked --no-default-features`.
+
+### Drawer performance checks
+
+- Run `scripts/drawer-pgo.sh` for a profile-guided release or use `MYWM_PGO=1 makepkg -si`. Install `llvm-tools-preview` with rustup or set `LLVM_PROFDATA` to the matching LLVM tool. The synthetic workload trains the MyWM library on launcher searches, slider changes, app cells and history at 1× and 2×.
+- Run `tests/qt-drawer-bench.sh` with Qt 6 Widgets and Quick development files to compare cached image composition. Both use software rendering offscreen. The script checks pixel equality and reports CPU time, wall time, RSS and open GPU descriptors.
+- Run `python3 tests/idle-gpu.py PID --vram` before opening and after closing. NVIDIA reports per-process memory at MiB precision. DRM results depend on the driver.
+- Set `MYWM_TEST_RENDER_NODE` to a render node and run `cargo test --locked --bin mywm drawer_textures_retire -- --ignored --nocapture` to verify that the driver deletes menu and blur textures. Set `MYWM_TEST_SAMPLE_PAUSE=1` to sample the test PID at each checkpoint.
 
 To test large shared-memory windows on NVIDIA, set `MYWM_TEST_RENDER_NODE` to the GPU’s render node under `/dev/dri` and run `cargo test --locked --bin mywm shared_texture_readback -- --ignored`. The test checks repeated pixel updates at three sizes, including 4K. The compositor falls back to standard texture uploads if it cannot map a linear buffer.
 

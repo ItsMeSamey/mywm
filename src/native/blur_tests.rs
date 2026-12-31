@@ -638,3 +638,96 @@ fn claimed_idle_import_retirement_preserves_live_owner_and_pixels()->Result<(),B
     drop((restored,live,a,b,a_bo,b_bo));
     Ok(())
 }
+
+/// Synthetic drawer and backdrop only. Never acquire a display or modeset.
+#[test]
+#[ignore = "requires an explicit render node or software EGL"]
+fn drawer_textures_retire() -> Result<(), Box<dyn std::error::Error>> {
+    let display = if std::env::var_os("MYWM_TEST_SOFTWARE_EGL").is_some() {
+        assert_eq!(std::env::var("LIBGL_ALWAYS_SOFTWARE")?, "1");
+        unsafe { EGLDisplay::new(smithay::backend::egl::native::EGLSurfacelessDisplay)? }
+    } else {
+        let path = std::env::var("MYWM_TEST_RENDER_NODE")?;
+        assert!(path.starts_with("/dev/dri/renderD") && path[16..].parse::<u32>().is_ok());
+        let fd: std::os::fd::OwnedFd = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(path)?
+            .into();
+        let device = GbmDevice::new(DrmDeviceFd::new(DeviceFd::from(fd)))?;
+        unsafe { EGLDisplay::new(device)? }
+    };
+    let mut renderer = unsafe { GlesRenderer::new(EGLContext::new(&display)?)? };
+    let mut blur = Blur::new(&mut renderer)?;
+    let font = mywm::ui::font().unwrap();
+    let radios = [(false, String::new()), (false, String::new())];
+    let sample = |phase| {
+        eprintln!("DRAWER_SAMPLE {phase} pid={}", std::process::id());
+        if std::env::var_os("MYWM_TEST_SAMPLE_PAUSE").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    };
+    sample("cold");
+    for cycle in 0..=10 {
+        let scale = 2;
+        let mut textures = Vec::new();
+        let mut upload = |p: tiny_skia::Pixmap| -> Result<(), Box<dyn std::error::Error>> {
+            textures.push(renderer.import_memory(
+                p.data(),
+                Fourcc::Abgr8888,
+                (p.width() as i32, p.height() as i32).into(),
+                false,
+            )?);
+            Ok(())
+        };
+        upload(mywm::ui::quick_panel(
+            &crate::panel::ROWS,
+            "75% Charging",
+            &radios,
+            false,
+            (0, 0),
+            [Some(50); 3],
+            Some(false),
+            Some(false),
+            None,
+            0,
+            &font,
+            scale,
+            None,
+        ))?;
+        upload(mywm::ui::app_search("", 20, false, &font, scale))?;
+        for i in 0..20 {
+            upload(mywm::ui::app_cell("Test", None, i == cycle, &font, scale))?;
+        }
+        let scene = renderer.import_memory(
+            &vec![128; 160 * 90 * 4],
+            Fourcc::Abgr8888,
+            (160, 90).into(),
+            false,
+        )?;
+        textures.push(blur.filter(&mut renderer, &scene)?);
+        blur.scratch.scene = Some(scene);
+        let mut ids: Vec<_> = textures.iter().map(|t: &GlesTexture| t.tex_id()).collect();
+        ids.push(blur.scratch.scene.as_ref().unwrap().tex_id());
+        renderer.with_context(|gl| unsafe {
+            gl.Finish();
+            assert!(ids.iter().all(|&id| gl.IsTexture(id) != 0));
+        })?;
+        if cycle == 1 {
+            sample("open");
+        }
+        drop(textures);
+        assert!(blur.scratch.retire());
+        assert!(!blur.scratch.retire());
+        Native::cleanup_retired_cache(&mut renderer)?;
+        renderer.with_context(|gl| unsafe {
+            gl.Finish();
+            assert!(ids.iter().all(|&id| gl.IsTexture(id) == 0));
+        })?;
+        if cycle == 0 {
+            sample("warm_idle");
+        }
+    }
+    sample("closed");
+    Ok(())
+}

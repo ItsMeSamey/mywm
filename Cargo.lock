@@ -1583,6 +1583,7 @@ name = "qt-menu"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "libloading",
  "pkg-config",
  "smallvec",
  "tiny-skia",

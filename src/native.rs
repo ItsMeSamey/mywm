@@ -132,6 +132,12 @@ struct BlurScratch {
     result: Option<GlesTexture>,
     compute_result: Option<GlesTexture>,
 }
+impl BlurScratch {
+    fn retire(&mut self) -> bool {
+        let old = std::mem::take(self);
+        old.scene.is_some() || old.result.is_some() || old.compute_result.is_some()
+    }
+}
 fn blur_texture(
     renderer: &mut GlesRenderer,
     slot: &mut Option<GlesTexture>,
@@ -287,7 +293,7 @@ impl Blur {
                     frame.override_default_region_sampling_program(program.clone());
                 }
             }
-            let small: Vec<_> = scene
+            let small: smallvec::SmallVec<[_; 8]> = scene
                 .iter()
                 .map(|e| {
                     RescaleRenderElement::from_element(
@@ -363,13 +369,23 @@ struct BackdropSceneKey {
     elements: Vec<VisibleElement>,
 }
 impl BackdropSceneKey {
-    fn matches(&self, background: [u8; 4], elements: impl Iterator<Item = VisibleElement>) -> bool {
-        self.background == Some(background) && elements.eq(self.elements.iter().cloned())
-    }
-    fn replace(&mut self, background: [u8; 4], elements: impl Iterator<Item = VisibleElement>) {
+    // Capture each element once, including on a late mismatch in a busy scene.
+    fn update(&mut self, background: [u8; 4], elements: impl ExactSizeIterator<Item = VisibleElement>) -> bool {
+        let len = elements.len();
+        let mut changed = self.background != Some(background) || self.elements.len() != len;
         self.background = Some(background);
-        self.elements.clear();
-        self.elements.extend(elements);
+        self.elements.truncate(len);
+        for (i, element) in elements.enumerate() {
+            if let Some(old) = self.elements.get_mut(i) {
+                if *old != element {
+                    *old = element;
+                    changed = true;
+                }
+            } else {
+                self.elements.push(element);
+            }
+        }
+        changed
     }
     fn clear(&mut self) {
         self.background = None;
@@ -390,36 +406,67 @@ fn backdrop_scene_key_tracks_crop_transform_alpha_palette_and_reuses_unchanged_s
     let background = [32, 35, 38, 255];
     let other_background = [239, 240, 241, 255];
     let mut key = BackdropSceneKey::default();
-    assert!(!key.matches(background, std::iter::once(base.clone())));
-    key.replace(background, std::iter::once(base.clone()));
+    assert!(key.update(background, std::iter::once(base.clone())));
     let capacity = key.elements.capacity();
     assert_eq!(crate::render::cache_tests::count_allocations(|| {
         for _ in 0..100 {
-            assert!(key.matches(background, std::iter::once(base.clone())));
+            assert!(!key.update(background, std::iter::once(base.clone())));
         }
     }), [0, 0, 0]);
     // Crop-only viewport commit: the same surface, damage and destination
     // geometry now sample different pixels from the retained buffer.
     let mut crop = base.clone();
     crop.src.loc.x = 60.;
-    assert!(!key.matches(background, std::iter::once(crop.clone())));
-    key.replace(background, std::iter::once(crop.clone()));
-    assert!(key.matches(background, std::iter::once(crop.clone())));
+    assert!(key.update(background, std::iter::once(crop.clone())));
+    assert!(!key.update(background, std::iter::once(crop.clone())));
     assert_eq!(key.elements.capacity(), capacity);
     let mut rotated = crop.clone();
     rotated.transform = Transform::_180;
-    assert!(!key.matches(background, std::iter::once(rotated)));
+    assert!(key.update(background, std::iter::once(rotated)));
+    assert!(key.update(background, std::iter::once(crop.clone())));
     let mut translucent = crop.clone();
     translucent.alpha = 0.7;
-    assert!(!key.matches(background, std::iter::once(translucent)));
-    assert!(!key.matches(other_background, std::iter::once(crop.clone())));
-    key.replace(other_background, std::iter::once(crop.clone()));
-    assert!(key.matches(other_background, std::iter::once(crop.clone())));
-    assert!(!key.matches(other_background, std::iter::empty()));
+    assert!(key.update(background, std::iter::once(translucent)));
+    assert!(key.update(background, std::iter::once(crop.clone())));
+    assert!(key.update(other_background, std::iter::once(crop.clone())));
+    assert!(!key.update(other_background, std::iter::once(crop.clone())));
+    assert!(key.update(other_background, std::iter::empty()));
     key.clear();
-    assert!(!key.matches(other_background, std::iter::once(crop)));
+    assert!(key.update(other_background, std::iter::once(crop)));
     assert_eq!(key.elements.capacity(), capacity);
 }
+// Keep shader element IDs for unchanged rectangles. A changed texture or
+// tint clears the cache first, so Smithay still damages every changed region.
+fn sync_frost<R: Copy + Eq, E>(cache: &mut Vec<(R, E)>, regions: &[R], mut make: impl FnMut(R) -> E) {
+    for (i, &region) in regions.iter().enumerate() {
+        if cache.get(i).is_some_and(|entry| entry.0 == region) { continue; }
+        if let Some(j) = cache[i..].iter().position(|entry| entry.0 == region) {
+            cache.swap(i, i + j);
+        } else {
+            cache.insert(i, (region, make(region)));
+        }
+    }
+    cache.truncate(regions.len());
+}
+
+#[test]
+fn frost_keeps_existing_damage_ids_when_osd_or_notices_change() {
+    let mut cache = Vec::with_capacity(4);
+    let mut id = 0;
+    let mut make = |_| { id += 1; id };
+    sync_frost(&mut cache, &[1, 2], &mut make);
+    sync_frost(&mut cache, &[0, 1, 2], &mut make);
+    assert_eq!(cache, [(0, 3), (1, 1), (2, 2)]);
+    sync_frost(&mut cache, &[1, 2], &mut make);
+    assert_eq!(cache, [(1, 1), (2, 2)]);
+    assert_eq!(crate::render::cache_tests::count_allocations(|| {
+        sync_frost(&mut cache, &[1, 2], |_| panic!("unchanged region recreated"));
+    }), [0, 0, 0]);
+    cache.clear();
+    sync_frost(&mut cache, &[1, 2], &mut make);
+    assert_eq!(cache, [(1, 4), (2, 5)]);
+}
+
 // A new frame soon after reclaim means the workload was only briefly quiet.
 // Back off repeated release/reallocate cycles, but still reclaim after real idle.
 fn next_trim_delay(delay: Duration, since_trim: Duration) -> Duration {
@@ -888,9 +935,8 @@ struct Native {
     draw_failure_retry: DrawFailureRetry,
     scene_key: BackdropSceneKey,
     ui_scene: SceneKey,
-    frost: Vec<TextureShaderElement>,
+    frost: Vec<(smithay::utils::Rectangle<i32, smithay::utils::Logical>, TextureShaderElement)>,
     frost_theme_revision: u64,
-    regions: Vec<smithay::utils::Rectangle<i32, smithay::utils::Logical>>,
     blur: Option<Blur>,
     backdrop: Option<Backdrop>,
     lock_image: Option<TextureShaderElement>,
@@ -1195,6 +1241,11 @@ impl Native {
             self.backdrop = None;
             self.frost.clear();
             self.scene_key.clear();
+            // Keep scratch textures across active frames only. A displayed lock
+            // snapshot owns its own reference until the lock is dismissed.
+            if let Some(blur) = &mut self.blur {
+                state.retired_buffers |= blur.scratch.retire();
+            }
         }
         #[cfg(debug_assertions)]
         let opening = (drawer
@@ -1302,12 +1353,8 @@ impl Native {
                 let scene:Vec<_>=desktop.into_iter().map(NativeElement::Space).collect();
                 if !regions.is_empty() {
                     let background = mywm::theme::snapshot().window;
-                    let keys = || scene.iter().map(|e| VisibleElement::of(e, scale));
-                    let changed = !self.scene_key.matches(background, keys());
-                    if changed || self.backdrop.is_none() {
-                        if changed {
-                            self.scene_key.replace(background, keys());
-                        }
+                    let keys = scene.iter().map(|e| VisibleElement::of(e, scale));
+                    if self.scene_key.update(background, keys) || self.backdrop.is_none() {
                         self.frost.clear();
                         self.backdrop = None;
                         self.backdrop =
@@ -1321,41 +1368,37 @@ impl Native {
                                         .ok()
                                 });
                     }
-                    let theme_revision=mywm::theme::revision();
-                    if self.regions.as_slice()!=regions.as_slice() || self.frost.is_empty()
-                        || self.frost_theme_revision!=theme_revision {
-                        // Finish-only tint changes reuse the scene texture.
-                        // A sampled background colour change invalidates it above.
-                        self.frost_theme_revision=theme_revision;
-                        self.regions.clear();self.regions.extend_from_slice(&regions);
+                    let theme_revision = mywm::theme::revision();
+                    if self.frost_theme_revision != theme_revision {
+                        self.frost_theme_revision = theme_revision;
                         self.frost.clear();
-                        if let (Some(bg), Some(finish)) = (&self.backdrop, &self.lock_finish) {
-                            for r in &self.regions {
-                                let mut src = bg.source;
-                                let sx = src.size.w / size.w as f64;
-                                let sy = src.size.h / size.h as f64;
-                                src.loc.x += sx * r.loc.x as f64;
-                                src.loc.y += sy * r.loc.y as f64;
-                                src.size.w = sx * r.size.w as f64;
-                                src.size.h = sy * r.size.h as f64;
-                                let texture = TextureRenderElement::from_texture_buffer(
-                                    (r.loc.x as f64 * scale, r.loc.y as f64 * scale),
-                                    &bg.texture,
-                                    None,
-                                    Some(src),
-                                    Some(r.size),
-                                    smithay::backend::renderer::element::Kind::Unspecified,
-                                );
-                                self.frost.push(TextureShaderElement::new(
-                                    texture,
-                                    finish.clone(),
-                                    vec![Uniform::new("lock_mode", 0f32),
-                                        Uniform::new("theme_surface", theme_surface_rgb())],
-                                ));
-                            }
-                        }
                     }
-                    elements.extend(self.frost.iter().map(NativeElement::LockBlur));
+                    if let (Some(bg), Some(finish)) = (&self.backdrop, &self.lock_finish) {
+                        sync_frost(&mut self.frost, &regions, |r| {
+                            let mut src = bg.source;
+                            let sx = src.size.w / size.w as f64;
+                            let sy = src.size.h / size.h as f64;
+                            src.loc.x += sx * r.loc.x as f64;
+                            src.loc.y += sy * r.loc.y as f64;
+                            src.size.w = sx * r.size.w as f64;
+                            src.size.h = sy * r.size.h as f64;
+                            let texture = TextureRenderElement::from_texture_buffer(
+                                (r.loc.x as f64 * scale, r.loc.y as f64 * scale),
+                                &bg.texture,
+                                None,
+                                Some(src),
+                                Some(r.size),
+                                smithay::backend::renderer::element::Kind::Unspecified,
+                            );
+                            TextureShaderElement::new(
+                                texture,
+                                finish.clone(),
+                                vec![Uniform::new("lock_mode", 0f32),
+                                    Uniform::new("theme_surface", theme_surface_rgb())],
+                            )
+                        });
+                    }
+                    elements.extend(self.frost.iter().map(|(_, element)| NativeElement::LockBlur(element)));
                 }
                 if !drawer || self.frost.is_empty() {
                     append_scene(&mut elements, scene);
@@ -1386,8 +1429,8 @@ impl Native {
         {
             state.share.stop();
         }
-        // Repaint every swapchain slot from the same UI revision. Cursor motion
-        // alone can still use the hardware cursor and incremental damage.
+        // Smithay tracks damage per swapchain slot. Retain ages while the drawer
+        // is open so a changed control can update just its own rectangle.
         use smithay::backend::renderer::element::{Element, Kind};
         let ui_keys = || {
             elements.iter().filter_map(|element| {
@@ -1417,7 +1460,8 @@ impl Native {
             // Do not trim heap on every short-lived menu/OSD close. Spare
             // allocations will be reclaimed once the desktop is quiet.
         }
-        if ui_changed || state.screenshot || (state.selecting && state.frozen.is_none()) {
+        if (ui_changed && (!drawer || self.ui_scene.is_empty() || ui_empty))
+            || state.screenshot || (state.selecting && state.frozen.is_none()) {
             self.surface.reset_buffer_ages();
         }
         if ui_changed {
@@ -1867,7 +1911,6 @@ pub fn init(
         draw_failure_retry: DrawFailureRetry::default(),
         frost: vec![],
         frost_theme_revision: 0,
-        regions: vec![],
         backdrop: None,
         lock_image: None,
         lock_finish,
@@ -2113,7 +2156,16 @@ impl WakePlan{
     fn after(&mut self,delay:Duration){self.next=self.next.min(self.now+delay.max(Duration::from_millis(1)));}
     fn required(&mut self,at:std::time::Instant){self.after(at.checked_duration_since(self.now).filter(|d|!d.is_zero()).unwrap_or(Duration::from_millis(100)));}
     fn control(&mut self,at:std::time::Instant){self.after(at.saturating_duration_since(self.now));}
-    fn drawer(&mut self,visible:bool){if visible{self.after(Duration::from_millis(100));}}
+    fn drawer(&mut self, radio: std::time::Instant, media: Option<std::time::Instant>) {
+        self.required(radio + Duration::from_secs(4));
+        if let Some(at) = media { self.required(at + Duration::from_secs(2)); }
+    }
+    fn drawer_motion(&mut self, scroll: Option<std::time::Instant>, stopwatch: bool) {
+        if scroll.is_some_and(|at| self.now.saturating_duration_since(at) < Duration::from_millis(140)) {
+            self.after(Duration::from_millis(16));
+        }
+        if stopwatch { self.after(Duration::from_millis(100)); }
+    }
     fn import_deadline(&mut self,at:Option<std::time::Instant>){if let Some(at)=at{self.required(at);}}
     fn boundary(&mut self,at:std::time::Instant){if at>self.now{self.next=self.next.min(at);}}
 }
@@ -2127,7 +2179,24 @@ impl Native{
         if let Some((_,_,_,at))=state.held_control{
             plan.control(at);
         }
-        plan.drawer(visible_drawer(state));
+        if visible_drawer(state) {
+            // Input and worker replies already wake calloop.
+            let media = state.media_checked.filter(|_| crate::render::quick_panel_visible(state));
+            plan.drawer(state.radio_checked, media);
+            plan.drawer_motion(state.history_motion.map(|(_, at)| at),
+                state.timer_menu == Some(3) && state.clock_app.started.is_some());
+            if state.timer_menu == Some(0) || (state.timer_menu.is_some_and(|p| p < 3) && !state.timers.is_empty())
+                || (state.settings_menu.is_none() && !state.history_expanded && !state.submenu_open())
+            {
+                let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                let seconds = if state.timer_menu.is_some() { 1 } else { 60 - wall.as_secs() % 60 };
+                plan.after(Duration::from_secs(seconds) - Duration::from_nanos(wall.subsec_nanos() as u64));
+            }
+            if let Some((_, _, until)) = state.display_rollback.filter(|_| state.settings_menu.is_some()) {
+                let left = until.saturating_duration_since(now).as_millis() as u64;
+                if left > 0 { plan.after(Duration::from_millis((left - 1) % 1000 + 1)); }
+            }
+        }
         if !self.active{return plan.next;}
         if let Some(at)=state.share.parked_deadline(){plan.required(at);}
         if self.frames.pending(){
@@ -2309,6 +2378,24 @@ fn visible_drawer(state:&MyWm)->bool{
 }
 
 #[test]
+fn drawer_sleeps_until_refresh_unless_animating() {
+    let now = std::time::Instant::now();
+    let mut plan = WakePlan::new(now);
+    plan.drawer(now, None);
+    assert_eq!(plan.next, now + Duration::from_secs(4));
+    plan.drawer(now, Some(now));
+    plan.drawer_motion(Some(now - Duration::from_millis(140)), false);
+    assert_eq!(plan.next, now + Duration::from_secs(2));
+    plan.drawer_motion(None, true);
+    assert_eq!(plan.next, now + Duration::from_millis(100));
+    plan.drawer_motion(Some(now), false);
+    assert_eq!(plan.next, now + Duration::from_millis(16));
+    plan.control(now + Duration::from_millis(5));
+    plan.drawer(now, Some(now));
+    assert_eq!(plan.next, now + Duration::from_millis(5));
+}
+
+#[test]
 fn hidden_drawer_has_no_drawer_wake_deadline_until_visible_again(){
     let now=std::time::Instant::now();
     // Open drawer retained across VT/DPMS, lock, frozen overlay and resume.
@@ -2325,8 +2412,8 @@ fn hidden_drawer_has_no_drawer_wake_deadline_until_visible_again(){
         let mut plan=WakePlan::new(now);
         // Independent future maintenance must remain armed.
         plan.required(now+Duration::from_secs(2));
-        plan.drawer(visible);
-        assert_eq!(plan.next,now+if expected{Duration::from_millis(100)}else{Duration::from_secs(2)});
+        if visible { plan.drawer(now - Duration::from_secs(3), None); }
+        assert_eq!(plan.next,now+if expected{Duration::from_secs(1)}else{Duration::from_secs(2)});
     }
 }
 

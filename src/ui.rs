@@ -1201,6 +1201,32 @@ pub fn quick_tile_hit(i: usize, x: f64, y: f64, sharing: bool) -> bool {
     (left..left+w).contains(&x) && (top..top+h).contains(&y)
 }
 
+fn slider_contents(p: &mut Pixmap, i: usize, value: Option<u8>, muted: Option<bool>,
+    font: &fontdue::Font, c: Palette, [left, top]: [u32; 2]) {
+    let [x, width] = quick_slider_geometry(i);
+    let limit = if i == 2 { 200. } else { 100. };
+    widgets::slider(p, [x - left as f32, quick_slider_y(i) - top as f32, width],
+        value.map(|v| v as f32 / limit), volume_color(i == 2 && muted == Some(true), c.accent));
+    let label = value.map(|v| format!("{v}%")).unwrap_or_else(|| "...".into());
+    text(p, font, &label, 242 - left as i32, control_row(i) as i32 + 24 - top as i32, 14., c.text);
+}
+
+/// Return physical coordinates and pixels covering the thumb, track and percentage.
+pub fn slider_patch(i: usize, value: Option<u8>, muted: Option<bool>, font: &fontdue::Font,
+    scale: u32) -> (u32, u32, Pixmap) {
+    #[cfg(feature = "qt-menu")]
+    let _menu = MenuPaint::enter();
+    let _scale = panel_scale(scale);
+    let left = quick_slider_geometry(i)[0] as u32 - 8;
+    let top = control_row(i) as u32 + 2;
+    let width = 296 - left;
+    let mut p = Pixmap::new(width * scale, 34 * scale).unwrap();
+    let c = Palette::new(crate::theme::system_theme());
+    round(&mut p, 0., 0., width as f32, 34., 0., c.panel);
+    slider_contents(&mut p, i, value, muted, font, c, [left, top]);
+    (left * scale, top * scale, p)
+}
+
 pub fn quick_panel(
     rows: &[&str],
     battery: &str,
@@ -1297,25 +1323,7 @@ pub fn quick_panel(
                     }
                 }
             }else{icon(&mut p,kind,c.text,30.,y+19.);}
-            let v = values[i];
-            let frac = v.unwrap_or(0) as f32 / if i == 2 { 200. } else { 100. };
-            let [slider_x,slider_width]=quick_slider_geometry(i);
-            widgets::slider(
-                &mut p,
-                [slider_x,quick_slider_y(i),slider_width],
-                v.map(|_| frac),
-                volume_color(kind==Control::Volume && speaker_muted==Some(true), c.accent),
-            );
-
-            text(
-                &mut p,
-                font,
-                &v.map(|v| format!("{v}%")).unwrap_or_else(|| "...".into()),
-                242,
-                y as i32 + 5 + 19,
-                14.,
-                c.text,
-            );
+            slider_contents(&mut p, i, values[i], speaker_muted, font, c, [0, 0]);
             #[cfg(feature = "qt-menu")]
             for (x, name) in [(320., "less"), (366., "add")] {
                 symbol(&mut p, name, x, y + 19., c.text);

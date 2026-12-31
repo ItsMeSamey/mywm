@@ -2,7 +2,7 @@ pkgname=itsmesamey.mywm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('mywm')
 pkgver=0.1.0
-pkgrel=133
+pkgrel=134
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 # First-party MIT plus exact selected Linux dependency grants.
@@ -21,7 +21,11 @@ prepare() {
 }
 build() {
   cd "$startdir"
-  ./scripts/build-qt-menu.sh --release > "$startdir/.tmp/release-executable"
+  if [[ ${MYWM_PGO:-0} == 1 ]]; then
+    ./scripts/drawer-pgo.sh > "$startdir/.tmp/release-executable"
+  else
+    ./scripts/build-qt-menu.sh --release > "$startdir/.tmp/release-executable"
+  fi
 }
 check() {
   cd "$startdir"

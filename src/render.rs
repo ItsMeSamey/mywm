@@ -60,6 +60,15 @@ impl PanelKey {
     }
 }
 impl PanelKeyRef<'_> {
+    fn changed_slider(self, old: PanelKeyRef<'_>) -> Option<usize> {
+        if self.audio_hover.is_some() || (Self { values: old.values, ..self }) != old {
+            return None;
+        }
+        let mut changed = (0..3).filter(|&i| self.values[i] != old.values[i]);
+        let i = changed.next()?;
+        changed.next().is_none().then_some(i)
+    }
+
     fn owned(self) -> PanelKey {
         PanelKey {
             sharing: self.sharing,
@@ -543,6 +552,54 @@ fn themed_solid_cache_hits_are_allocation_free_and_invalidate_once(){
     with_theme_solid(0,second,|_|{});
     THEME_SOLIDS.with(|cache|assert_eq!(cache.borrow()[0].as_ref().unwrap().0,second));
 }
+fn update_slider(buffer: &mut MemoryRenderBuffer, row: usize, key: PanelKeyRef<'_>, font: &fontdue::Font) {
+    let (x, y, patch) = mywm::ui::slider_patch(row, key.values[row], key.muted, font, key.raster);
+    let stride = 400 * key.raster as usize * 4;
+    let width = patch.width() as usize * 4;
+    buffer.render().draw(|bytes| {
+        let start = y as usize * stride + x as usize * 4;
+        for (dst, src) in bytes[start..].chunks_mut(stride).zip(patch.data().chunks_exact(width)) {
+            dst[..width].copy_from_slice(src);
+        }
+        Ok::<_, std::convert::Infallible>(vec![Rectangle::new(
+            (x as i32, y as i32).into(), (patch.width() as i32, patch.height() as i32).into(),
+        )])
+    }).unwrap();
+}
+
+#[test]
+fn slider_patch_matches_full_panel() {
+    let font = mywm::ui::font().expect("installed fixture font");
+    for raster in [1, 2] {
+        let mut key = PanelKeyRef {
+            sharing: false, muted: Some(true), mic_muted: Some(false), audio_hover: None,
+            radios: [(true, "Network"), (false, "Off")], raster, selected: 0, status: "No battery",
+            values: [Some(99), None, Some(200)], players: (0, 0), media: None,
+        };
+        let radios = key.owned().radios;
+        let full = |values| mywm::ui::quick_panel(&crate::panel::ROWS, key.status, &radios, false,
+            key.players, values, key.muted, key.mic_muted, None, 0, &font, raster, None);
+        let mut buffer = pixels(full(key.values), raster);
+        assert_eq!(key.changed_slider(key), None);
+        assert_eq!(key.changed_slider(PanelKeyRef { values: [None; 3], ..key }), None);
+        for (row, value) in [(0, Some(0)), (1, Some(77)), (2, Some(13)), (0, None), (2, Some(200))] {
+            let old = key;
+            key.values[row] = value;
+            assert_eq!(key.changed_slider(old), Some(row));
+            assert_eq!(key.changed_slider(PanelKeyRef { selected: 1, ..old }), None);
+            let hover = Some(mywm::ui::Control::Microphone);
+            assert_eq!((PanelKeyRef { audio_hover: hover, ..key }).changed_slider(
+                PanelKeyRef { audio_hover: hover, ..old }), None);
+            update_slider(&mut buffer, row, key, &font);
+            let expected = full(key.values);
+            buffer.render().draw(|bytes| {
+                assert!(bytes == expected.data(), "row={row} value={value:?} scale={raster}");
+                Ok::<_, std::convert::Infallible>(vec![])
+            }).unwrap();
+        }
+    }
+}
+
 // Keep a single GPU texture while sliders, progress or the countdown change.
 fn update_pixels(
     previous: Option<MemoryRenderBuffer>,
@@ -959,8 +1016,14 @@ pub fn overlays(
             };
             let buffer = PANEL_CACHE.with(|cache| {
                 let mut cache = cache.borrow_mut();
-                if let Some((k, b)) = cache.as_ref() {
-                    if k.borrowed() == incoming {
+                if let Some((k, b)) = cache.as_mut() {
+                    let old = k.borrowed();
+                    if old == incoming {
+                        return b.clone();
+                    }
+                    if let Some(row) = incoming.changed_slider(old) {
+                        update_slider(b, row, incoming, font);
+                        k.values = values;
                         return b.clone();
                     }
                 }
