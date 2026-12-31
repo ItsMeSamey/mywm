@@ -107,6 +107,13 @@ pub fn init_winit(
                     state.update_mapped_surface_scales();
                 }
                 WinitEvent::Input(event) => state.process_input_event(event),
+                WinitEvent::Focus(false) => {
+                    // Winit filters synthetic key releases on parent blur.
+                    // The matching physical release can go to another window.
+                    use smithay::backend::input::Device;
+                    state.retire_keyboard_device(&winit::WinitVirtualDevice.id());
+                    state.flush_keyboard_delivery();
+                }
                 WinitEvent::Redraw => {
                     state.check_display_timeout();
                     state.display_request.take();

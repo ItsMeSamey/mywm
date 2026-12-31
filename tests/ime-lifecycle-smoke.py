@@ -40,9 +40,12 @@ def get(q,prefix,timeout=6):
 try:
     keyboard_repeat=os.getenv("MYWM_TEST_KEYBOARD_REPEAT")
     independent_queue=os.getenv("MYWM_TEST_KEYBOARD_QUEUE")=="1"
-    render_latency=keyboard_repeat in ("latency","focus-latency")
+    parent_loss=keyboard_repeat=="parent-loss"
+    render_latency=parent_loss or keyboard_repeat in ("latency","focus-latency")
+    if parent_loss:
+        assert private_xvfb and os.readlink("/proc/self/ns/net")!=os.environ["MYWM_TEST_PARENT_NET_NS"]
     release_latency=keyboard_repeat=="delivery" or (render_latency and os.getenv("MYWM_TEST_RELEASE_LATENCY")=="1")
-    if keyboard_repeat=="dual-qt":
+    if keyboard_repeat=="dual-qt" or parent_loss:
         focus_config=os.environ["MYWM_TEST_FOCUS_CONFIG"]
         assert focus_config in ("0","1")
         config=root/"config"/"mywm"
@@ -51,7 +54,7 @@ try:
     we=dict(env)
     if private_xvfb:
         # Separate X server with no device/audio access. XTest is used only
-        # for the real parent keyboard event while MyWM IPC is locked.
+        # for synthetic edges in this newly created parent.
         rd,wr=os.pipe()
         if os.getenv("MYWM_TEST_XVFB_LIBS"):we["LD_LIBRARY_PATH"]=os.environ["MYWM_TEST_XVFB_LIBS"]
         launch([private_xvfb,"-displayfd",str(wr),"-screen","0","1280x800x24","-nolisten","tcp","-noreset"],we,
@@ -59,7 +62,10 @@ try:
         os.close(wr)
         try:
             assert select.select([rd],[],[],8)[0],"private Xvfb startup timeout"
-            number=os.read(rd,64).decode().strip();assert number.isdigit()
+            # Xvfb may write the number and newline separately.
+            with os.fdopen(rd, "rb", closefd=False) as announcement:
+                number=announcement.readline(64).decode().strip()
+            assert number.isdigit()
         finally:os.close(rd)
         parent_display=":"+number
         outer=dict(env,DISPLAY=parent_display)
@@ -355,6 +361,36 @@ try:
                       "queue_to_dispatch_us",int(widgets[-1][2])-int(receipts[-1][2]),flush=True)
             print("GATED_RELEASE_CLIENT_PASS",i,edge,flush=True)
         sys.exit(0)
+    if parent_loss:
+        assert private_xvfb and parent_display.startswith(":")
+        x=C.CDLL("libX11.so.6");xt=C.CDLL("libXtst.so.6")
+        V=C.c_void_p;U=C.c_ulong;I=C.c_int;PP=C.POINTER
+        def bind(lib,name,result,args):
+            f=getattr(lib,name);f.restype=result;f.argtypes=args;return f
+        xd=bind(x,"XOpenDisplay",V,[C.c_char_p])(parent_display.encode());assert xd
+        xr=bind(x,"XDefaultRootWindow",U,[V])(xd)
+        rr=U();parent=U();children=PP(U)();n=C.c_uint()
+        assert bind(x,"XQueryTree",I,[V,U,PP(U),PP(U),PP(PP(U)),PP(C.c_uint)])(xd,xr,C.byref(rr),C.byref(parent),C.byref(children),C.byref(n))
+        try:
+            # Choose the largest mapped top-level; the private server
+            # contains only the candidate compositor's windows.
+            areas=[]
+            geom=bind(x,"XGetGeometry",I,[V,U,PP(U),PP(I),PP(I),PP(C.c_uint),PP(C.c_uint),PP(C.c_uint),PP(C.c_uint)])
+            for win in children[:n.value]:
+                px=I();py=I();w=C.c_uint();h=C.c_uint();border=C.c_uint();depth=C.c_uint()
+                if geom(xd,win,C.byref(rr),C.byref(px),C.byref(py),C.byref(w),C.byref(h),C.byref(border),C.byref(depth)):
+                    areas.append((w.value*h.value,win))
+            area,win=max(areas);assert area>=1280*600
+        finally:bind(x,"XFree",I,[V])(children)
+        bind(x,"XSetInputFocus",I,[V,U,I,U])(xd,win,1,0)
+        bind(x,"XRaiseWindow",I,[V,U])(xd,win)
+        sync=bind(x,"XSync",I,[V,I]);sync(xd,0)
+        ks=bind(x,"XStringToKeysym",U,[C.c_char_p])(b"a")
+        code=bind(x,"XKeysymToKeycode",C.c_ubyte,[V,U])(xd,ks);assert code
+        key=bind(xt,"XTestFakeKeyEvent",I,[V,C.c_uint,I,U])
+        def send_x(down):
+            assert key(xd,code,int(down),0)
+            sync(xd,0)
     if render_latency:
         old=windows()
         qtenv=dict(clientenv,QT_QPA_PLATFORM="wayland")
@@ -371,12 +407,14 @@ try:
             proc.stdin.write("make\n");proc.stdin.flush();get(rq,"DONE make",8)
             target=newwin(old);load.append((proc,rq))
         ipc("focus",id=id);wait(lambda:windows()[id]["focused"])
+        loaded=set()
         def churn(proc,rq):
             count=0
             while not stop_load.is_set() and proc.poll() is None:
                 try:
                     proc.stdin.write("replace\n");proc.stdin.flush()
                     get(rq,"DONE replace",6);count+=1
+                    if parent_loss and count==2:loaded.add(proc.pid)
                 except Exception as e:
                     print("LOAD_STOP",str(e),flush=True);break
             renders.append(count)
@@ -384,6 +422,49 @@ try:
         workers=[threading.Thread(target=churn,args=x,daemon=True) for x in load]
         for th in workers:th.start()
         time.sleep(.3)
+        if parent_loss:
+            wait(lambda:len(loaded)==n,20)
+            # Discard startup FocusOut when the load clients mapped.
+            while not q.empty():assert q.get().startswith("FOCUS_OUT ")
+            def expect_key(prefix):
+                deadline=time.monotonic()+6
+                while time.monotonic()<deadline:
+                    row=q.get(timeout=6)
+                    assert row,row
+                    if row.startswith(prefix):return
+                    assert row.startswith(("A_DOWN 1 ", "A_UP 1 ")),row
+                raise AssertionError("missing "+prefix)
+            send_x(True)
+            expect_key("A_DOWN 0 ")
+            expect_key("A_DOWN 1 ")
+            # XSync confirms only parent server processing. The Qt client
+            # must see an actual non-repeat release even when its parent
+            # receives no physical up and the renderer is still busy.
+            focus=bind(x,"XSetInputFocus",I,[V,U,I,U])
+            focus(xd,0,1,0);sync(xd,0)
+            send_x(False)
+            expect_key("A_UP 0 ")
+            stop_load.set()
+            for worker in workers:worker.join(timeout=7)
+            assert len(renders)==n and min(renders)>1,renders
+            time.sleep(.5)
+            assert q.empty() and qt.poll() is None,"repeat or duplicate after blur"
+            # Close the load windows after the stop check, so parent
+            # pointer re-entry cannot select a different application.
+            for proc,_ in load:
+                proc.stdin.write("quit\n");proc.stdin.flush()
+                assert proc.wait(timeout=6)==0
+            wait(lambda:set(windows())=={id})
+            focus(xd,win,1,0);sync(xd,0)
+            wait(lambda:windows()[id]["focused"])
+            send_x(True)
+            get(q,"A_DOWN 0 ")
+            send_x(False)
+            expect_key("A_UP 0 ")
+            time.sleep(.5)
+            assert q.empty() and qt.poll() is None
+            print("LOADED_PARENT_FOCUS_LOSS_AND_REACQUIRE_PASS",focus_config,flush=True)
+            sys.exit(0)
         started=time.monotonic()
         out=[]
         if keyboard_repeat=="focus-latency":
@@ -540,6 +621,11 @@ try:
         retained=ipc("status")["retain_workspace_focus"]
         assert retained==bool(int(focus_config))
         def switch(bank):
+            if os.getenv("MYWM_TEST_DUAL_SLOT")=="1":
+                slot=1 if bank=="normal" else 2
+                ipc("workspace",bank="normal",slot=slot)
+                wait(lambda:ipc("status")["slot"]==slot)
+                return
             for code,pressed in ((125,True),(31,True),(31,False),(125,False)):
                 ipc("key",code=code,pressed=pressed)
             wait(lambda:ipc("status")["bank"]==bank)

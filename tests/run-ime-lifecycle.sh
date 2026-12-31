@@ -29,8 +29,14 @@ if [ "${MYWM_TEST_KEYBOARD_REPEAT:-}" = external-lock ]; then
 fi
 case "${MYWM_TEST_KEYBOARD_REPEAT:-}" in
  qt|dual-qt) c++ -O2 -std=c++17 tests/keyboard-repeat-qt.cpp $(pkg-config --cflags --libs Qt6Widgets) -o "$work/qt-keys" ;;
- delivery|latency|focus-latency)
-  test -z "${MYWM_TEST_XVFB:-}" # real 2560x1600 nested Wayland rendering
+ delivery|latency|focus-latency|parent-loss)
+  if [[ $MYWM_TEST_KEYBOARD_REPEAT == parent-loss ]]; then
+    test -x "${MYWM_TEST_XVFB:?use a private Xvfb executable}"
+    test "${MYWM_TEST_IME_RESTART:-0}" != 1
+    export MYWM_TEST_PARENT_NET_NS="$(readlink /proc/self/ns/net)"
+  else
+    test -z "${MYWM_TEST_XVFB:-}" # real 2560x1600 nested Wayland rendering
+  fi
   observer=()
   if [[ ${MYWM_TEST_KEYBOARD_QUEUE:-0} == 1 ]]; then
     export MYWM_TEST_KEYBOARD_OBSERVER=1

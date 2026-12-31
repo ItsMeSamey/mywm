@@ -188,7 +188,7 @@ python3 keyboard-repeat-release-smoke.py /work/run /weston /inputs/mywm /inputs/
 The ordinary release compositor's private session input is routed to actual
 Qt Wayland key events, not a diagnostic IPC hook. The fixture requires
 native repeat before release, no repeat for two seconds afterward, a held
-key crossing the bank boundary without leaking to the other application,
+key crossing both a same-bank slot boundary and the bank boundary without leaking to another application,
 and another successful key/release on reacquisition. The isolated mode
 also requires release at the original hidden owner without keyboard leave;
 ordinary mode requires its legitimate keyboard leave. Both modes must use
@@ -259,7 +259,8 @@ Run these with a private test home and the nested Weston fixture. The debug
 test uses two independent Qt clients, two synthetic device IDs and the
 private IME endpoint. It covers duplicate downs, removing a nonfinal owner,
 switching workspaces while held, final up/removal/seat pause, and a fresh
-press in the other bank. Run both focus settings.
+press in the other bank. Run both focus settings. Repeat with
+`MYWM_TEST_DUAL_SLOT=1` to switch between normal slots 1 and 2.
 
 ```sh
 for mode in 1 0; do
@@ -308,6 +309,27 @@ above and can be later than the ordinary observer due to scheduling. The
 ordinary observer records a sibling binding, not Qt's internal keyboard
 handler. Keep post-ack and post-dispatch assertions enabled. A repeat after
 receipt does not establish that the compositor sent another key-down.
+
+## Nested keyboard focus loss under render load
+
+With Xvfb, libXtst and the Qt Wayland plugin installed, run the following
+against the release ELF. The runner creates a private parent server inside
+the device-free network namespace. It ignores any inherited display.
+
+```sh
+for mode in 0 1; do
+  MYWM_TEST_XVFB="$(command -v Xvfb)" MYWM_TEST_FOCUS_CONFIG="$mode" \
+  MYWM_TEST_KEYBOARD_REPEAT=parent-loss MYWM_TEST_RELEASE_LATENCY=1 \
+    bash tests/run-ime-lifecycle.sh target/release/mywm || exit 1
+done
+```
+
+Three SHM clients must each replace their buffers twice before the first
+synthetic press. The test waits for genuine Qt repeat, moves parent focus
+to None and releases there. The original editor must receive exactly one
+ordinary up without an internal focus switch. After a quiet period and
+reacquisition it must accept a fresh key pair. The test does not address
+physical libinput or the separate IPC timing assertion above.
 
 ## Launcher responsiveness during disk reads
 

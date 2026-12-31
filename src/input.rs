@@ -610,6 +610,25 @@ impl MyWm {
         self.keyboard_delivery_pending=true;
     }
 
+    /// Losing a nested window's keyboard focus can suppress the real up.
+    /// Retire only this device's keyboard edges. Pointer grabs, remote
+    /// devices and retained workspace focus have independent lifetimes.
+    pub(crate) fn retire_keyboard_device(&mut self,id:&str){
+        self.cancel_keyboard_drag_device(id);
+        let dictation_retired=self.dictation_keys.remove_device(id);
+        if !dictation_retired.is_empty() && self.dictating.take().is_some(){
+            if let Some(control)=&self.dictation{let _=control.send(b"x");}
+        }
+        for mapped in dictation_retired{self.release_mic_seat_key(mapped);}
+        let time=self.start_time.elapsed().as_millis() as u32;
+        for mapped in self.physical_keys.remove_device(id){
+            self.retire_ordinary_seat_key(mapped,time);
+        }
+        for mapped in self.consumed_mic_keys.remove_device(id){
+            self.release_mic_seat_key(mapped);
+        }
+        self.keyboard_delivery_pending=true;
+    }
     /// The backend stops receiving physical events during a logind pause.
     /// Retire every outstanding physical owner before input.suspend(); a
     /// missing later key-up must never leave the seat/client repeat armed.
@@ -819,24 +838,13 @@ impl MyWm {
             self.implicit_popup_press = None;
             let id=device.id();
             self.popup_handoff_remove_device(&id);
-            self.cancel_keyboard_drag_device(&id);
-            let dictation_retired=self.dictation_keys.remove_device(&id);
-            if !dictation_retired.is_empty() && self.dictating.take().is_some(){
-                if let Some(control)=&self.dictation{let _=control.send(b"x");}
-            }
-            for mapped in dictation_retired{self.release_mic_seat_key(mapped);}
+            self.retire_keyboard_device(&id);
             let time=self.start_time.elapsed().as_millis() as u32;
             let buttons=self.wire_pointer_buttons.remove_device(&id);
             self.retire_lost_wire_buttons(buttons,time);
-            for mapped in self.physical_keys.remove_device(&id){
-                self.retire_ordinary_seat_key(mapped,time);
-            }
             if self.compositor_drag_buttons.remove_device(&id) {
                 self.cancel_compositor_drag();
                 self.refresh_workspace_pointer();
-            }
-            for mapped in self.consumed_mic_keys.remove_device(&id){
-                self.release_mic_seat_key(mapped);
             }
         }
         let mut pending_popup_compositor_press=false;
