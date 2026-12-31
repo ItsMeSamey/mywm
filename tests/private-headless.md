@@ -275,3 +275,18 @@ sending the key-up or focus request and separately after its IPC acknowledgment.
 The first count includes the second. Acknowledgment does not establish when
 Qt processed keyboard leave. These timings describe synthetic IPC and Qt
 delivery under load and cannot establish physical input latency.
+
+For Qt builds exposing the public Wayland application interface, add
+`MYWM_TEST_KEYBOARD_OBSERVER=1` to either latency run. A second keyboard
+binding on the same Wayland connection records monotonic client dispatch
+timestamps and serials. The fixture requires exactly one down and one up
+or leave per trial and checks for repeats after that dispatch. Dispatch
+can trail socket arrival and precede the Qt widget callback. This option
+leaves the compositor and its release flags unchanged.
+
+Run `MYWM_TEST_KEYBOARD_REPEAT=delivery tests/run-ime-lifecycle.sh target/release/mywm`
+to gate the Qt event loop after key-down. The private driver sends key-up or
+focuses a second client, waits 350 ms after the acknowledged request and
+then resumes the first client over its stdin pipe. Each of four pairs
+must deliver exactly one expected stop with no extra Qt press. This
+controlled client delay is separate from the loaded timing runs.

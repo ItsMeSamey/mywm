@@ -29,10 +29,16 @@ if [ "${MYWM_TEST_KEYBOARD_REPEAT:-}" = external-lock ]; then
 fi
 case "${MYWM_TEST_KEYBOARD_REPEAT:-}" in
  qt|dual-qt) c++ -O2 -std=c++17 tests/keyboard-repeat-qt.cpp $(pkg-config --cflags --libs Qt6Widgets) -o "$work/qt-keys" ;;
- latency|focus-latency)
+ delivery|latency|focus-latency)
   test -z "${MYWM_TEST_XVFB:-}" # real 2560x1600 nested Wayland rendering
-  c++ -O2 -std=c++17 -DMYWM_KEYBOARD_TIMESTAMPS tests/keyboard-repeat-qt.cpp $(pkg-config --cflags --libs Qt6Widgets) -o "$work/qt-keys"
-  cc -O2 -DMYWM_REPEAT_RENDER_LOAD -I"$work" $(pkg-config --cflags wayland-client) tests/shm-churn-client.c "$work/xdg-shell.c" $(pkg-config --libs wayland-client) -o "$work/render-load"
+  observer=()
+  if [[ $MYWM_TEST_KEYBOARD_REPEAT == delivery || ${MYWM_TEST_KEYBOARD_OBSERVER:-0} == 1 ]]; then
+    observer=(-DMYWM_KEYBOARD_OBSERVER $(pkg-config --cflags --libs wayland-client))
+  fi
+  c++ -O2 -std=c++17 -DMYWM_KEYBOARD_TIMESTAMPS tests/keyboard-repeat-qt.cpp "${observer[@]}" $(pkg-config --cflags --libs Qt6Widgets) -o "$work/qt-keys"
+  if [[ $MYWM_TEST_KEYBOARD_REPEAT != delivery ]]; then
+    cc -O2 -DMYWM_REPEAT_RENDER_LOAD -I"$work" $(pkg-config --cflags wayland-client) tests/shm-churn-client.c "$work/xdg-shell.c" $(pkg-config --libs wayland-client) -o "$work/render-load"
+  fi
   ;;
 esac
 if [ -z "${MYWM_TEST_XVFB:-}" ] && [ -z "${MYWM_TEST_WESTON_PREFIX:-}" ] && ! command -v weston >/dev/null; then

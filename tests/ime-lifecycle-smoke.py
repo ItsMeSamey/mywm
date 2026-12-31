@@ -40,7 +40,7 @@ def get(q,prefix,timeout=6):
 try:
     keyboard_repeat=os.getenv("MYWM_TEST_KEYBOARD_REPEAT")
     render_latency=keyboard_repeat in ("latency","focus-latency")
-    release_latency=render_latency and os.getenv("MYWM_TEST_RELEASE_LATENCY")=="1"
+    release_latency=keyboard_repeat=="delivery" or (render_latency and os.getenv("MYWM_TEST_RELEASE_LATENCY")=="1")
     if keyboard_repeat=="dual-qt":
         focus_config=os.environ["MYWM_TEST_FOCUS_CONFIG"]
         assert focus_config in ("0","1")
@@ -291,6 +291,50 @@ try:
         assert cmd(b,"round")[15:17]==b_locked[15:17]
         print("DOMAIN_TWO_BANK_LOCK_RELEASE_LOCAL_PASS",flush=True)
         sys.exit(0)
+    if keyboard_repeat=="delivery":
+        # No private IPC. Queue a real release or focus change while the
+        # first client has paused dispatch and its repeat deadline passes.
+        def probe(tag,gated):
+            old=windows()
+            env_qt=dict(clientenv,QT_QPA_PLATFORM="wayland")
+            env_qt.pop("MYWM_QT_DELIVERY_GATE",None)
+            if gated:env_qt["MYWM_QT_DELIVERY_GATE"]="1"
+            path=root/(tag+".log")
+            proc=launch([root/"qt-keys"],env_qt,stdin=subprocess.PIPE,
+                        stdout=open(path,"w"),stderr=subprocess.STDOUT)
+            return proc,newwin(old),path
+        client,source,log=probe("source",True)
+        peer,target,peer_log=probe("peer",False)
+        # Window IDs can appear before the first mapped focus transfer.
+        # Complete that transfer before the gated client takes focus.
+        wait(lambda:"OBSERVER enter" in peer_log.read_text())
+        for i,edge in enumerate(("up","leave")*4):
+            ipc("focus",id=source)
+            wait(lambda:windows()[source]["focused"])
+            wait(lambda:log.read_text().count("OBSERVER enter")>log.read_text().count("OBSERVER leave"))
+            offset=log.stat().st_size
+            def trace():
+                assert client.poll() is None and peer.poll() is None
+                return log.read_bytes()[offset:].decode()
+            ipc("key",code=30,pressed=True)
+            wait(lambda:"WAITING" in trace())
+            if edge=="up":ipc("key",code=30,pressed=False)
+            else:ipc("focus",id=target)
+            ack=time.monotonic_ns()//1000
+            time.sleep(.35)
+            assert "OBSERVER "+edge not in trace(),trace()
+            client.stdin.write(b"x");client.stdin.flush()
+            wait(lambda:("A_UP 0" if edge=="up" else "FOCUS_OUT") in trace())
+            if edge=="leave":ipc("key",code=30,pressed=False)
+            time.sleep(.25)
+            result=trace()
+            edges=re.findall(r"^OBSERVER (\w+) \d+ (\d+)$",result,re.M)
+            assert [name for name,_ in edges]==["down",edge],result
+            assert int(edges[1][1])>=ack+350000,result
+            assert result.count("A_DOWN 0")==1 and "A_DOWN 1" not in result,result
+            assert result.count("A_UP 0")==int(edge=="up"),result
+            print("GATED_RELEASE_CLIENT_PASS",i,edge,flush=True)
+        sys.exit(0)
     if render_latency:
         old=windows()
         qtenv=dict(clientenv,QT_QPA_PLATFORM="wayland")
@@ -342,8 +386,7 @@ try:
                     bits=row.split()
                     if bits[0]=="FOCUS_OUT":leave=int(bits[1]);break
                     if bits[:2]==["A_DOWN","1"]:repeats.append(int(bits[2]))
-                # The physical key was deliberately still held until old core focus
-                # left; its release belongs to the new active keyboard stream.
+                # Keep the synthetic key held until the old widget loses focus.
                 ipc("key",code=30,pressed=False)
                 out.append(dict(trial=i,down=down,focus_send=send,focus_ack=ack,leave=leave,
                     repeats_after_ack=sum(x>=ack for x in repeats),repeat_timestamps=repeats))
@@ -387,6 +430,27 @@ try:
             repeats=sum(x["after_ack"] for x in out)
             lag=max(x["up"]-x["up_ack"] for x in out)/1000
         event="focus" if keyboard_repeat=="focus-latency" else "up"
+        if os.getenv("MYWM_TEST_KEYBOARD_OBSERVER")=="1":
+            # Ignore startup focus transitions before the first A press.
+            # The second binding must dispatch one matching stop per down.
+            terminal="leave" if event=="focus" else "up"
+            def receipts():
+                rows=re.findall(r"^OBSERVER (\w+) (\d+) (\d+)$",(root/"qt.err").read_text(),re.M)
+                first=next((i for i,row in enumerate(rows) if row[0]=="down"),len(rows))
+                edges=[row for row in rows[first:] if row[0]!="enter"]
+                return edges if len(edges)>=2*len(out) else None
+            edges=wait(receipts)
+            assert [e[0] for e in edges]==["down",terminal]*len(out),edges
+            post_dispatch=0
+            for row,(_,serial,stamp) in zip(out,edges[1::2]):
+                stamp=int(stamp)
+                assert stamp>=row[event+"_send"],(stamp,row)
+                post_dispatch+=sum(t>=stamp for t in row["repeat_timestamps"])
+                print("KEYBOARD_CLIENT_DISPATCH",row["trial"],terminal,serial,stamp,
+                      "ack_to_dispatch_us",stamp-row[event+"_ack"],
+                      "dispatch_to_widget_us",row[terminal]-stamp,flush=True)
+            print("KEYBOARD_OBSERVER",terminal,"pairs",len(out),"post_dispatch_repeats",post_dispatch,flush=True)
+            assert post_dispatch==0,post_dispatch
         after_send=sum(t>=x[event+"_send"] for x in out for t in x["repeat_timestamps"])
         max_ack=max(x[event+"_ack"]-x[event+"_send"] for x in out)/1000
         print("KEYBOARD_RENDER_LATENCY",keyboard_repeat,"elapsed",elapsed,"max_queued_ms",lag,
