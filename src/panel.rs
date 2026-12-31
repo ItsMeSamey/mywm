@@ -38,6 +38,18 @@ pub fn battery() -> String {
     }
     "No battery".into()
 }
+
+#[test]
+fn display_rows_follow_input_settings() {
+    use mywm::ui::DISPLAY_MODE_ROW;
+    assert_eq!(crate::config::InputConfig::default().rows().len(), DISPLAY_MODE_ROW);
+    let top = 122. + 54. * (DISPLAY_MODE_ROW - mywm::ui::SETTINGS_PAGES[2]) as f64;
+    assert_eq!(mywm::ui::settings_hit(845., top + 25., 15).map(|hit| hit.0), Some(DISPLAY_MODE_ROW));
+    for (x, direction) in [(825., -1), (873., 1)] {
+        assert_eq!(mywm::ui::settings_hit(x, top + 133., 20), Some((21, direction)));
+    }
+}
+
 pub const ROWS: [&str; 12] = [
     "Brightness",
     "Contrast",
@@ -80,7 +92,7 @@ pub fn hit(x: f64, y: f64, sharing: bool) -> Option<(usize, i8)> {
             11,
             if x >= 344. {
                 2
-            } else if x >= 251. && x < 298. {
+            } else if (250.0..298.).contains(&x) {
                 -1
             } else {
                 0
@@ -118,6 +130,9 @@ fn hit_bounds() {
     assert_eq!(hit(370., 23., false), Some((10, 0)));
     assert_eq!(hit(20., 278., false), Some((11, 0)));
     assert_eq!(hit(20., 354., false), None);
+    assert_eq!(hit(250., 320., false), Some((11, -1)));
+    assert_eq!(hit(298., 320., false), Some((11, 0)));
+    assert_eq!(hit(344., 320., false), Some((11, 2)));
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]

@@ -26,9 +26,17 @@ def verify(parent, session, gate):
         return frame[offset:offset + 3]
 
     def text(frame):
-        return b"".join(frame[(720*y+355)*4:(720*y+495)*4] for y in range(670, 710))
+        return b"".join(frame[(720*y+368)*4:(720*y+495)*4] for y in range(670, 690))
 
-    # Wait for the actual light desktop, then the blue search field.
+    def search_visible(frame):
+        # The light Qt field is neutral. Look for both the magnifier and
+        # placeholder strokes against the field in either renderer.
+        def contrast(left, right):
+            values = b"".join(frame[(720*y+left)*4:(720*y+right)*4] for y in range(670, 690))
+            return max(max(values[c::4]) - min(values[c::4]) for c in range(3))
+        return contrast(336, 361) > 40 and contrast(368, 470) > 40
+
+    # Wait for the actual light desktop, then the search field.
     until(lambda frame: min(bar(frame)) > 180)
     start = time.monotonic_ns()
     session.ipc("input_sequence", events=[
@@ -36,7 +44,7 @@ def verify(parent, session, gate):
         for code, pressed in ((125, True), (30, True), (30, False), (125, False))
     ])
     ack = time.monotonic_ns()
-    shell, paint = until(lambda frame: bar(frame)[2] - bar(frame)[0] > 70)
+    shell, paint = until(search_visible)
     assert not gate.closed
     session.key(30, True)
     session.key(30, False)

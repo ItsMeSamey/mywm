@@ -82,3 +82,23 @@ fn long_search_keeps_the_tail_and_leaves_status_intact() {
         assert!(!IN_MENU.get());
     }
 }
+
+#[test]
+fn submenu_uses_requested_theme_and_keeps_search_inside_field() {
+    let Some(font) = font() else { return };
+    let query = format!("Clipboard history: {}", "W".repeat(80));
+    for theme in [Theme::Dark, Theme::Light] {
+        let roles = Palette::new(theme).roles;
+        for s in [1, 2] {
+            let p = menu(theme, &query, &[], 0, &font, s);
+            let edge = p.pixel(0, 20 * s).unwrap();
+            assert_eq!(
+                [edge.red(), edge.green(), edge.blue(), edge.alpha()],
+                roles.edge()
+            );
+            for y in 13 * s..49 * s {
+                assert_eq!(p.pixel(620 * s, y), p.pixel(620 * s, 13 * s));
+            }
+        }
+    }
+}

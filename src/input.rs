@@ -16,6 +16,7 @@ use smithay::{
 };
 
 use crate::state::MyWm;
+use mywm::ui::{DISPLAY_MODE_ROW, DISPLAY_CONFIRM_ROW};
 use crate::pointer_protocol::ClientGesture;
 
 type ImplicitPress = crate::focus_policy::ImplicitPopupPress<Serial, crate::session_domain::DomainObjectId>;
@@ -42,6 +43,19 @@ pub(crate) fn implicit_popup_owner(pointer: &pt::PointerHandle<MyWm>,
 // semantic action. Never route either into media seek or speaker mute.
 fn mic_shortcut(sym:u32,modified:bool)->bool{sym==0x1008ffb2||(sym==0xffc3&&!modified)}
 fn media_seek_delta(sym:u32)->Option<i64>{(sym==0xffc4).then_some(10_000_000)}
+fn media_transport_hit(x: f64, y: f64, multiple: bool) -> bool {
+    // The single-player play button starts at y=301, below the player selector.
+    let top = if multiple { 304. } else { 301. };
+    (250.0..388.).contains(&x) && (top..354.).contains(&y)
+}
+#[test]
+fn media_transport_includes_play_button_and_excludes_selector_and_seek_bar() {
+    assert!(media_transport_hit(321., 302., false));
+    assert!(!media_transport_hit(321., 302., true));
+    assert!(media_transport_hit(321., 328., true));
+    assert!(!media_transport_hit(321., 354., false));
+    assert!(!media_transport_hit(240., 320., false));
+}
 // A deliberate press asks for an exact level even if the cache agrees.
 // Drag motion, including repeated samples at a clamped edge, stays deduplicated.
 fn slider_write(i:usize, previous:Option<u8>, target:u8, press:bool)->bool{
@@ -1444,9 +1458,9 @@ impl MyWm {
                             // Keyboard navigation and explicit adjustment own
                             // the row; never leave an old pointer preview armed.
                             self.cancel_settings_drag();
-                        }
-                        if shortcut == Some(0xff1b) && self.mode_list.take().is_some() {
-                            return;
+                            if self.mode_list.take().is_some() && shortcut == Some(0xff1b) {
+                                return;
+                            }
                         }
                         match shortcut {
                             Some(0xff1b) => {
@@ -1849,7 +1863,7 @@ impl MyWm {
                 }
                 let prompt = self.share.prompt().is_some();
                 if prompt { self.cancel_settings_drag(); }
-                if prompt || (self.quick_panel.is_some() && self.share.active()) {
+                if prompt || (crate::render::quick_panel_visible(self) && self.share.active()) {
                     let Some(out) = self.space.outputs().next() else {
                         return;
                     };
@@ -2072,7 +2086,7 @@ impl MyWm {
                         if let Some(start) = self
                             .mode_list
                             .take()
-                            .filter(|_| self.settings_menu == Some(19))
+                            .filter(|_| self.settings_menu == Some(DISPLAY_MODE_ROW))
                         {
                             if (525.0..900.).contains(&x) && (338.0..548.).contains(&y) {
                                 let target = start + ((y - 338.) / 42.) as usize;
@@ -2112,8 +2126,8 @@ impl MyWm {
                                 return;
                             }
                             match i {
-                                19 => self.mode_list = Some(0),
-                                21 if d != 0 => self.adjust_setting(i, d),
+                                DISPLAY_MODE_ROW => self.mode_list = Some(0),
+                                DISPLAY_CONFIRM_ROW if d != 0 => self.adjust_setting(i, d),
                                 4..=6 => self.adjust_setting(i, 1),
                                 0..=3 | 7..=18 | 20 if x >= 615. => {
                                     self.panel_drag = Some(PanelDrag::Setting(i, None));
@@ -2366,7 +2380,7 @@ impl MyWm {
                         return;
                     }
                     if let Some(i) = self.settings_menu {
-                        if let Some(start) = self.mode_list.as_mut().filter(|_| i == 18) {
+                        if let Some(start) = self.mode_list.as_mut().filter(|_| i == DISPLAY_MODE_ROW) {
                             let len = self
                                 .space
                                 .outputs()
@@ -3126,9 +3140,8 @@ impl MyWm {
         }
     }
     pub(crate) fn adjust_setting(&mut self, i: usize, d: i32) {
-        let n = self.input_config.rows().len();
-        if i >= n {
-            self.adjust_display(i - n, d);
+        if i >= DISPLAY_MODE_ROW {
+            self.adjust_display(i - DISPLAY_MODE_ROW, d);
             return;
         }
         let old_repeat=(self.input_config.repeat_rate,self.input_config.repeat_delay);
@@ -3360,15 +3373,12 @@ impl MyWm {
             self.adjust_control(kind,0,String::new());
             return;
         }
-        if (272.0..304.).contains(&y) && x >= 263. && self.media_players.len() > 1 {
-            if x < 300. {
-                self.select_player(-1);
-            } else {
-                self.next_player();
-            }
+        let multiple = self.media_players.len() > 1;
+        if multiple && (276.0..301.).contains(&y) && (265.0..378.).contains(&x) {
+            self.select_player(if x < 300. { -1 } else { 1 });
             return;
         }
-        if y >= 268. && (y < 304. || x < 250. || self.media.is_none()) {
+        if y >= 268. && (!media_transport_hit(x, y, multiple) || self.media.is_none()) {
             return;
         }
         if let Some((i, d)) = crate::panel::hit(x, y, self.share.active()) {

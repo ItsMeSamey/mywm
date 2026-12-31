@@ -3,9 +3,6 @@
 mod shared;
 
 fn main() {
-    if std::env::var_os("CARGO_FEATURE_QT_MENU").is_some() {
-        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
-    }
     println!("cargo:rerun-if-changed=src/stream.c");
     println!("cargo:rerun-if-changed=src/audio_observer.c");
     println!("cargo:rerun-if-changed=src/audio_observer_state.h");
@@ -16,7 +13,15 @@ fn main() {
     #[cfg(feature = "qt-menu")]
     {
         println!("cargo:rerun-if-changed=qt-menu/shared.rs");
-        shared::shared("mywm_stream", &["src/stream.c", "src/audio_observer.c"], &pw, false);
+        let stream = shared::shared(
+            "mywm_stream",
+            &["src/stream.c", "src/audio_observer.c"],
+            &pw,
+            false,
+        );
+        let menu = std::env::var("DEP_MYWM_MENU_LIBDIR").expect("Qt bridge directory");
+        // Prefer this build's libraries over any previously staged copies.
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/{menu}:$ORIGIN/{stream}:$ORIGIN");
     }
     #[cfg(not(feature = "qt-menu"))]
     cc::Build::new()

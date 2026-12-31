@@ -3,6 +3,7 @@ name = "qt-menu"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+links = "mywm_menu"
 
 [dependencies]
 tiny-skia = "0.12"

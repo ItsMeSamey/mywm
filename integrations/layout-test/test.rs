@@ -46,6 +46,27 @@ fn protocol_layout_acceptance() {
         Some((0, 0).into()),
     );
     data.state.space.map_output(&output, (0, 0));
+    // A clamped adjustment needs no confirmation. A pending scale change
+    // must not save the old scale or leave focus on a vanished row.
+    {
+        use mywm::ui::DISPLAY_CONFIRM_ROW;
+        let state = &mut data.state;
+        state.adjust_display(1, -1);
+        assert!(state.display_rollback.is_none());
+        state.adjust_display(1, 1);
+        assert_eq!(state.display_scale_request, Some(1.25));
+        state.settings_menu = Some(DISPLAY_CONFIRM_ROW);
+        assert_eq!(state.settings_rows().len(), DISPLAY_CONFIRM_ROW + 1);
+        state.adjust_display(2, 1);
+        assert!(state.display_rollback.is_some());
+        state.display_rollback.as_mut().unwrap().2 = Instant::now();
+        state.check_display_timeout();
+        assert_eq!(state.settings_rows().len(), DISPLAY_CONFIRM_ROW);
+        assert_eq!(state.settings_menu, Some(DISPLAY_CONFIRM_ROW - 1));
+        assert_eq!(state.display_scale_request.take(), Some(1.));
+        assert_eq!(state.display_request.take(), output.current_mode());
+        state.settings_menu = None;
+    }
     let pump = |ev: &mut EventLoop<CalloopData>, data: &mut CalloopData| {
         ev.dispatch(Duration::from_millis(10), data).unwrap();
         data.display_handle.flush_clients().unwrap();

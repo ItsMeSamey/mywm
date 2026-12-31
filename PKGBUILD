@@ -2,7 +2,7 @@ pkgname=itsmesamey.mywm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('mywm')
 pkgver=0.1.0
-pkgrel=132
+pkgrel=133
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 # First-party MIT plus exact selected Linux dependency grants.
@@ -21,7 +21,7 @@ prepare() {
 }
 build() {
   cd "$startdir"
-  ./scripts/build-qt-menu.sh --release
+  CARGO_TARGET_DIR="$startdir/target" ./scripts/build-qt-menu.sh --release
 }
 check() {
   cd "$startdir"

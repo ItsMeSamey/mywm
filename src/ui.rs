@@ -59,9 +59,6 @@ fn logical_width(p: &Pixmap) -> f32 {
     if p.width() == 8 * p.height() {
         return 320.;
     }
-    if (p.width() * 620).abs_diff(p.height() * 960) <= 1600 {
-        return 960.;
-    }
     if p.width() % 400 == 0 {
         return 400.;
     }
@@ -378,7 +375,7 @@ pub fn menu(
     } else {
         456.
     };
-    round(&mut p, 0., 0., 640., height, 18., role(|theme|theme.edge()));
+    round(&mut p, 0., 0., 640., height, 18., c.roles.edge());
     round(&mut p, 1., 1., 638., height - 2., 17., c.roles.tinted(c.roles.chrome(),c.panel[3]));
     let wifi = query.starts_with("Wi-Fi");
     let wireless = wifi || query.starts_with("Bluetooth");
@@ -419,7 +416,7 @@ pub fn menu(
             (
                 326,
                 if boot { "Set once" } else { "Confirm" },
-                role(|theme|theme.mix(theme.window,theme.negative,180)),
+                c.roles.mix(c.roles.window, c.roles.negative, 180),
             ),
         ] {
             round(&mut p, x as f32, 68., 302., 41., 12., bg);
@@ -436,19 +433,11 @@ pub fn menu(
     };
     let pass = wireless && (prompt.starts_with("Password") || prompt.starts_with("PIN"));
     round(&mut p, 162., 12., 466., 38., 12., tile);
-    text(
-        &mut p,
-        font,
-        if prompt.is_empty() {
-            "Search history"
-        } else {
-            prompt
-        },
-        177,
-        36,
-        15.,
-        c.muted,
-    );
+    let right = if pass { 530 } else { 614 };
+    let prompt = if prompt.is_empty() { "Search history" } else {
+        query_tail(font, prompt, 15., (right - 180) as f32)
+    };
+    text_clipped(&mut p, font, prompt, 177, 36, 15., c.muted, Some((174, 13, right, 49)));
     if pass {
         round(&mut p, 540., 12., 88., 38., 12., active);
         text(&mut p, font, "Connect", 552, 36, 14., c.text);
@@ -463,24 +452,8 @@ pub fn menu(
         if wireless {
             symbol(&mut p, label, 32., y as f32 + 16., c.accent);
         }
-        let mut width = 0.;
-        let max = if wireless && !wifi {
-            445.
-        } else if notices {
-            550.
-        } else {
-            555.
-        };
-        let mut line = String::new();
-        for ch in item.chars() {
-            width += font.metrics(ch, 15.).advance_width;
-            if width > max {
-                line.push('…');
-                break;
-            }
-            line.push(if ch.is_control() { ' ' } else { ch });
-        }
-        text(&mut p, font, &line, x, y + 22, 15., c.text);
+        let max = if wireless && !wifi { 445. } else if notices { 550. } else { 555. };
+        text(&mut p, font, &short(font, item, 15., max), x, y + 22, 15., c.text);
         if wireless && !wifi && !pass {
             let trust = if item.ends_with("  ·  Trusted") {
                 "Untrust"
@@ -604,7 +577,7 @@ fn notice_text(
         text(
             p,
             font,
-            &short(font, &body.replace(['\r', '\n'], " "), 13., width),
+            &short(font, body, 13., width),
             x,
             y + 39,
             13.,
@@ -810,7 +783,9 @@ pub fn slider_value(i: usize, x: f64) -> f64 {
     };
     (((lo + f * (hi - lo)) / step).round() * step).clamp(lo, hi)
 }
-pub const SETTINGS_PAGES: [usize; 4] = [0, 7, 15, 21];
+pub const DISPLAY_MODE_ROW: usize = 19;
+pub const DISPLAY_CONFIRM_ROW: usize = DISPLAY_MODE_ROW + 2;
+pub const SETTINGS_PAGES: [usize; 4] = [0, 7, 15, DISPLAY_CONFIRM_ROW + 1];
 pub fn settings_page(i: usize) -> usize {
     match i {
         0..=6 => 0,
@@ -843,10 +818,12 @@ pub fn settings_hit(x: f64, y: f64, selected: usize) -> Option<(usize, i32)> {
 }
 #[test]
 fn page_hits() {
-    for i in 0..21 {
+    for i in 0..22 {
         let y = 144. + 54. * (i - SETTINGS_PAGES[settings_page(i)]) as f64;
         assert_eq!(settings_hit(870., y, i), Some((i, 1)));
     }
+    assert_eq!(settings_hit(825., 468., 21), Some((21, -1)));
+    assert_eq!(settings_hit(870., 522., 21), None);
     assert_eq!(settings_hit(80., 240., 0), Some((15, 0)));
 }
 pub fn settings(
@@ -858,6 +835,7 @@ pub fn settings(
 ) -> Pixmap {
     #[cfg(feature = "qt-menu")]
     let _menu = MenuPaint::enter();
+    let _scale = RestoreScale(PANEL_SCALE.replace(Some(width as f32 / 960.)));
     let mut p = Pixmap::new(width, height).unwrap();
     let c = Palette::new(crate::theme::system_theme());
     let (fg, muted, accent, border) = (c.text, c.muted, c.accent, role(|theme|theme.edge()));
@@ -1021,7 +999,7 @@ pub fn settings(
         14.,
         muted,
     );
-    if selected == 19 {
+    if selected == DISPLAY_MODE_ROW {
         for (j, item) in rows
             .iter()
             .filter_map(|r| r.strip_prefix("mode:"))
@@ -1752,65 +1730,50 @@ pub fn menu_icons(p: &mut Pixmap, icons: &[Option<&Pixmap>], scale: u32) {
     }
 }
 
+fn query_tail<'a>(font: &fontdue::Font, query: &'a str, size: f32, mut remaining: f32) -> &'a str {
+    let mut start = query.len();
+    for (i, ch) in query.char_indices().rev().take(42) {
+        remaining -= font.metrics(ch, size).advance_width;
+        if remaining < 0. { break; }
+        start = i;
+    }
+    &query[start..]
+}
+
 pub fn app_search(query: &str, count: usize, loading: bool, font: &fontdue::Font, scale: u32) -> Pixmap {
     #[cfg(feature = "qt-menu")]
     let _menu = MenuPaint::enter();
+    let _scale = panel_scale(scale);
     let mut p = Pixmap::new(640 * scale, 64 * scale).unwrap();
     let c = Palette::new(crate::theme::system_theme());
+    let status = if loading { "Loading…".to_owned() } else { count.to_string() };
+    let width = status.chars().map(|ch| font.metrics(ch, 14.).advance_width).sum::<f32>();
     #[cfg(feature = "qt-menu")]
-    {
+    let left = {
         let edge = widgets::menu_edge(c.roles, true);
         round(&mut p, 2., 7., 636., 50., 0., edge);
         round(&mut p, 3., 8., 634., 48., 0., c.roles.view);
         symbol(&mut p, "search", 30., 32., c.accent);
-        let status = if loading { "Loading…".to_owned() } else { count.to_string() };
-        let width = status.chars().map(|ch| font.metrics(ch, 14.).advance_width).sum::<f32>();
-        let left = 637. - width.max(20.) - 32.;
+        let left = 637. - width.ceil().max(20.) - 32.;
         round(&mut p, left - 1., 8., 1., 48., 0., edge);
         round(&mut p, left, 8., 637. - left, 48., 0., c.roles.mix(c.roles.view, c.accent, 50));
         text(&mut p, font, &status, ((left + 637. - width) / 2.).round() as i32, 37, 14., c.text);
-
-        let mut remaining = left - 66.;
-        let mut start = query.len();
-        for (i, ch) in query.char_indices().rev().take(42) {
-            remaining -= font.metrics(ch, 17.).advance_width;
-            if remaining < 0. { break; }
-            start = i;
-        }
-        let (label, color) = if query.is_empty() { ("Search apps", c.muted) } else { (&query[start..], c.text) };
-        text_clipped(&mut p, font, label, 52, 38, 17., color, Some((48, 10, left as i32 - 8, 54)));
-    }
+        left
+    };
     #[cfg(not(feature = "qt-menu"))]
-    {
+    let left = {
         surface(&mut p, [2., 7., 636., 50.], true);
         symbol(&mut p, "search", 29., 32., c.muted);
-        let q = if query.is_empty() {
-            "Search apps".to_string()
-        } else {
-            query
-                .chars()
-                .rev()
-                .take(42)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect()
-        };
-        text(
-            &mut p,
-            font,
-            &q,
-            52,
-            38,
-            17.,
-            if query.is_empty() { c.muted } else { c.text },
-        );
-        if loading {
-            text(&mut p, font, "Loading…", 557, 37, 14., c.muted);
-        } else {
-            text(&mut p, font, &count.to_string(), 577, 37, 14., c.muted);
-        }
-    }
+        let left = (624. - width.ceil()).min(if loading { 557. } else { 577. });
+        text(&mut p, font, &status, left as i32, 37, 14., c.muted);
+        left
+    };
+    let (label, color) = if query.is_empty() {
+        ("Search apps", c.muted)
+    } else {
+        (query_tail(font, query, 17., left - 66.), c.text)
+    };
+    text_clipped(&mut p, font, label, 52, 38, 17., color, Some((48, 10, left as i32 - 8, 54)));
     p
 }
 // A desktop entry may contain a very long name. Keep the exact two-line
@@ -1914,8 +1877,10 @@ pub fn app_cell(
         surface(&mut p, [3., 1., 130., 107.], true);
     }
     if let Some(icon) = icon {
-        let f = 56. * scale as f32 / icon.width() as f32;
-        draw_image(&mut p, icon, Transform::from_scale(f, f).post_translate(40. * scale as f32, 11. * scale as f32), tiny_skia::FilterQuality::Bicubic);
+        let f = 56. * scale as f32 / icon.width().max(icon.height()) as f32;
+        let x = 68. * scale as f32 - icon.width() as f32 * f * 0.5;
+        let y = 39. * scale as f32 - icon.height() as f32 * f * 0.5;
+        draw_image(&mut p, icon, Transform::from_scale(f, f).post_translate(x, y), tiny_skia::FilterQuality::Bicubic);
     } else {
         round(&mut p, 42., 13., 52., 52., 14., role(|theme|theme.selected()));
         symbol(&mut p, "app", 68., 39., c.text);
@@ -1931,13 +1896,22 @@ pub fn app_cell(
 fn short(font: &fontdue::Font, s: &str, size: f32, limit: f32) -> String {
     let mut out = String::new();
     let mut width = 0.;
+    let advance = |ch| font.metrics(ch, size).advance_width;
     for ch in s.chars() {
-        width += font.metrics(ch, size).advance_width;
-        if width > limit {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        let next = width + advance(ch);
+        if next > limit {
+            let dots = advance('…');
+            if dots > limit { return String::new(); }
+            while width + dots > limit {
+                let Some(last) = out.pop() else { break };
+                width -= advance(last);
+            }
             out.push('…');
             break;
         }
-        out.push(if ch.is_control() { ' ' } else { ch });
+        width = next;
+        out.push(ch);
     }
     out
 }
@@ -2017,7 +1991,7 @@ pub fn clipboard_section(
     if let Some(image) = image {
         let f = 60. * scale as f32 / image.width().max(image.height()) as f32;
         draw_image(&mut p, image, Transform::from_scale(f, f).post_translate(24. * scale as f32, 52. * scale as f32), tiny_skia::FilterQuality::Bilinear);
-        text(&mut p, font, label, 102, 87, 15., c.text);
+        text(&mut p, font, &short(font, label, 15., 271.), 102, 87, 15., c.text);
     } else if label.trim().is_empty() {
         text(&mut p, font, "Clipboard empty", 25, 87, 15., c.muted);
     } else {
@@ -2062,13 +2036,13 @@ pub fn history_panel(
     let w = width as f32;
     let mut p = Pixmap::new(width * scale, h * scale).unwrap();
     let c = Palette::new(crate::theme::system_theme());
-    if !expanded {
-        round(&mut p, 0., 0., w, h as f32, 0., c.panel);
-    }
     let header = history_header(expanded);
     let viewport = h.saturating_sub(header) as usize;
+    if !expanded {
+        round(&mut p, 0., header as f32, w, viewport as f32, 0., c.panel);
+    }
     let offset = offset.min(total.saturating_sub(viewport));
-    let mut y = header as i32 - (offset - top) as i32;
+    let mut y = header as i32 - offset.saturating_sub(top) as i32;
     for (i, (label, body)) in rows.iter().enumerate() {
         if notifications && !expanded {
             notice_icon(
@@ -2139,8 +2113,13 @@ pub fn history_panel(
 
         round(&mut p, 15., 53., w - 30., 1., 0., c.track);
     } else {
-        round(&mut p, 0., 0., w, 54., 0., c.panel);
-        section_title(&mut p, font, true);
+        // A partially scrolled row must not show through the translucent header.
+        if offset > top {
+            let end = p.width() as usize * (header.min(h) * scale) as usize * 4;
+            p.data_mut()[..end].fill(0);
+        }
+        round(&mut p, 0., 0., w, header as f32, 0., c.panel);
+        section_title(&mut p, font, notifications);
     }
     if expanded {
         symbol(&mut p, "back", 28., 26., c.accent);
@@ -2605,6 +2584,30 @@ fn clock_face(p: &mut Pixmap, font: &fontdue::Font, page: usize, field: usize, r
 }
 
 #[test]
+fn short_labels_include_the_ellipsis_in_the_width() {
+    let Some(font) = font() else { return };
+    let width = |s: &str| s.chars().map(|ch| font.metrics(ch, 15.).advance_width).sum::<f32>();
+    let limit = width("WWWW");
+    assert_eq!(short(&font, "WWWW", 15., limit), "WWWW");
+    let label = short(&font, "WWWWW", 15., limit);
+    assert!(label.ends_with('…') && width(&label) <= limit);
+    assert!(short(&font, "W", 15., 0.).is_empty());
+}
+
+#[test]
+fn scrolling_does_not_change_the_notification_header() {
+    let Some(font) = font() else { return };
+    let rows = [("Title".into(), "Body".into()), ("Next".into(), "".into())];
+    for s in [1, 2] {
+        let render = |offset| history_panel(400, &font, s, 110, true, &rows, &[], "", offset, false, 0, 104);
+        let (first, scrolled) = (render(0), render(40));
+        let end = (first.width() * history_header(false) * s * 4) as usize;
+        assert!(first.data()[..end] == scrolled.data()[..end]);
+        assert_eq!(first.pixel(0, 0).unwrap().alpha(), first.pixel(0, 60 * s).unwrap().alpha());
+    }
+}
+
+#[test]
 fn history_measure_matches_wrapping() {
     for expanded in [false, true] {
         for s in ["a\nb".repeat(1000), "宽".repeat(10000), "\n".repeat(1000)] {
@@ -2805,9 +2808,9 @@ pub fn wireless_panel(
             );
         }
     }
-    if total > rows.len() {
+    if on && !rows.is_empty() && total > rows.len() && height > 108 {
         let track = height as f32 - 108.;
-        let thumb = (track * rows.len() as f32 / total as f32).max(20.);
+        let thumb = (track * rows.len() as f32 / total as f32).max(20.).min(track);
         let y = 96. + (track - thumb) * first as f32 / (total - rows.len()) as f32;
         round(&mut p, w - 11., y, 5., thumb, 2., c.accent);
     }

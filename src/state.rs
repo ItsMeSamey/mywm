@@ -1857,11 +1857,18 @@ impl MyWm {
         let Some(o) = self.space.outputs().next() else {
             return;
         };
+        if i == 2 && self.display_rollback.is_none() {
+            return;
+        }
         if i == 2 && d < 0 {
             self.revert_display();
             return;
         }
         if i == 2 {
+            // A queued change has not been displayed or tested yet.
+            if self.display_request.is_some() || self.display_scale_request.is_some() {
+                return;
+            }
             if o.name() != "winit" {
                 if let Some(m) = o.current_mode() {
                     if let Err(e) = (crate::config::DisplayConfig {
@@ -1878,40 +1885,40 @@ impl MyWm {
                 }
             }
             self.display_rollback = None;
+            self.leave_display_confirmation();
             return;
         }
-        if i == 0 && o.modes().len() < 2 {
-            return;
-        }
-        if let Some((_, _, deadline)) = &mut self.display_rollback {
-            *deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        } else {
-            if let Some(m) = o.current_mode() {
-                self.display_rollback = Some((
-                    m,
-                    o.current_scale().fractional_scale(),
-                    std::time::Instant::now() + std::time::Duration::from_secs(15),
-                ));
-            }
-        }
+        let Some(current) = o.current_mode() else { return };
+        let scale = o.current_scale().fractional_scale();
         if i == 0 {
             let modes = o.modes();
-            if let Some(index) = modes.iter().position(|m| Some(*m) == o.current_mode()) {
-                let next = (index as i32 + d).rem_euclid(modes.len() as i32) as usize;
-                self.display_request = Some(modes[next]);
-            }
+            let Some(index) = modes.iter().position(|m| *m == current) else { return };
+            let next = (index as i32 + d).rem_euclid(modes.len() as i32) as usize;
+            if next == index { return; }
+            self.display_request = Some(modes[next]);
         } else if i == 1 {
-            self.display_scale_request =
-                Some((o.current_scale().fractional_scale() + d as f64 * 0.25).clamp(1., 3.));
+            let next = (scale + d as f64 * 0.25).clamp(1., 3.);
+            if next == scale { return; }
+            self.display_scale_request = Some(next);
+        } else {
+            return;
         }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        self.display_rollback.get_or_insert((current, scale, deadline)).2 = deadline;
     }
 }
 
 impl MyWm {
+    fn leave_display_confirmation(&mut self) {
+        if self.settings_menu == Some(mywm::ui::DISPLAY_CONFIRM_ROW) {
+            self.settings_menu = Some(mywm::ui::DISPLAY_CONFIRM_ROW - 1);
+        }
+    }
     pub fn revert_display(&mut self) {
         if let Some((m, s, _)) = self.display_rollback.take() {
             self.display_request = Some(m);
             self.display_scale_request = Some(s);
+            self.leave_display_confirmation();
         }
     }
     pub fn check_display_timeout(&mut self) {

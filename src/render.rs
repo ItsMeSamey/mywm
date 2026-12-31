@@ -1138,9 +1138,9 @@ pub fn overlays(
             let raster = ((dest.0 as f64 * scale).round() as u32).max(1);
             let pixel_h = ((dest.1 as f64 * scale).round() as u32).max(1);
             let mut rows = state.settings_rows();
-            if let Some(start) = state.mode_list.filter(|_| i == 18) {
+            if let Some(start) = state.mode_list.filter(|_| i == mywm::ui::DISPLAY_MODE_ROW) {
                 if let Some(o) = state.space.outputs().next() {
-                    while rows.len() < 21 {
+                    while rows.len() < mywm::ui::SETTINGS_PAGES[3] {
                         rows.push(String::new());
                     }
                     for m in o.modes().iter().skip(start).take(5) {

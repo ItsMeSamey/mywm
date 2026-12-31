@@ -8,5 +8,6 @@ fn main() {
         .cargo_metadata(false)
         .probe("Qt6Gui")
         .expect("Qt 6 Gui development files");
-    shared::shared("mywm_menu", &["paint.cpp"], &qt, true);
+    let dir = shared::shared("mywm_menu", &["paint.cpp"], &qt, true);
+    println!("cargo:libdir={dir}");
 }

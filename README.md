@@ -48,7 +48,7 @@ To test large shared-memory windows on NVIDIA, set `MYWM_TEST_RENDER_NODE` to th
 
 Run `mywm` inside a desktop for a nested session. Use `mywm --command kitty` to start a client in it.
 
-For native use, select **mywm** in a session manager or run `mywm --native` from an active local VT. Native sessions start locked. Enter the current account password and press Enter. The lock uses the PAM service `vlock`. Check that this PAM service works on your distribution before switching your login session to mywm.
+For native use, select **mywm** in a session manager or run `mywm --native` from an active local VT. Native sessions start locked. Enter the current account password and press Enter. The lock requires the `vlock` PAM service to prompt for a nonempty password. Passwordless authentication alone cannot unlock MyWM. Check that this PAM service works on your distribution before switching your login session to mywm.
 
 ## Desktop
 
