@@ -29,7 +29,10 @@ def selected_packages(metadata):
         seen.add(key)
         pending.extend(dep["pkg"] for dep in nodes[key]["deps"]
                        if any(kind["kind"] in (None, "build") for kind in dep["dep_kinds"]))
-    return sorted((packages[key] for key in seen if key not in roots),
+    # The root MIT notice covers the in-tree Qt bridge. Keep its dependencies.
+    bridge = str(ROOT / "qt-menu" / "Cargo.toml")
+    return sorted((packages[key] for key in seen if key not in roots
+                   and packages[key]["manifest_path"] != bridge),
                   key=lambda p: (p["name"], p["version"], p["id"]))
 
 

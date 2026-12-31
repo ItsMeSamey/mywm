@@ -39,6 +39,28 @@ fn scaled_icon_keeps_premultiplied_rgba_and_position() {
 }
 
 #[test]
+fn search_outline_is_one_logical_pixel() {
+    let Some(font) = font() else { return };
+    let theme = crate::theme::snapshot();
+    for s in [1, 2] {
+        let p = app_search("", 0, false, &font, s);
+        let pixel = |x, y| {
+            let c = p.pixel(x, y).unwrap();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        };
+        for i in 0..s {
+            assert_eq!(pixel(2 * s + i, 32 * s), widgets::menu_edge(theme, true));
+            assert_eq!(pixel(320 * s, 7 * s + i), widgets::menu_edge(theme, true));
+            assert_eq!(pixel(320 * s, 56 * s + i), widgets::menu_edge(theme, true));
+            assert_eq!(pixel(637 * s + i, 32 * s), widgets::menu_edge(theme, true));
+        }
+        assert_eq!(pixel(3 * s, 32 * s), theme.view);
+        assert_eq!(pixel(320 * s, 8 * s), theme.view);
+        assert_eq!(pixel(320 * s, 56 * s - 1), theme.view);
+    }
+}
+
+#[test]
 fn long_search_keeps_the_tail_and_leaves_status_intact() {
     let Some(font) = font() else { return };
     let prefix = "界W".repeat(256);

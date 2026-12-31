@@ -6,7 +6,7 @@ A tiling Wayland compositor and desktop shell for Linux, written in Rust with Sm
 
 ## Build
 
-Install Rust, a C compiler, pkgconf and the development libraries listed in [PKGBUILD](PKGBUILD). On Arch Linux, run `makepkg -si` from the checkout to install the binary, Wayland session, portal definitions and DDC rules.
+Install Rust, C and C++17 compilers, Python 3, pkgconf and the development libraries listed in [PKGBUILD](PKGBUILD). The default Super+A renderer uses Qt 6 Gui (Arch `qt6-base`, Debian `qt6-base-dev`). On Arch Linux, run `makepkg -si` from the checkout to install the binary, Wayland session, portal definitions and DDC rules.
 
 Build an installable package with `makepkg -s`, then install the resulting
 `itsmesamey.mywm-*.pkg.tar.zst` with `sudo pacman -U <package>`. The package registers
@@ -34,22 +34,13 @@ Build-time preparation verifies the crate checksum and never modifies the shared
 ```sh
 ./scripts/prepare-smithay.sh
 cargo test --locked
-cargo build --release --locked
+./scripts/build-qt-menu.sh --release
 target/release/mywm --gpu-info
 ```
 
-### Optional Qt 6 Super+A renderer
+The build script stages `libmywm_menu.so` and `libmywm_stream.so` beside `mywm`. Keep them together when moving a local build. The Arch package installs the libraries in `/usr/lib`.
 
-Install Qt 6 Gui development files (Arch `qt6-base`, Debian `qt6-base-dev`) and a C++17 compiler. Prepare Smithay as shown above, then build with the optional feature.
-
-```sh
-cargo test --locked --features qt-menu
-./scripts/build-qt-menu.sh --release
-```
-
-Keep the staged `libmywm_menu.so` and `libmywm_stream.so` beside `mywm` when moving this build. The loader searches the executable directory. Qt, PipeWire and other system libraries are dynamically linked.
-
-QPainter draws the drawer shapes and images directly into MyWM’s RGBA buffers. MyWM keeps text rendering, input, layout, caching and native backdrop blur. The default build and package do not link Qt.
+QPainter draws the Super+A controls and images into MyWM’s RGBA buffers. MyWM handles text, input, layout, caching and native backdrop blur. To build the original renderer without Qt, use `cargo build --release --locked --no-default-features`.
 
 To test large shared-memory windows on NVIDIA, set `MYWM_TEST_RENDER_NODE` to the GPU’s render node under `/dev/dri` and run `cargo test --locked --bin mywm shared_texture_readback -- --ignored`. The test checks repeated pixel updates at three sizes, including 4K. The compositor falls back to standard texture uploads if it cannot map a linear buffer.
 
@@ -89,7 +80,7 @@ Restart just the keyboard with `systemctl --user restart mywm-keyboard.service` 
 
 ## Diagnostics
 
-Allocation counters, fixture-only hooks and the diagnostics socket are compiled into debug builds only (`cargo build --locked`, then `target/debug/mywm`). Release packages retain the normal CLI, genuine operational error messages and recovery, but no allocation tickets/counters, statistics socket, synchronous GL/EGL debug callbacks or duplicate debug-tint shader programs. Run `target/debug/mywm --diagnostics` inside an instrumented debug session for a JSON snapshot. The read-only socket is private to the account. The snapshot includes group membership and geometry while unlocked. Window titles, input and clipboard contents are excluded.
+Allocation counters, fixture-only hooks and the diagnostics socket are compiled into debug builds only (`./scripts/build-qt-menu.sh`, then `target/debug/mywm`). Release packages retain the normal CLI, genuine operational error messages and recovery, but no allocation tickets/counters, statistics socket, synchronous GL/EGL debug callbacks or duplicate debug-tint shader programs. Run `target/debug/mywm --diagnostics` inside an instrumented debug session for a JSON snapshot. The read-only socket is private to the account. The snapshot includes group membership and geometry while unlocked. Window titles, input and clipboard contents are excluded.
 
 In a debug session with `MYWM_LOG_STATS=1`, use `journalctl -b -t mywm -g '^mywm[.]stats ' -o cat` for summaries every 30 seconds and after window count changes. Native scanout retains the essential front/back pair when idle and trims only excess buffers. An allocator failure preserves the current displayed frame, releases optional caches, and retries with bounded backoff. A failed display experiment reverts; persistent allocation failure can request an available lower-resolution mode (without changing saved preferences). The original resolution can be selected in Display settings after memory pressure clears. Events are batched for at least 2.5 seconds. CPU percentage uses one logical core as 100%. Compare frame, commit and wake counts over `interval_ms`.
 

@@ -1,16 +1,18 @@
 //! Stateless desktop controls in logical pixels. Draw directly into the parent surface.
 use super::{round, Palette, Pixmap};
+#[cfg(feature = "qt-menu")]
+pub(super) fn menu_edge(roles: crate::theme::SystemTheme, selected: bool) -> [u8; 4] {
+    if selected { roles.mix(roles.view, roles.accent, 135) }
+    else { roles.mix(roles.button, roles.text, 22) }
+}
+
 pub(super) fn card(p: &mut Pixmap, [x, y, w, h]: [f32; 4], selected: bool) {
     let roles=crate::theme::snapshot();
     #[cfg(feature = "qt-menu")]
     if super::IN_MENU.get() {
-        let (edge, fill, inset) = if selected {
-            (roles.accent, roles.mix(roles.view, roles.accent, 48), 2.)
-        } else {
-            (roles.edge(), roles.button, 1.)
-        };
-        round(p, x, y, w, h, 0., edge);
-        round(p, x + inset, y + inset, w - 2. * inset, h - 2. * inset, 0., fill);
+        let fill = if selected { roles.mix(roles.view, roles.accent, 48) } else { roles.button };
+        round(p, x, y, w, h, 0., menu_edge(roles, selected));
+        round(p, x + 1., y + 1., w - 2., h - 2., 0., fill);
         return;
     }
     let r = (h * 0.3).min(12.);

@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ./scripts/prepare-smithay.sh
-cargo build --locked --bin mywm --features qt-menu --message-format=json-render-diagnostics "$@" |
+cargo rustc --locked --bin mywm --features qt-menu --message-format=json-render-diagnostics "$@" -- -C link-arg=-Wl,-z,pack-relative-relocs |
 python3 -c '
 import json, pathlib, shutil, sys
 libraries = {}

@@ -2,7 +2,7 @@ pkgname=itsmesamey.mywm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('mywm')
 pkgver=0.1.0
-pkgrel=131
+pkgrel=132
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 # First-party MIT plus exact selected Linux dependency grants.
@@ -11,7 +11,7 @@ options=(!debug !strip !lto)
 depends=('glibc' 'gcc-libs' 'kbd' 'ttf-dejavu' 'breeze-cursors' 'libinput' 'systemd' 'pipewire' 'libpipewire' 'libdrm' 'mesa' 'libglvnd' 'libxkbcommon' 'wayland' 'wl-clipboard' 'pam' 'fontconfig' 'dbus' 'wireplumber' 'networkmanager' 'bluez' 'glib2' 'librsvg' 'libcanberra' 'xdg-desktop-portal')
 optdepends=('xdg-desktop-portal-gtk: GTK file chooser' 'xdg-desktop-portal-kde: KDE file chooser' 'efibootmgr: UEFI boot selection' 'sudo: privileged UEFI boot selection' 'rtkit: best-effort normal compositor scheduling priority')
 optdepends+=('smallthingz.wikidict: Super+D quick definition')
-depends+=('itsmesamey.mykb')
+depends+=('itsmesamey.mykb' 'qt6-base')
 makedepends=('rust' 'pkgconf' 'gcc' 'curl' 'patch' 'git' 'python')
 prepare() {
   cd "$startdir"
@@ -21,8 +21,7 @@ prepare() {
 }
 build() {
   cd "$startdir"
-  # Only the final x86_64 Linux executable needs packed relative relocations.
-  cargo rustc --release --locked --bin mywm -- -C link-arg=-Wl,-z,pack-relative-relocs
+  ./scripts/build-qt-menu.sh --release
 }
 check() {
   cd "$startdir"
@@ -49,6 +48,7 @@ check() {
 package() {
   cd "$startdir"
   install -Dm755 target/release/mywm "$pkgdir/usr/bin/mywm"
+  install -Dm755 -t "$pkgdir/usr/lib" target/release/libmywm_{menu,stream}.so
   install -Dm644 packaging/mywm-display.service "$pkgdir/usr/lib/systemd/system/mywm-display.service"
   install -Dm644 packaging/mywm-keyboard.service "$pkgdir/usr/lib/systemd/user/mywm-keyboard.service"
   install -Dm644 packaging/focus.conf "$pkgdir/usr/share/mywm/focus.conf"

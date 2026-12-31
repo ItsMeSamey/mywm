@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+[features]
+default = ["qt-menu"]
+
 [dependencies]
 qt-menu = { path = "qt-menu", optional = true }
 libc = "0.2"

@@ -1282,7 +1282,7 @@ pub fn quick_panel(
     #[cfg(feature = "qt-menu")]
     {
         // One frame and one divider per seam, including the three pairs of steppers.
-        let edge = c.roles.edge();
+        let edge = widgets::menu_edge(c.roles, false);
         round(&mut p, 12., 44., 1., 114., 0., edge);
         round(&mut p, 296., 44., 92., 114., 0., edge);
         round(&mut p, 12., 158., 376., 110., 0., edge);
@@ -1307,7 +1307,7 @@ pub fn quick_panel(
                     let color=match muted{Some(true)=>role(|theme|theme.negative),Some(false)=>c.text,None=>c.muted};
                     #[cfg(feature = "qt-menu")]
                     if !mic {
-                        round(&mut p, MIC_BUTTON_X - 1., top, 1., height, 0., c.roles.tinted(c.roles.edge(), 140));
+                        round(&mut p, MIC_BUTTON_X - 1., top, 1., height, 0., c.roles.tinted(widgets::menu_edge(c.roles, false), 140));
                     }
                     round(&mut p,x,top,width,height,height/2.,role(|theme|theme.button));
                     icon(&mut p,kind,color,x+width/2.,top+height/2.);
@@ -1355,7 +1355,7 @@ pub fn quick_panel(
                 let fill = if active { c.roles.mix(c.roles.view, c.accent, 48) } else { c.roles.button };
                 let right = if l + w == 388. { 2. } else { 1. };
                 round(&mut p, l + 1., t + 1., w - right, h - 1., 0., fill);
-                if active { round(&mut p, l + 1., t + 1., 3., h - 1., 0., c.accent); }
+                if active { round(&mut p, l + 1., t + 1., 1., h - 1., 0., widgets::menu_edge(c.roles, true)); }
             }
             #[cfg(not(feature = "qt-menu"))]
             surface(&mut p, quick_tile(i, sharing), active);
@@ -1381,7 +1381,11 @@ pub fn quick_panel(
                     12.,
                     if *on { if cfg!(feature = "qt-menu") { c.text } else { c.accent } } else { c.muted },
                 );
-                round(&mut p, x + 145., y + 7., 1., 31., 0., role(|theme|theme.edge()));
+                #[cfg(feature = "qt-menu")]
+                let separator = widgets::menu_edge(c.roles, false);
+                #[cfg(not(feature = "qt-menu"))]
+                let separator = c.roles.edge();
+                round(&mut p, x + 145., y + 7., 1., 31., 0., separator);
                 symbol(&mut p, "chevron", x + 165., y + 22., c.text);
                 continue;
             }
@@ -1755,15 +1759,16 @@ pub fn app_search(query: &str, count: usize, loading: bool, font: &fontdue::Font
     let c = Palette::new(crate::theme::system_theme());
     #[cfg(feature = "qt-menu")]
     {
-        round(&mut p, 2., 7., 636., 50., 0., c.accent);
-        round(&mut p, 4., 9., 632., 46., 0., c.roles.view);
+        let edge = widgets::menu_edge(c.roles, true);
+        round(&mut p, 2., 7., 636., 50., 0., edge);
+        round(&mut p, 3., 8., 634., 48., 0., c.roles.view);
         symbol(&mut p, "search", 30., 32., c.accent);
         let status = if loading { "Loading…".to_owned() } else { count.to_string() };
         let width = status.chars().map(|ch| font.metrics(ch, 14.).advance_width).sum::<f32>();
-        let left = 636. - width.max(20.) - 32.;
-        round(&mut p, left - 1., 9., 1., 46., 0., c.accent);
-        round(&mut p, left, 9., 636. - left, 46., 0., c.roles.mix(c.roles.view, c.accent, 50));
-        text(&mut p, font, &status, ((left + 636. - width) / 2.).round() as i32, 37, 14., c.text);
+        let left = 637. - width.max(20.) - 32.;
+        round(&mut p, left - 1., 8., 1., 48., 0., edge);
+        round(&mut p, left, 8., 637. - left, 48., 0., c.roles.mix(c.roles.view, c.accent, 50));
+        text(&mut p, font, &status, ((left + 637. - width) / 2.).round() as i32, 37, 14., c.text);
 
         let mut remaining = left - 66.;
         let mut start = query.len();
