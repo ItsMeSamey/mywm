@@ -2,7 +2,7 @@ pkgname=itsmesamey.mywm
 # The old unnamespaced package owns the same executable paths.
 conflicts=('mywm')
 pkgver=0.1.0
-pkgrel=124
+pkgrel=125
 pkgdesc='Minimal integrated Wayland compositor'
 arch=('x86_64')
 # First-party MIT plus exact selected Linux dependency grants.

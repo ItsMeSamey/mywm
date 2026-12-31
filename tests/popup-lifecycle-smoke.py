@@ -198,6 +198,30 @@ try:
         print("DOMAIN_GLOBAL_LOCK_RETIRES_HIDDEN_POPUP_PASS",flush=True)
         sys.exit(0)
     a=client();b=client();aid=a[2];bid=b[2]
+    if os.getenv("MYWM_POPUP_TEST_LATE_POINTER")=="1":
+        def probe(pair):
+            command(pair,"probe")
+            return list(map(int,get(pair[1],"POINTER_PROBE")[1:]))
+        for owner,peer in ((a,b),(b,a)):
+            ipc("focus",id=owner[2])
+            x,y,w,h=windows()[owner[2]]["rect"]
+            ipc("pointer",x=x+w//3,y=y+h//3)
+            wait(lambda:command(owner,"status")[1]==0)
+            # Use the live original resource as the oracle for surface,
+            # serial and local fixed-point coordinates, including offsets.
+            assert probe(peer)==[0,0,0,0],peer[2]
+            for _ in range(2):
+                result=probe(owner)
+                assert result==[1,1,1,0],(owner[2],result)
+            old=command(owner,"status")
+            ipc("button",code=273,pressed=True)
+            wait(lambda:command(owner,"status")[10]==old[10]+1)
+            assert command(owner,"popup 1 0")[12]>0
+            ipc("button",code=273,pressed=False)
+            assert command(owner,"status")[11]==old[11]+1
+            command(owner,"clear")
+        print("LATE_POINTER_FOCUS_SERIAL_COORDS_FRAME_PEER_AND_POPUP_PASS",flush=True)
+        sys.exit(0)
     if os.getenv("MYWM_POPUP_TEST_DRAWER_RELEASE")=="1":
         def drawer():
             ipc("input_sequence",events=[dict(action="key",code=code,pressed=pressed)

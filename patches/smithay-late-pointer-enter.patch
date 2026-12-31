@@ -1,0 +1,83 @@
+--- a/src/input/pointer/mod.rs
++++ b/src/input/pointer/mod.rs
+@@ -735,2 +735,5 @@
+     location: Point<f64, Logical>,
++    // Surface-local coordinates last routed to the focus. set_location()
++    // can silently move the hardware cursor while a click is withheld.
++    pub(crate) focused_location: Point<f64, Logical>,
+     grab: GrabStatus<dyn PointerGrab<D>>,
+@@ -759,2 +762,3 @@
+             location: (0.0, 0.0).into(),
++            focused_location: (0.0, 0.0).into(),
+             grab: GrabStatus::None,
+@@ -828,2 +832,3 @@
+             };
++            self.focused_location = event.location;
+             let old_focus = self.focus.replace((focus.clone(), loc));
+--- a/src/wayland/seat/mod.rs
++++ b/src/wayland/seat/mod.rs
+@@ -262,2 +262,3 @@
+     <D as SeatHandler>::KeyboardFocus: WaylandFocus,
++    <D as SeatHandler>::PointerFocus: WaylandFocus,
+     D: 'static,
+@@ -275,3 +276,4 @@
+             wl_seat::Request::GetPointer { id } => {
+-                let inner = data.arc.inner.lock().unwrap();
++                // Release the seat lock before inspecting pointer focus.
++                let handle = data.arc.inner.lock().unwrap().pointer.clone();
+
+@@ -281,3 +283,3 @@
+                     PointerUserData {
+-                        handle: inner.pointer.clone(),
++                        handle: handle.clone(),
+                         client_scale,
+@@ -286,4 +288,4 @@
+
+-                if let Some(ref ptr_handle) = inner.pointer {
+-                    ptr_handle.wl_pointer.new_pointer(pointer);
++                if let Some(handle) = handle {
++                    handle.new_pointer(pointer);
+                 } else {
+--- a/src/wayland/seat/pointer.rs
++++ b/src/wayland/seat/pointer.rs
+@@ -64,7 +64,36 @@
+
++impl<D: SeatHandler + 'static> PointerHandle<D>
++where
++    D::PointerFocus: WaylandFocus,
++{
++    pub(super) fn new_pointer(&self, pointer: WlPointer) {
++        let inner = self.inner.lock().unwrap();
++        self.wl_pointer.known_pointers.lock().unwrap().push(pointer.downgrade());
++
++        // A client can map its surface before requesting wl_pointer.
++        // Initialize only this resource, preserving the current cursor
++        // serial, all older bindings and any ongoing implicit grab.
++        let Some((focus, _)) = inner.focus.as_ref() else { return; };
++        let Some(surface) = focus.wl_surface() else { return; };
++        if !surface.is_alive() || !surface.id().same_client_as(&pointer.id()) {
++            return;
++        }
++        // Client and object IDs are local to each display.
++        let local = pointer.handle().upgrade()
++            .and_then(|backend| backend.get_object_data_any(surface.id()).ok())
++            .zip(surface.object_data())
++            .is_some_and(|(found, actual)| Arc::ptr_eq(&found, actual));
++        if !local { return; }
++        let Some(serial) = self.last_enter() else { return; };
++        let scale = pointer.data::<PointerUserData<D>>().unwrap()
++            .client_scale.load(Ordering::Acquire);
++        let location = inner.focused_location.to_client(scale);
++        pointer.enter(serial.into(), &surface, location.x, location.y);
++        if pointer.version() >= 5 {
++            pointer.frame();
++        }
++    }
++}
++
+ impl WlPointerHandle {
+-    pub(super) fn new_pointer(&self, pointer: WlPointer) {
+-        self.known_pointers.lock().unwrap().push(pointer.downgrade());
+-    }
+-
+     fn enter<D: SeatHandler + 'static>(&self, surface: &WlSurface, event: &MotionEvent) {

@@ -36,12 +36,22 @@ static void key(void*p,struct wl_keyboard*k,uint32_t serial,uint32_t t,uint32_t 
 static void modifiers(void*p,struct wl_keyboard*k,uint32_t serial,uint32_t a,uint32_t b,uint32_t c,uint32_t g){}
 static void repeat(void*p,struct wl_keyboard*k,int32_t rate,int32_t delay){}
 static const struct wl_keyboard_listener k_l={.keymap=keymap,.enter=enter,.leave=leave,.key=key,.modifiers=modifiers,.repeat_info=repeat};
-static void penter(void*p,struct wl_pointer*x,uint32_t serial,struct wl_surface*s,wl_fixed_t a,wl_fixed_t b){pfocus=id(s);pointer_x=a;pointer_y=b;}
+static uint32_t pointer_serial;
+static int probe_enters,probe_frames,probe_matches,original_enters,probing;
+static void penter(void*p,struct wl_pointer*x,uint32_t serial,struct wl_surface*s,wl_fixed_t a,wl_fixed_t b){
+ if(x!=pointer){
+  probe_enters++;
+  if(serial==pointer_serial && pfocus>=0 && s==w[pfocus].surface && a==pointer_x && b==pointer_y)probe_matches++;
+  return;
+ }
+ if(probing)original_enters++;
+ pfocus=id(s);pointer_x=a;pointer_y=b;pointer_serial=serial;
+}
 static void pleave(void*p,struct wl_pointer*x,uint32_t serial,struct wl_surface*s){if(pfocus==id(s))pfocus=-1;}
 static void motion(void*p,struct wl_pointer*x,uint32_t t,wl_fixed_t a,wl_fixed_t b){motions++;pointer_x=a;pointer_y=b;}
 static void button(void*p,struct wl_pointer*x,uint32_t serial,uint32_t t,uint32_t code,uint32_t state){if(state==WL_POINTER_BUTTON_STATE_PRESSED){pressed_serial=serial;buttons++;dismissals_at_last_press=dismissals;if(code==272)left_presses++;if(code==273){right_presses++;last_right_down=t;last_right_x=pointer_x;last_right_y=pointer_y;}}else if(state==WL_POINTER_BUTTON_STATE_RELEASED){releases++;if(code==272)left_releases++;if(code==273){right_releases++;last_right_up=t;}}}
 static void axis(void*p,struct wl_pointer*x,uint32_t t,uint32_t a,wl_fixed_t v){}
-static void frame(void*p,struct wl_pointer*x){}
+static void frame(void*p,struct wl_pointer*x){if(x!=pointer && probe_enters)probe_frames++;}
 static void axis_source(void*p,struct wl_pointer*x,uint32_t source){}
 static void axis_stop(void*p,struct wl_pointer*x,uint32_t t,uint32_t a){}
 static void axis_discrete(void*p,struct wl_pointer*x,uint32_t axis,int32_t value){}
@@ -100,6 +110,14 @@ int main(void){d=wl_display_connect(NULL);if(!d)return 1;struct wl_registry*r=wl
  char line[96],cmd[32];int a,b;unsigned serial;
  while(1){if(wl_display_dispatch_pending(d)<0||wl_display_flush(d)<0)return 4;struct pollfd p[2]={{wl_display_get_fd(d),POLLIN,0},{STDIN_FILENO,POLLIN,0}};if(poll(p,2,-1)<0)continue;if(p[0].revents&POLLIN)if(wl_display_dispatch(d)<0)return 4;
  if(p[1].revents&(POLLIN|POLLHUP)){if(!fgets(line,sizeof(line),stdin))break;a=b=-1;serial=0;if(sscanf(line,"%31s %d %d %u",cmd,&a,&b,&serial)<1)return 5;if(!strcmp(cmd,"quit"))break;
- if(!strcmp(cmd,"popup")||!strcmp(cmd,"popupserial")){if(a<1||a>3||b<0||(b>=a&&b!=4))return 5;make_popup(a,b,!strcmp(cmd,"popupserial")?serial:pressed_serial);}else if(!strcmp(cmd,"destroy")){if(a<1||a>3||!w[a].popup)return 6;xdg_popup_destroy(w[a].popup);w[a].popup=NULL;}else if(!strcmp(cmd,"clear"))clear_popups();else if(!strcmp(cmd,"child"))make_child();else if(!strcmp(cmd,"emptyinput"))set_root_input(1);else if(!strcmp(cmd,"normalinput"))set_root_input(0);else if(!strcmp(cmd,"unmap"))hide_root();else if(!strcmp(cmd,"second"))make_root(4);else if(!strcmp(cmd,"remap")&&getenv("MYWM_WINDOW_CONTROL_TEST")){wl_surface_commit(w[0].surface);sync_display();if(!w[0].configured)return 9;}else if(!strcmp(cmd,"closecount")&&getenv("MYWM_WINDOW_CONTROL_TEST")){}else if(!strcmp(cmd,"parent")){if(!w[0].top||!w[4].top)return 8;xdg_toplevel_set_parent(w[0].top,w[4].top);}else if(!strcmp(cmd,"destroyroot")){xdg_toplevel_destroy(w[0].top);w[0].top=NULL;}else if(strcmp(cmd,"status"))return 7;
- sync_display();printf("DONE %s %d %d %d %d %u %d %d %d %d %d %d %d %d %d %d %d %u %u\n",cmd,kfocus,pfocus,buttons,keys,pressed_serial,dismissals,motions,releases,left_presses,left_releases,right_presses,right_releases,w[1].configured,dismissals_at_last_press,last_right_x,last_right_y,last_right_down,last_right_up);if(getenv("MYWM_POPUP_TEST_DOMAINS"))printf("FOCUS_WIRE %d %d\n",keyboard_enters,keyboard_leaves);if(!strcmp(cmd,"closecount")&&getenv("MYWM_WINDOW_CONTROL_TEST"))printf("CLOSE_WIRE %d %d\n",w[0].close_requests,w[4].close_requests);fflush(stdout);}}
+ if(!strcmp(cmd,"probe")){
+  probe_enters=probe_frames=probe_matches=original_enters=0;
+  probing=1;
+  struct wl_pointer*late=wl_seat_get_pointer(seat);
+  wl_pointer_add_listener(late,&p_l,NULL);
+  sync_display();
+  wl_pointer_release(late);
+  probing=0;
+ }else if(!strcmp(cmd,"popup")||!strcmp(cmd,"popupserial")){if(a<1||a>3||b<0||(b>=a&&b!=4))return 5;make_popup(a,b,!strcmp(cmd,"popupserial")?serial:pressed_serial);}else if(!strcmp(cmd,"destroy")){if(a<1||a>3||!w[a].popup)return 6;xdg_popup_destroy(w[a].popup);w[a].popup=NULL;}else if(!strcmp(cmd,"clear"))clear_popups();else if(!strcmp(cmd,"child"))make_child();else if(!strcmp(cmd,"emptyinput"))set_root_input(1);else if(!strcmp(cmd,"normalinput"))set_root_input(0);else if(!strcmp(cmd,"unmap"))hide_root();else if(!strcmp(cmd,"second"))make_root(4);else if(!strcmp(cmd,"remap")&&getenv("MYWM_WINDOW_CONTROL_TEST")){wl_surface_commit(w[0].surface);sync_display();if(!w[0].configured)return 9;}else if(!strcmp(cmd,"closecount")&&getenv("MYWM_WINDOW_CONTROL_TEST")){}else if(!strcmp(cmd,"parent")){if(!w[0].top||!w[4].top)return 8;xdg_toplevel_set_parent(w[0].top,w[4].top);}else if(!strcmp(cmd,"destroyroot")){xdg_toplevel_destroy(w[0].top);w[0].top=NULL;}else if(strcmp(cmd,"status"))return 7;
+ sync_display();printf("DONE %s %d %d %d %d %u %d %d %d %d %d %d %d %d %d %d %d %u %u\n",cmd,kfocus,pfocus,buttons,keys,pressed_serial,dismissals,motions,releases,left_presses,left_releases,right_presses,right_releases,w[1].configured,dismissals_at_last_press,last_right_x,last_right_y,last_right_down,last_right_up);if(!strcmp(cmd,"probe"))printf("POINTER_PROBE %d %d %d %d\n",probe_enters,probe_frames,probe_matches,original_enters);if(getenv("MYWM_POPUP_TEST_DOMAINS"))printf("FOCUS_WIRE %d %d\n",keyboard_enters,keyboard_leaves);if(!strcmp(cmd,"closecount")&&getenv("MYWM_WINDOW_CONTROL_TEST"))printf("CLOSE_WIRE %d %d\n",w[0].close_requests,w[4].close_requests);fflush(stdout);}}
  wl_display_disconnect(d);return 0;}
