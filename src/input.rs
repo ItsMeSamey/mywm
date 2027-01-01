@@ -554,12 +554,10 @@ impl MyWm {
         }
         let keyboard=self.interpretation_keyboard();
         let state=smithay::backend::input::KeyState::Released;
-        let (_,mods)=keyboard.input_intercept(self,mapped.into(),state,|s,modifiers,_|{
-            if s.dictating.is_some() && (s.dictating==Some(mapped)||!modifiers.logo){
-                s.dictating=None;
-                if let Some(control)=&s.dictation{let _=control.send(b"x");}
-            }
-        });
+        // An ordinary key (including the starting Logo modifier) does not
+        // own an intercepted dictation hold. Its real XKB/client release is
+        // independent; the captured physical key or lifecycle fence retires it.
+        let (_,mods)=keyboard.input_intercept(self,mapped.into(),state,|_,_,_|());
         self.forward_owned_release(mapped,SERIAL_COUNTER.next_serial(),time,mods);
     }
     /// A removed device or suspended seat cannot produce another real
@@ -630,7 +628,8 @@ impl MyWm {
     pub(crate) fn retire_keyboard_device(&mut self,id:&str){
         self.cancel_keyboard_drag_device(id);
         let dictation_retired=self.dictation_keys.remove_device(id);
-        if !dictation_retired.is_empty() && self.dictating.take().is_some(){
+        if self.dictating.is_some_and(|active|dictation_retired.contains(&active)){
+            self.dictating=None;
             if let Some(control)=&self.dictation{let _=control.send(b"x");}
         }
         for mapped in dictation_retired{self.release_mic_seat_key(mapped);}
@@ -794,7 +793,8 @@ impl MyWm {
                     MicKeyRoute::Forward=>{},
                     MicKeyRoute::Consume=>return,
                     MicKeyRoute::Release(key)=>{
-                        if self.dictating.take().is_some(){
+                        if self.dictating==Some(key){
+                            self.dictating=None;
                             if let Some(control)=&self.dictation{let _=control.send(b"u");}
                         }
                         self.release_mic_seat_key(key);
@@ -1043,10 +1043,9 @@ impl MyWm {
                         mapped.into(),
                         event.state(),
                         |state, modifiers, key| {
-                            if !pressed && state.dictating.is_some() && (state.dictating==Some(mapped) || !modifiers.logo){
-                                state.dictating=None;
-                                if let Some(control)=&state.dictation{let _=control.send(b"u");}
-                            }
+                            // Logo admits the chord, not its capture lifetime.
+                            // The captured physical key is retired above, so
+                            // normal keys and modifier releases keep their real wire semantics.
                             // A forwarded release also carries the current modifier mask.
                             // Keep modifier transitions paired even inside a drawer.
                             if key.raw_syms().iter().any(|k| {
@@ -1076,7 +1075,9 @@ impl MyWm {
                                     let device=event.device().id();
                                     state.dictation_keys.begin(device.clone(),raw,mapped);
                                     state.physical_keys.forget(&device,raw);
-                                    if control.send(&msg).is_ok(){state.dictating=Some(mapped);}
+                                    // One active capture owner. A differently mapped
+                                    // duplicate chord is consumed, never replaces it.
+                                    if state.dictating.is_none() && control.send(&msg).is_ok(){state.dictating=Some(mapped);}
                                     return FilterResult::Intercept(0);
                                 }
                             }
