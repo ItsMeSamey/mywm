@@ -1770,11 +1770,7 @@ impl MyWm {
         let Ok(text) = std::str::from_utf8(bytes) else {
             return;
         };
-        // Bound work and XKB keycode range; do not truncate silently.
-        if text.len() > 8192 || text.chars().collect::<std::collections::HashSet<_>>().len() > 248 {
-            return;
-        }
-        let (map, codes) = crate::typing::keymap(text);
+        let Some((map, codes)) = crate::typing::keymap(text) else { return };
         let keyboard = self.seat.get_keyboard().unwrap();
         if keyboard.current_focus().is_none() || !keyboard.pressed_keys().is_empty() {
             return;
