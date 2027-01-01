@@ -197,6 +197,37 @@ fn retain_group_members<T>(groups: &mut Vec<Vec<T>>, mut keep: impl FnMut(&T) ->
     groups.retain(|g| !g.is_empty());
 }
 
+// Retiling runs during interactive resize. Do not allocate an intermediate
+// window list or walk prior slots for windows that have no tab group.
+fn group_slots<T: PartialEq>(
+    windows: impl Iterator<Item = T>,
+    groups: &[Vec<T>],
+) -> Vec<Vec<T>> {
+    if groups.is_empty() {
+        return windows.map(|window| vec![window]).collect();
+    }
+    let mut slots: Vec<Vec<T>> = Vec::new();
+    for window in windows {
+        let mut memberships = groups.iter().filter(|group| group.contains(&window));
+        if let Some(group) = memberships.next() {
+            let slot = if memberships.next().is_none() {
+                slots.iter_mut().find(|slot| group.contains(&slot[0]))
+            } else {
+                // Keep the original first-slot rule even for overlapping groups.
+                slots.iter_mut().find(|slot| {
+                    groups.iter().any(|group| group.contains(&window) && group.contains(&slot[0]))
+                })
+            };
+            if let Some(slot) = slot {
+                slot.push(window);
+                continue;
+            }
+        }
+        slots.push(vec![window]);
+    }
+    slots
+}
+
 impl crate::MyWm {
     pub fn retile(&mut self) {
         self.retile_with_hover_focus(true);
@@ -300,6 +331,30 @@ impl crate::MyWm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tiled_slot_grouping_keeps_first_visible_representative_and_catalog_order() {
+        let groups = vec![vec![1, 4, 9], vec![2, 5], vec![4, 7]];
+        let windows = [8, 4, 3, 2, 7, 9, 5, 6, 1];
+        for absent in 0..10 {
+            let visible = || windows.iter().copied().filter(|w| *w != absent);
+            for groups in [&groups[..], &[]] {
+                let mut expected: Vec<Vec<u32>> = Vec::new();
+                for window in visible() {
+                    if let Some(slot) = expected.iter_mut().find(|slot| {
+                        groups.iter().any(|group| group.contains(&slot[0]) && group.contains(&window))
+                    }) {
+                        slot.push(window);
+                    } else {
+                        expected.push(vec![window]);
+                    }
+                }
+                assert_eq!(group_slots(visible(), groups), expected);
+            }
+        }
+        assert_eq!(group_slots([8, 4, 3, 2, 7, 9, 5, 6, 1].into_iter(), &groups),
+                   [vec![8], vec![4, 7, 9, 1], vec![3], vec![2, 5], vec![6]]);
+        assert!(group_slots(std::iter::empty::<u32>(), &groups).is_empty());
+    }
     #[test]
     fn tiny_tiles_never_generate_zero_configures_and_grid_overlaps_only_if_exhausted() {
         for w in 1..=12 { for h in 1..=12 { for count in 1..=32 {
@@ -666,29 +721,12 @@ impl crate::MyWm {
         self.window_order.insert(index, window);
     }
     fn tiled_slots(&self) -> Vec<Vec<Window>> {
-        let windows: Vec<_> = self
-            .window_order
-            .iter()
-            .filter(|w| {
-                w.toplevel().is_some_and(|t| t.alive())
-                    && !self.floating.contains(w)
-                    && self.space.element_location(w).is_some()
-            })
-            .cloned()
-            .collect();
-        let mut slots: Vec<Vec<Window>> = vec![];
-        for w in windows {
-            if let Some(slot) = slots.iter_mut().find(|slot| {
-                self.groups
-                    .iter()
-                    .any(|g| g.contains(&slot[0]) && g.contains(&w))
-            }) {
-                slot.push(w);
-            } else {
-                slots.push(vec![w]);
-            }
-        }
-        slots
+        let windows = self.window_order.iter().filter(|w| {
+            w.toplevel().is_some_and(|t| t.alive())
+                && !self.floating.contains(w)
+                && self.space.element_location(w).is_some()
+        }).cloned();
+        group_slots(windows, &self.groups)
     }
     pub fn swap_slots(&mut self, current_group: &[Window], target: &Window) {
         if self.is_transient(target) || current_group.iter().any(|w| self.is_transient(w)) {
